@@ -5,9 +5,9 @@
 #                                                     --made takes what make.sh made on another machine with this very gb. Where $SRV/makes-nothing is, everything has to come that way.
 #                                                     --matches: every A-B.match in it is taken as it is, made by make.sh --older with these very programs. Without it matches are made here.
 #                                                     --same: only the server is another one, and gb is the very same: every program that is not given, and matches, are taken over as they are.
-# gbd-update --back                                   the build before, with everything that belongs to it.
+# gbd-update --back [ID]                              the build before, or another one that is there, with everything that belongs to it.
 # As root. What people wrote (the log, access, tokens) lies in $SRV/people, is never copied back and never touched here. What is worked out from the programs belongs to one build and lies
-# in $SRV/builds/ID; `$LIB/now` says which one answers. Nothing is deleted. If the new one does not get ready, the old one answers again. docs/DEPLOY.md, Updating the server.
+# in $SRV/builds/ID; `$LIB/now` says which one answers. The last two before it stay (KEEP=2); older ones are removed when a new one answers. If the new one does not get ready, the old one answers again. docs/DEPLOY.md, Updating the server.
 main() {
 set -euo pipefail
 LIB=${LIB:-/usr/local/lib/gbd} SRV=${SRV:-/srv/gbd} UNIT=${UNIT:-gbd} OWNER=${OWNER:-gbd} ASK=${ASK:-http://127.0.0.1:7788} PORT=${PORT:-7799}; export GB_GHIDRA=${GB_GHIDRA:-$SRV/ghidra}
@@ -25,16 +25,21 @@ point() { ln -s "$2" "$LIB/.$1.new" && mv -T "$LIB/.$1.new" "$LIB/$1"; }
 stays() { local p; p=$(systemctl show "$2" -p MainPID --value); sleep 2; [ "$p" = "$(systemctl show "$2" -p MainPID --value)" ] && ready "$1" "$2" 2; }
 # Whoever loses the connection now must not leave it stopped.
 take() { local to=$1 from=$2 t; trap '' HUP INT TERM; t=$(date +%s%N); systemctl stop "$UNIT"; point now "$to"; systemctl start "$UNIT" || true
-  if ready "$ASK" "$UNIT"; then t=$((($(date +%s%N) - t) / 1000000)); if stays "$ASK" "$UNIT"; then [ -z "$from" ] || point before "$from"; say "$to answers. Nobody did for $t ms"; return 0; fi; fi
+  if ready "$ASK" "$UNIT"; then t=$((($(date +%s%N) - t) / 1000000)); if stays "$ASK" "$UNIT"; then [ -z "$from" ] || point before "$from"; date +%s > "$LIB/$to/live"; say "$to answers. Nobody did for $t ms"; return 0; fi; fi
   [ -n "$from" ] || { say "$to does not get ready: journalctl -u $UNIT"; return 1; }
+  # For whoever wants to look, until the next good one.
+  echo 0 > "$LIB/$to/live"
   say "$to does not get ready, so $from goes on: journalctl -u $UNIT"; systemctl stop "$UNIT"; point now "$from"; systemctl start "$UNIT"; ready "$ASK" "$UNIT" || say "AND $from DOES NOT EITHER"; return 1; }
+# Those that answered last stay, the one before first of all. What was never live is not touched: somebody may be at work on it.
+old_ones() { local x n=0; for x in $(for f in "$LIB"/*/live; do x=$(basename "$(dirname "$f")"); [ ! -f "$f" ] || [ -L "$LIB/$x" ] || echo "$(cat "$f") $x"; done | sort -rn | cut -d' ' -f2); do
+  [ "$x" != "$(readlink "$LIB/now")" ] || continue; n=$((n + 1)); [ $n -gt "${KEEP:-2}" ] && [ "$x" != "$(readlink "$LIB/before")" ] || continue; say "$x is removed: $(du -sh "$SRV/builds/$x" | cut -f1)"; rm -rf "${LIB:?}/${x:?}" "$SRV/builds/${x:?}"; done; }
 # The server's user is not trusted: it could be in the hands of a program that somebody made on purpose. So whatever lies where that user can write is read, written and run as that user,
 # never as root, who would follow a link to anywhere.
 uid=$(id -u "$OWNER" 2>/dev/null || echo "$OWNER"); g=$(id -g "$OWNER" 2>/dev/null || echo "$uid")
 # In the background without a shell around it, so that what is ended is the server itself.
 own=(setpriv --reuid "$uid" --regid "$g" --clear-groups nice -n "${NICE:-10}"); own() { "${own[@]}" "$@" 8>&-; }
 old=$(readlink "$LIB/now" 2>/dev/null || true)
-if [ "${1:-}" = --back ]; then b=$(readlink "$LIB/before" 2>/dev/null) || no "there is no build before"; [ -x "$LIB/$b/gbd" ] && [ -d "$LIB/$b/data/programs" ] || no "the build before, $b, is not there any more"
+if [ "${1:-}" = --back ]; then b=${2:-$(readlink "$LIB/before" 2>/dev/null)} || no "there is no build before"; [[ $b =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$b" != now ] && [ "$b" != before ] && [ "$b" != "$old" ] || no "$b answers already, or is no build. There are: $(ls "$SRV/builds" | tr '\n' ' ')"; [ -x "$LIB/$b/gbd" ] && [ -d "$LIB/$b/data/programs" ] || no "the build before, $b, is not there any more"
   own "$LIB/$b/gbd" check "$LIB/$b/data" --people "$SRV/people" > /dev/null || no "$b cannot read everything that is there: $LIB/$b/gbd check $LIB/$b/data --people $SRV/people"; take "$b" "$old"; exit; fi
 [ $# -ge 2 ] || no "gbd-update ID FOLDER [--program NAME=FILE]..., or gbd-update --back"; id=$1 from=$2; shift 2; more=()
 named() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,39}$ ]] && [ "$1" != all ] || no "$1 is no name for a program. It has letters, digits, dots and dashes, such as 26.70"; }
@@ -115,6 +120,6 @@ stays "$u" "$trial" || no "the new server did not stay: journalctl -u $trial"
 systemctl stop "$trial"; rm -f "/run/systemd/system/$trial.service"; systemctl daemon-reload; trial=; rm -rf "$B/trial"
 # Somebody may have put in another program meanwhile.
 [ "$(here)" = "$before" ] || no "the programs of $old changed meanwhile. Once more, please"
-say "$id has everything: $(du -sh "$B" | cut -f1)"; rm "$LIB/$id/unfinished"; taken=1; take "$id" "$old"; say "before it: ${old:-nothing}. Back: gbd-update --back. Other builds that are there: $(ls "$SRV/builds" | grep -vx -e "$id" -e "${old:--}" | tr '\n' ' ')"
+say "$id has everything: $(du -sh "$B" | cut -f1)"; rm "$LIB/$id/unfinished"; taken=1; take "$id" "$old"; old_ones; say "before it: ${old:-nothing}. Back: gbd-update --back. Other builds that are there: $(ls "$SRV/builds" | grep -vx -e "$id" -e "${old:--}" | tr '\n' ' ')"
 }
 main "$@"; exit
