@@ -1,0 +1,184 @@
+namespace arm64
+
+@inline
+fn bits(w: u32, from: u32, n: u32) -> u32 { (w >> from) & ((1u32 << n) - 1) }
+@inline
+fn reg(w: u32, from: u32) -> u8 { bits(w, from, 5).to_u8() }
+/// Register 31 is the stack pointer here.
+@inline
+fn or_sp(r: u8) -> u8 { if r == 31 { SP } else { r } }
+@inline
+fn signed(v: u32, n: u32) -> i64 { let x = v.to_u64() << (64 - n).to_u64(); x.to_i64() >> (64 - n).to_i64() }
+@inline
+fn wide(w: u32) -> u8 { if w >> 31 != 0 { 8 } else { 4 } }
+
+/// The instruction `w` at the address `at`.
+@overflow(wrap)
+pub fn decode(w: u32, at: u64) -> Ins {
+    match bits(w, 25, 4) {
+        8 | 9 => with_number(w, at),
+        10 | 11 => jumps(w, at),
+        4 | 6 | 12 | 14 => memory(w, at),
+        5 | 13 => registers(w),
+        7 | 15 => real(w),
+        _ => if w >> 16 == 0 { Ins { op: TRAP, more: 3, imm: w.to_i64() } } else { Ins {} },
+    }
+}
+
+/// The number of AND, ORR and EOR: a row of ones, turned round and repeated. `None` for what is none.
+@overflow(wrap)
+fn mask(n: u32, turn: u32, count: u32, size: u8) -> Option<u64> {
+    let all = n << 6 | (~count & 63)
+    if all < 2 { return .None }
+    let log = 31 - all.leading_zeros()
+    if size == 4 && n != 0 { return .None }
+    let len: u32 = 1u32 << log
+    let ones = count & (len - 1)
+    let r = turn & (len - 1)
+    if ones == len - 1 { return .None }
+    let one = if len == 64 { ~0u64 } else { (1u64 << len.to_u64()) - 1 }
+    let v = (1u64 << (ones + 1).to_u64()) - 1
+    if r != 0 { v = ((v >> r.to_u64()) | (v << (len - r).to_u64())) & one }
+    let k = len.to_u64()
+    while k < 64 { v = v | (v << k); k *= 2 }
+    .Some(if size == 4 { v & 0xffff_ffff } else { v })
+}
+
+@overflow(wrap)
+priv fn with_number(w: u32, at: u64) -> Ins {
+    let size = wide(w)
+    let (d, n) = (reg(w, 0), reg(w, 5))
+    let two = bits(w, 29, 2)
+    match bits(w, 23, 3) {
+        0 | 1 => {
+            let far = signed(bits(w, 5, 19) << 2 | two, 21)
+            Ins { op: ADDRESS, d, imm: if w >> 31 != 0 { ((at & ~0xfffu64) + (far << 12).to_u64()).to_i64() } else { (at + far.to_u64()).to_i64() } }
+        }
+        2 => {
+            let sets = two & 1 != 0
+            let v = bits(w, 10, 12).to_i64() << (if bits(w, 22, 1) != 0 { 12i64 } else { 0 })
+            Ins { op: if two & 2 != 0 { SUB } else { ADD }, size, d: if sets { d } else { or_sp(d) }, n: or_sp(n), imm: v, how: NUMBER | (if sets { SETS } else { 0 }) }
+        }
+        4 => {
+            let .Some(v) = mask(bits(w, 22, 1), bits(w, 16, 6), bits(w, 10, 6), size) else { return Ins {} }
+            Ins { op: match two { 1 => OR, 2 => XOR, _ => AND }, size, d: if two == 3 { d } else { or_sp(d) }, n, imm: v.to_i64(), how: NUMBER | (if two == 3 { SETS } else { 0 }) }
+        }
+        5 => {
+            let by = 16 * bits(w, 21, 2)
+            if size == 4 && by > 16 { return Ins {} }
+            let v = bits(w, 5, 16).to_u64()
+            if two == 1 { return Ins {} }
+            if two == 3 { return Ins { op: MOVK, size, d, by: by.to_u8(), imm: v.to_i64() } }
+            v = v << by.to_u64()
+            if two == 0 { v = ~v }
+            Ins { op: MOV, size, d, imm: (if size == 4 { v & 0xffff_ffff } else { v }).to_i64(), how: NUMBER }
+        }
+        6 => {
+            let (r, s) = (bits(w, 16, 6), bits(w, 10, 6))
+            let all: u32 = if size == 8 { 64 } else { 32 }
+            if two == 3 || bits(w, 22, 1) != w >> 31 || r >= all || s >= all { return Ins {} }
+            let how = match two { 0 => SIGNED, 1 => KEEP, _ => 0u16 }
+            if s >= r { Ins { op: FIELD, size, d, n, by: r.to_u8(), width: (s - r + 1).to_u8(), how } } else { Ins { op: FIELD, size, d, n, by: 0, width: (s + 1).to_u8(), imm: (all - r).to_i64(), how } }
+        }
+        7 => {
+            if two != 0 || bits(w, 21, 1) != 0 || bits(w, 22, 1) != w >> 31 || size == 4 && bits(w, 15, 1) != 0 { return Ins {} }
+            Ins { op: JOIN, size, d, n, m: reg(w, 16), by: bits(w, 10, 6).to_u8() }
+        }
+        _ => Ins {},
+    }
+}
+
+/// So many instructions away.
+@overflow(wrap)
+fn near(at: u64, v: u32, n: u32) -> i64 { (at + (signed(v, n) << 2).to_u64()).to_i64() }
+@overflow(wrap)
+priv fn jumps(w: u32, at: u64) -> Ins {
+    if bits(w, 26, 5) == 5 { return Ins { op: if w >> 31 != 0 { CALL } else { JUMP }, imm: near(at, bits(w, 0, 26), 26) } }
+    if bits(w, 25, 6) == 0x1a { return Ins { op: if bits(w, 24, 1) != 0 { JUMP_NOT } else { JUMP_ZERO }, size: wide(w), n: reg(w, 0), imm: near(at, bits(w, 5, 19), 19) } }
+    if bits(w, 25, 6) == 0x1b { return Ins { op: if bits(w, 24, 1) != 0 { JUMP_SET } else { JUMP_CLEAR }, size: wide(w), n: reg(w, 0), by: (bits(w, 31, 1) << 5 | bits(w, 19, 5)).to_u8(), imm: near(at, bits(w, 5, 14), 14) } }
+    let top = w >> 24
+    if top == 0x54 { return if bits(w, 4, 1) != 0 { Ins {} } else { Ins { op: JUMP_IF, cond: bits(w, 0, 4).to_u8(), imm: near(at, bits(w, 5, 19), 19) } } }
+    if top == 0xd4 {
+        let k = bits(w, 21, 3)
+        if k > 2 || bits(w, 2, 3) != 0 { return Ins {} }
+        return Ins { op: TRAP, more: k.to_u8(), imm: bits(w, 5, 16).to_i64() }
+    }
+    if w & 0xffff_f01f == 0xd503_201f { return Ins { op: NOP, imm: bits(w, 5, 7).to_i64() } }
+    if w & 0xffff_f01f == 0xd503_301f {
+        let k = bits(w, 5, 3)
+        return if k == 2 { Ins { op: CLREX } } else if k >= 4 && k <= 6 { Ins { op: BARRIER, more: k.to_u8(), imm: bits(w, 8, 4).to_i64() } } else { Ins {} }
+    }
+    if w >> 20 == 0xd53 || w >> 20 == 0xd51 { return Ins { op: if w >> 20 == 0xd53 { READ_SYSTEM } else { WRITE_SYSTEM }, d: reg(w, 0), imm: bits(w, 5, 16).to_i64() } }
+    if w >> 25 == 0x6b && bits(w, 16, 5) == 31 {
+        // With a signature of the pointer, `braa`, `retaa`: the same place.
+        let kind = bits(w, 10, 6)
+        let op = match bits(w, 21, 3) { 0 => JUMP_TO, 1 => CALL_TO, 2 => RETURN, _ => return Ins {} }
+        if kind != 0 && kind != 2 && kind != 3 || kind == 0 && (bits(w, 0, 5) != 0 || bits(w, 24, 1) != 0) { return Ins {} }
+        return Ins { op, n: if op == RETURN && kind != 0 { 30 } else { reg(w, 5) } }
+    }
+    Ins {}
+}
+
+@overflow(wrap)
+priv fn registers(w: u32) -> Ins {
+    let size = wide(w)
+    let (d, n, m) = (reg(w, 0), reg(w, 5), reg(w, 16))
+    let two = bits(w, 29, 2)
+    let by = bits(w, 10, 6).to_u8()
+    if bits(w, 28, 1) == 0 {
+        if bits(w, 24, 1) == 0 {
+            if size == 4 && by > 31 { return Ins {} }
+            let not = bits(w, 21, 1) != 0
+            let shift = if by == 0 { S_NONE } else { S_LEFT + bits(w, 22, 2).to_u8() }
+            let how: u16 = (if not { INVERT } else { 0 }) | (if two == 3 { SETS } else { 0 })
+            if two == 1 && n == ZR { return Ins { op: MOV, size, d, m, shift, by, how } }
+            return Ins { op: match two { 1 => OR, 2 => XOR, _ => AND }, size, d, n, m, shift, by, how }
+        }
+        let how: u16 = if two & 1 != 0 { SETS } else { 0 }
+        let op = if two & 2 != 0 { SUB } else { ADD }
+        if bits(w, 21, 1) == 0 {
+            if bits(w, 22, 2) == 3 || size == 4 && by > 31 { return Ins {} }
+            return Ins { op, size, d, n, m, shift: if by == 0 { S_NONE } else { S_LEFT + bits(w, 22, 2).to_u8() }, by, how }
+        }
+        if bits(w, 22, 2) != 0 || by & 7 > 4 { return Ins {} }
+        return Ins { op, size, d: if how != 0 { d } else { or_sp(d) }, n: or_sp(n), m, shift: S_EXTEND + bits(w, 13, 3).to_u8(), by: by & 7, how }
+    }
+    let k = bits(w, 21, 4)
+    if k == 0 && by == 0 { return Ins { op: if two & 2 != 0 { SBC } else { ADC }, size, d, n, m, how: if two & 1 != 0 { SETS } else { 0 } } }
+    if k == 2 {
+        if two & 1 == 0 || bits(w, 10, 1) != 0 || bits(w, 4, 1) != 0 { return Ins {} }
+        let op = if two & 2 != 0 { CCMP } else { CCMN }
+        let cond = bits(w, 12, 4).to_u8()
+        let a = bits(w, 0, 4).to_u8()
+        return if bits(w, 11, 1) != 0 { Ins { op, size, n, a, cond, imm: m.to_i64(), how: NUMBER } } else { Ins { op, size, n, m, a, cond } }
+    }
+    if k == 4 {
+        if two & 1 != 0 || bits(w, 11, 1) != 0 { return Ins {} }
+        let op = if two == 0 { if bits(w, 10, 1) != 0 { CSINC } else { CSEL } } else { if bits(w, 10, 1) != 0 { CSNEG } else { CSINV } }
+        return Ins { op, size, d, n, m, cond: bits(w, 12, 4).to_u8() }
+    }
+    if k == 6 && two == 0 {
+        return match by { 2 => Ins { op: DIV, size, d, n, m }, 3 => Ins { op: DIV, size, d, n, m, how: SIGNED }, 8 => Ins { op: SHL, size, d, n, m }, 9 => Ins { op: SHR, size, d, n, m }, 10 => Ins { op: SAR, size, d, n, m }, 11 => Ins { op: ROR, size, d, n, m }, _ => Ins {} }
+    }
+    if k == 6 && two == 2 {
+        if m != 0 { return Ins {} }
+        return match by {
+            0 => Ins { op: RBIT, size, d, n },
+            1 => Ins { op: REV, size, d, n, by: 2 },
+            2 => Ins { op: REV, size, d, n, by: 4 },
+            3 if size == 8 => Ins { op: REV, size, d, n, by: 8 },
+            4 => Ins { op: CLZ, size, d, n },
+            5 => Ins { op: CLS, size, d, n },
+            _ => Ins {},
+        }
+    }
+    if k >= 8 && two == 0 {
+        let less = bits(w, 15, 1) != 0
+        let a = reg(w, 10)
+        let op = if less { MSUB } else { MADD }
+        if k == 8 { return Ins { op, size, d, n, m, a } }
+        if size == 4 { return Ins {} }
+        return match k { 9 => Ins { op, d, n, m, a, how: LONG | SIGNED }, 13 => Ins { op, d, n, m, a, how: LONG }, 10 if !less => Ins { op: MULH, d, n, m, how: SIGNED }, 14 if !less => Ins { op: MULH, d, n, m }, _ => Ins {} }
+    }
+    Ins {}
+}
