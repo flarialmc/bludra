@@ -115,11 +115,83 @@ priv fn restore_name(mut fd: ir.Fd, y: u32, name: str, id: u64) fails { ir.Lowle
     fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NAMELOCK)
 }
 
+/// The value that the register of name `i` holds while the name is good for it: one that is read there, and that was in the register when that began, or else the first that was
+/// written later. `NONE` if there is none.
+priv fn held_in(mut fd: ir.Fd, i: u64) -> u32 {
+    let (place, size, behind, to) = { let h = fd.syms.local.names[i]; (ir.addr_of(h.at), h.size, h.behind, h.to) }
+    let best = ir.NONE
+    let since: u64 = 0
+    // What was written last before the name begins, whether it is read there or not.
+    let last: u64 = 0
+    let vn = fd.begin_loc_addr(place)
+    while vn != ir.NONE {
+        let v = fd.vars[vn]
+        let one = vn
+        vn = fd.next_loc(vn)
+        if v.at(fd) != place { break }
+        if !v.is_written() { continue }
+        let from = fd.op_addr(v.def).offset
+        if from >= to { continue }
+        if from < behind { last = std.num.max(last, from) }
+        // The nearest before it goes first, then the nearest behind.
+        if v.size.to_i32() < size || best != ir.NONE && (if from < behind { since < behind && since >= from } else { since <= from }) { continue }
+        let it = fd.begin_descend(one)
+        while it != ir.NONE {
+            let at = fd.op_addr(fd.reader(it)).offset
+            it = fd.next_descend(it)
+            if fd.syms.local.names[i].holds(at) { best = one; since = from; break }
+        }
+    }
+    if best != ir.NONE && since < behind && since < last { ir.NONE } else { best }
+}
+
+/// A name that a variable could have: name `name` for the symbol `y`, by the value `vn`.
+@derive(Copy)
+struct Claim { high: u32, y: u32, vn: u32, using: proto.Addr, name: u64, good: i32 }
+
+/// Many values that have nothing to do with each other can be one variable here. Whether those of the source's variable that name `i` is about are half of them or more,
+/// as a number from 0 on: a value is if it is written or read where that variable lies in its register.
+priv fn fits(fd: ir.Fd, high: u32, i: u64) -> i32 {
+    let whole = fd.syms.local.names[i].whole
+    // The places of one variable stand together in the list.
+    let first = i
+    while first > 0 && fd.syms.local.names[first - 1].whole == whole { first -= 1 }
+    let end = i + 1
+    while end < fd.syms.local.names.len() && fd.syms.local.names[end].whole == whole { end += 1 }
+    let good: i32 = 0
+    for k in 0..fd.highs[high].vars.len() {
+        let vn = fd.highs[high].vars[k]
+        let v = fd.vars[vn]
+        if !v.is_written() || fd.ops[v.def].code == ir.opc.MULTIEQUAL || fd.ops[v.def].code == ir.opc.INDIRECT { continue }
+        let place = v.at(fd).to_proto()
+        let at = fd.op_addr(v.def)
+        let is = false
+        // Places that the variable never has, and values that nobody reads, say nothing.
+        let other = false
+        for n in first..end {
+            let x = fd.syms.local.names[n]
+            if x.at != place { continue }
+            if x.using == at.to_proto() || x.holds(at.offset) { is = true; break }
+            let it = fd.begin_descend(vn)
+            while it != ir.NONE {
+                let r = fd.reader(it)
+                it = fd.next_descend(it)
+                if x.holds(fd.op_addr(r).offset) { is = true; break }
+                if fd.ops[r].code != ir.opc.MULTIEQUAL { other = true }
+            }
+            if is { break }
+        }
+        if is { good += 1 } else if other { good -= 1 }
+    }
+    good
+}
+
 /// `recoverNameRecommendationsForSymbols`: names that a user gave without fixing the variable. Whatever came out at the same place
 /// gets them.
 fn recover_names(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
     let entry_point = fd.addr_add(fd.addr, -1)
     let s = fd.syms.local_scope()
+    let claims: Vec<Claim> = []
     for i in 0..fd.syms.local.names.len() {
         let (at, using, size, id) = { let r = fd.syms.local.names[i]; (r.at, r.using, r.size, r.id) }
         let y = ir.NONE
@@ -133,15 +205,36 @@ fn recover_names(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } 
         } else {
             let place = ir.addr_of(at)
             vn = if ir.addr_of(using) == entry_point { fd.find_input(size.to_u32(), place) } else { fd.find_written(size.to_u32(), place, ir.addr_of(using), ir.NONE) }
+            // The compiler moves code, and an instruction can write more of the register than the variable has.
+            let ranged = env.options.better.corrections && fd.syms.local.names[i].to != 0
+            let near = false
+            if vn == ir.NONE && ranged { vn = held_in(mut fd, i); near = true }
             if vn == ir.NONE { continue }
             y = fd.high_symbol(fd.high(vn))?
             if y == ir.NONE || fd.syms.symbol(fd.base, y).has(symbols.flag.ADDRTIED) { continue }
-            if fd.syms.entry(fd.base, first_entry(fd, y)?).size != size { continue }
+            // A number of 4 bytes is not in what turned out to be a pointer.
+            if near && fd.vars[vn].size.to_i32() != size && fd.types.at(fd.high_type(vn)).meta == types.TYPE_PTR { continue }
+            if near { using = fd.get_use_point(vn).to_proto() } else if fd.syms.entry(fd.base, first_entry(fd, y)?).size != size { continue }
+            if ranged {
+                if !fd.syms.is_unnamed(fd.base, y) { continue }
+                let high = fd.high(vn); claims.push(Claim { high, y, vn, using, name: i, good: fits(fd, high, i) })
+                continue
+            }
         }
         if !fd.syms.is_unnamed(fd.base, y) { continue }
         let name = fd.syms.local.names[i].name.clone()
         restore_name(mut fd, y, name, id)?
         if vn != ir.NONE { remap_varnode(mut fd, env, vn, y, using)? }
+    }
+    for i in 0..claims.len() {
+        let c = claims[i]
+        if c.good < 0 { continue }
+        let beaten = false
+        for k in 0..claims.len() { let x = claims[k]; if x.high == c.high && (x.good > c.good || x.good == c.good && k < i) { beaten = true; break } }
+        if beaten || !fd.syms.is_unnamed(fd.base, c.y) { continue }
+        let (name, id) = { let r = fd.syms.local.names[c.name]; (r.name.clone(), r.id) }
+        restore_name(mut fd, c.y, name, id)?
+        remap_varnode(mut fd, env, c.vn, c.y, c.using)?
     }
     for i in 0..fd.syms.local.hashes.len() {
         let (using, hash, id) = { let r = fd.syms.local.hashes[i]; (r.using, r.hash, r.id) }
