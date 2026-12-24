@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""engines_table.py KNOWN FILE.json...: the tables of engines.sh, one row for a program, in Markdown. KNOWN has lines `NAME ADDRESS CAUSE` with what is no mistake of the C but the judge's: they
+are taken out for both engines alike. Pairs are port / new engine."""
+import json, sys
+def main():
+    known = {tuple(l.split()[:2]) for l in open(sys.argv[1]) if l[:1] not in '#\n'}; all = [json.load(open(f)) for f in sys.argv[2:]]
+    all.sort(key=lambda x: x['sums'].get('compared', 0)); total = {}; kinds = {}
+    for x in all:
+        for e in ('new', 'old'): x['sums']['wrong ' + e] = sum((x['name'], a) not in known for a in x['wrong'][e]); x['sums']['left out ' + e] = len(x['wrong'][e]) - x['sums']['wrong ' + e] + x['sums'].get('imports by name ' + e, 0) + x['sums'].get('never returns ' + e, 0)
+        for k, v in x['sums'].items(): total[k] = total.get(k, 0) + v
+    rows = [(x['name'], x['sums']) for x in all] + [('**all**', total)]
+    def table(head, *cells):
+        print('| Program | ' + ' | '.join(head) + ' |\n|' + '---|' * (len(head) + 1))
+        for n, s in rows: print(f'| {n} | ' + ' | '.join(c(lambda k: s.get(k, 0)) for c in cells) + ' |')
+        print()
+    for e, who in (('old', 'the port'), ('new', 'the new engine')):
+        by = {}
+        for x in all:
+            for a, w in x['wrong'][e].items():
+                if (x['name'], a) not in known: by[w.split()[0]] = by.get(w.split()[0], 0) + 1
+        kinds[who] = by
+    part = lambda a, b: f'{100 * a / b:.1f}%' if b else '-'; pair = lambda k: lambda g: f"{g('port ' + k):,} / {g('new ' + k):,}"
+    print('## What each does, and what is wrong\n'); table(['Functions', 'New engine does', 'Judged', 'Wrong, port', 'Wrong, new', 'Judge\'s own, left out'],
+        lambda g: f"{g('functions'):,}", lambda g: f"{g('new engine does'):,} ({part(g('new engine does'), g('functions'))})", lambda g: f"{g('judged'):,}", lambda g: str(g('wrong old')), lambda g: str(g('wrong new')), lambda g: f"{g('left out old')} / {g('left out new')}")
+    for who, by in kinds.items(): print(f"Wrong of {who}: " + ', '.join(f'{k} {n}' for k, n in sorted(by.items(), key=lambda y: -y[1])) + '.\n')
+    print('## Names of the PDB in the C\n'); f = lambda w: lambda g: f"{part(g('port ' + w), g(w + ' in the PDB'))} / {part(g('new ' + w), g(w + ' in the PDB'))}"
+    o = lambda w: lambda g: f"{g(w + ' only port'):,} / {g(w + ' only new'):,}"
+    table(['Variables', 'only in one', 'Parameters', 'only in one', 'Members, of those that either has', 'only in one'], f('variables'), o('variables'), f('parameters'), o('parameters'), f('members'), o('members'))
+    print('## The text\n'); more = lambda k: lambda g: f"{g(k + ' fewer in new'):,} / {g(k + ' more in new'):,}"
+    table(['Compared', 'Lines', 'fewer / more in new', 'Casts', 'fewer / more in new', 'Gotos', 'fewer / more in new'], lambda g: f"{g('compared'):,}", pair('lines'), more('lines'), pair('casts'), more('casts'), pair('gotos'), more('gotos'))
+if __name__ == '__main__': main()
