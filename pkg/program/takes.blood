@@ -44,8 +44,12 @@ struct Homes {
     down: u64 = 0, known: bool = true,
     /// Another register that holds an address in the frame, `mov rax,rsp`, and how far below; or `NO_TWIN`.
     twin: u64 = NO_TWIN, twin_down: u64 = 0,
+    /// That one began at a home: the list of arguments behind `...`. Which of them it comes to is for the caller to say.
+    list: bool = false,
     /// Registers that stand in their homes, a bit for each.
     homed: u32 = 0,
+    /// A frame of a page and more: `mov eax,n`, the probe of the stack, `sub rsp,rax`.
+    large: u64 = 0,
 }
 priv const NO_TWIN: u64 = std.u64.MAX
 priv const INT_ADD: u8 = 19
@@ -102,6 +106,17 @@ priv fn sleigh.Pcode.goes_home(c: view sleigh.Pcode, f: Homes, p: Places, t: u64
     false
 }
 
+/// An argument is in the general register or in the vector one, so of two reads the vector one is only possible. Said before a caller hears of it: a function that sets RDX
+/// itself and leaves XMM1 alone does not take XMM1 because of whom it calls.
+@inline
+priv fn one_of_each(w: u32) -> u32 { let both = (w & 15) & ((w >> 4) & 15); (w & ~(both << 4)) | (both << 12) }
+/// `sub rsp,rax`, in both spellings.
+priv fn is_large(b: [u8]) -> bool { b[0] == 0x48 && (b[1] == 0x29 && b[2] == 0xc4 || b[1] == 0x2b && b[2] == 0xe0) }
+/// Whether an instruction names RSP itself.
+priv fn sleigh.Pcode.by_stack(c: view sleigh.Pcode, p: Places) -> bool {
+    for o in c.ops { for k in 0..o.ins.to_u64() { let v = c.vars[o.first.to_u64() + o.outs.to_u64() + k]; if v.space == p.space && v.offset == p.stack { return true } } }
+    false
+}
 priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Places, i: u64) -> Taken {
     let f = db.function(i)
     let t = Taken {}
@@ -121,6 +136,8 @@ priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Plac
             if b.len() < 2 || steps > MOST || db.at(at) != i.to_u32() { t.word = t.word | (open << 8); break }
             if b[0] == 0xcc || b[0] == 0xcd && b[1] == 0x29 || b[0] == 0x0f && b[1] == 0x0b { break }
             if !w.reader.step(sla, db.image, b, 0, at) || w.reader.len == 0 { t.word = t.word | (open << 8); break }
+            // The processor does not read what this fills, though its p-code may.
+            let filled = if fills_vector(b, 0) is .Some(x) { x.0 - FIRST_VECTOR } else { NONE_NAMED }
             // Two temporaries: an address in the frame, and one of the four registers on its way there.
             let (spot, spot_at) = (NO_TWIN, 0u64)
             let (carried, whose) = (NO_TWIN, 0u32)
@@ -131,6 +148,7 @@ priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Plac
                 // `[rsp + n]`, wherever it is used.
                 let where_: Option<u64> = if (o.code == STORE || o.code == LOAD) && ins >= 2 { let a = vars[from + 1]; if a.space == p.space { frame.place(p, a) } else if a.offset == spot { .Some(spot_at) } else { .None } } else { .None }
                 let home = match where_ { .Some(x) => if x >= 8 && x < 40 && x & 7 == 0 { (x / 8 - 1).to_u32() } else { 8 }, .None => 8 }
+                let by_stack = w.reader.pcode().by_stack(p)
                 if o.code == STORE && home < 8 && ins == 3 {
                     let v = vars[from + 2]
                     let r = if v.offset == carried && v.space != p.space { whose } else { p.of_var(v).to_u32() }
@@ -139,12 +157,13 @@ priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Plac
                     frame.homed = frame.homed & ~(1 << home)
                 }
                 // Taken back.
-                if o.code == LOAD && home < 8 && frame.homed & (1 << home) != 0 { t.word = join(t.word, (1 << home) | (size_code(vars[o.first].size) << (16 + 2 * home))) }
+                if o.code == LOAD && home < 8 && frame.homed & (1 << home) != 0 && !(frame.list && !by_stack) { t.word = join(t.word, (1 << home) | (size_code(vars[o.first].size) << (16 + 2 * home))) }
                 if !(ins == 2 && is_constant(o.code, vars[from], vars[from + 1])) {
                     for k in 0..ins {
                         let v = vars[from + k]
                         let r = p.of_var(v)
                         if r == 8 || open & (1 << r.to_u32()) == 0 { continue }
+                        if r >= 4 && r - 4 == filled.to_u64() { continue }
                         // The upper half of a vector register is no argument.
                         if v.offset - p.at[r] >= 8 { continue }
                         // Perhaps only on its way home: the store says so.
@@ -155,14 +174,19 @@ priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Plac
                 if o.outs == 0 { continue }
                 let to = vars[o.first]
                 // A number more or less than an address of the frame.
-                let sum: Option<u64> = if o.code == COPY { frame.place(p, vars[from]) } else if (o.code == INT_ADD || o.code == INT_SUB) && ins == 2 { shifted(frame, p, vars[from], vars[from + 1], o.code == INT_SUB) } else { .None }
+                let sum: Option<u64> = if o.code == COPY { if vars[from].space != p.space && vars[from].offset == spot && spot != NO_TWIN { .Some(spot_at) } else { frame.place(p, vars[from]) } } else if (o.code == INT_ADD || o.code == INT_SUB) && ins == 2 { shifted(frame, p, vars[from], vars[from + 1], o.code == INT_SUB) } else { .None }
                 if to.space != p.space { if sum is .Some(x) { spot = to.offset; spot_at = x } else if to.offset == spot { spot = NO_TWIN }; continue }
+                if to.offset == 0 { frame.large = 0 }
+                if to.offset == p.stack && frame.large != 0 && b.len() > 2 && is_large(b) { frame.down = frame.down + frame.large; continue }
                 if to.offset == p.stack { if sum is .Some(x) { frame.down = 0u64.wrapping_sub(x) } else { frame.known = false }; continue }
+                let was = frame.twin
                 if to.offset & ~7u64 == frame.twin { frame.twin = NO_TWIN }
-                if sum is .Some(x) { if to.size == 8 { frame.twin = to.offset; frame.twin_down = 0u64.wrapping_sub(x) } }
+                if sum is .Some(x) { if to.size == 8 { frame.list = frame.list && was == to.offset || x >= 8 && x < 40; frame.twin = to.offset; frame.twin_down = 0u64.wrapping_sub(x) } }
                 let r = p.of_var(to)
                 if r != 8 { open = open & ~(1 << r.to_u32()) }
             }
+            // GCC pushes registers between it and the probe.
+            if b.len() > 4 && b[0] == 0xb8 { frame.large = std.bytes.load_u32_le(b, 1).to_u64() }
             // Nothing more to find out about what is read already.
             open = open & ~(t.word & TAKES)
             let gone = false
@@ -174,8 +198,8 @@ priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Plac
                     jumped = true
                     if g == i.to_u32() { w.stack.push((x.to, open, frame)); continue }
                 }
-                // The stack probe leaves them alone.
-                if g != NONE && facts[g] & PROBE != 0 && x.kind == CALL { continue }
+                // The stack probe leaves them alone, and its return takes the address off the stack.
+                if g != NONE && facts[g] & PROBE != 0 && x.kind == CALL { frame.down = frame.down.wrapping_sub(8); continue }
                 if g != NONE && db.function(g.to_u64()).rva == x.to { if open != 0 { t.passes.push((g, open)) } } else { t.word = t.word | (open << 8) }
                 if x.kind == CALL { gone = true } else { jumped = true }
             }
@@ -225,7 +249,7 @@ pub fn Crew.takes(mut c: Crew, db: Db, sla: sleigh.Sla, facts: [u8]) -> Vec<u32>
     for r in 0..runs.len() {
         for k in 0..found[r].len() {
             let i = round[runs[r].0 + k]
-            words[i] = found[r][k].word
+            words[i] = one_of_each(found[r][k].word)
             for e in found[r][k].passes { edges.push((e.0, i, e.1)) }
         }
     }
@@ -241,13 +265,13 @@ pub fn Crew.takes(mut c: Crew, db: Db, sla: sleigh.Sla, facts: [u8]) -> Vec<u32>
         while lo < edges.len() && edges[lo].0 == g {
             let e = edges[lo]
             lo += 1
-            let now = join(words[e.1], only(words[g], e.2))
+            let now = one_of_each(join(words[e.1], only(words[g], e.2)))
             if now != words[e.1] { words[e.1] = now; todo.push(e.1) }
         }
     }
     // An argument is in the general register or in the vector one. Where both seem to be read, the vector one can be a value
     // that is not there, copied along by a function that returns an optional number. Vector code can have conventions of its own.
-    for w in mut words { let both = (w & 15) & ((w >> 4) & 15); w = (w & ~(both << 4)) | (both << 12) }
+    for w in mut words { w = one_of_each(w) }
     // What is read for sure is not open.
     for w in mut words { w = w & ~((w & TAKES) << 8) }
     move words
