@@ -41,6 +41,8 @@ struct Heard {
     rax_bytes: u8 = 0
     xmm_bytes: u8 = 0
 }
+/// XMM1 to XMM5, as bits of `Call.kept_after`.
+priv const OTHER_VECTORS: u32 = 0x003e_0000
 fn Heard.take(mut h: Heard, c: Call) {
     h.calls += 1
     if c.kept & 15 == 15 { h.silent += 1 }
@@ -54,7 +56,9 @@ fn Heard.take(mut h: Heard, c: Call) {
     if c.stack > h.stack { h.stack = c.stack }
     if c.stack > 0 { h.stack_calls += 1; for k in 0..std.num.min(c.stack.to_u32(), 12) { let z = (c.stack_sizes >> (2 * k)) & 3; if z < (h.stack_sizes >> (2 * k)) & 3 { h.stack_sizes = (h.stack_sizes & ~(3u32 << (2 * k))) | (z << (2 * k)) } } }
     if c.taken & 1 != 0 || c.rax != 0 { h.rax += 1 }
-    if c.taken & 2 != 0 || c.xmm != 0 { h.xmm += 1 }
+    // An optional structure of four floats is moved, also if there is none: XMM0 to XMM3 are written on a way on which nobody has set them. No call gives anything in
+    // XMM1 to XMM5, so XMM0 is no result there either.
+    if c.taken & 2 != 0 && c.kept_after & OTHER_VECTORS == 0 || c.xmm != 0 { h.xmm += 1 }
     if c.taken & 4 != 0 { h.returned += 1 }
     if c.rax != 0 { h.rax_seen += 1 }
     if c.xmm != 0 { h.xmm_seen += 1 }
@@ -187,16 +191,22 @@ pub fn join(g: Ground, move s: Survey, f: Families) -> Sheet needs { std.tasks.T
     }
     let edges: Vec<(u32, (u32, u32))> = []
     let at: u64 = 0
-    for x in found { edges.append_copy(x.0); for m in x.1 { read[at] |= m; at += 1 } }
+    // Only stored at its own place on the stack: `mov [rsp+8],rcx` for a parameter without a name, whose place then serves for something else;
+    // or the address of that place goes somewhere, and what is read there later may be that.
+    let stored: Vec<u8> = Vec.with_capacity(n)
+    for x in found { edges.append_copy(x.0); for m in x.1 { read[at] |= m; stored.push(s.own[at].saves & (s.own[at].homes | ~s.own[at].reads & ~m)); at += 1 } }
     let back = Edges.of(n, edges)
     let todo: Vec<u32> = []
     for i in 0..n { if read[i] != 0 { todo.push(i.to_u32()) } }
     // Before that: what each looks at itself.
     let looks = read.clone()
+    for i in 0..n { looks[i] &= ~stored[i] }
     spread(varies, back, mut read, mut todo)
     // What is written for a call by all who call a function directly is an argument as well.
     let there: Vec<u8> = Vec.with_capacity(n)
     for i in 0..n { there.push(read[i] | heard[i].written()) }
+    // The reason is that of what is handed on and read there.
+    { let was = there.clone(); hand_down(s, heard, varies, functions, mut there); for i in 0..n { read[i] |= there[i] & ~was[i] } }
     let stacks = on_stack(s, there)
     for i in 0..n { if names[i] != NONE && g.told[names[i]].count > 4 && !g.told[names[i]].free { stacks[i] = std.num.max(stacks[i], g.told[names[i]].count - 4) } }
     // Whoever ends with a jump to a function has given its own places on the stack to that, so it has as many.
@@ -229,6 +239,8 @@ pub fn join(g: Ground, move s: Survey, f: Families) -> Sheet needs { std.tasks.T
     }
     let signs: Vec<sign.Sign> = Vec.with_capacity(n)
     for i in 0..n { signs.push(arguments(s.own[i], heard[i], varies[i], stacks[i], read[i], there[i], looks[i])) }
+    // The stack probe reads the size of the frame in RAX. Every engine knows it by its own fact.
+    for i in 0..functions { if g.facts[i] & program.PROBE != 0 && signs[i].is_odd() { signs[i].word &= ~sign.ODD } }
     let wide = widths(s, heard)
     for i in 0..n { for a in 0..4u32 { if signs[i].kind(a) != .None && signs[i].bytes(a) <= 8 { let k = if signs[i].kind(a) is .Float { a + 4 } else { a }; sign.put_width(mut signs[i], a, if k > 3 { float_code(wide[i][k], heard[i].float4[a], heard[i].float8[a]) } else { code_of(wide[i][k]) }) } } }
     // A function of the C library has the arguments that its prototype has, not one more: what its callers leave beside them says nothing.
@@ -252,6 +264,27 @@ pub fn join(g: Ground, move s: Survey, f: Families) -> Sheet needs { std.tasks.T
     Sheet { signs: move signs, from: move from, sites: move list, cells: move cells, cell_signs: move cell_signs, cell_calls: move cell_calls }
 }
 
+/// `int compare(char *a, char *b) { return ignore_case ? _stricmp(a, b) : strcmp(a, b); }`: it ends with a jump and has not touched its arguments, and only the other
+/// callers show what the function behind the jump takes. Then this one has the same, unless one of its own callers has left something else in that register.
+priv fn hand_down(s: Survey, heard: Vec<Heard>, varies: Vec<u32>, functions: u64, mut there: Vec<u8>) {
+    let list: Vec<(u32, u32, u8)> = []
+    for i in 0..functions {
+        let o = s.own[i]
+        for q in o.calls..o.calls + o.call_count {
+            let c = s.calls[q]
+            if !c.tail || c.to == NONE || c.kept == 0 || varies[i] < 4 { continue }
+            // It has put something of its own there for the call, `mov rcx,[rcx+10h]; jmp free`: then what is left in the others is chance. And an untouched XMM1 to XMM3 nearly always is.
+            if c.sure | c.set != 0 { continue }
+            let may = c.kept & 0x1f
+            // Where it calls the same function with a value of its own there, `if x { return g(a, "..", b) }; return g(a, b)`, that is no parameter which was only left alone.
+            for q2 in o.calls..o.calls + o.call_count { if q2 != q && s.calls[q2].to == c.to { let d = s.calls[q2]; may &= ~(d.sure | d.set) } }
+            for a in 0..8u64 { if heard[i].stale[a] > 0 { may &= ~(1 << a.to_u8()) } }
+            if may != 0 { list.push((i.to_u32(), c.to, may)) }
+        }
+    }
+    let again = true
+    while again { again = false; for x in list { let now = there[x.0] | there[x.1] & x.2; if now != there[x.0] { there[x.0] = now; again = true } } }
+}
 /// Calls through one cell go to functions with one signature, whatever the cell holds: it is an import, or a variable of one type. So do
 /// calls through one slot of the object that a cell points to. Each gets a place behind the functions, as one of which nothing but calls is
 /// known. Returns which these are.
@@ -487,7 +520,7 @@ priv fn Kin.gather(mut k: Kin, f: Families, there: Vec<u8>) { for x in f.cells {
 priv fn stack_of(o: Own) -> u32 { let n: u32 = 0; for k in 0..32u32 { if (o.stack >> k) & 1 != 0 { n = k + 1 } }; n }
 
 /// The arguments of one function. `read`: those that it reads; `there`: those that callers or its family show, too.
-priv fn arguments(o: Own, h: Heard, varies: u32, stacked: u32, read: u8, there: u8, looks: u8) -> sign.Sign {
+fn arguments(o: Own, h: Heard, varies: u32, stacked: u32, read: u8, there: u8, looks: u8) -> sign.Sign {
     let s = sign.Sign { word: sign.KNOWN }
     // From the last to the first: what is in front of one that is there is there too.
     if varies < 4 { s.word |= sign.VARIES }
@@ -506,7 +539,7 @@ priv fn arguments(o: Own, h: Heard, varies: u32, stacked: u32, read: u8, there: 
         let tf = (there >> f.to_u8()) & 1 != 0
         let float = if ri != rf { rf } else if si != sf { sf } else if ti != tf { tf } else { !ri && h.sure[f] > h.sure[i] && h.shows(f.to_u64()) }
         let a = if float { f } else { i }
-        // Only handed on, and a caller in ten or more has nothing there but something left over: nobody needs it, so a call that does not set it is
+        // Only stored or handed on, and a caller in ten or more has nothing there but something left over: nobody needs it, so a call that does not set it is
         // not given what is left. With Microsoft's compiler it mostly is no argument, with clang mostly one that calls leave out.
         let idle = (looks >> a.to_u8()) & 1 == 0 && h.stale[a] * 10 > h.calls
         let why: u64 = if (ri || rf) && !idle { 3 } else if ri || rf { 2 } else if si || sf { 2 } else if ti || tf { 1 } else { 0 }
@@ -542,26 +575,69 @@ priv fn widths(s: Survey, heard: Vec<Heard>) -> Vec<[u8; 8]> needs { std.tasks.T
     // They stay in pieces: together they are 80 MB for 26.70.
     let next: Vec<Vec<(u32, u32, u8, u8, u8)>> = []
     for x in move found { let (list, more) = move x; for m in more { w[m.0][m.1] |= m.2 }; next.push(move list) }
-    widen(next, mut w)
+    let tos = Tos.of(n, next)
+    widen(next, tos, mut w)
     std.tasks.par_for_chunks_mut(mut w, STRETCH) { q, mut some => for k in 0..some.len() { let i = q * STRETCH + k; for a in 0..8u64 { if some[k][a] == 0 { some[k][a] = if s.own[i].copied[a] != 0 { s.own[i].copied[a] } else { heard[i].bytes[a] } } } } }
     // Now that those have a width that only move their argument, or do not look at it.
-    widen(next, mut w)
+    widen(next, tos, mut w)
     // Where callers write a byte and leave the rest of the register as it was, no more than this byte counts, whatever is copied.
     for i in 0..w.len() { for a in 0..8u64 { let h = heard[i]; if h.partial[a] > 0 && 8 * h.partial[a] >= h.sure[a] { w[i][a] = if h.bytes[a] & 2 != 0 { 2 } else { 1 } } else if w[i][a] == 0 { w[i][a] = 8 } } }
     move w
 }
-priv fn widen(next: Vec<Vec<(u32, u32, u8, u8, u8)>>, mut w: Vec<[u8; 8]>) {
-    let rounds: u32 = 0
-    let changed = true
-    while changed && rounds < 16 {
-        changed = false
-        rounds += 1
-        for list in next { for e in list { let more = w[e.1][e.3]
-            // No more than is handed on: `mov edx,esi`.
-            if more & 15 != 0 && code_of(more) > code_of(e.4) { more = e.4 }
-            let now = w[e.0][e.2] | more
-            if now != w[e.0][e.2] { w[e.0][e.2] = now; changed = true } } }
+/// What each edge says once more, in their order, until nobody learns anything or 16 times. The order counts, as what is handed on is cut to its size. So
+/// from the third time on only those edges have their turn, still in their order, whose called function has learned something since: the others say the same.
+fn widen(next: Vec<Vec<(u32, u32, u8, u8, u8)>>, tos: Tos, mut w: Vec<[u8; 8]>) {
+    let learned: Vec<u32> = []
+    for _ in 0..2u32 {
+        learned.clear()
+        for list in next { for e in list { if tell(e, mut w) { learned.push(e.0) } } }
+        if learned.is_empty() { return }
     }
+    let now: Vec<u64> = Vec.filled(tos.edges / 64 + 1, 0u64)
+    let later: Vec<u64> = Vec.filled(tos.edges / 64 + 1, 0u64)
+    for f in learned { for k in tos.first[f]..tos.first[f + 1] { let q = tos.list[k].to_u64(); now[q / 64] |= 1 << (q & 63) } }
+    for _ in 2..16u32 {
+        let changed = false
+        let piece: u64 = 0
+        for x in 0..now.len() {
+            while now[x] != 0 {
+                let q = x * 64 + now[x].trailing_zeros()
+                now[x] = now[x] & (now[x] - 1)
+                while q >= tos.begin[piece + 1] { piece += 1 }
+                let e = next[piece][q - tos.begin[piece]]
+                if !tell(e, mut w) { continue }
+                changed = true
+                for k in tos.first[e.0]..tos.first[e.0 + 1] { let y = tos.list[k].to_u64(); if y > q { now[y / 64] |= 1 << (y & 63) } else { later[y / 64] |= 1 << (y & 63) } }
+            }
+        }
+        if !changed { return }
+        std.mem.swap(mut now, mut later)
+    }
+}
+/// What one edge says. True if that is new.
+@inline
+fn tell(e: (u32, u32, u8, u8, u8), mut w: Vec<[u8; 8]>) -> bool {
+    let more = w[e.1][e.3]
+    // No more than is handed on: `mov edx,esi`.
+    if more & 15 != 0 && code_of(more) > code_of(e.4) { more = e.4 }
+    let now = w[e.0][e.2] | more
+    if now == w[e.0][e.2] { return false }
+    w[e.0][e.2] = now
+    true
+}
+/// For each function the edges that lead to it, by their number over all pieces; and where each piece begins.
+struct Tos { first: Vec<u32>, list: Vec<u32>, begin: Vec<u64>, edges: u64 }
+fn Tos.of(n: u64, next: Vec<Vec<(u32, u32, u8, u8, u8)>>) -> Tos {
+    let first: Vec<u32> = Vec.filled(n + 2, 0u32)
+    let begin: Vec<u64> = []
+    let edges: u64 = 0
+    for list in next { begin.push(edges); edges += list.len(); for e in list { first[e.1 + 2] += 1 } }
+    begin.push(edges)
+    for i in 2..n + 2 { first[i] += first[i - 1] }
+    let to: Vec<u32> = Vec.filled(edges, 0u32)
+    let q: u32 = 0
+    for list in next { for e in list { let at = first[e.1 + 1]; to[at] = q; first[e.1 + 1] = at + 1; q += 1 } }
+    Tos { first: move first, list: move to, begin: move begin, edges }
 }
 /// How wide an argument is, as a power of two.
 priv fn bytes_of(o: Own, h: Heard, a: u32) -> u64 {
