@@ -19,10 +19,20 @@ def main():
             for a, w in x['wrong'][e].items():
                 if (x['name'], a) not in known: by[w.split()[0]] = by.get(w.split()[0], 0) + 1
         kinds[who] = by
+    rest = {'old': {}, 'new': {}}
+    for x in all:
+        for e in rest:
+            for k, n in x.get('rest', {}).get(e, {}).items(): rest[e][k] = rest[e].get(k, 0) + n
     part = lambda a, b: f'{100 * a / b:.1f}%' if b else '-'; pair = lambda k: lambda g: f"{g('port ' + k):,} / {g('new ' + k):,}"
     print('## What each does, and what is wrong\n'); table(['Functions', 'New engine does', 'Judged', 'Wrong, port', 'Wrong, new', 'Judge\'s own, left out'],
         lambda g: f"{g('functions'):,}", lambda g: f"{g('new engine does'):,} ({part(g('new engine does'), g('functions'))})", lambda g: f"{g('judged'):,}", lambda g: str(g('wrong old')), lambda g: str(g('wrong new')), lambda g: f"{g('left out old')} / {g('left out new')}")
-    for who, by in kinds.items(): print(f"Wrong of {who}: " + ', '.join(f'{k} {n}' for k, n in sorted(by.items(), key=lambda y: -y[1])) + '.\n')
+    for who, by in kinds.items(): print(f"Wrong of {who}: " + ', '.join(f'{k} {n}' for k, n in sorted(by.items(), key=lambda y: -y[1])) + ('' if by else 'none') + '.\n')
+    # Per kind, those first of which the new engine has more.
+    both = [{**{'wrong ' + k: n for k, n in kinds[who].items()}, **rest[e]} for who, e in (('the port', 'old'), ('the new engine', 'new'))]; row = lambda k: (both[0].get(k, 0), both[1].get(k, 0))
+    print('## By kind\n\nWhat is `counted` need not be a mistake; `undecided` is what could not be compared.\n\n| Kind | Port | New | |\n|---|---|---|---|')
+    for k in sorted({*both[0], *both[1]}, key=lambda k: (row(k)[1] <= row(k)[0], not k.startswith('wrong'), -max(row(k)))): print(f"| {k} | {row(k)[0]} | {row(k)[1]} | {'**more in new**' if row(k)[1] > row(k)[0] else ''} |")
+    alone = [(x['name'], a, w) for x in all for a, w in sorted(x['wrong']['new'].items()) if (x['name'], a) not in known and a not in x['wrong']['old']]
+    print(f'\nWrong in the new engine and not in the port: {len(alone)}.\n' + ''.join(f"\n- {n} {a} {w[:160].replace('|', '/')}" for n, a, w in alone[:60]) + '\n')
     print('## Names of the PDB in the C\n'); f = lambda w: lambda g: f"{part(g('port ' + w), g(w + ' in the PDB'))} / {part(g('new ' + w), g(w + ' in the PDB'))}"
     o = lambda w: lambda g: f"{g(w + ' only port'):,} / {g(w + ' only new'):,}"
     table(['Variables', 'only in one', 'Parameters', 'only in one', 'Members, of those that either has', 'only in one'], f('variables'), o('variables'), f('parameters'), o('parameters'), f('members'), o('members'))

@@ -45,11 +45,11 @@ def main():
         size = port[f].get('size') or new[f].get('size') or 0; n = mp['statements']
         if 15 <= n <= 80: far.append((abs(mq['casts'] - mp['casts']) + 2 * abs(mq['gotos'] - mp['gotos']) + abs(mq['statements'] - mp['statements']) + 2 * len(((own | params) & wp) ^ ((own | params) & wq)) + len((bp ^ bq) & members), f, n))
     wrong = {'new': {}, 'old': {}}; judged = 0; base = min(done) & ~0xffff if done else 0; base = next((b for b in (0x140000000, 0x180000000, 0x100000000) if b <= base < b + 0x40000000), base)
-    text = {'new': new, 'old': port}; own = collections.Counter(); never = collections.Counter()
+    text = {'new': new, 'old': port}; own = collections.Counter(); never = collections.Counter(); rest = {'new': collections.Counter(), 'old': collections.Counter()}
     for p in a[5:]:
         for l in open(p, errors='replace'):
             w = l.split()
-            if len(w) > 2 and w[1] == 'wrong' and re.fullmatch('[0-9a-f]+', w[0]): w = ['new', *w]          # as `prove` says it
+            if len(w) > 2 and w[1] in ('wrong', 'counted', 'undecided') and re.fullmatch('[0-9a-f]+', w[0]): w = ['new', *w]          # as `prove` says it
             m = re.match(r'functions \d+, done (\d+), ', l); judged += int(m[1]) if m else 0
             if len(w) > 3 and w[0] in wrong and re.fullmatch('[0-9a-f]+', w[1]) and w[2] == 'wrong':
                 # An import that the C calls by its name: the judge looks for a function far above the place of its pointer (2 to the 40), and the machine calls what the pointer holds.
@@ -62,9 +62,10 @@ def main():
                 # The C pushes return addresses and goes on behind the check of the cookie, in whatever stands there.
                 if re.search(r'\+ -8\) = 0x1\w{8};', c): kind = 'goes-on-behind-the-cookie'
                 wrong[w[0]][w[1]] = kind + ' ' + ' '.join(w[4:])[:240]
+            elif len(w) > 3 and w[0] in rest and re.fullmatch('[0-9a-f]+', w[1]) and w[2] in ('counted', 'undecided'): rest[w[0]][w[2] + ' ' + w[3]] += 1
             if w[:2] == ['sum', 'prove.judged']: judged += int(w[2])
     r['imports by name old'] = own['old']; r['imports by name new'] = own['new']; r['never returns old'] = never['old']; r['never returns new'] = never['new']; r['judged'] = judged; r['same text'] = same
-    json.dump(dict(name=name, sums=r, wrong=wrong, lack=[(f'{f:x}', n, m) for n, f, m in sorted(lack, reverse=True)[:30]], far=[(f'{f:x}', d, n) for d, f, n in sorted(far, reverse=True)[:40]]), sys.stdout); print()
+    json.dump(dict(name=name, sums=r, wrong=wrong, rest=rest, lack=[(f'{f:x}', n, m) for n, f, m in sorted(lack, reverse=True)[:30]], far=[(f'{f:x}', d, n) for d, f, n in sorted(far, reverse=True)[:40]]), sys.stdout); print()
     if o.get('out'):
         for d, f, n in sorted(far, reverse=True)[:int(o.get('show', 3))]:
             with open(f"{o['out']}/{name}.{f:x}.c", 'w') as t: t.write(f"// {name} {f:x}: {n} statements, the two differ by {d}\n// ======== the port\n{port[f]['c'].strip()}\n\n// ======== the new engine\n{new[f]['c'].strip()}\n")
