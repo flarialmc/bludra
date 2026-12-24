@@ -1,0 +1,291 @@
+namespace custom
+
+// The other witness: a small machine that runs a function with everything that it calls, on made-up registers and memory, and does not know what walk.blood says. Then
+// it is asked: does anything become different if registers that are said not to be read hold something else, and is what is said to be kept the same at the end?
+//
+// An operation whose meaning does not matter here, such as one on numbers with a point, gives something made of its inputs: always the same for the same ones.
+
+/// What a run was like: everything that somebody else could notice, as one number; the registers at the end; how it ended.
+pub struct Seen { pub mix: u64 = 0, pub steps: u64 = 0, pub back: bool = false, pub end: Vec<u64> = [], pub start: Vec<u64> = [], pub outside: u32 = 0 }
+pub struct Machine {
+    reader: program.Reader
+    regs: Vec<u64> = []
+    own: Vec<(u64, u32, [u64; 2])> = []
+    mem: Map<u64, u64> = Map.new()
+    /// Instructions that were decoded: address, operations, length.
+    known: Map<u32, (u32, u32, u32)> = Map.new()
+    code: sleigh.Pcode = sleigh.Pcode.new()
+    seed: u64 = 0
+}
+pub fn Machine.new(sla: sleigh.Sla) -> Machine { Machine { reader: program.Reader.new(sla) } }
+
+priv const STACK: u64 = 0x7ff0_0010_0008
+priv const BACK: u64 = 0x7fee_dead_0000
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 { let x = (a ^ b.rotate_left(23)) * 0x9e37_79b9_7f4a_7c15; (x ^ (x >> 29)) * 0xbf58_476d_1ce4_e5b9 ^ (x >> 32) }
+/// Something that could stand in a register: an address, a small number, or one with the lowest bit set as V8 marks its objects.
+@overflow(wrap)
+priv fn some(h: u64) -> u64 { match h & 7 { 0 | 1 => (h >> 8) & 0xff, 2 => 0, 3 => ((h >> 8) & 0xffff) << 32, 4 | 5 => 0x2000_0000_0000 + ((h >> 8) & 0xff_ffff_fff8) + 1, _ => 0x2000_0000_0000 + ((h >> 8) & 0xff_ffff_fff8) } }
+@inline
+priv fn ones(size: u32) -> u64 { if size >= 8 { std.u64.MAX } else { (1u64 << (8 * size)) - 1 } }
+
+priv fn Machine.byte_word(mut m: Machine, g: Ground, at: u64) -> u64 {
+    if m.mem.lookup(at) is .Some(v) { return v }
+    let v = mix(mix(m.seed, 0x3e3), at)
+    let r = at.wrapping_sub(g.db.image.base)
+    if r < 0x7fff_0000 { let b = g.db.image.bytes(g.db.exe, r.to_u32()); if b.len() >= 8 { v = std.bytes.load_u64_le(b, 0) } } else { v = some(v) }
+    m.mem.insert(at, v)
+    v
+}
+@overflow(wrap)
+priv fn Machine.read(mut m: Machine, g: Ground, at: u64, size: u32) -> u64 {
+    let k = at & ~7u64
+    let s = 8 * (at & 7)
+    let v = m.byte_word(g, k) >> s
+    if s != 0 && (at & 7) + size.to_u64() > 8 { v = v | (m.byte_word(g, k + 8) << (64 - s)) }
+    v & ones(size)
+}
+@overflow(wrap)
+priv fn Machine.write(mut m: Machine, g: Ground, at: u64, size: u32, v: u64) {
+    let k = at & ~7u64
+    let s = 8 * (at & 7)
+    let mask = ones(size)
+    let a = m.byte_word(g, k)
+    m.mem.insert(k, a & ~(mask << s) | (v & mask) << s)
+    if s != 0 && (at & 7) + size.to_u64() > 8 { let b = m.byte_word(g, k + 8); m.mem.insert(k + 8, b & ~(mask >> (64 - s)) | (v & mask) >> (64 - s)) }
+}
+/// Registers lie in words of 8 bytes by their offset.
+priv const WORDS: u64 = 0x300
+@overflow(wrap)
+priv fn Machine.get(mut m: Machine, g: Ground, v: sleigh.Var) -> [u64; 2] {
+    if v.space == 0 { return [v.offset & ones(v.size), 0] }
+    if v.space == g.registers {
+        let k = v.offset / 8
+        if k + 2 >= WORDS { return [0, 0] }
+        let s = 8 * (v.offset & 7)
+        if v.size > 8 { return [m.regs[k], if v.size >= 16 { m.regs[k + 1] } else { m.regs[k + 1] & ones(v.size - 8) }] }
+        return [(m.regs[k] >> s) & ones(v.size), 0]
+    }
+    if v.space == g.sla.unique {
+        for i in 0..m.own.len() {
+            let t = m.own[m.own.len() - 1 - i]
+            if v.offset >= t.0 && v.offset + v.size.to_u64() <= t.0 + t.1.to_u64() {
+                let d = v.offset - t.0
+                if d >= 16 { return [mix(t.2[0], d), 0] }
+                let s = 8 * (d & 7)
+                let lo = t.2[d / 8] >> s
+                if s != 0 && d < 8 { lo = lo | (t.2[1] << (64 - s)) }
+                return [lo & ones(v.size), if v.size > 8 { if d == 0 { t.2[1] & ones(v.size - 8) } else { 0 } } else { 0 }]
+            }
+        }
+        return [0, 0]
+    }
+    if v.space == g.sla.code { return [m.read(g, v.offset, std.num.min(v.size, 8)), if v.size > 8 { m.read(g, v.offset + 8, std.num.min(v.size - 8, 8)) } else { 0 }] }
+    [0, 0]
+}
+@overflow(wrap)
+priv fn Machine.put(mut m: Machine, g: Ground, v: sleigh.Var, x: [u64; 2]) {
+    if v.space == g.registers {
+        let k = v.offset / 8
+        if k + 2 >= WORDS { return }
+        if v.size > 8 { m.regs[k] = x[0]; m.regs[k + 1] = if v.size >= 16 { x[1] } else { m.regs[k + 1] & ~ones(v.size - 8) | x[1] & ones(v.size - 8) }; return }
+        let s = 8 * (v.offset & 7)
+        let mask = ones(v.size) << s
+        m.regs[k] = m.regs[k] & ~mask | (x[0] << s) & mask
+        return
+    }
+    if v.space == g.sla.unique { for i in 0..m.own.len() { if m.own[i].0 == v.offset && m.own[i].1 == v.size { let _ = m.own.swap_remove(i) catch { std.NotFound { .. } => (0u64, 0u32, [0u64, 0]) }; break } }; m.own.push((v.offset, v.size, x)) }
+}
+@overflow(wrap)
+priv fn signed(v: u64, size: u32) -> i64 { let s = 64 - 8 * std.num.min(size, 8); (v << s.to_u64()).to_i64() >> s.to_i64() }
+priv fn truth(b: bool) -> u64 { if b { 1 } else { 0 } }
+/// One operation; `None` if it stops the processor.
+@overflow(wrap)
+priv fn result(code: u8, a: u64, b: u64, size: u32, out: u32, n: u64) -> Option<u64> {
+    let m = ones(size)
+    let x = a & m
+    let y = b & m
+    let (p, q) = (signed(a, size), signed(b, size))
+    .Some(match code {
+        1 | 17 => x,
+        11 => truth(x == y), 12 => truth(x != y), 13 => truth(p < q), 14 => truth(p <= q), 15 => truth(x < y), 16 => truth(x <= y),
+        18 => p.to_u64(),
+        19 => x + y, 20 => x - y,
+        21 => truth((x + y) & m < x), 22 => { let s = signed(x + y, size); truth(p < 0 == q < 0 && s < 0 != p < 0) }
+        23 => { let s = signed(x - y, size); truth(p < 0 != q < 0 && s < 0 != p < 0) }
+        24 => 0 - x, 25 => ~x, 26 => x ^ y, 27 => x & y, 28 => x | y,
+        29 => if b >= 8 * size.to_u64() { 0 } else { x << b }, 30 => if b >= 8 * size.to_u64() { 0 } else { x >> b },
+        31 => (p >> std.num.min(b, 63).to_i64()).to_u64(),
+        32 => x * y,
+        33 => { if y == 0 { return .None }; x / y }
+        35 => { if y == 0 { return .None }; x % y }
+        34 => { if q == 0 || q == -1 { return .None }; (p / q).to_u64() }
+        36 => { if q == 0 || q == -1 { return .None }; (p % q).to_u64() }
+        37 => truth(x == 0), 38 => (x ^ y) & 1, 39 => x & y & 1, 40 => (x | y) & 1,
+        62 => (a << (8 * (out - size)).to_u64()) | b,
+        72 => x.popcount(),
+        73 => if x == 0 { 8 * size.to_u64() } else { x.leading_zeros() - (64 - 8 * size.to_u64()) },
+        _ => mix(mix(code.to_u64() + n, x), y)
+    })
+}
+
+/// Run the function at `rva`. Registers in `other` begin with something else than usual.
+@overflow(wrap)
+pub fn Machine.run(mut m: Machine, g: Ground, rva: u32, seed: u64, other: u64, mut s: Seen, most: u64) {
+    m.seed = seed
+    m.mem.clear()
+    m.regs.clear()
+    for _ in 0..WORDS { m.regs.push(0) }
+    s.mix = 0
+    s.steps = 0
+    s.back = false
+    s.outside = 0
+    s.end.clear()
+    s.start.clear()
+    for r in 0..COUNT { let salt = if other >> r & 1 != 0 { 0x7777_1234u64 } else { 0 }; let h = mix(mix(seed, r.to_u64() + 1), salt); m.set_part(r, if r < 16 { some(h) } else { h }) }
+    m.regs[word_of(RSP)] = STACK
+    m.mem.insert(STACK, BACK)
+    // Room below: nobody has written there.
+    for r in 0..COUNT { s.start.push(m.part(r)) }
+    let pc = g.db.image.base + rva.to_u64()
+    let low = STACK
+    while s.steps < most {
+        if pc == BACK { s.back = true; break }
+        s.steps += 1
+        let at = pc - g.db.image.base
+        if at >= 0x7fff_0000 || !g.db.image.is_code(at.to_u32()) {
+            // Somebody outside: it gives back something, and changes what it may.
+            s.outside += 1
+            s.mix = mix(s.mix, pc)
+            for r in 0..COUNT { if LOST >> r & 1 != 0 { m.set_part(r, some(mix(mix(seed, s.outside.to_u64() + 900), r.to_u64()))) } }
+            let sp = m.regs[word_of(RSP)]
+            pc = m.read(g, sp, 8)
+            m.regs[word_of(RSP)] = sp + 8
+            continue
+        }
+        let i = at.to_u32()
+        let (first, end, len) = match m.known.lookup(i) { .Some(k) => k, .None => {
+            let b = g.db.image.bytes(g.db.exe, i)
+            if b.len() < 2 || b[0] == 0xcc || b[0] == 0xcd && b[1] == 0x29 || b[0] == 0x0f && b[1] == 0x0b || b[0] == 0xf4 { break }
+            if !m.reader.step(g.sla, g.db.image, b, 0, i) || m.reader.len == 0 { break }
+            let shift = m.code.vars.len().to_u32()
+            let k = m.code.ops.len().to_u32()
+            for v in m.reader.pcode().vars { m.code.vars.push(v) }
+            for o in m.reader.pcode().ops { m.code.ops.push(sleigh.Op { first: o.first + shift, ..o }) }
+            let y = (k, m.code.ops.len().to_u32(), m.reader.len)
+            m.known.insert(i, y)
+            y
+        } }
+        let next = pc + len.to_u64()
+        let q = first
+        let stop = false
+        m.own.clear()
+        let inner: u32 = 0
+        while q < end {
+            inner += 1
+            if inner > 4000 { stop = true; break }
+            let o = m.code.ops[q]
+            q += 1
+            let f = (o.first + o.outs.to_u32()).to_u64()
+            let v0 = if o.ins > 0 { m.code.vars[f] } else { sleigh.Var {} }
+            let v1 = if o.ins > 1 { m.code.vars[f + 1] } else { sleigh.Var {} }
+            let out = if o.outs != 0 { m.code.vars[o.first] } else { sleigh.Var {} }
+            match o.code {
+                2 => { let a = m.get(g, v1); let x = [m.read(g, a[0], std.num.min(out.size, 8)), if out.size > 8 { m.read(g, a[0] + 8, std.num.min(out.size - 8, 8)) } else { 0 }]; m.put(g, out, x) }
+                3 => {
+                    let a = m.get(g, v1)
+                    let v = m.code.vars[f + 2]
+                    let x = m.get(g, v)
+                    // Its own frame is nobody's business, nor the room above the return address for four arguments.
+                    if !(a[0] < STACK + 40 && a[0] > STACK - 0x10_0000) { s.mix = mix(mix(s.mix, a[0]), x[0] ^ x[1].rotate_left(7)) }
+                    m.write(g, a[0], std.num.min(v.size, 8), x[0])
+                    if v.size > 8 { m.write(g, a[0] + 8, std.num.min(v.size - 8, 8), x[1]) }
+                }
+                4 | 5 => {
+                    if o.code == 5 { let c = m.get(g, v1); if c[0] & 0xff == 0 { continue } }
+                    if v0.space == 0 { q = (q - 1).wrapping_add(v0.offset.to_u32()); if q < first { stop = true; break }; continue }
+                    next = v0.offset
+                    break
+                }
+                6 | 8 | 10 => { let a = m.get(g, v0); next = a[0]; break }
+                7 => { next = v0.offset; break }
+                9 if g.named_as(v0.offset) == MOVES && o.ins == 2 && o.outs != 0 && v1.size == out.size && out.size <= 16 => { let x = m.get(g, v1); m.put(g, out, x) }
+                9 => { let h = v0.offset; for k in (if o.outs != 0 && o.ins > 2 && v1 == out && g.named_as(v0.offset) == FILLS { 2u64 } else { 1 })..o.ins.to_u64() { let v = m.code.vars[f + k]; let x = m.get(g, v); h = mix(mix(h, x[0]), x[1]) }; if o.outs != 0 { m.put(g, out, [h, h >> 7]) } }
+                63 => {
+                    let a = m.get(g, v0)
+                    let by = v1.offset
+                    let x = if by >= 16 { 0u64 } else if by >= 8 { a[1] >> (8 * (by - 8)) } else if by == 0 { a[0] } else { (a[0] >> (8 * by)) | (a[1] << (64 - 8 * by)) }
+                    m.put(g, out, [x & ones(out.size), if out.size > 8 && by == 0 { a[1] } else { 0 }])
+                }
+                _ => {
+                    let a = m.get(g, v0)
+                    let b = m.get(g, v1)
+                    let wide = v0.size > 8 || out.size > 8
+                    let x: [u64; 2] = [0, 0]
+                    if !wide || o.code == 17 && v0.size <= 8 || o.code == 18 && v0.size <= 8 {
+                        let .Some(y) = result(o.code, a[0], b[0], v0.size, out.size, o.ins.to_u64()) else { stop = true; break }
+                        x[0] = y
+                        if o.code == 18 && out.size > 8 { x[1] = (y.to_i64() >> 63).to_u64() }
+                        if o.code == 32 && out.size > 8 { x[1] = 0 }
+                    } else if o.code == 1 || o.code == 17 { x = a }
+                    else if o.code == 62 && v1.size == 8 { x = [b[0], a[0]] }
+                    else if o.code >= 25 && o.code <= 28 { for k in 0..2u64 { x[k] = match o.code { 25 => ~a[k], 26 => a[k] ^ b[k], 27 => a[k] & b[k], _ => a[k] | b[k] } } }
+                    else if o.code == 32 { let r = std.u64.mul_wide(a[0], b[0]); x = [r.lo, r.hi] }
+                    else if o.code == 11 || o.code == 12 { x[0] = truth((a[0] == b[0] && a[1] == b[1]) == (o.code == 11)) }
+                    else { let h = mix(mix(mix(mix(o.code.to_u64(), a[0]), a[1]), b[0]), b[1]); if o.code >= 33 && o.code <= 36 && b[0] == 0 { stop = true; break }; x = [h, h >> 3] }
+                    if o.outs != 0 { m.put(g, out, [x[0] & ones(out.size), x[1]]) }
+                }
+            }
+        }
+        if stop { break }
+        s.mix = mix(s.mix, next)
+        pc = next
+        if m.regs[word_of(RSP)] < STACK - 0xf_0000 { break }
+    }
+    for r in 0..COUNT { s.end.push(m.part(r)) }
+}
+/// Where a register lies.
+priv fn word_of(r: u32) -> u64 { if r < 8 { r.to_u64() } else if r < 16 { (r + 8).to_u64() } else { 0x240 + 8 * (r & 15).to_u64() + (r / 48).to_u64() } }
+priv fn Machine.part(m: Machine, r: u32) -> u64 { let v = m.regs[word_of(r)]; match r / 16 { 1 => v & 0xffff_ffff, 2 => v >> 32, _ => v } }
+priv fn Machine.set_part(mut m: Machine, r: u32, x: u64) { let k = word_of(r); m.regs[k] = match r / 16 { 1 => m.regs[k] & 0xffff_ffff_0000_0000 | x & 0xffff_ffff, 2 => m.regs[k] & 0xffff_ffff | x << 32, _ => x } }
+
+/// What the machine code says about `o`: 0 if nothing is against it, else what; and the registers.
+pub const WRONG_READ: u8 = 1
+pub const WRONG_KEPT: u8 = 2
+pub const WRONG_STACK: u8 = 3
+@derive(Copy)
+pub struct Verdict { pub wrong: u8 = 0, pub which: u64 = 0, pub runs: u32 = 0, pub back: u32 = 0, pub shown: u64 = 0 }
+pub fn Machine.judge(mut m: Machine, g: Ground, rva: u32, o: Own, seeds: u64) -> Verdict {
+    let v = Verdict {}
+    let a = Seen {}
+    let b = Seen {}
+    let most: u64 = 4000
+    m.known.clear()
+    m.code.clear()
+    for seed in 1..seeds + 1 {
+        m.run(g, rva, seed * 7919, 0, mut a, most)
+        v.runs += 1
+        // Where the stack pointer is at the end. On a way that is taken for one that does not come back nothing else counts.
+        if a.back {
+            let to = STACK.wrapping_add(8).wrapping_add(o.pops.to_i64().to_u64()).wrapping_add(if o.by == 0 { 0 } else { a.start[o.by.to_u32() - 1].wrapping_mul(8) })
+            if a.end[RSP] != to { if o.throws { continue }; v.wrong = WRONG_STACK; return v }
+        }
+        if a.back { v.back += 1; for r in 0..COUNT { if r != RSP && o.changes >> r & 1 == 0 && a.end[r] != a.start[r] { v.wrong = WRONG_KEPT; v.which = v.which | (1u64 << r) } }; if v.wrong != 0 { return v } }
+        let rest = ~(o.reads | o.maybe | (1u64 << RSP))
+        m.run(g, rva, seed * 7919, rest, mut b, most)
+        if differs(a, b, o) {
+            v.wrong = WRONG_READ
+            for r in 0..COUNT { if rest >> r & 1 == 0 { continue }; m.run(g, rva, seed * 7919, 1u64 << r, mut b, most); if differs(a, b, o) { v.which = v.which | (1u64 << r) } }
+            return v
+        }
+        // Whether what is said to be read shows.
+        if seed > 3 { continue }
+        for r in 0..COUNT { if o.reads & ~v.shown >> r & 1 == 0 { continue }; m.run(g, rva, seed * 7919, 1u64 << r, mut b, most); if differs(a, b, o) { v.shown = v.shown | (1u64 << r) } }
+    }
+    v
+}
+priv fn differs(a: Seen, b: Seen, o: Own) -> bool {
+    if a.mix != b.mix || a.steps != b.steps || a.back != b.back { return true }
+    if a.back { for r in 0..COUNT { if o.gives >> r & 1 != 0 && (a.end[r] ^ b.end[r]) & (if r == 0 && o.low != 0 { ones(o.low.to_u32()) } else { std.u64.MAX }) != 0 { return true } } }
+    false
+}

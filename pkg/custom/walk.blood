@@ -1,0 +1,832 @@
+namespace custom
+
+// Functions with a convention of their own: which registers a function reads before it sets them, which it changes, and
+// which of those a caller reads behind the call. x86-64 only.
+//
+// Every register is followed from the start of the function on all ways, in pieces of four bytes. A piece that still holds what the register had at the start
+// can be copied, saved in the frame and taken back without being read. Reading is everything else: calculating with it, an address, a comparison, storing it
+// anywhere but in the frame, or handing it to a function that reads it.
+//
+// Nothing is taken from what the convention says, but for calls through a pointer and for functions of other files. Whatever is not understood is said:
+// `Own.why`.
+
+pub const NONE: u32 = 0xffffffff
+/// Registers by number: RAX RCX RDX RBX RSP RBP RSI RDI R8 to R15. XMM0 to XMM15 are in three parts, as numbers of one precision, of two and whole vectors
+/// need them: from 16 on the lowest four bytes, from 32 on the next four, from 48 on the upper eight. What is above is left out.
+pub const COUNT: u32 = 64
+pub const RSP: u32 = 4
+/// What a called function may change by the convention of Windows, where it finds its arguments, and where it gives something back.
+pub const LOST: u64 = 0x003f_003f_003f_0f07
+pub const ARGS: u64 = 0x000f_000f_000f_0306
+pub const RESULTS: u64 = 0x0001_0001_0001_0001
+
+/// Why it is not certain what a function does. 0: it is.
+pub const W_CODE: u8 = 1
+pub const W_JUMP: u8 = 2
+pub const W_STACK: u8 = 3
+pub const W_POINTER: u8 = 4
+pub const W_SIZE: u8 = 5
+pub const W_CALLED: u8 = 6
+pub const W_EMPTY: u8 = 7
+pub const W_HALF: u8 = 8
+pub const W_ASKS: u8 = 9
+pub const W_DOUBT: u8 = 10
+pub const WHYS: [str; 11] = ["sure", "an instruction or address that is not known", "a jump whose target is not known", "the stack pointer is not where it was at the end", "a call through a pointer that may have its own convention", "too large", "it calls one with its own convention that is not certain", "it never comes back", "a result that it sets on some ways only", "it reads a register that a called function sets on some ways only", "it reads what only some ways put there"]
+
+@derive(Copy, Eq)
+pub struct Own {
+    pub reads: u64 = 0
+    /// Handed to a call through a pointer, or left where that would find it: nobody knows whether it reads it.
+    pub maybe: u64 = 0
+    pub changes: u64 = 0
+    /// Of `changes`: read by a caller behind the call.
+    pub gives: u64 = 0
+    /// Of `changes`: a caller reads it, but on some ways it still holds what it had at the start. No compiler counts on that, so it is taken for a way that
+    /// nobody goes, and not for something that this function reads.
+    pub half: u64 = 0
+    /// It reads them, but only where on another way something else was put there, and they are no arguments of the usual convention: taken for a way that nobody
+    /// goes as well.
+    pub doubt: u64 = 0
+    /// It reads such a register behind a call.
+    pub asks: bool = false
+    /// If not 0: only so many of the lowest bytes of RAX are a result, on some ways at least; above is what was there before.
+    pub low: u8 = 0
+    /// What it takes off the stack beside the return address: `pops` bytes and 8 times the register `by - 1`. `uneven`: that is not known.
+    pub pops: i32 = 0
+    pub by: u8 = 0
+    pub uneven: bool = false
+    /// It has a way that is taken for one that does not come back: see `Walk.end`.
+    pub throws: bool = false
+    /// Places of 8 bytes above the return address that it reads, the first 31. The highest bit: some that depend on a register.
+    pub stack: u32 = 0
+    pub why: u8 = 0
+    /// Calls or jumps through a pointer that do not say what is behind it.
+    pub loose: bool = false
+    /// It comes back on some way.
+    pub returns: bool = false
+}
+/// Whether it does what the convention does not say.
+pub fn Own.is_odd(o: Own) -> bool { (o.reads & ~(ARGS | (1u64 << RSP))) | (o.changes & ~LOST) | (o.gives & ~RESULTS) != 0 }
+
+// ---- Values
+
+priv const NOTHING: u8 = 0
+/// The lower four bytes of an address in the frame, `n` from where RSP was at the start; the upper ones; a number, in the same way.
+priv const FRAME: u8 = 1
+priv const FRAME_UP: u8 = 2
+priv const NUMBER: u8 = 3
+priv const NUMBER_UP: u8 = 4
+/// 8 times the first value of a register, and `n`. An address in the frame can have such a part too: `Piece.by` is the register's number and one.
+/// With `ONCE` in it: not 8 times, but once. Such a number counts arguments, so whether four bytes of it were made longer with their sign or with zeros is the same.
+priv const ONCE: u8 = 0x40
+priv const SUM: u8 = 5
+priv const SUM_UP: u8 = 6
+/// Taken from memory outside of the frame.
+priv const ELSEWHERE: u8 = 7
+/// Four bytes. `from`: registers whose first value may be in it. `exact`: it is just the piece `piece` of that one. `left`: what a call has left there,
+/// `Walk.nodes`. If only the lowest one or two bytes were written, that is `low`, and `up` and `up_left` are for those above.
+/// `mixed`: on some ways something else stands there.
+@derive(Copy, Eq)
+struct Piece { n: i64 = 0, from: u64 = 0, up: u64 = 0, left: u32 = NONE, up_left: u32 = NONE, low: u8 = 0, by: u8 = 0, mixed: bool = false, kind: u8 = NOTHING, exact: bool = false, piece: u8 = 0 }
+/// Up to 16 bytes.
+@derive(Copy)
+struct Value { p: [Piece; 4] = [Piece {}, Piece {}, Piece {}, Piece {}], size: u32 = 8 }
+priv fn frame(n: i64) -> Value { Value { p: [Piece { n, kind: FRAME }, Piece { n, kind: FRAME_UP }, Piece {}, Piece {}], size: 8 } }
+priv fn number(n: u64, size: u32) -> Value { let s = n.to_i64(); Value { p: [Piece { n: s, kind: NUMBER }, Piece { n: s, kind: if size > 4 { NUMBER_UP } else { NOTHING } }, Piece {}, Piece {}], size } }
+@inline
+fn Value.is_frame(v: Value) -> bool { v.size == 8 && v.p[0].kind == FRAME && v.p[1].kind == FRAME_UP && v.p[0].n == v.p[1].n && v.p[0].by == 0 }
+@inline
+priv fn Value.is_number(v: Value) -> bool { v.p[0].kind == NUMBER && (v.size <= 4 || v.p[1].kind == NUMBER_UP && v.p[0].n == v.p[1].n) }
+
+/// An address in the frame or not, 8 times which register (or 0), and a number.
+@derive(Copy)
+struct Linear { frame: bool = false, by: u8 = 0, n: i64 = 0 }
+fn Value.linear(v: Value) -> Option<Linear> {
+    if v.is_number() { return .Some(Linear { n: v.p[0].n }) }
+    if v.size != 8 || v.p[0].n != v.p[1].n || v.p[0].by != v.p[1].by { return .None }
+    if v.p[0].kind == FRAME && v.p[1].kind == FRAME_UP { return .Some(Linear { frame: true, by: v.p[0].by, n: v.p[0].n }) }
+    if v.p[0].kind == SUM && v.p[1].kind == SUM_UP { return .Some(Linear { by: v.p[0].by, n: v.p[0].n }) }
+    .None
+}
+fn Linear.value(l: Linear) -> Value {
+    if !l.frame && l.by == 0 { return number(l.n.to_u64(), 8) }
+    Value { p: [Piece { n: l.n, by: l.by, kind: if l.frame { FRAME } else { SUM } }, Piece { n: l.n, by: l.by, kind: if l.frame { FRAME_UP } else { SUM_UP } }, Piece {}, Piece {}], size: 8 }
+}
+fn Linear.add(a: Linear, b: Linear) -> Option<Linear> { if a.frame && b.frame || a.by != 0 && b.by != 0 { return .None }; .Some(Linear { frame: a.frame || b.frame, by: a.by | b.by, n: a.n.wrapping_add(b.n) }) }
+/// The register whose first value this is, and one, or 0. The upper half may have been cleared.
+priv fn Value.first_reg(v: Value) -> u8 {
+    if v.size != 8 || !v.p[0].exact || v.p[0].piece != 0 { return 0 }
+    let up = v.p[1]
+    if !(up.exact && up.from == v.p[0].from && up.piece == 1 || up.from == 0 && up.left == NONE && up.kind == NOTHING) { return 0 }
+    for r in 0..16u8 { if v.p[0].from == 1u64 << r.to_u32() { return r + 1 } }
+    0
+}
+
+/// The same for four bytes too, or one that something was added to: `ONCE`.
+fn Value.counted(v: Value) -> Option<Linear> {
+    if v.size < 4 { return .None }
+    if v.p[0].kind == SUM && v.p[0].by & ONCE != 0 { return .Some(Linear { by: v.p[0].by, n: v.p[0].n }) }
+    if v.size != 4 && v.first_reg() == 0 || !v.p[0].exact || v.p[0].piece != 0 { return .None }
+    for r in 0..16u8 { if r != 4 && v.p[0].from == 1u64 << r.to_u32() { return .Some(Linear { by: (r + 1) | ONCE }) } }
+    .None
+}
+fn Linear.eight(l: Linear) -> Linear { Linear { by: l.by & ~ONCE, n: l.n.wrapping_mul(8) } }
+
+/// Pieces of the registers: two of each general one, four of each vector.
+priv const PIECES: u64 = 96
+@inline
+priv fn first_of(r: u32) -> u64 { if r < 16 { 2 * r.to_u64() } else { 32 + 4 * (r & 15).to_u64() + (r / 16 - 1).to_u64() } }
+/// The piece behind the last one of a register.
+@inline
+priv fn last_of(r: u32) -> u64 { first_of(r) + (if r < 16 || r >= 48 { 2 } else { 1 }) }
+@inline
+priv fn owner(k: u64) -> u32 { if k < 32 { (k / 2).to_u32() } else { (16 * (1 + std.num.min((k - 32) & 3, 2)) + (k - 32) / 4).to_u32() } }
+/// Where a place among the registers begins, in bytes from the start of all pieces, or `NOWHERE`.
+priv const NOWHERE: u64 = std.u64.MAX
+@inline
+fn piece_at(offset: u64) -> u64 {
+    if offset < 0x40 { return offset }
+    if offset >= 0x80 && offset < 0xc0 { return offset - 0x40 }
+    if offset >= 0x1200 && offset < 0x1600 && offset & 63 < 16 { return 128 + ((offset - 0x1200) >> 6) * 16 + (offset & 63) }
+    NOWHERE
+}
+
+/// Four bytes of the frame.
+@derive(Copy, Eq)
+struct Slot { at: i64, p: Piece }
+struct State { r: Vec<Piece>, slots: Vec<Slot> }
+
+@derive(Copy)
+struct Ins { at: u32, len: u32, op: u32, end: u32, next: u32 = NONE, to: u32 = NONE, call: u32 = NONE, more: u32 = 0, mores: u32 = 0, how: u8 = 0 }
+priv const H_CALL: u8 = 1
+/// A call or jump through a pointer.
+priv const H_POINTER: u8 = 2
+/// It goes to another function and does not come back here.
+priv const H_LEAVES: u8 = 4
+priv const H_RETURN: u8 = 8
+/// The called function is of the usual convention for certain: one of another file, or a call as V8 makes it of C.
+priv const H_USUAL: u8 = 16
+/// Such a call of V8: the highest place on the stack for arguments has the stack pointer from before, which is only for itself.
+priv const H_NOTED: u8 = 32
+
+pub struct Ground {
+    pub sla: view sleigh.Sla
+    pub db: view program.Db
+    pub facts: Vec<u8>
+    pub switches: Map<u32, u32>
+    pub guards: program.Guards
+    pub registers: u32
+    /// Of the operations of SLEIGH that have only a name, by number: `MOVES` or `FILLS`.
+    pub named: Vec<u8>
+}
+/// It only copies its input.
+const MOVES: u8 = 1
+/// It writes all of its target, although SLEIGH has that among what it reads.
+const FILLS: u8 = 2
+priv fn kind_of_named(name: str) -> u8 {
+    for x in ["vmovaps", "vmovapd", "vmovups", "vmovupd", "vmovdqa", "vmovdqu"] { if name.starts_with(x) { return MOVES } }
+    for x in ["pshufhw", "pshuflw", "pabs", "pmovsx", "pmovzx", "movmskp", "rcpps", "rsqrtps", "roundps", "roundpd", "phminposuw", "aesimc", "aeskeygenassist"] { if name.starts_with(x) { return FILLS } }
+    0
+}
+pub fn Ground.of(sla: view sleigh.Sla, db: view program.Db) -> Ground from { sla, db } {
+    let g = Ground { sla, db, facts: db.all_facts(), switches: Map.new(), guards: program.guards(db.image, db.exe), registers: 0, named: [] }
+    for n in sla.userops { g.named.push(kind_of_named(n)) }
+    if sla.register_named("RAX") is .Some(v) { g.registers = v.space }
+    for i in 0..db.switches() { g.switches.insert(db.switch_at(i).site, i.to_u32()) }
+    move g
+}
+
+/// `used`: it is read. `back`: registers, as bits, in which it stands at the end.
+struct Node { ins: Vec<u32>, used: bool = false, back: u64 = 0 }
+pub struct Walk {
+    reader: program.Reader
+    ins: Vec<Ins> = []
+    code: sleigh.Pcode = sleigh.Pcode.new()
+    /// Instruction by address, and whether a stretch begins there.
+    where_: Map<u32, u32> = Map.new()
+    heads: Vec<bool> = []
+    ways: Vec<u32> = []
+    states: Vec<State> = []
+    has: Vec<bool> = []
+    /// Instructions by address, the place of each in it, and which of them wait; none does before `low`.
+    order: Vec<(u32, u32)> = []
+    rank: Vec<u32> = []
+    waits: Vec<bool> = []
+    low: u64 = 0
+    temps: Vec<(u64, u32, Value)> = []
+    /// Where more than one of what calls have left can stand. A single one is not in here: it is the called function times 64 plus the register. Every place where
+    /// ways meet has one node for each register and slot, so nothing changes behind it when it gets one more input.
+    nodes: Vec<Node> = []
+    meets: Map<u64, u32> = Map.new()
+    pairs: Map<u64, u32> = Map.new()
+    takes: Map<u32, u32> = Map.new()
+    hands: Map<u64, u32> = Map.new()
+    /// For a question: registers, and the instruction at which one of them was first seen to be read.
+    pub watch: u64 = 0
+    pub at: u32 = NONE
+    /// Behind which instruction it was no longer certain.
+    pub bad: u32 = NONE
+    /// The lowest address in the frame that somebody else may know. What is there goes upwards from it.
+    leaked: i64 = NOWHERE_AT
+    /// Ends that were seen: `Own.pops` is right for them. 1: only by a jump to another function, 2: a RET.
+    ended: u8 = 0
+    /// Registers that are as they were at some end.
+    kept: u64 = 0
+    now: State = State { r: [], slots: [] }
+    own: Own = Own {}
+    /// Results of called functions that this one reads: function, registers.
+    pub taken: Vec<(u32, u64)> = []
+    /// What stands at the end in a register that was changed and is made of first values: it counts if a caller reads that register.
+    pub left_in: Vec<(u32, u64)> = []
+    /// The same for what a called function has left there: the register, the function, its register as a bit.
+    pub handed: Vec<(u32, u32, u64)> = []
+    pub calls: Vec<u32> = []
+}
+priv const PAIR: u32 = 0x8000_0000
+/// In place of a function: one of the usual convention that nobody has looked at.
+priv const USUAL: u32 = 0x1ff_ffff
+priv const MOST_INS: u64 = 100000
+
+pub fn Walk.new(sla: sleigh.Sla) -> Walk { Walk { reader: program.Reader.new(sla) } }
+
+// ---- Reading the code
+
+/// All instructions that can be reached from the start of function `i`. Jumps into the middle of another function are followed.
+priv fn Walk.read(mut w: Walk, g: Ground, i: u32) {
+    w.ins.clear()
+    w.code.clear()
+    w.where_.clear()
+    w.heads.clear()
+    w.ways.clear()
+    let rva = g.db.function(i.to_u64()).rva
+    let todo: Vec<u32> = [rva]
+    let marks: Vec<u32> = [rva]
+    while todo.try_pop() is .Some(start) {
+        let at = start
+        loop {
+            if w.where_.lookup(at) is .Some(_) { break }
+            if w.ins.len() >= MOST_INS { w.own.why = W_SIZE; return }
+            let b = g.db.image.bytes(g.db.exe, at)
+            let first = w.code.ops.len().to_u32()
+            // The processor stops here.
+            if b.len() >= 2 && (b[0] == 0xcc || b[0] == 0xcd && b[1] == 0x29 || b[0] == 0x0f && b[1] == 0x0b || b[0] == 0xf4) { w.where_.insert(at, w.ins.len().to_u32()); w.ins.push(Ins { at, len: 1, op: first, end: first }); break }
+            if b.len() < 1 || !g.db.image.is_code(at) || !w.reader.step(g.sla, g.db.image, b, 0, at) || w.reader.len == 0 { if w.own.why == 0 { w.own.why = W_CODE }; break }
+            let x = Ins { at, len: w.reader.len, op: first, end: 0 }
+            let shift = w.code.vars.len().to_u32()
+            for v in w.reader.pcode().vars { w.code.vars.push(v) }
+            for o in w.reader.pcode().ops { w.code.ops.push(sleigh.Op { first: o.first + shift, ..o }); if o.code == RETURN { x.how = x.how | H_RETURN } }
+            x.end = w.code.ops.len().to_u32()
+            let ends = w.reader.ends
+            for f in w.reader.found {
+                if f.kind == program.CALL {
+                    x.how = x.how | H_CALL
+                    if w.reader.indirect_call { x.how = x.how | H_POINTER | (if g.is_import(f.to) { H_USUAL } else { 0 }); if g.is_check(f.to) { x.how = x.how & ~(H_CALL | H_POINTER) }; continue }
+                    let q = if g.db.image.is_code(f.to) { g.db.at(f.to) } else { NONE }
+                    if q == NONE || g.db.function(q.to_u64()).rva != f.to { if w.own.why == 0 { w.own.why = W_CODE }; continue }
+                    x.call = q
+                    if g.facts[q] & program.DEAD != 0 { ends = true }
+                } else if f.kind == program.JUMP {
+                    if w.reader.indirect_jump { x.how = x.how | H_POINTER | H_LEAVES | (if g.is_import(f.to) { H_USUAL } else { 0 }); continue }
+                    let q = if g.db.image.is_code(f.to) { g.db.at(f.to) } else { NONE }
+                    if q != NONE && q != i && g.db.function(q.to_u64()).rva == f.to { x.call = q; x.how = x.how | H_LEAVES } else { x.to = f.to; marks.push(f.to); todo.push(f.to) }
+                }
+            }
+            if w.reader.indirect_call { x.how = x.how | (if x.how & H_CALL == 0 && !w.reader.found.is_empty() && x.how & H_USUAL == 0 && g.checks(w.reader.found) { 0 } else { H_CALL | H_POINTER }) }
+            if w.reader.indirect_jump {
+                x.how = x.how | H_POINTER | H_LEAVES
+                if g.switches.lookup(at) is .Some(k) {
+                    let t = g.db.switch_at(k.to_u64())
+                    let d = g.db.image.bytes(g.db.exe, t.at)
+                    x.more = w.ways.len().to_u32()
+                    for n in 0..t.count { let to = t.goal(d, n); if to == program.NONE { break }; w.ways.push(to); marks.push(to); todo.push(to); x.mores += 1 }
+                    if x.mores > 0 { x.how = 0 }
+                } else {
+                    let t = w.table_before(g, at)
+                    if t != NONE {
+                        let d = g.db.image.bytes(g.db.exe, t)
+                        x.more = w.ways.len().to_u32()
+                        for n in 0..4096u64 { if 4 * n + 4 > d.len() { break }; let to = std.bytes.load_u32_le(d, 4 * n); if to == 0 || !g.db.image.is_code(to) || g.db.at(to) != i { break }; let there = false; for j in x.more.to_u64()..w.ways.len() { if w.ways[j] == to { there = true; break } }; if !there { w.ways.push(to); marks.push(to); todo.push(to); x.mores += 1 } }
+                        if x.mores > 0 { x.how = 0 }
+                    }
+                }
+            }
+            if !ends { x.next = at + x.len }
+            w.where_.insert(at, w.ins.len().to_u32())
+            w.ins.push(x)
+            if x.to != NONE && !ends { marks.push(at + x.len) }
+            if ends { break }
+            at += x.len
+        }
+    }
+    for _ in 0..w.ins.len() { w.heads.push(false) }
+    for m in marks { if w.where_.lookup(m) is .Some(k) { w.heads[k] = true } }
+    // As V8 calls C: it notes its frame first, or the whole function is a gate to C, which notes its frame where the isolate has that of the last one: `mov [r13 + 90h], rbp`.
+    let gate = false
+    for x in w.ins { let b = g.db.image.bytes(g.db.exe, x.at); if b.len() >= 7 && b[0] == 0x49 && b[1] == 0x89 && b[2] == 0xad && std.bytes.load_u32_le(b, 3) == 0x90 { gate = true } }
+    if gate { for k in 0..w.ins.len() { if w.ins[k].how & (H_CALL | H_POINTER) == H_CALL | H_POINTER { w.ins[k].how = w.ins[k].how | H_USUAL } } }
+    for k in 2..w.ins.len() { if w.ins[k].how & (H_CALL | H_POINTER) == H_CALL | H_POINTER && w.notes_frame(g, k - 1) && w.notes_frame(g, k - 2) { w.ins[k].how = w.ins[k].how | H_USUAL | H_NOTED } }
+}
+/// The index does not have all tables. Those of Microsoft's compiler are read with `mov r, [base + 4 * r + table]`, a few instructions before the jump, where `base`
+/// is the start of the program; what is in them counts from there too. A table is taken to go on as long as its entries lead into the same function: a way too many
+/// is a way that nobody goes. Whether this is right shows when the small machine of run.blood jumps.
+priv fn Walk.table_before(w: Walk, g: Ground, at: u32) -> u32 {
+    let end = at
+    for k in 0..std.num.min(w.ins.len(), 16) {
+        let x = w.ins[w.ins.len() - 1 - k]
+        if x.at + x.len != end { return NONE }
+        end = x.at
+        let b = g.db.image.bytes(g.db.exe, x.at)
+        let i: u64 = if b.len() > 9 && b[0] >> 4 == 4 { 1 } else { 0 }
+        if b.len() < i + 7 || b[i] != 0x8b && b[i] != 0x63 || b[i + 1] & 0xc7 != 0x84 || b[i + 2] >> 6 != 2 { continue }
+        let t = std.bytes.load_u32_le(b, i + 3)
+        return if g.db.image.section(t) != program.NONE { t } else { NONE }
+    }
+    NONE
+}
+/// `mov [r13 + n], rbp` or `mov [r13 + n], r10`.
+priv fn Walk.notes_frame(w: Walk, g: Ground, k: u64) -> bool {
+    let b = g.db.image.bytes(g.db.exe, w.ins[k].at)
+    b.len() >= 4 && (b[0] == 0x49 || b[0] == 0x4d) && b[1] == 0x89 && b[2] & 7 == 5 && b[2] >> 6 == 1
+}
+fn Ground.named_as(g: Ground, k: u64) -> u8 { if k < g.named.len() { g.named[k] } else { 0 } }
+priv fn Ground.is_import(g: Ground, cell: u32) -> bool { g.db.image.section(cell) != program.NONE && !g.db.image.is_code(cell) }
+priv fn Ground.is_check(g: Ground, cell: u32) -> bool { cell != 0 && (cell == g.guards.check[0] || cell == g.guards.check[1] || cell == g.guards.check[2] || cell == g.guards.check[3]) }
+priv fn Ground.checks(g: Ground, found: Vec<program.Ref>) -> bool { for f in found { if g.is_check(f.to) { return true } }; false }
+
+// ---- What happens to the values
+
+priv const COPY: u8 = 1
+priv const LOAD: u8 = 2
+priv const STORE: u8 = 3
+priv const BRANCH: u8 = 4
+priv const CBRANCH: u8 = 5
+priv const BRANCHIND: u8 = 6
+priv const CALL_OP: u8 = 7
+priv const CALLIND: u8 = 8
+priv const CALLOTHER: u8 = 9
+priv const RETURN: u8 = 10
+priv const ZEXT: u8 = 17
+priv const SEXT: u8 = 18
+priv const ADD: u8 = 19
+priv const SUB: u8 = 20
+priv const XOR: u8 = 26
+priv const AND: u8 = 27
+priv const OR: u8 = 28
+priv const SUBPIECE: u8 = 63
+priv const LEFT: u8 = 29
+priv const MULT: u8 = 32
+
+/// It is read.
+priv fn Walk.read_piece(mut w: Walk, p: Piece) {
+    let all = p.from | p.up
+    if p.mixed { w.own.reads = w.own.reads | all & ARGS; w.own.doubt = w.own.doubt | all & ~ARGS } else { w.own.reads = w.own.reads | all }
+    if p.left != NONE { w.take(p.left) }
+    if p.up_left != NONE { w.take(p.up_left) }
+}
+priv fn Walk.take(mut w: Walk, left: u32) {
+    if left & PAIR != 0 {
+        let k = left & ~PAIR
+        if w.nodes[k].used { return }
+        w.nodes[k].used = true
+        let i: u64 = 0
+        while i < w.nodes[k].ins.len() { let x = w.nodes[k].ins[i]; w.take(x); i += 1 }
+        return
+    }
+    let f = left >> 6
+    if f == USUAL { return }
+    let bit = 1u64 << (left & 63)
+    if w.takes.lookup(f) is .Some(i) { w.taken[i] = (f, w.taken[i].1 | bit); return }
+    w.takes.insert(f, w.taken.len().to_u32())
+    w.taken.push((f, bit))
+}
+priv fn Walk.use_value(mut w: Walk, v: Value) { for i in 0..std.num.max((v.size + 3) / 4, 1).to_u64() { if i < 4 { w.read_piece(v.p[i]) } } }
+/// One of two.
+priv fn Walk.pair(mut w: Walk, a: u32, b: u32) -> u32 {
+    if a == b || b == NONE { return a }
+    if a == NONE { return b }
+    let key = if a < b { a.to_u64() << 32 | b.to_u64() } else { b.to_u64() << 32 | a.to_u64() }
+    if w.pairs.lookup(key) is .Some(x) { return x }
+    let id = PAIR | w.nodes.len().to_u32()
+    w.nodes.push(Node { ins: [a, b] })
+    w.pairs.insert(key, id)
+    id
+}
+/// The same where ways meet: `place` is the instruction and what stands there.
+priv fn Walk.meet(mut w: Walk, a: u32, b: u32, place: u64) -> u32 {
+    if a == b || b == NONE { return a }
+    let k = match w.meets.lookup(place) { .Some(x) => x, .None => { let n = w.nodes.len().to_u32(); if a == NONE { return b }; w.nodes.push(Node { ins: [] }); w.meets.insert(place, n); n } }
+    for x in [a, b] {
+        if x == NONE || x == PAIR | k || w.nodes[k].ins.contains(x) { continue }
+        w.nodes[k].ins.push(x)
+        if w.nodes[k].used { w.take(x) }
+        let back = w.nodes[k].back
+        if back != 0 { for r in 0..COUNT { if back >> r & 1 != 0 { w.hand_back(x, r) } } }
+    }
+    PAIR | k
+}
+/// `place`: see `meet`, or 0 inside of an instruction.
+priv fn Walk.join_piece(mut w: Walk, a: Piece, b: Piece, place: u64) -> Piece {
+    if a == b { return a }
+    let low = if a.low == 0 || b.low != 0 && b.low < a.low { b.low } else { a.low }
+    let x = w.split(a, low)
+    let y = w.split(b, low)
+    let same = a.exact && b.exact && a.from == b.from && a.piece == b.piece
+    let left = if place == 0 { w.pair(x.left, y.left) } else { w.meet(x.left, y.left, place) }
+    let up_left = if place == 0 { w.pair(x.up_left, y.up_left) } else { w.meet(x.up_left, y.up_left, place + 1) }
+    let mixed = a.mixed || b.mixed || a.from != b.from || a.left != NONE || b.left != NONE
+    Piece { from: x.from | y.from, up: x.up | y.up, left, up_left, low, mixed, exact: same, piece: if same { a.piece } else { 0 } }
+}
+/// The same with the border at `low` bytes, which is not above where it was.
+priv fn Walk.split(mut w: Walk, p: Piece, low: u8) -> Piece {
+    if p.low == low { return p }
+    let up_left = w.pair(p.left, p.up_left)
+    Piece { from: p.from, left: p.left, up: p.from | p.up, up_left, low, mixed: p.mixed }
+}
+/// `size` bytes of a piece, the lowest ones if `lowest`: something made of it that is only a copy.
+@inline
+priv fn Walk.part(mut w: Walk, p: Piece, size: u32, lowest: bool) -> Piece {
+    if p.low == 0 || lowest && size <= p.low.to_u32() { return Piece { from: p.from, left: p.left, mixed: p.mixed } }
+    let left = w.pair(p.left, p.up_left)
+    Piece { from: p.from | p.up, left, mixed: true }
+}
+/// `size` bytes, one or two, are written over a piece: the lowest ones if `lowest`.
+priv fn Walk.over(mut w: Walk, old: Piece, new: Piece, size: u32, lowest: bool) -> Piece {
+    let all = w.part(old, 4, true)
+    if lowest && size <= 2 { return Piece { from: new.from, left: new.left, up: all.from, up_left: all.left, low: size.to_u8(), mixed: new.mixed } }
+    let left = w.pair(all.left, new.left)
+    Piece { from: all.from | new.from, left, mixed: true }
+}
+
+priv fn Walk.get(mut w: Walk, g: Ground, v: sleigh.Var) -> Value {
+    if v.space == 0 { return number(v.offset, v.size) }
+    if v.space == g.registers {
+        let at = piece_at(v.offset)
+        if at == NOWHERE { return Value { size: v.size } }
+        let r = Value { size: v.size }
+        if v.size < 4 { let p = w.now.r[at / 4]; r.p[0] = w.part(p, v.size, at & 3 == 0); return r }
+        for i in 0..std.num.min(v.size / 4, 4).to_u64() { if at / 4 + i < PIECES { r.p[i] = w.now.r[at / 4 + i] } }
+        return r
+    }
+    if v.space == g.sla.unique {
+        for i in 0..w.temps.len() {
+            let (o, size, x) = w.temps[w.temps.len() - 1 - i]
+            if o == v.offset && size == v.size { return x }
+            if v.offset >= o && v.offset + v.size.to_u64() <= o + size.to_u64() {
+                let k = (v.offset - o) / 4
+                let r = Value { size: v.size }
+                if v.size < 4 || (v.offset - o) & 3 != 0 { if k < 4 { r.p[0] = w.part(x.p[k], v.size, (v.offset - o) & 3 == 0) }; return r }
+                for j in 0..std.num.min(v.size / 4, 4).to_u64() { if k + j < 4 { r.p[j] = x.p[k + j] } }
+                return r
+            }
+        }
+    }
+    Value { size: v.size }
+}
+/// `weak`: only on some ways through the instruction.
+priv fn Walk.put(mut w: Walk, g: Ground, v: sleigh.Var, x: Value, weak: bool) {
+    if v.space == g.registers {
+        let at = piece_at(v.offset)
+        if at == NOWHERE { return }
+        if v.size < 4 {
+            let old = w.now.r[at / 4]
+            let new = w.over(old, x.p[0], v.size, at & 3 == 0)
+            w.now.r[at / 4] = if weak { w.join_piece(old, new, 0) } else { new }
+            return
+        }
+        for i in 0..std.num.min(v.size / 4, 4).to_u64() {
+            let k = at / 4 + i
+            if k >= PIECES { return }
+            w.now.r[k] = if weak { let old = w.now.r[k]; w.join_piece(old, x.p[i], 0) } else { x.p[i] }
+        }
+        return
+    }
+    if v.space == g.sla.unique {
+        for i in 0..w.temps.len() { let t = w.temps[i]; if t.0 == v.offset && t.1 == v.size { if weak { let y = t.2; for k in 0..4u64 { y.p[k] = w.join_piece(t.2.p[k], x.p[k], 0) }; w.temps[i] = (t.0, t.1, y) } else { w.temps[i] = (t.0, t.1, x) }; return } }
+        w.temps.push((v.offset, v.size, x))
+    }
+}
+priv fn Walk.slot(w: Walk, at: i64) -> u64 { let lo: u64 = 0; let hi = w.now.slots.len(); while lo < hi { let mid = (lo + hi) / 2; if w.now.slots[mid].at < at { lo = mid + 1 } else { hi = mid } }; lo }
+priv fn Walk.load(mut w: Walk, at: i64, size: u32) -> Value {
+    let r = Value { size }
+    if at >= 8 { for k in 0..std.num.max(size / 8, 1) { let n = (at - 8) / 8 + k.to_i64(); if n < 31 && w.is_unset(at + 8 * k.to_i64()) { w.own.stack = w.own.stack | (1u32 << n.to_u32()) } } }
+    for i in 0..std.num.min(std.num.max(size / 4, 1), 4).to_u64() {
+        let a = at + 4 * i.to_i64()
+        let k = w.slot(a & -4)
+        if k < w.now.slots.len() && w.now.slots[k].at == a & -4 { let p = w.now.slots[k].p; r.p[i] = if a & 3 == 0 && size >= 4 { p } else { w.part(p, size, a & 3 == 0) } }
+    }
+    r
+}
+priv fn Walk.is_unset(w: Walk, at: i64) -> bool { let k = w.slot(at & -4); k >= w.now.slots.len() || w.now.slots[k].at != at & -4 }
+priv fn Walk.store(mut w: Walk, at: i64, size: u32, x: Value, weak: bool) {
+    for i in 0..std.num.max((size + 3) / 4, 1).to_u64() {
+        let a = (at & -4) + 4 * i.to_i64()
+        let whole = at & 3 == 0 && size >= 4
+        let new = if i >= 4 { Piece {} } else if whole { x.p[i] } else { w.part(x.p[0], 4, true) }
+        let k = w.slot(a)
+        let there = k < w.now.slots.len() && w.now.slots[k].at == a
+        if there { let old = w.now.slots[k].p; let y = if whole { new } else { w.over(old, new, if size < 4 { size } else { 4 }, at & 3 == 0) }; w.now.slots[k].p = if weak { w.join_piece(old, y, 0) } else { y } }
+        else if w.now.slots.len() < 4000 { let _ = try w.now.slots.insert(k, Slot { at: a, p: new }) }
+    }
+}
+
+/// One instruction, without where it goes.
+priv fn Walk.step(mut w: Walk, g: Ground, x: Ins) {
+    w.temps.clear()
+    // One that only calculates, such as the long forms of NOP with an address.
+    let idle = true
+    for q in x.op..x.end { let o = w.code.ops[q]; if o.code == LOAD || o.code >= STORE && o.code <= RETURN || o.outs == 0 || w.code.vars[o.first].space != g.sla.unique { idle = false; break } }
+    if idle { return }
+    let weak = false
+    for q in x.op..x.end {
+        let o = w.code.ops[q]
+        let first = (o.first + o.outs.to_u32()).to_u64()
+        let ins = o.ins.to_u64()
+        let a = if ins > 0 { let v = w.code.vars[first]; w.get(g, v) } else { Value {} }
+        let out = if o.outs != 0 { w.code.vars[o.first] } else { sleigh.Var {} }
+        match o.code {
+            // Of more than 16 bytes nothing is kept but in the registers.
+            COPY | ZEXT if out.size > 16 && out.space == g.sla.unique => { w.use_value(a); w.put(g, out, Value { size: out.size }, weak) }
+            COPY => { let y = a; y.size = out.size; w.put(g, out, y, weak) }
+            ZEXT => {
+                let y = Value { size: out.size }
+                if a.is_number() { y = number(a.p[0].n.to_u64() & (if a.size >= 8 { std.u64.MAX } else { (1u64 << (8 * a.size)) - 1 }), out.size) }
+                else if a.size < 4 { y.p[0] = w.part(a.p[0], 4, true) } else { for i in 0..std.num.min(a.size / 4, 4).to_u64() { y.p[i] = a.p[i] } }
+                w.put(g, out, y, weak)
+            }
+            SEXT => { let y = Value { size: out.size }; if a.is_number() && a.size >= 4 { let n = if a.size == 4 { a.p[0].n.to_u64().to_u32().to_i32().to_i64() } else { a.p[0].n }; y = number(n.to_u64(), out.size) } else if a.size == 4 && out.size == 8 && a.counted() is .Some(l) { w.use_value(a); y = l.value() } else { for i in 0..std.num.min(std.num.max(out.size / 4, 1), 4).to_u64() { y.p[i] = w.part(a.p[0], 4, true) } }; w.put(g, out, y, weak) }
+            SUBPIECE => {
+                let by = w.code.vars[first + 1].offset
+                let y = Value { size: out.size }
+                for i in 0..std.num.min(std.num.max(out.size / 4, 1), 4).to_u64() { let k = by / 4 + i; if k < 4 { y.p[i] = if by & 3 == 0 && out.size >= 4 { a.p[k] } else { w.part(a.p[k], out.size, by & 3 == 0) } } }
+                w.put(g, out, y, weak)
+            }
+            LOAD => {
+                let v = w.code.vars[first + 1]
+                let at = w.get(g, v)
+                if at.is_frame() { let y = w.load(at.p[0].n, out.size); w.put(g, out, y, weak) } else { if at.p[0].kind == FRAME { w.own.stack = w.own.stack | 0x8000_0000 }; w.use_value(at); w.put(g, out, Value { size: out.size, p: [Piece { kind: if out.size == 8 { ELSEWHERE } else { NOTHING } }, Piece {}, Piece {}, Piece {}] }, weak) }
+            }
+            STORE => {
+                let v = w.code.vars[first + 1]
+                let at = w.get(g, v)
+                let u = w.code.vars[first + 2]
+                let y = w.get(g, u)
+                if at.is_frame() { w.store(at.p[0].n, u.size, y, weak) } else { if y.p[0].kind == FRAME { w.leaked = std.num.min(w.leaked, y.p[0].n) }; w.use_value(at); w.use_value(y) }
+            }
+            BRANCH => { if w.code.vars[first].space == 0 { weak = true } }
+            CBRANCH => { let v = w.code.vars[first + 1]; let c = w.get(g, v); w.use_value(c); weak = true }
+            BRANCHIND | CALLIND => w.use_value(a),
+            CALL_OP | RETURN => {}
+            CALLOTHER if g.named_as(w.code.vars[first].offset) == MOVES && ins == 2 && o.outs != 0 && w.code.vars[first + 1].size == out.size && out.size <= 16 => { let v = w.code.vars[first + 1]; let y = w.get(g, v); w.put(g, out, y, weak) }
+            _ => {
+                let from = if o.code != CALLOTHER { 0u64 } else if o.outs != 0 && ins > 2 && w.code.vars[first + 1] == out && g.named_as(w.code.vars[first].offset) == FILLS { 2 } else { 1 }
+                let twice = ins == 2 && w.code.vars[first] == w.code.vars[first + 1] && w.code.vars[first].space != 0
+                let b = if ins > 1 { let v = w.code.vars[first + 1]; w.get(g, v) } else { Value {} }
+                let y = Value { size: out.size }
+                let quiet = false
+                if twice && (o.code == XOR || o.code == SUB) { y = number(0, out.size); quiet = true }
+                else if twice && o.code >= 11 && o.code <= 23 && o.code != ADD { quiet = true }
+                else if ins == 2 && (o.code == ADD || o.code == SUB) && a.is_frame() && b.is_number() { y = frame(if o.code == ADD { a.p[0].n + b.p[0].n } else { a.p[0].n - b.p[0].n }); quiet = true }
+                else if ins == 2 && o.code == ADD && b.is_frame() && a.is_number() { y = frame(a.p[0].n + b.p[0].n); quiet = true }
+                else if ins == 2 && o.code == ADD && out.size == 8 && linear_sum(a, b) is .Some(l) { y = l.value(); quiet = true }
+                else if ins == 2 && out.size == 8 && b.is_number() && (o.code == MULT && b.p[0].n == 8 || o.code == LEFT && b.p[0].n == 3) && a.counted() is .Some(l) { w.use_value(a); y = l.eight().value(); quiet = true }
+                else if ins == 2 && out.size >= 4 && out.size <= 8 && a.size == out.size && b.is_number() && (o.code == ADD || o.code == SUB) && a.counted() is .Some(l) { w.use_value(a); let n = if b.size == 4 { b.p[0].n.to_u64().to_u32().to_i32().to_i64() } else { b.p[0].n }; y = Linear { by: l.by, n: if o.code == ADD { l.n.wrapping_add(n) } else { l.n.wrapping_sub(n) } }.value(); y.size = out.size; if out.size == 4 { y.p[1] = Piece {} }; quiet = true }
+                else if ins == 2 && out.size == 8 && a.is_number() && o.code == MULT && a.p[0].n == 8 && b.counted() is .Some(l) { w.use_value(b); y = l.eight().value(); quiet = true }
+                else if ins == 2 && o.code == SUB && out.size == 8 && b.is_number() && less(a, b) is .Some(l) { y = l.value(); quiet = true }
+                // Aligned by hand: as good as any other place, if RSP comes in as a multiple of 4096 and 8.
+                else if ins == 2 && o.code == AND && a.is_frame() && b.is_number() && b.p[0].n < 0 && b.p[0].n >= -4096 { y = frame(((a.p[0].n + 8) & b.p[0].n) - 8); quiet = true }
+                else if ins == 2 && o.code == AND && (b.is_number() && b.p[0].n == 0 || a.is_number() && a.p[0].n == 0) { y = number(0, out.size); quiet = true }
+                else if ins == 2 && o.code == OR && b.is_number() && a.size >= 4 && (b.p[0].n == -1 || a.size == 4 && b.p[0].n == 0xffff_ffff) { y = number(std.u64.MAX, out.size); quiet = true }
+                else if ins == 2 && o.code == ADD && a.is_number() && b.is_number() { y = number(a.p[0].n.to_u64().wrapping_add(b.p[0].n.to_u64()), out.size) }
+                if !quiet { for k in from..ins { let v = w.code.vars[first + k]; if v.size <= 16 { let z = w.get(g, v); if o.code == AND && w.masks(first, k, z.p[0].low) { z.p[0].up = 0; z.p[0].up_left = NONE; z.p[1] = Piece {} }; if !z.is_frame() { w.use_value(z) } } else { w.use_wide(g, v) } } }
+                if o.outs != 0 { w.put(g, out, y, weak) }
+            }
+        }
+    }
+}
+/// The other input is a number that leaves only the lowest `low` bytes of input `k`: `bt ebp, ebx` behind `mov bx, 3`.
+priv fn Walk.masks(w: Walk, first: u64, k: u64, low: u8) -> bool { let v = w.code.vars[first + (1 - k)]; low != 0 && v.space == 0 && v.offset < 1u64 << (8 * low.to_u64()) }
+/// Only if one of them is more than a number.
+priv fn linear_sum(a: Value, b: Value) -> Option<Linear> { let .Some(x) = a.linear() else { return .None }; let .Some(y) = b.linear() else { return .None }; if !(x.frame || y.frame || x.by != 0 || y.by != 0) { return .None }; x.add(y) }
+priv fn less(a: Value, b: Value) -> Option<Linear> { let .Some(x) = a.linear() else { return .None }; if !x.frame && x.by == 0 { return .None }; .Some(Linear { n: x.n.wrapping_sub(b.p[0].n), ..x }) }
+/// More than 16 bytes.
+priv fn Walk.use_wide(mut w: Walk, g: Ground, v: sleigh.Var) { if v.space == g.registers { let at = piece_at(v.offset); if at != NOWHERE { for i in 0..4u64 { if at / 4 + i < PIECES { let p = w.now.r[at / 4 + i]; w.read_piece(p) } } } } }
+
+/// The stack pointer now, from where it was at the start, or `NOWHERE_AT`.
+priv const NOWHERE_AT: i64 = std.i64.MAX
+priv fn Walk.sp(w: Walk) -> i64 { let v = Value { p: [w.now.r[8], w.now.r[9], Piece {}, Piece {}], size: 8 }; if v.is_frame() { v.p[0].n } else { NOWHERE_AT } }
+/// A call: what it reads, and what is left behind it.
+priv fn Walk.call(mut w: Walk, x: Ins, owns: [Own]) {
+    let sp = w.sp()
+    let top = if sp == NOWHERE_AT { sp } else { sp + 8 }
+    let known = x.call != NONE
+    let o = if known { owns[x.call] } else { Own { changes: LOST } }
+    if known { if !w.calls.contains(x.call) { w.calls.push(x.call) } }
+    // The probe of the stack is asked in rax and changes nothing that matters; as any other it shows by its code.
+    for r in 0..COUNT {
+        if r == RSP { continue }
+        let bit = 1u64 << r
+        for k in first_of(r)..last_of(r) {
+            let p = w.now.r[k]
+            if p.kind == FRAME && (o.reads & bit != 0 || !known && ARGS & bit != 0) { w.leaked = std.num.min(w.leaked, p.n) }
+            // `mov bl, dl` and later `mov r8d, ebx`: an argument of one byte. What is above it is nothing that the called function looks at.
+            if o.reads & bit != 0 { let q = p; if p.low != 0 { q.up = 0; q.up_left = NONE }; w.read_piece(q) } else if (!known && ARGS & bit != 0 || o.maybe & bit != 0) { w.own.maybe = w.own.maybe | p.from | p.up }
+        }
+    }
+    // Where the stack pointer is behind the call.
+    let after = Value { p: [w.now.r[8], w.now.r[9], Piece {}, Piece {}], size: 8 }.linear()
+    if after is .Some(l) {
+        after = l.add(Linear { n: 8 + (if o.uneven { 0 } else { o.pops.to_i64() }) })
+        if o.by != 0 && !o.uneven && after is .Some(m) {
+            let k = first_of(o.by.to_u32() - 1)
+            let v = Value { p: [w.now.r[k], w.now.r[k + 1], Piece {}, Piece {}], size: 8 }
+            // The upper half of what was written with four bytes is zero.
+            if v.p[0].kind == NUMBER { after = m.add(Linear { n: 8 * v.p[0].n }) } else if v.counted() is .Some(c) { after = m.add(c.eight()) } else { after = .None }
+        }
+        // If that is not known we go on as if nothing was taken off: else all registers that we have saved would seem to be lost, and so on for whoever calls us.
+        if after is .None { after = l.add(Linear { n: 8 }); if w.own.why == 0 { w.own.why = W_STACK } }
+    }
+    if top != NOWHERE_AT { for n in 0..31u32 { if known && o.stack >> n & 1 == 0 || !known && (n < 4 || n >= 8 || x.how & H_NOTED != 0) { continue }; let k = w.slot(top + 8 * n.to_i64()); if k < w.now.slots.len() && w.now.slots[k].at == top + 8 * n.to_i64() && w.now.slots[k].p.kind == FRAME { w.leaked = std.num.min(w.leaked, w.now.slots[k].p.n) } } }
+    // It may read what is in the frame. That registers are saved there, which it has to leave as they are, does not count: the other witness sees if they are read.
+    if w.leaked != NOWHERE_AT { loop { let low = w.leaked; for s in w.now.slots { if s.at >= low && s.p.kind == FRAME { w.leaked = std.num.min(w.leaked, s.p.n) } }; if w.leaked == low { break } } }
+    if w.leaked != NOWHERE_AT { for k in w.slot(w.leaked & -4)..w.now.slots.len() { let p = w.now.slots[k].p; let q = p; q.from = p.from & LOST; q.up = p.up & LOST; w.read_piece(q)
+        // It may write there too. What is left are registers that we have saved, and how much is to be taken off the stack: they are no variables.
+        if !(p.exact && p.from & LOST == 0 || p.kind == SUM || p.kind == SUM_UP) { w.now.slots[k].p = Piece { mixed: true } } } }
+    if !known && x.how & H_USUAL == 0 { w.own.loose = true }
+    if known && o.is_odd() && o.why != 0 && o.why != W_EMPTY && w.own.why == 0 { w.own.why = W_CALLED }
+    if top != NOWHERE_AT {
+        for n in 0..31u32 {
+            if o.stack >> n & 1 == 0 { continue }
+            let v = w.load(top + 8 * n.to_i64(), 8)
+            w.use_value(v)
+        }
+        // What stands there may be an argument.
+        if !known { for n in 4..8i64 { let v = w.load_quietly(top + 8 * n); w.own.maybe = w.own.maybe | v } }
+        // Below is the frame of the called function.
+        let k = w.slot(top)
+        if k > 0 { let left: Vec<Slot> = []; for i in k..w.now.slots.len() { left.push(w.now.slots[i]) }; w.now.slots = move left }
+    }
+    let f = if known { x.call } else { USUAL }
+    for r in 0..COUNT {
+        if o.changes & (1u64 << r) == 0 || r == RSP { continue }
+        for k in first_of(r)..last_of(r) { w.now.r[k] = Piece { left: (f << 6) | r } }
+    }
+    if after is .Some(l) { let v = l.value(); w.now.r[8] = v.p[0]; w.now.r[9] = v.p[1] } else { w.now.r[8] = Piece {}; w.now.r[9] = Piece {} }
+}
+priv fn Walk.load_quietly(w: Walk, at: i64) -> u64 { let k = w.slot(at); if k < w.now.slots.len() && w.now.slots[k].at == at && !(w.now.slots[k].p.exact && at >= 0) { w.now.slots[k].p.from | w.now.slots[k].p.up } else { 0 } }
+/// The function has come back.
+///
+/// `how`: as `Walk.ended`. No caller could go on with two different places on the stack. So if a jump to another function ends at another one than RET does, that
+/// one is taken for one that does not come back there: V8 throws exceptions so, with the function that calls all others.
+priv fn Walk.end(mut w: Walk, how: u8) {
+    let v = Value { p: [w.now.r[8], w.now.r[9], Piece {}, Piece {}], size: 8 }
+    let fits = false
+    if how < w.ended && !(v.linear() is .Some(l) && l.frame && l.n == w.own.pops.to_i64() + 8 && l.by == w.own.by) { w.own.throws = true; return }
+    if v.linear() is .Some(l) {
+        if l.frame && l.n >= 8 && l.n < 0x100_0000 && l.by & ONCE == 0 {
+            if how > w.ended { w.own.uneven = false; if w.ended != 0 && !(w.own.pops.to_i64() == l.n - 8 && w.own.by == l.by) { w.own.throws = true } }
+            fits = how > w.ended || w.own.pops.to_i64() == l.n - 8 && w.own.by == l.by
+            w.own.pops = (l.n - 8).to_i32()
+            w.own.by = l.by
+        }
+    }
+    w.ended = std.num.max(w.ended, how)
+    if !fits { w.own.uneven = true }
+    w.own.returns = true
+    for r in 0..COUNT {
+        if r == RSP { continue }
+        let same = true
+        let from: u64 = 0
+        for k in first_of(r)..last_of(r) { let p = w.now.r[k]; if !(p.exact && p.from == 1u64 << r && p.piece.to_u64() == k - first_of(r)) { same = false }; from = from | p.from; if p.low != 0 && p.up != 0 { if r == 0 { w.own.low = if w.own.low == 0 { p.low } else { std.num.min(w.own.low, p.low) } } else { from = from | p.up } } }
+        if same { w.kept = w.kept | (1u64 << r); continue }
+        w.own.changes = w.own.changes | (1u64 << r)
+        if from != 0 { let there = false; for i in 0..w.left_in.len() { if w.left_in[i].0 == r { w.left_in[i] = (r, w.left_in[i].1 | from); there = true } }; if !there { w.left_in.push((r, from)) } }
+        for k in first_of(r)..last_of(r) { let p = w.now.r[k]; if p.left != NONE { w.hand_back(p.left, r) }; if p.up_left != NONE { w.hand_back(p.up_left, r) } }
+    }
+}
+/// What a called function has left is in register `r` at the end too: whoever reads it here reads it there.
+priv fn Walk.hand_back(mut w: Walk, left: u32, r: u32) {
+    if left & PAIR != 0 {
+        let k = left & ~PAIR
+        if w.nodes[k].back >> r & 1 != 0 { return }
+        w.nodes[k].back = w.nodes[k].back | (1u64 << r)
+        let i: u64 = 0
+        while i < w.nodes[k].ins.len() { let x = w.nodes[k].ins[i]; w.hand_back(x, r); i += 1 }
+        return
+    }
+    if left >> 6 == USUAL { return }
+    let key = r.to_u64() << 32 | left.to_u64()
+    if w.hands.lookup(key) is .Some(_) { return }
+    w.hands.insert(key, 0)
+    w.handed.push((r, left >> 6, 1u64 << (left & 63)))
+}
+
+// ---- All ways
+
+priv fn Walk.wait(mut w: Walk, k: u32) { let r = w.rank[k].to_u64(); w.waits[r] = true; w.low = std.num.min(w.low, r) }
+priv fn Walk.arrive(mut w: Walk, at: u32) {
+    let .Some(k) = w.where_.lookup(at) else { return }
+    if !w.has[k] {
+        w.has[k] = true
+        w.states[k] = State { r: w.now.r.clone(), slots: w.now.slots.clone() }
+        w.wait(k)
+        return
+    }
+    let changed = false
+    for i in 0..PIECES { let a = w.states[k].r[i]; let b = w.now.r[i]; if a == b { continue }; let j = w.join_piece(a, b, (k.to_u64() + 1) << 32 | 2 * i); if j != a { w.states[k].r[i] = j; changed = true } }
+    // A place that one of them does not know holds something from before, or nothing.
+    let i: u64 = 0
+    while i < w.states[k].slots.len() {
+        let s = w.states[k].slots[i]
+        let q = w.slot(s.at)
+        let b = if q < w.now.slots.len() && w.now.slots[q].at == s.at { w.now.slots[q].p } else { Piece {} }
+        if s.p != b { let j = w.join_piece(s.p, b, (k.to_u64() + 1) << 32 | (0x4000_0000 + s.at).to_u64() & 0xffff_fffe); if j != s.p { w.states[k].slots[i].p = j; changed = true } }
+        i += 1
+    }
+    if changed { w.wait(k) }
+}
+/// What function `i` does, if the functions that it calls do what `owns` says.
+pub fn Walk.function(mut w: Walk, g: Ground, i: u32, owns: [Own]) -> Own {
+    w.own = Own {}
+    w.at = NONE
+    w.bad = NONE
+    w.leaked = NOWHERE_AT
+    w.ended = 0
+    w.kept = 0
+    w.taken.clear()
+    w.left_in.clear()
+    w.calls.clear()
+    w.handed.clear()
+    w.nodes.clear()
+    w.meets.clear()
+    w.pairs.clear()
+    w.takes.clear()
+    w.hands.clear()
+    w.read(g, i)
+    w.states.clear()
+    w.has.clear()
+    w.order.clear()
+    w.rank.clear()
+    w.waits.clear()
+    w.low = 0
+    for k in 0..w.ins.len() { w.order.push((w.ins[k].at, k.to_u32())); w.rank.push(0); w.waits.push(false) }
+    w.order.sort()
+    for k in 0..w.order.len() { w.rank[w.order[k].1] = k.to_u32() }
+    for _ in 0..w.ins.len() { w.has.push(false); w.states.push(State { r: [], slots: [] }) }
+    w.now.r.clear()
+    w.now.slots.clear()
+    for k in 0..PIECES { let r = owner(k); w.now.r.push(Piece { from: 1u64 << r, exact: true, piece: (k - first_of(r)).to_u8() }) }
+    let v = frame(0)
+    w.now.r[8] = v.p[0]
+    w.now.r[9] = v.p[1]
+    if w.ins.is_empty() { w.own.why = W_CODE; return w.own }
+    if w.own.why == W_SIZE { return w.own }
+    w.arrive(w.ins[0].at)
+    let steps: u64 = 0
+    let last = w.ins[0].at
+    loop {
+        // The first in the code: then most is known when ways meet.
+        while w.low < w.waits.len() && !w.waits[w.low] { w.low += 1 }
+        if w.low >= w.waits.len() { break }
+        w.waits[w.low] = false
+        let k = w.order[w.low].1
+        w.now.r.clear()
+        w.now.r.append_copy(w.states[k].r)
+        w.now.slots.clear()
+        w.now.slots.append_copy(w.states[k].slots)
+        let n = k
+        loop {
+            steps += 1
+            if steps > 40 * MOST_INS { w.own.why = W_SIZE; return w.own }
+            let x = w.ins[n]
+            if w.own.why != 0 && w.bad == NONE { w.bad = last }
+            last = x.at
+            w.step(g, x)
+            if w.watch != 0 && w.at == NONE && w.own.reads & w.watch != 0 { w.at = x.at }
+            if x.how & H_RETURN != 0 { w.end(2); break }
+            if x.call != NONE || x.how & (H_CALL | H_POINTER) != 0 {
+                // It takes a stack pointer from somewhere else and jumps: so an exception is thrown, and nobody comes back from that.
+                if x.call == NONE && x.how & H_LEAVES != 0 && x.next == NONE && w.now.r[8].kind == ELSEWHERE { w.own.returns = true; break }
+                // A jump that is only taken on some ways: the others go on with what there was.
+                let kept = if x.how & H_LEAVES != 0 && x.next != NONE { State { r: w.now.r.clone(), slots: w.now.slots.clone() } } else { State { r: [], slots: [] } }
+                w.call(x, owns)
+                if w.watch != 0 && w.at == NONE && w.own.reads & w.watch != 0 { w.at = x.at }
+                if x.how & H_LEAVES != 0 && x.next != NONE { if x.call == NONE || g.facts[x.call] & program.DEAD == 0 { w.end(1) }; w.now = move kept }
+                if x.how & H_LEAVES != 0 && x.next == NONE { if x.call == NONE && x.how & H_USUAL == 0 { w.own.loose = true }; if x.call == NONE || g.facts[x.call] & program.DEAD == 0 { w.end(1) }; break }
+            }
+            if x.to != NONE { w.arrive(x.to) }
+            for j in x.more..x.more + x.mores { w.arrive(w.ways[j]) }
+            if x.next == NONE { break }
+            let .Some(m) = w.where_.lookup(x.next) else { break }
+            if w.heads[m] { w.arrive(x.next); break }
+            n = m
+        }
+    }
+    if w.own.uneven && w.own.why == 0 { w.own.why = W_STACK }
+    if w.own.why != 0 && w.bad == NONE { w.bad = last }
+    // Changed on some ways and left as it was on others.
+    for r in 0..COUNT { if w.own.changes & w.kept >> r & 1 == 0 { continue }; let bit = 1u64 << r; let there = false; for i in 0..w.left_in.len() { if w.left_in[i].0 == r { w.left_in[i] = (r, w.left_in[i].1 | bit); there = true } }; if !there { w.left_in.push((r, bit)) } }
+    w.own.reads = w.own.reads & ~(1u64 << RSP)
+    w.own.doubt = w.own.doubt & ~w.own.reads & ~(1u64 << RSP)
+    w.own.maybe = w.own.maybe & ~w.own.reads & ~(1u64 << RSP)
+    w.own
+}
