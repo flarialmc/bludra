@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# gbd-update ID FOLDER [--same] [--program NAME=FILE.exe]... [--made NAME=FOLDER]...
+# gbd-update ID FOLDER [--same] [--program NAME=FILE.exe]... [--made NAME=FOLDER]... [--matches FOLDER]...
 #                                                     make everything with another build beside the running server, look at it, then take over. FOLDER has gbd, gb and, for
 #                                                     comparing versions, gbmatch, all of one commit. ID names the build, best by its commit.
 #                                                     --made takes what make.sh made on another machine with this very gb. Where $SRV/makes-nothing is, everything has to come that way.
+#                                                     --matches: every A-B.match in it is taken as it is, made by make.sh --older with these very programs. Without it matches are made here.
 #                                                     --same: only the server is another one, and gb is the very same: every program that is not given, and matches, are taken over as they are.
 # gbd-update --back                                   the build before, with everything that belongs to it.
 # As root. What people wrote (the log, access, tokens) lies in $SRV/people, is never copied back and never touched here. What is worked out from the programs belongs to one build and lies
@@ -37,10 +38,11 @@ if [ "${1:-}" = --back ]; then b=$(readlink "$LIB/before" 2>/dev/null) || no "th
   own "$LIB/$b/gbd" check "$LIB/$b/data" --people "$SRV/people" > /dev/null || no "$b cannot read everything that is there: $LIB/$b/gbd check $LIB/$b/data --people $SRV/people"; take "$b" "$old"; exit; fi
 [ $# -ge 2 ] || no "gbd-update ID FOLDER [--program NAME=FILE]..., or gbd-update --back"; id=$1 from=$2; shift 2; more=()
 named() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,39}$ ]] && [ "$1" != all ] || no "$1 is no name for a program. It has letters, digits, dots and dashes, such as 26.70"; }
-same=; declare -A made; while [ $# -gt 0 ]; do
+same=; declare -A made match; while [ $# -gt 0 ]; do
   if [ "$1" = --same ]; then [ -n "$old" ] && cmp -s "$LIB/$old/gb" "$from/gb" || no "--same is for a build with the very gb that made what is there, and $from/gb is another one"; same=1; shift; continue; fi
   if [ "$1" = --made ]; then [[ ${2:-} == ?*=/* ]] || no "--made NAME=/FULL/FOLDER, not ${2:-}"; named "${2%%=*}"; "$(dirname "$(readlink -f "$0")")/gbd-made" "${2#*=}" "$from/gb" || no "${2#*=} cannot be used"
     made[${2%%=*}]=${2#*=}; more+=("${2%%=*}=${2#*=}/program.exe"); shift 2; continue; fi
+  if [ "$1" = --matches ]; then [[ ${2:-} == /* ]] && [ -d "$2" ] || no "--matches /FULL/FOLDER, not ${2:-}"; for f in "$2"/*.match; do [ -f "$f" ] && [ ! -L "$f" ] || no "$2 has no matches, or $f is a link"; n=$(basename "$f" .match); named "$n"; match[$n]=$f; done; shift 2; continue; fi
   [ "$1" = --program ] && [[ ${2:-} == ?*=/* ]] && [ -f "${2#*=}" ] || no "--program NAME=/FULL/PATH.exe, not ${2:-}"
   # It goes into paths, and this is root.
   named "${2%%=*}"; more+=("$2"); shift 2; done
@@ -48,6 +50,7 @@ same=; declare -A made; while [ $# -gt 0 ]; do
 # What root copies: a file itself and no link, in a folder where neither the server's user nor everybody can change it.
 safe() { local x; [ -f "$1" ] && [ ! -L "$1" ] || no "$1 is a link or no file"; for x in "$1" "$(dirname "$1")"; do [ "$(stat -c %u "$x")" != "$uid" ] && [ $((0$(stat -c %a "$x") & 2)) = 0 ] || no "$x can be changed by $OWNER or by everybody"; done; }
 x=$(find "$from/" -mindepth 1 -maxdepth 1 ! -type f ! \( -type d -name ghidra \) | head -1); [ -z "$x" ] || no "$x is a link or no file. FOLDER has gbd, gb and gbmatch, and nothing but files. Only ghidra may be a folder, and is not read here"
+for n in "${!match[@]}"; do safe "${match[$n]}"; done
 for f in gbd gb gbmatch; do [ ! -e "$from/$f" ] || safe "$from/$f"; done
 for f in gbd gb; do [ -x "$from/$f" ] || no "$from has no $f"; [ "$(tail -c 32 "$from/$f" | head -c 8 | tr -d '\0')" = gbcarry1 ] || say "ATTENTION: $f has no prototypes of Windows with it. tools/carry.py puts them in"; done; [ -f "$SRV/people/access" ] || no "$SRV/people/access is not there"
 # One that was killed in the middle (kill -9, the machine stopped) could not clean up. The lock says that none is at work.
@@ -90,7 +93,8 @@ for p in "${list[@]}"; do say "$p with $id"; m=$B/made/$p; own mkdir "$m"
   # Functions that were cut short, with more memory. Without it they are still there, short, so that is no reason to stop.
   GB_DIR=$m own "$LIB/$id/gb" all --whole -p "$m/program.exe" "${opts[@]}" >> "$B/$p.log" 2>&1 || { c=$?; [ $c = 4 ] && ! tail -1 "$B/$p.log" | grep -q "too little memory" || say "ATTENTION: some functions of $p stay cut short: $(tail -1 "$B/$p.log")"; }
   own "$LIB/$id/gbd" prepare "$m"; own "$LIB/$id/gbd" add "$D" "$p" "$m" --link --people "$B/trial/people" > /dev/null; rm -rf "$m"; done; rmdir "$B/made"
-if [ -n "$old" ]; then for f in "$LIB/$old/data/matches"/*.match; do [ -f "$f" ] || continue; n=$(basename "$f" .match); a= b=; for x in "${list[@]}"; do for y in "${list[@]}"; do [ "$x-$y" = "$n" ] && a=$x b=$y; done; done
+for n in "${!match[@]}"; do own tee "$D/matches/$n.match" < "${match[$n]}" > /dev/null; done
+if [ -n "$old" ]; then for f in "$LIB/$old/data/matches"/*.match; do [ -f "$f" ] || continue; n=$(basename "$f" .match); [ -z "${match[$n]:-}" ] || continue; a= b=; for x in "${list[@]}"; do for y in "${list[@]}"; do [ "$x-$y" = "$n" ] && a=$x b=$y; done; done
   [ -n "$a" ] && { [ -x "$LIB/$id/gbmatch" ] || { kept "$a" && kept "$b"; }; } || { say "ATTENTION: $n.match is not made again: $([ -n "$a" ] && echo "$from has no gbmatch" || echo "its name does not say which two programs")"; continue; }
   if kept "$a" && kept "$b"; then own install -m 640 "$f" "$D/matches/"; continue; fi
   own "$LIB/$id/gbmatch" make "$D/programs/$a/program.exe" "$D/programs/$a/index" "$D/programs/$b/program.exe" "$D/programs/$b/index" "$D/matches/$n.match" > /dev/null; done; fi

@@ -20,8 +20,10 @@ if [ ${#older[@]} != 0 ]; then
 fi
 # 4 is: done, and some functions were cut short.
 c=0; "$build/gb" all -p "$d/program.exe" "${pdb[@]}" "${k[@]}" "$@" > "$d/.log" 2>&1 || c=$?; [ $c = 0 ] || [ $c = 4 ] || { tail -5 "$d/.log" >&2; exit 1; }
-c=0; "$build/gb" all --whole -p "$d/program.exe" "${pdb[@]}" "${k[@]}" "$@" > "$d/.log" 2>&1 || c=$?; [ $c = 0 ] || echo "ATTENTION: some functions stay cut short: $(tail -1 "$d/.log")"
-"$build/gbd" prepare "$d"; (cd "$d"; x=$(ls | grep -vE '^made$|\.image$' ); { echo "gb $g"; sha256sum $x; } > .made; mv .made made)
+# These are made one after the other, whatever --jobs says for the rest.
+rest=(); while [ $# -gt 0 ]; do if [ "$1" = --jobs ]; then shift 2; else rest+=("$1"); shift; fi; done
+c=0; "$build/gb" all --whole -p "$d/program.exe" "${pdb[@]}" "${k[@]}" "${rest[@]}" > "$d/.log" 2>&1 || c=$?; [ $c = 0 ] || echo "ATTENTION: some functions stay cut short: $(tail -1 "$d/.log")"
+"$build/gbd" prepare "$d"; (cd "$d"; x=$(find . -mindepth 1 -maxdepth 1 -type f ! -name '.*' ! -name made ! -name '*.image' -printf '%f\n' | sort); { echo "gb $g"; sha256sum $x; } > .made; mv .made made)
 echo "$d is ready: $(du -sh "$d" | cut -f1), $(tail -1 "$d/.log" | cut -c1-120)"
 }
 main "$@"; exit
