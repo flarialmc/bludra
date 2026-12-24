@@ -1,7 +1,7 @@
 /* What the names in our better C mean (docs/BETTER.md, docs/status/spell.md). With this in front, the C of a function is C23 for GCC and Clang:
  *     gcc -std=gnu23 -fwrapv -fno-strict-aliasing -Wno-int-conversion -Wno-incompatible-pointer-types -include docs/better-c.h
  * What it does not define: the functions and data of the program (FUN_140001000, g_141234000), structures that somebody made, and the names of
- * library patterns from pkg/idioms, such as string::data, which are C++.
+ * library patterns from pkg/idioms, such as std::string::data, which are C++.
  *
  * Names of variables: a1 first parameter; s88 0x88 bytes below the return address, on the stack; in_s8 above it, passed by the caller; v53 first
  * set about 53 * 32 bytes behind the start of the function (w53 the same, far away); v53b another one from there; stack_88 bytes of the
