@@ -1,0 +1,272 @@
+namespace parts
+
+// A structure on the stack that a call fills, and of which only the first member is given away: docs/PLACES.md, section 5. `call_structures`.
+//
+//   f(&s138);  y = s130 + 0x18;               f(&s138);  y = s138.f8 + 0x18;
+//
+//   if (pcStack_270) (*pcStack_270)(&xStack_288);   if (fStack_288.f18) (*fStack_288.f18)(&fStack_288);
+//
+// Without this the second word of a result looks like a variable that nobody sets. Nothing moves in memory. What a call is given and does not
+// fill is `whole_types`' work: pkg/typing knows what the called function does with it.
+
+/// A place on the stack: a stretch that no access crosses. `values` from `first` up to `last` in `Near.values`.
+@derive(Copy)
+struct Near { at: u64 = 0, size: u32 = 0, first: u64 = 0, last: u64 = 0 }
+
+@derive(Default)
+struct Given {
+    near: Vec<Near> = []
+    values: Vec<u32> = []
+    /// Addresses that are taken, in order, and what for: the calls that get them, or `NONE` if something else is done with one.
+    taken: Vec<(u64, u32)> = []
+    calls: Vec<u32> = []
+    todo: Vec<u32> = []
+    /// Addresses that somebody may have got although nothing shows it any more: arguments of a call that nobody knows it has, and that have died since.
+    lent: Vec<u64> = []
+    made: Vec<u64> = []
+}
+/// The most bytes that the next member may begin behind the end of the one before.
+priv const GAP: u64 = 7
+
+/// Before dead code is removed: note every address on the stack that is stored or that a call may get. With five arguments the last is stored, and if the call does not
+/// say that it takes it, the store dies, and with it the only sign that what lies there is a variable of its own: `parse(args, "OO", &a, &b, &c)`.
+@overflow(wrap)
+pub fn Work.note_lent(mut w: Work, mut fd: ir.Fd, env: ir.Env) {
+    let base = fd.find_spacebase_input(env.arch.machine.stack)
+    if base == ir.NONE { return }
+    let g = std.mem.take(mut w.given)
+    g.lends(mut fd, env.arch.machine.stack, base, 0, 12)
+    g.lent.sort_unstable()
+    g.lent.dedup()
+    w.given = move g
+}
+@overflow(wrap)
+priv fn Given.lends(mut g: Given, mut fd: ir.Fd, stack: u32, vn: u32, off: u64, left: i32) {
+    let r = fd.begin_descend(vn)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let o = fd.ops[op]
+        let by = if o.code == ir.opc.INT_ADD || o.code == ir.opc.INT_SUB || o.code == ir.opc.PTRSUB { fd.input(op, 1) } else { ir.NONE }
+        if by != ir.NONE && by != vn && fd.vars[by].is_constant() { if left > 0 { let k = fd.vars[by].off(fd); g.lends(mut fd, stack, o.out, if o.code == ir.opc.INT_SUB { off - k } else { off + k }, left - 1) }; continue }
+        if o.code == ir.opc.COPY && fd.vars[o.out].space != stack { if left > 0 { g.lends(mut fd, stack, o.out, off, left - 1) }; continue }
+        if off >> 63 != 0 && (o.is_call() || o.code == ir.opc.COPY || o.code == ir.opc.STORE && fd.input(op, 2) == vn) { g.lent.push(off) }
+    }
+}
+/// Look for such structures, and note them as objects.
+@overflow(wrap)
+fn Work.find_given(mut w: Work, mut fd: ir.Fd, env: ir.Env) {
+    let stack = env.arch.machine.stack
+    let base = fd.find_spacebase_input(stack)
+    if base == ir.NONE { return }
+    let g = std.mem.take(mut w.given)
+    g.taken.clear()
+    g.made.clear()
+    let r = fd.begin_descend(base)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let c = fd.ops[op].code
+        if (c != ir.opc.PTRSUB && c != ir.opc.INT_ADD) || !fd.vars[fd.input(op, 1)].is_constant() { continue }
+        let off = fd.vars[fd.input(op, 1)].off(fd)
+        if off >> 63 == 0 { continue }
+        g.gets(mut fd, fd.ops[op].out, off, 3)
+    }
+    if g.taken.len() > 0 {
+        for i in 0..g.lent.len() { let x = g.lent[i]; g.taken.push((x, ir.NONE)) }
+        g.taken.sort_by { a, b => a.0.cmp(b.0) }
+        g.gather(mut fd, stack)
+        let i: u64 = 0
+        while i < g.taken.len() {
+            let j = i
+            let at = g.taken[i].0
+            g.calls.clear()
+            while j < g.taken.len() && g.taken[j].0 == at { let c = g.taken[j].1; if c != ir.NONE { g.calls.push(c) }; j += 1 }
+            let end = if j < g.taken.len() { g.taken[j].0 } else { 0u64 }
+            // What else is done with the address does not matter: see `is_filled`.
+            if g.calls.len() > 0 && !g.has_type(fd, at) {
+                let size = g.reach(mut fd, env, at, end)
+                if size > 0 && !w.meets_object(at, size) { let part = w.all.len(); if w.object(mut fd, env, at, size) { w.objects.push(Object { at, size, part, end: w.all.len() }); g.made.push(at + size.to_u64() - 32) } else { w.all.truncate(part) } }
+            }
+            i = j
+        }
+    }
+    w.given = move g
+}
+/// Where these structures end is only how far was proven, and the object may go on: what a call may change does not end there. The list has 31 bytes less than the last byte of each,
+/// as for strings.
+@overflow(wrap)
+pub fn Work.given_on_stack(w: Work, mut out: Vec<u64>) { for x in w.given.made { out.push(x) } }
+/// Whether an object has bytes there.
+priv fn Work.meets_object(w: Work, at: u64, size: u32) -> bool { for o in w.objects { if o.at.wrapping_sub(at) < size.to_u64() || at.wrapping_sub(o.at) < o.size.to_u64() { return true } }; false }
+/// Whether pkg/typing suggests a type for what one of the calls gets: then the place is left to it.
+priv fn Given.has_type(g: Given, fd: ir.Fd, at: u64) -> bool {
+    if fd.argument_hints.is_empty() { return false }
+    for by in g.calls {
+        if !fd.ops[by].is_call() { continue }
+        for i in 1..fd.num_input(by) {
+            let vn = fd.input(by, i)
+            for _ in 0..4 { if fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.CAST { vn = fd.input(fd.vars[vn].def, 0) } }
+            if !fd.vars[vn].is_written() { continue }
+            let d = fd.vars[vn].def
+            if (fd.ops[d].code != ir.opc.PTRSUB && fd.ops[d].code != ir.opc.INT_ADD) || !fd.vars[fd.input(d, 0)].is_spacebase() || !fd.vars[fd.input(d, 1)].equals(fd, at) { continue }
+            let h = ir.hint_in(fd.argument_hints, (fd.op_addr(by).offset << 4) | (i - 1))
+            if h != ir.NONE && fd.types.at(h).meta == types.TYPE_PTR { let k = fd.types.at(fd.types.at(h).elem).meta; if k == types.TYPE_STRUCT || k == types.TYPE_UNION { return true } }
+        }
+    }
+    false
+}
+/// Note who gets an address. A comparison of it says nothing.
+priv fn Given.gets(mut g: Given, mut fd: ir.Fd, vn: u32, off: u64, left: i32) {
+    let r = fd.begin_descend(vn)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let o = fd.ops[op]
+        if o.is_call() { g.taken.push((off, if fd.input(op, 0) == vn { ir.NONE } else { op })) }
+        else if o.code == ir.opc.INT_EQUAL || o.code == ir.opc.INT_NOTEQUAL { g.taken.push((off, op)) }
+        else if o.code == ir.opc.CAST && left > 0 { g.gets(mut fd, o.out, off, left - 1) }
+        else { g.taken.push((off, ir.NONE)) }
+    }
+}
+/// All places below the return address, in order.
+@overflow(wrap)
+priv fn Given.gather(mut g: Given, mut fd: ir.Fd, stack: u32) {
+    g.near.clear()
+    g.values.clear()
+    let it = fd.begin_loc_addr(ir.Addr { space: stack, offset: 1u64 << 63 })
+    while it != ir.NONE && fd.vars[it].space == stack {
+        let from = fd.vars[it].off(fd)
+        let end = from + fd.vars[it].size.to_u64()
+        let first = g.values.len()
+        while it != ir.NONE {
+            let v = fd.vars[it]
+            if v.space != stack || v.off(fd) - from >= end - from { break }
+            if v.off(fd) + v.size.to_u64() - from > end - from { end = v.off(fd) + v.size.to_u64() }
+            if !v.is_free() { g.values.push(it) }
+            it = fd.next_loc(it)
+        }
+        if g.values.len() > first { g.near.push(Near { at: from, size: (end - from).to_u32(), first, last: g.values.len() }) }
+    }
+}
+/// How many bytes from `at` on belong together, whose address the ops in `calls` get, or 0. `stop` is the next address that is taken.
+@overflow(wrap)
+priv fn Given.reach(mut g: Given, mut fd: ir.Fd, env: ir.Env, at: u64, stop: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = g.near.len()
+    while lo < hi { let mid = (lo + hi) / 2; if g.near[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    let end = at
+    // What the layout has put there: an array of bytes says how much was not used otherwise.
+    let e = fd.syms.find_overlap(fd.base, fd.syms.local_scope(), proto.Addr { space: env.arch.machine.stack, offset: at }, 1)
+    if e != ir.NONE {
+        let x = fd.syms.entry(fd.base, e)
+        let y = fd.syms.symbol(fd.base, x.symbol)
+        if x.offset != at || y.is_type_locked() || y.is_name_locked() || y.category >= 0 { return 0 }
+        end = at + x.size.to_u64()
+    }
+    if lo < g.near.len() && g.near[lo].at == at { end = at + std.num.max(end - at, g.near[lo].size.to_u64()); lo += 1 }
+    if end == at { return 0 }
+    // Members that lie within the first, which was taken for an array.
+    while lo < g.near.len() && g.near[lo].at - at < end - at { end = at + std.num.max(end - at, g.near[lo].at - at + g.near[lo].size.to_u64()); lo += 1 }
+    // Up to the last place that is proven; those between lie in it too.
+    let first = end
+    let sure = end
+    while lo < g.near.len() {
+        let n = g.near[lo]
+        let gap = n.at - end
+        if gap > GAP || gap > 0 && (n.size & (n.size - 1) != 0 || n.at % n.size.to_u64() != 0 || gap >= n.size.to_u64()) { break }
+        let far = n.at + n.size.to_u64() - at
+        if n.at + n.size.to_u64() == 0 || far > MOST_OBJECT.to_u64() || stop != 0 && far > stop - at { break }
+        if !g.is_free(fd, env, n) { break }
+        end = at + far
+        if g.is_filled(fd, lo) || g.is_called(fd, n) { sure = end }
+        lo += 1
+    }
+    if sure == first || sure - at < 9 { 0 } else { (sure - at).to_u32() }
+}
+/// Whether a place can be a member at all: nobody has named it, it is no argument, saved register or cookie, and not the number that says how far the function is, for exceptions.
+priv fn Given.is_free(g: Given, fd: ir.Fd, env: ir.Env, n: Near) -> bool {
+    let to = proto.Addr { space: env.arch.machine.stack, offset: n.at }
+    // Where arguments are passed and registers are saved there are no variables.
+    if !fd.syms.owns(fd.base, fd.syms.local_scope(), to, n.size.to_i32()) { return false }
+    let e = fd.syms.find_overlap(fd.base, fd.syms.local_scope(), to, n.size.to_i32())
+    if e != ir.NONE { let y = fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol); if y.is_type_locked() || y.is_name_locked() || y.category >= 0 { return false } }
+    for i in n.first..n.last {
+        let v = fd.vars[g.values[i]]
+        if v.is_input() { continue }
+        let o = fd.ops[v.def]
+        if o.code == ir.opc.COPY && v.size == 8 && fd.vars[fd.input(v.def, 0)].is_constant() && fd.vars[fd.input(v.def, 0)].off(fd) == 0xfffffffffffffffe { return false }
+    }
+    true
+}
+/// Whether one of the calls must have filled a place: the function reads what lies there after the call and has never written it on any way to there.
+///
+/// The value came from somebody who had an address. All addresses at or below the place that anybody has lie at the first member or below it, since no other is taken between,
+/// so he went from there to the place, over everything between: that is one object, whatever it is.
+priv fn Given.is_filled(mut g: Given, fd: ir.Fd, k: u64) -> bool {
+    let n = g.near[k]
+    // A gap at the end of a structure that this function has filled itself is copied with it, and nobody has set it.
+    let gap = n.size < 8 && k > 0 && { let y = g.near[k - 1]; let own = false; for i in y.first..y.last { let v = fd.vars[g.values[i]]; if v.is_written() && !fd.ops[v.def].is_marker() { own = true } }; own }
+    for i in n.first..n.last {
+        let vn = g.values[i]
+        // Read itself: behind a merge a written value could be what is meant. And 3, 5, 6 or 7 bytes are what is left of a structure that is copied whole: gaps.
+        if fd.vars[vn].is_input() || fd.vars[vn].size & (fd.vars[vn].size - 1) != 0 || !is_read(fd, vn, DEEP) || gap && is_only_moved(fd, vn) { continue }
+        g.todo.clear()
+        g.todo.push(vn)
+        let k: u64 = 0
+        let (mine, sure) = (false, true)
+        while sure && k < g.todo.len() {
+            let v = fd.vars[g.todo[k]]
+            k += 1
+            if v.is_input() { continue }
+            if !v.is_written() || k > 64 { sure = false; break }
+            let o = fd.ops[v.def]
+            let many = if o.code == ir.opc.INDIRECT { 1 } else if o.code == ir.opc.MULTIEQUAL { fd.num_input(v.def) } else if o.code == ir.opc.COPY && same_place(fd, fd.input(v.def, 0), g.todo[k - 1]) { 1 } else { 0 }
+            if many == 0 { sure = false }
+            if o.code == ir.opc.INDIRECT && g.calls.contains(fd.vars[fd.input(v.def, 1)].off(fd).to_u32()) { mine = true }
+            for j in 0..many { let x = fd.input(v.def, j); if !same_place(fd, x, vn) { sure = false } else if !g.todo.contains(x) { g.todo.push(x) } }
+        }
+        if mine && sure { return true }
+    }
+    false
+}
+/// Whether a place holds the function that one of the calls goes to: an object that is given to its own function, `(*x.f18)(&x)`.
+priv fn Given.is_called(g: Given, fd: ir.Fd, n: Near) -> bool {
+    if n.size != 8 { return false }
+    for by in g.calls {
+        if fd.ops[by].code != ir.opc.CALLIND { continue }
+        let vn = fd.input(by, 0)
+        for _ in 0..4 {
+            for i in n.first..n.last { if g.values[i] == vn { return true } }
+            if !fd.vars[vn].is_written() || fd.ops[fd.vars[vn].def].code != ir.opc.COPY { break }
+            vn = fd.input(fd.vars[vn].def, 0)
+        }
+    }
+    false
+}
+priv fn same_place(fd: ir.Fd, a: u32, b: u32) -> bool { fd.vars[a].space == fd.vars[b].space && fd.vars[a].off(fd) == fd.vars[b].off(fd) && fd.vars[a].size == fd.vars[b].size }
+priv fn is_only_moved(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let o = fd.ops[fd.reader(it)]; if !o.is_marker() && o.code != ir.opc.STORE && o.code != ir.opc.COPY { return false }; it = fd.next_descend(it) }
+    true
+}
+/// Whether somebody reads a value: not what a call may leave of it, not a merge, and not a copy to its own place. Whoever writes a part keeps the other bytes: they are cut out and
+/// put together with the new ones, and that is no read either as long as it goes back to the stack.
+priv fn is_read(fd: ir.Fd, vn: u32, left: i32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_marker() || o.code == ir.opc.COPY && same_place(fd, o.out, vn) { continue }
+        if o.code == ir.opc.PIECE || o.code == ir.opc.SUBPIECE || o.code == ir.opc.INT_AND || o.code == ir.opc.INT_OR || o.code == ir.opc.INT_ZEXT || o.code == ir.opc.INT_LEFT || o.code == ir.opc.INT_RIGHT {
+            // The new value of the place says itself whether it is read, and it does not come from the call alone.
+            if o.code == ir.opc.PIECE && fd.vars[o.out].space == fd.vars[vn].space { continue }
+            if left > 0 && !is_read(fd, o.out, left - 1) { continue }
+        }
+        if left < DEEP && o.code == ir.opc.COPY && fd.vars[o.out].is_addr_tied() { continue }
+        return true
+    }
+    false
+}
+priv const DEEP: i32 = 5
