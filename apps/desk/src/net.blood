@@ -7,10 +7,13 @@ shareable extern service Bell {
     fn ring(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
-pub struct Ask { pub id: u64, pub path: str, pub sent: u64 = 0, pub tried: u8 = 0 }
+/// With a `body` it writes: then it is never sent twice by itself, since nobody knows whether the first one arrived.
+pub struct Ask { pub id: u64, pub path: str, pub body: str = "", pub sent: u64 = 0, pub tried: u8 = 0 }
 
 /// `status` is 0 if there was no answer: `problem` says why. `ms` is from the question to the last byte.
 pub struct Reply { pub id: u64, pub status: u16, pub body: Vec<u8> = [], pub ms: u64 = 0, pub problem: str = "" }
+
+pub struct News { pub number: u64, pub event: str, pub data: str }
 
 /// What the threads have for the window.
 pub struct Mail {
@@ -18,6 +21,10 @@ pub struct Mail {
     pub lists: Vec<Index> = []
     /// What the thread for the lists is doing, for the last line of the window; empty when done.
     pub busy: str = ""
+    /// What the server told by itself: the number, the kind of event and its line of JSON.
+    pub news: Vec<News> = []
+    /// From which change on the news are wanted; the window says it once it has a list. 0 is not yet.
+    pub since: u64 = 0
     pub stop: bool = false
 }
 
@@ -73,13 +80,16 @@ fn Wire.dial(mut w: Wire) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
         for a in mut w.waiting { a.sent = now }
         ""
     } catch {
-        http.FetchError.Timeout {} => "the server does not answer. Is Tailscale on?"
-        http.FetchError.NoAddress { .. } => "this computer does not know the server's name. Is Tailscale on?"
+        http.FetchError.Timeout {} => "the server does not answer.${tailnet(w.host)}"
+        http.FetchError.NoAddress { .. } => "this computer does not know the server's name.${tailnet(w.host)}"
         http.FetchError.Network { err } => said("the network says ${err}")
         http.FetchError.Tls { err } => said("the server's certificate is not accepted (${err})")
         _ => "the connection cannot be made."
     }
 }
+
+/// Most often it is only this.
+fn tailnet(host: str) -> str { if host.contains(".ts.net") { " Is Tailscale on?" } else { "" } }
 
 /// The first word of an error is its kind, and that is enough to go on with.
 fn said(s: str) -> str {
@@ -104,7 +114,7 @@ fn Wire.again(mut w: Wire, why: str, now: u64, mut done: Vec<Reply>) needs { std
     w.drop()
     for o in move std.mem.take(mut w.open) {
         let ask = move o.ask
-        if ask.tried > 0 { done.push(Reply { id: ask.id, status: 0, ms: millis(ask.sent, now), problem: why.clone() }) }
+        if ask.tried > 0 || ask.body != "" { done.push(Reply { id: ask.id, status: 0, ms: millis(ask.sent, now), problem: why.clone() }) }
         else { ask.tried += 1; w.waiting.push(move ask) }
     }
 }
@@ -130,12 +140,15 @@ fn Wire.step(mut w: Wire, wait: u64, mut done: Vec<Reply>) needs { std.sys.Net, 
         while w.waiting.len() > 0 && w.open.len() < ROOM {
             let ask = w.waiting.remove(0) ?? break
             let headers: Vec<http.H2Field> = [
-                http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https"), http.H2Field.new(":authority", w.host), http.H2Field.new(":path", ask.path),
+                http.H2Field.new(":method", if ask.body == "" { "GET" } else { "POST" }), http.H2Field.new(":scheme", "https"), http.H2Field.new(":authority", w.host), http.H2Field.new(":path", ask.path),
                 http.H2Field.new("accept-encoding", "zstd, gzip"), http.H2Field.new("user-agent", "ghidra-blood-desk"),
             ]
             // If this fails the question is still among the open ones, so that somebody hears of it.
+            let body = ask.body.clone()
+            if body != "" { headers.push(http.H2Field.new("content-type", "application/json")) }
             w.open.push(Open { ask: move ask, stream: 0u32 })
-            let stream = s.open_stream(move headers, true)?
+            let stream = s.open_stream(move headers, body == "")?
+            if body != "" { let b: [u8] = body; s.send_data(stream, b, true)? }
             let last = w.open.len() - 1
             w.open[last].stream = stream
         }
@@ -310,7 +323,8 @@ fn Wire.whole(mut w: Wire, path: str, mail: Shared<Mutex<Mail>>, win: u64, what:
     .Some((move out, total))
 }
 
-pub struct Wanted { pub program: str, pub state: str, pub base: u64 }
+/// `anew`: the names too, although the program is the same.
+pub struct Wanted { pub program: str, pub state: str, pub base: u64, pub anew: bool = false }
 
 /// The thread for the lists: from the disk at once, then from the server what is new.
 pub fn collect(host: str, folder: str, wants: std.sync.Channel<Wanted>, move mail: Shared<Mutex<Mail>>, win: u64)
@@ -334,31 +348,31 @@ fn Wire.collect_one(mut w: Wire, folder: str, want: Wanted, mail: Shared<Mutex<M
     let kept: Option<Index> = try { load(std.sys.Fs.read(file)?.view_of()) } catch { _ => .None }
     let q = path_text(p)
     let same = false
+    let old: Option<Index> = .None
     if move kept is .Some(x) {
         same = want.state == "" || x.state == want.state
-        let again: Option<Index> = if same { .Some(twin(x)) } else { .None }
+        if same && !want.anew { hand_over(move x, mail, win); return }
+        // Only the names are fetched again; the strings of the same program are the same.
+        if same { old = .Some(twin(x)) }
         hand_over(move x, mail, win)
-        if same && want.state != "" {
-            // The program is the same; what people have named since then is not.
-            tell(mail, win, "names")
-            if w.whole("/v1/names?given&program=${q}", mail, win, "names") is .Some((parts, _)) {
-                if move again is .Some(y) {
-                    y.forget_given()
-                    for b in parts { y.add_names(b.view_of()) }
-                    y.finish()
-                    keep(file, y.store())
-                    hand_over(move y, mail, win)
-                }
-            }
-        }
     }
-    if same || want.state == "" { return }
+    if want.state == "" { return }
     let x = Index { program: p.clone(), state: want.state.clone(), base: want.base }
     tell(mail, win, "functions")
     let .Some(functions) = w.all(["/v1/list?program=${q}"], mail) else { return }
     let _ = x.add_list(functions[0].view_of())
     let all_functions = said_in_head(functions[0].view_of(), "rows=")
     x.finish()
+    x.change = said_in_head(functions[0].view_of(), "state=")
+    if w.whole("/v1/names?given&program=${q}", mail, win, "names") is .Some((parts, _)) { for b in parts { x.add_data(b.view_of()) }; x.finish() }
+    if move old is .Some(o) {
+        x.s_at = o.s_at.clone(); x.s_uses = o.s_uses.clone(); x.s_from = o.s_from.clone(); x.texts = o.texts.clone()
+        x.whole = x.functions() == all_functions
+        x.finish()
+        if x.whole { keep(file, x.store()) }
+        hand_over(move x, mail, win)
+        return
+    }
     // The functions are worth something before the strings are here.
     hand_over(twin(x), mail, win)
     tell(mail, win, "strings")
@@ -390,4 +404,90 @@ pub fn path_text(s: [u8]) -> str {
         else { out.push('%'); out.push_hex(c.to_u64(), 2, .Upper) }
     }
     std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// The thread that hears what others do, as soon as they do it: one question that is never at its end.
+pub fn listen(host: str, move mail: Shared<Mutex<Mail>>, win: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Bell } {
+    let w = wire(host)
+    let last: u64 = 0
+    let pause: i64 = 1000
+    while !stopped(mail) {
+        if last == 0 { last = Shared.with_mutex(mail, { mut m => m.since }) }
+        if last == 0 { std.sys.Clock.sleep(std.time.millis(200)); continue }
+        let before = last
+        last = w.hear(last, mail, win)
+        w.drop()
+        // Longer and longer pauses, up to a minute, unless something was heard.
+        pause = if last != before { 1000 } else { std.num.min<i64>(pause * 2, 60_000) }
+        let waited: i64 = 0
+        while waited < pause && !stopped(mail) { std.sys.Clock.sleep(std.time.millis(200)); waited += 200 }
+    }
+    w.close()
+    Shared.release_mutex(move mail)
+}
+
+/// Listens until the connection ends, and gives back the number of the last change that was heard.
+fn Wire.hear(mut w: Wire, since: u64, mail: Shared<Mutex<Mail>>, win: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Bell } {
+    let last = since
+    if w.dial() != "" { return last }
+    let .Some(s) = move std.mem.replace(mut w.socket, Option<http.H2Socket>.None) else { return last }
+    let held: Vec<u8> = []
+    let heard = std.sys.Clock.now()
+    try {
+        let headers: Vec<http.H2Field> = [
+            http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https"), http.H2Field.new(":authority", w.host),
+            http.H2Field.new(":path", "/v1/news?since=${since}"), http.H2Field.new("user-agent", "ghidra-blood-desk"),
+        ]
+        let _ = s.open_stream(move headers, true)?
+        while !stopped(mail) {
+            s.flush(http.read_deadline(std.sys.Clock.now(), 10_000))?
+            // The server says something every 15 seconds, if only that it is there.
+            if std.sys.Clock.now() > heard + 40_000_000_000 { break }
+            match move s.poll_stream(http.read_deadline(std.sys.Clock.now(), 300))? {
+                .Event(e) => match move e {
+                    .Data { stream, bytes, end_stream } => {
+                        heard = std.sys.Clock.now()
+                        let n = bytes.len()
+                        if n > 0 && !end_stream { s.release_stream_capacity(stream, n)? }
+                        held.push_bytes(bytes.view_of())
+                        let got = events_in(mut held)
+                        for x in got { if x.number > last { last = x.number } }
+                        if got.len() > 0 { Shared.with_mutex(mail, { mut m => m.news.append_move(std.mem.take(mut got)) }); ring(win) }
+                        if end_stream || held.len() > 1_000_000 { break }
+                    }
+                    .Headers { end_stream, .. } => if end_stream { break }
+                    .Reset { .. } => break
+                    .GoAway { .. } => break
+                    _ => {}
+                }
+                .Eof => break
+                _ => {}
+            }
+        }
+    } catch { _ => {} }
+    w.put(.Some(move s))
+    last
+}
+
+/// Takes the whole events out of `held`: lines `id:`, `event:` and `data:`, and an empty one behind each.
+pub fn events_in(mut held: Vec<u8>) -> Vec<News> {
+    let out: Vec<News> = []
+    let mark: [u8] = "\n\n"
+    let from: u64 = 0
+    loop {
+        let e = std.bytes.find(held.view_of(), from, held.len(), mark)
+        if e >= held.len() { break }
+        let x = News { number: 0, event: "", data: "" }
+        for line in (std.text.from_utf8_slice(held.view_of()[from..e]) ?? "").split("\n") {
+            if line.starts_with("id: ") { x.number = std.num.parse_u64(line[4..line.len()]) ?? 0 }
+            else if line.starts_with("event: ") { x.event = line[7..line.len()].clone() }
+            else if line.starts_with("data: ") { x.data = line[6..line.len()].clone() }
+        }
+        if x.event != "" { out.push(move x) }
+        from = e + 2
+    }
+    if from > 0 { let rest: Vec<u8> = []; rest.push_bytes(held.view_of()[from..held.len()]); held = move rest }
+    out
 }
