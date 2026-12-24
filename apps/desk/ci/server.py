@@ -51,7 +51,7 @@ class H(BaseHTTPRequestHandler):
                 a = int(t, 16)
                 if a not in C_: out.append({'asked': t, 'error': 'nothing is known there'}); continue
                 around = lambda l: {'total': len(l), 'rows': [{'address': f'0x{x:x}', 'sites': 1, 'first': f'0x{x + 8:x}'} for x in l]}
-                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C_[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'state': {'c': 'ok'}, 'stamp': '1'})
+                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C_[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'offered': [{'kind': 'proto', 'text': 'int f(Oven *oven, int cakes)', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.981}, {'kind': 'comment', 'text': 'Bakes all of them, one by one', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.981}] if a == 0x140001200 else [], 'state': {'c': 'ok'}, 'stamp': '1'})
             self.say(''.join(json.dumps(x) + '\n' for x in out))
         elif u.path == '/v1/search':
             t = q['text'] if 'regex' in q else re.escape(q['text']); t = rf'\b(?:{t})\b' if 'word' in q else t
@@ -66,6 +66,7 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/v1/changed': self.say(f'# program={P} from=older state=1 rows=2 kind address from-address size from-size lines score library name\nchanged\t0x140001000\t0x140000100\t64\t70\t2\t0.999\t0\t-\nnew\t0x140001200\t-\t64\t-\t-\t-\t0\t-\n')
         elif u.path == '/v1/vtable' and at not in (0x140005000, 0x140005100): self.say('gb: no table of functions is there\n', 404)
         elif u.path == '/v1/vtable': self.say(rows([{'slots': 2}, {'slot': 0, 'function': '0x140001100', 'size': 64, 'callers': 1}, {'slot': 1, 'function': '0x140001200', 'size': 64, 'callers': 0}]))
+        elif u.path == '/v1/proto': self.say('gb: nobody has said what the function takes and gives\n', 404)
         elif u.path == '/v1/asm': self.say(f'== {P}\n' + ASM.get(at, ''))
         elif u.path == '/v1/refs': self.say(f'== {P}\n# from kind function\n' + ''.join(f'0x{b + 8:x} call 0x{b:x}\n' for b in callers(at)))
         elif u.path == '/v1/names': self.say(rows({'address': f'0x{a:x}', 'name': n} for a, n in names.items()))
@@ -92,6 +93,7 @@ class H(BaseHTTPRequestHandler):
         b = json.loads(self.body())
         if self.path != '/v1/here':
           with open(sys.argv[2], 'a') as f: f.write(f'{self.path} {json.dumps(b)}\n')
+        if self.path in ('/v1/proto', '/v1/comment'): self.say(rows([{'result': 'good', 'functions': 1}] if b.get('check') else [{'id': f'{99:016x}', 'time': '2026-01-01T00:00:00', 'address': b['at'], 'kind': self.path[4:], 'source': 'person', 'author': 'ann@example.com/desk', 'counts': 'yes', 'value': b['text'], 'reason': f'taken over from {b.get("take")}'}])); return
         if self.path not in ('/v1/name', '/v1/here'): self.say('gb: only names can be written here\n', 400); return
         if self.path == '/v1/here': self.say('{}\n'); return
         a = int(b['at'], 16); was = b.get('was', '-')
