@@ -21,6 +21,7 @@ main() {
   k Escape; sleep 0.3; k n; sleep 0.5; k ctrl+a; typed Oven::twice; k Return; sleep 1.5; pic named
   k b; sleep 1; pic both; k h; sleep 1; pic history; k Escape; sleep 0.3; k b; sleep 0.5
   k ctrl+p; sleep 0.4; typed '>search the c'; sleep 0.3; k Return; sleep 0.4; k ctrl+a; typed 'FUN_140001000(3'; sleep 1; pic all-c; k Down; k Return; sleep 1; pic found
+  k n; sleep 0.5; typed Oven::loop; k Return; sleep 1
   k ctrl+p; sleep 0.4; typed '>search classes'; sleep 0.3; k Return; sleep 0.4; k ctrl+a; typed Ov; sleep 1; k Return; sleep 0.8; pic class
   kill -0 $id || { echo "the program has ended"; cat "$work/desk.log"; exit 1; }
   python3 "$here/written.py" "$work/written"

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """server.py PORT LOG: a server with a small made-up program, for trying the window without a gbd. It speaks as much of docs/API as the window asks.
-What is written to it goes into the file LOG, a line for each: the path and the body. The first name for 0x140001100 is refused, as if somebody else had been faster."""
-import json, sys, threading, time
+SLOW=SECONDS in the environment: so long the list of functions takes.
+What is written to it, and what is searched for, goes into the file LOG, a line for each: the path and the body. The first name for 0x140001100 is refused, as if somebody else had been faster."""
+import json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 P = 'made-up'
@@ -28,12 +29,13 @@ class H(BaseHTTPRequestHandler):
     def say(self, body, code=200):
         b = body.encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
-        u = urlsplit(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        u = urlsplit(self.path); q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         at = int(q['at'].split(',')[0], 16) if 'at' in q else 0
         if u.path == '/health': self.say('ok\n')
         elif u.path == '/v1/programs': self.say(json.dumps({'program': P, 'base': '0x140000000', 'functions': len(C), 'c': len(C), 'made_by': '1', 'state': 'ready', 'sha256': '0'}) + '\n')
         elif u.path == '/v1/list' and q.get('what') == 'strings': self.say(f'# program={P} state={len(log) + 1} rows={len(TEXTS)} address refs text\n' + ''.join(f'0x{a:x}\t1\t{t}\n' for a, t in TEXTS.items()))
         elif u.path == '/v1/list':
+            time.sleep(float(os.environ.get('SLOW', 0)))
             self.say(f'# program={P} state={len(log) + 1} rows={len(C)} address size callers kind name\n' + ''.join(f'0x{a:x}\t64\t{len(callers(a))}\t{"given" if a in names else "-"}\t{names.get(a, "")}\n' for a in C))
         elif u.path == '/v1/function' and 'marks' in q.get('parts', ''): self.say('gb: there is no part "marks"\n', 400)
         elif u.path == '/v1/function':
@@ -45,7 +47,9 @@ class H(BaseHTTPRequestHandler):
                 out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'state': {'c': 'ok'}, 'stamp': '1'})
             self.say(''.join(json.dumps(x) + '\n' for x in out))
         elif u.path == '/v1/search':
-            t = q['text'].lower(); hits = [(a, n, l) for a in C for n, l in enumerate(C[a].splitlines(), 1) if t in l.lower()]; skip = int(q.get('skip', 0)); most = int(q.get('limit', 50)); some = hits[skip:skip + most]
+            t = q['text'] if 'regex' in q else re.escape(q['text']); t = rf'\b(?:{t})\b' if 'word' in q else t
+            with lock: open(sys.argv[2], 'a').write(f'{u.path} {json.dumps({"text": q["text"], "how": [w for w in ("regex", "case", "word") if w in q]})}\n')
+            hits = [(a, n, l) for a in C for n, l in enumerate(C[a].splitlines(), 1) if re.search(t, l, 0 if 'case' in q else re.I)]; skip = int(q.get('skip', 0)); most = int(q.get('limit', 50)); some = hits[skip:skip + most]
             out = rows({'where': 'c', 'address': f'0x{a:x}', 'line': n, 'text': l.strip()} for a, n, l in some)
             if skip + most < len(hits): out += json.dumps({'more': True, 'shown': len(some), 'total': len(hits), 'next': f'--skip {skip + most}'}) + '\n'
             self.say(out)

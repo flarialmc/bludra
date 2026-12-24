@@ -33,7 +33,10 @@ try {
   Keys '^p'; Keys '140001100'; Keys '{ENTER}' 1500
   Keys 'n'; Keys '^a'; Keys 'Oven::double'; Keys '{ENTER}' 2000; Pic 'conflict'
   Keys '{ESC}'; Keys 'n'; Keys '^a'; Keys 'Oven::twice'; Keys '{ENTER}' 2000; Pic 'named'
-  Keys 'b' 1500; Pic 'both'; Keys 'h' 1500; Pic 'history'; Keys '{ESC}'
+  Keys 'b' 1500; Pic 'both'; Keys 'h' 1500; Pic 'history'; Keys '{ESC}'; Keys 'b'
+  # Brackets mean something to SendKeys.
+  Keys '^p'; Keys '>search the c'; Keys '{ENTER}'; Keys '^a'; Keys 'FUN_140001000{(}3' 1500; Pic 'all-c'; Keys '{DOWN}'; Keys '{ENTER}' 1500; Pic 'found'
+  Keys 'n'; Keys 'Oven::loop'; Keys '{ENTER}' 1500; Pic 'named-found'
   $desk.Refresh(); if ($desk.HasExited) { throw "the program has ended with $($desk.ExitCode)" }
   if (-not (Test-Path "$Work\written")) { throw 'nothing has arrived at the server' }
   python "$PSScriptRoot\written.py" "$Work\written"; if ($LASTEXITCODE) { throw 'see above' }
