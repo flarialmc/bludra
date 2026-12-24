@@ -1,0 +1,675 @@
+namespace anew
+
+// Where a value is: registers and places on the stack. Nothing is worked out beforehand. A read in a block that has not written the place asks the
+// blocks before, and where the ways bring different values, a value is made that stands for all of them (Braun and others, 2013).
+
+/// What lies above a value that is shorter than its register: nothing but zeros; or something that nobody has looked for.
+const ZEROS: u32 = 0
+const OPEN: u32 = 1
+/// Registers that a call may change: RAX RCX RDX R8 to R11, XMM0 to XMM5.
+const LOST: u32 = 0x003f_0f07
+const RSP: u32 = 4
+pub const XMM: u32 = 16
+
+@derive(Copy)
+struct Entry { value: u32, above: u32 }
+
+/// Where something is worked out for the end of block `b`.
+@inline
+fn Engine.end_of(e: Engine, b: u32) -> Where { Where { block: b, at: e.blocks[b].end - 1 } }
+
+/// What register `r` holds at the end of what block `b` has done so far.
+@inline
+fn Engine.entry(mut e: Engine, b: u32, r: u32) -> Entry {
+    if (e.blocks[b].valid >> r) & 1 != 0 { let k = (b * 32 + r).to_u64(); return Entry { value: e.regs[k], above: e.above[k] } }
+    e.entry_before(b, r)
+}
+@inline(never)
+priv fn Engine.entry_before(mut e: Engine, b: u32, r: u32) -> Entry {
+    let bit = 1u32 << r
+    let q = b
+    // At the head of a loop: the loop does not change it.
+    let same = false
+    loop {
+        let k = (q * 32 + r).to_u64()
+        let l = e.blocks[q]
+        if l.valid & bit != 0 {
+            let x = Entry { value: e.regs[k], above: e.above[k] }
+            if q != b { e.set_entry(b, r, x) }
+            return x
+        }
+        // Perhaps the call leaves it alone: leaves.blood.
+        if l.killed & bit != 0 { e.voids = e.voids | bit; if l.unsure & bit != 0 && !e.is_nobodys(q, r) { e.unknown = true; return Entry { value: e.make_which(Where { block: 0, at: 0 }, V_BAD, 8, UNKNOWN, W_LEFT.to_u32(), r, 0), above: ZEROS } }; if r == XMM && l.no_float || r == 0 && l.no_whole { return Entry { value: e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_LEFT.to_u32(), r, 1), above: ZEROS } }; return Entry { value: e.bad(Where { block: 0, at: 0 }, W_LEFT, r), above: ZEROS } }
+        if l.preds == 0 {
+            let x = e.first_value(r)
+            e.set_entry(q, r, x)
+            if q != b { e.set_entry(b, r, x) }
+            return x
+        }
+        if l.preds > 1 {
+            // The stack pointer is the same in every round: `finish_loops` sees whether that is so.
+            if !l.head || l.turns & bit != 0 && r != RSP { break }
+            // Nobody in the loop writes it: it is what it was before.
+            // A circle that one enters from two sides: what was put together in front of this head is not there for whoever comes by the other. But all have passed this block.
+            if l.ring != q && r != RSP { q = l.idom; continue }
+            let before = NONE
+            let ways: u32 = 0
+            for k in 0..l.preds { if e.preds[l.pred + k] < q { before = e.preds[l.pred + k]; ways += 1 } }
+            if ways != 1 {
+                same = true
+                break
+            }
+            q = before
+            continue
+        }
+        q = e.preds[l.pred]
+    }
+    let x = if e.blocks[q].head && !same { e.wait_for(q, r) } else { e.meet(q, r) }
+    e.set_entry(q, r, x)
+    if q != b { e.set_entry(b, r, x) }
+    x
+}
+/// Whether nothing in this function has written register `r` on any way to block `q`, nor in it: then it holds what our caller or some call has left, whether the last call
+/// changes it or not, and nobody can want that. Not of a register that may hold an argument or a result.
+@inline(never)
+priv fn Engine.is_nobodys(e: Engine, q: u32, r: u32) -> bool {
+    if r == 0 || r == 1 || r == 2 || r == 8 || r == 9 || r >= XMM && r < XMM + 4 { return false }
+    // Of the block that is built now only what stands in front of this instruction, unless a loop comes back to it.
+    if e.sets_by_itself(q, r, true) { return false }
+    let todo: Vec<u32> = [q]
+    let i: u64 = 0
+    while i < todo.len() {
+        if i == 256 { return false }
+        let l = e.blocks[todo[i]]
+        i += 1
+        for k in 0..l.preds { let p = e.preds[l.pred + k]; if e.sets_by_itself(p, r, false) { return false }; if !todo.contains(p) { todo.push(p) } }
+    }
+    true
+}
+/// Whether an instruction of block `b` writes register `r`, other than a call; `so_far`: one in front of the instruction that is built now, if that is in `b`.
+fn Engine.sets_by_itself(e: Engine, b: u32, r: u32, so_far: bool) -> bool {
+    let l = e.blocks[b]
+    let some = false
+    for j in l.first..l.first + l.count {
+        let x = e.ins[j]
+        if so_far && x.at == e.ins_at { return some }
+        if x.op != I_CALL && x.op != I_CALLI && writes(x) >> r & 1 != 0 { some = true }
+    }
+    some
+}
+@inline
+fn Engine.set_entry(mut e: Engine, b: u32, r: u32, x: Entry) {
+    let k = (b * 32 + r).to_u64()
+    e.regs[k] = x.value
+    e.above[k] = x.above
+    e.blocks[b].valid = e.blocks[b].valid | (1u32 << r)
+}
+/// A register when the function begins.
+priv fn Engine.first_value(mut e: Engine, r: u32) -> Entry {
+    let w = Where { block: 0, at: 0 }
+    if r == RSP { return Entry { value: e.make(w, V_STACK, 8, 0, 0, 0), above: ZEROS } }
+    // Written by hand, with a convention of its own: whole vectors come in, whatever the signature says.
+    if r >= XMM && e.strange == ALL_STRANGE { return Entry { value: e.make(w, V_THREAD, 16, r + 1, 0, 0), above: ZEROS } }
+    let i: u32 = if r == 1 { 0 } else if r == 2 { 1 } else if r == 8 { 2 } else if r == 9 { 3 } else if r >= XMM && r < XMM + 4 { r - XMM } else { 4 }
+    if i < 4 {
+        match e.own.kind(i) {
+            .Integer => if r < XMM { return Entry { value: e.make(w, V_PARAM, 8, i, 0, 0), above: ZEROS } },
+            .Float => if r >= XMM { return Entry { value: e.make(w, V_PARAM, if e.own.bytes(i) == 8 { 8 } else { 4 }, i, 1, 0), above: OPEN } },
+            .None => {}
+        }
+    }
+    // Somebody really wants it: the function goes by a convention of its own, or stores the registers of its `...`.
+    if e.strange >> r & 1 != 0 { return Entry { value: e.make(w, V_THREAD, if r < XMM { 8 } else { 16 }, r + 1, 0, 0), above: ZEROS } }
+    Entry { value: e.bad(w, W_REGISTER, r), above: ZEROS }
+}
+/// In `c` of a value that nobody knows because of one way, while others bring something.
+const SOMEWHERE: u32 = 0xffff_ffff
+/// The same in `which` of a place on the stack, whose offset is in `c`.
+const PARTLY: u16 = 2
+/// In `which` of what stands above a part of a register, `W_PART`: a call before it in the same block has changed the register. A call behind it says nothing, and once
+/// the block is done nobody can tell them apart.
+const BEHIND: u16 = 3
+/// Nothing that anybody put there, for certain: a register behind a call that may change it, or that belongs to the caller; a place of our own frame that
+/// was not written. Not one that could be a parameter or what the call gives. On one of several ways to a block it says that nothing is brought there: the
+/// variable is not set on that way. If somebody asks for it alone, the function is refused.
+@inline
+fn Engine.is_void(e: Engine, x: u32) -> bool { e.vals[x].op == V_BAD && e.is_void_bad(x) }
+@inline(never)
+priv fn Engine.is_void_bad(e: Engine, x: u32) -> bool {
+    let v = e.vals[x]
+    // A part of it is there: `not_all`.
+    if v.which == PARTLY || v.c == SOMEWHERE { return false }
+    if v.a == W_LEFT.to_u32() { return v.b != 0 && v.b != XMM || v.c == 1 }
+    v.a == W_REGISTER.to_u32() && (v.b == 100 && v.c.to_i32() < 0 || v.b < 32 && !(v.b == 1 || v.b == 2 || v.b == 8 || v.b == 9 || v.b >= XMM && v.b < XMM + 4))
+}
+/// Whether nobody has put anything into that value above its lowest `low` bytes, on EVERY way, once `look_above` has looked. sweep.blood asks the same (`is_garbage`).
+fn Engine.was_never_put(e: Engine, i: u32, deep: u32, low: u8) -> bool {
+    let v = e.vals[i]
+    match v.op {
+        V_BAD => e.is_gone(i) || v.a == W_PART.to_u32() && v.which != PARTLY && v.b < XMM && ((e.careful >> v.b) & 1 != 0 || v.c != 0 && e.is_lost_above(v.c - 1, v.b, low, v.which)),
+        V_TRUNC => e.was_never_put(v.a, deep, low),
+        // The zeros above something of which a part is there are there too.
+        V_ZEXT => e.was_never_put(v.a, deep, 0),
+        V_JOIN => v.c != 0 && e.vals[v.b].size <= low && e.was_never_put(v.a, deep, low),
+        V_PHI => { if deep == 0 || e.blocks[v.b].head { return false }; for k in 0..v.c { let x = e.args[v.a + k]; if x != i && !e.was_never_put(x, deep - 1, low) { return false } }; true }
+        _ => false,
+    }
+}
+/// Whether on some way to block `b` nobody has put anything into register `r` before its low bytes were written; `b` has them, and nobody has looked what
+/// was there. It only follows what is known already, and makes nothing. False if it does not see that, or if another way brings something for the rest.
+@inline(never)
+fn Engine.is_lost_above(e: Engine, b: u32, r: u32, low: u8, which: u16) -> bool {
+    if which != 0 { return which == BEHIND }
+    let bit = 1u32 << r
+    let lost = false
+    let todo: Vec<u32> = [b]
+    let i: u64 = 0
+    while i < todo.len() {
+        // Too far to look here: `look_above` makes it known.
+        if i == 32 { return false }
+        let q = todo[i]
+        i += 1
+        let l = e.blocks[q]
+        // A call in a block before, or no block before: that is what is above it.
+        if q != b && l.unsure & bit != 0 { return false }
+        if q != b && l.killed & bit != 0 || l.preds == 0 { lost = true; continue }
+        for k in 0..l.preds {
+            let p = e.preds[l.pred + k]
+            // Round a loop comes what somebody has put there in the round before.
+            if p >= q { return false }
+            if todo.contains(p) { continue }
+            if e.blocks[p].valid & bit != 0 {
+                let v = e.vals[e.regs[(p * 32 + r).to_u64()]]
+                if v.op == V_BAD { if !e.is_gone(e.regs[(p * 32 + r).to_u64()]) || e.above[(p * 32 + r).to_u64()] != ZEROS { return false }; lost = true; continue }
+                // This way brings something for them, and be it zeros: whoever stores all of it needs that.
+                if v.size > low || e.above[(p * 32 + r).to_u64()] != OPEN { return false }
+            }
+            todo.push(p)
+        }
+    }
+    lost
+}
+/// A register at the start of a block that several ways lead to.
+@inline(never)
+priv fn Engine.meet(mut e: Engine, b: u32, r: u32) -> Entry {
+    let l = e.blocks[b]
+    let from = e.work.len()
+    e.depth += 1
+    if e.depth > 2000 { e.depth -= 1; return Entry { value: e.bad(Where { block: 0, at: 0 }, W_DEEP, r), above: ZEROS } }
+    let same = true
+    let begun = false
+    let one = Entry { value: 0, above: ZEROS }
+    let least: u8 = 16
+    let most: u8 = 0
+    let zeros = true
+    let wrong: u32 = 0
+    let void: u32 = 0
+    // Nobody knows what is above one of them: then no more than that much is known of all.
+    let cap: u8 = 16
+    for k in 0..l.preds {
+        // Round the loop comes what went in.
+        if e.preds[l.pred + k] >= b || !e.skips.is_empty() && e.is_spare(e.preds[l.pred + k], b) { e.work.push(0); e.work.push(ZEROS); continue }
+        let x = e.entry(e.preds[l.pred + k], r)
+        // Its parts are put together where it comes from.
+        if r >= XMM && e.careful >> r & 1 != 0 && !(e.has_vex && e.vals[x.value].size == 32) { x = Entry { value: e.reg(e.end_of(e.preds[l.pred + k]), r, 16), above: ZEROS } }
+        else if r < XMM && (x.above > OPEN || x.above == OPEN && (e.careful >> r) & 1 != 0) { let s = if x.above > OPEN { e.vals[x.above].size } else { 8 }; x = Entry { value: e.reg(e.end_of(e.preds[l.pred + k]), r, s), above: ZEROS } }
+        if e.vals[x.value].op == V_BAD { x = e.whole_bad(r, x) }
+        let v = e.vals[x.value]
+        if v.op == V_BAD && e.is_void(x.value) { e.work.push(x.value); e.work.push(ZEROS); void = x.value; continue }
+        if begun && (x.value != one.value || x.above != one.above) { same = false }
+        if !begun { one = x; begun = true }
+        e.work.push(x.value)
+        e.work.push(x.above)
+        if v.op == V_BAD { wrong = x.value }
+        // A number is as short as one likes, as long as it says the same.
+        let size = if v.op == V_CONST && x.above == ZEROS && v.size >= 4 { if v.b == 0 { 4u8 } else { 8 } } else if r < XMM && x.above == ZEROS && v.size < 4 { 4 } else { v.size }
+        if v.op != V_CONST || x.above != ZEROS || v.b != 0 { least = std.num.min(least, size) }
+        most = std.num.max(most, size)
+        if x.above != ZEROS { zeros = false; if r < XMM { cap = std.num.min(cap, v.size) } }
+    }
+    e.depth -= 1
+    let out = if begun { one } else { Entry { value: void, above: ZEROS } }
+    // On one way there is nothing: then it is a variable, even if all others bring the same.
+    if !same || void != 0 && begun {
+        let size = if r < XMM { std.num.min(if least < 4 { least } else if most <= 4 { 4 } else { 8 }, cap) } else {
+            // Of vector registers as much as all have. A number is as long as the longest, if nothing but zeros lies above it.
+            let short: u8 = 32
+            let long: u8 = 0
+            let number: u8 = 4
+            for k in 0..l.preds.to_u64() {
+                if e.work[from + 2 * k] == 0 || e.is_void(e.work[from + 2 * k]) { continue }
+                let v = e.vals[e.work[from + 2 * k]]
+                if v.op == V_CONST && e.work[from + 2 * k + 1] == ZEROS { if v.b != 0 { number = 8 }; continue }
+                short = std.num.min(short, v.size)
+                long = std.num.max(long, v.size)
+            }
+            if long == 32 {
+                // The others with what is above them.
+                for k in 0..l.preds.to_u64() { let v = e.work[from + 2 * k]; if v != 0 && !e.is_void(v) && e.vals[v].size < 32 { let t = e.whole_ymm(e.end_of(e.preds[l.pred.to_u64() + k]), r - XMM); e.work[from + 2 * k] = t; if e.vals[t].op == V_BAD { wrong = t } } }
+                zeros = true
+                32
+            } else if long == 0 { number } else { if short != long || number > short { zeros = false }; short }
+        }
+        // Another way brings something. So it is not as if nobody had put anything there: whoever stores it may not leave that out.
+        if wrong != 0 { wrong = e.brought_by_some(wrong, l.preds, from, 2) }
+        out = if wrong != 0 { Entry { value: wrong, above: ZEROS } } else { Entry { value: e.join_ways(b, size, from, 2), above: if zeros && size >= 4 { ZEROS } else { OPEN } } }
+    }
+    e.work.truncate(from)
+    out
+}
+/// `bad` comes on one of the ways in `work`. If another brings something, it says so, for then nobody may take it for nothing: `is_gone`.
+priv fn Engine.brought_by_some(mut e: Engine, bad: u32, ways: u32, from: u64, step: u64) -> u32 {
+    // Nor what stands above a part of a general register, where nobody has looked yet: that would count as nothing later (`was_never_put`).
+    if !e.is_gone(bad) { let y = e.vals[bad]; if y.a != W_PART.to_u32() || y.which == PARTLY || y.b >= XMM { return bad } }
+    for k in 0..ways.to_u64() {
+        let v = e.work[from + k * step]
+        if v == 0 { continue }
+        // One that has met others before and says that already.
+        if e.vals[v].op == V_BAD { if e.is_void(v) || e.is_gone(v) { continue }; return v }
+        return e.not_all(bad)
+    }
+    bad
+}
+/// A bad value on one way to a block: if its lowest bytes are nobody's and those above them are not, or nobody has looked, then the register is not nothing.
+@inline(never)
+fn Engine.whole_bad(mut e: Engine, r: u32, x: Entry) -> Entry {
+    if x.above > OPEN && e.is_low_bad(x.value) { return Entry { value: e.not_all(x.value), above: ZEROS } }
+    if e.is_open_bad(r, x) { return Entry { value: e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_PART.to_u32(), r, 0), above: ZEROS } }
+    x
+}
+/// A byte or word of nobody's was written to general register `r`, and nobody has looked yet what stands above it: `look_above`.
+@inline
+fn Engine.is_open_bad(e: Engine, r: u32, x: Entry) -> bool { x.above == OPEN && r < XMM && e.vals[x.value].op == V_BAD && e.careful >> r & 1 == 0 && e.is_gone(x.value) }
+/// Whether it may count as nothing when it is asked for by itself: so also a byte above what a call has given. That says nothing of what stands above it in another register.
+fn Engine.is_low_bad(e: Engine, i: u32) -> bool { e.is_gone(i) || e.vals[i].op == V_BAD && e.vals[i].a == W_PART.to_u32() }
+/// `bad` is nothing that anybody has put there, but a part of what is asked for is.
+fn Engine.not_all(mut e: Engine, bad: u32) -> u32 {
+    let y = e.vals[bad]
+    if y.a == W_PART.to_u32() { return e.make_which(Where { block: 0, at: 0 }, V_BAD, 8, PARTLY, y.a, y.b, y.c) }
+    if y.b < 32 { e.make(Where { block: 0, at: 0 }, V_BAD, 8, y.a, y.b, SOMEWHERE) } else { e.make_which(Where { block: 0, at: 0 }, V_BAD, 8, PARTLY, y.a, y.b, y.c) }
+}
+/// One value for those in `work`, from `from` on, each `step` behind the last, one for each way to `b`.
+fn Engine.join_ways(mut e: Engine, b: u32, size: u8, from: u64, step: u64) -> u32 {
+    let l = e.blocks[b]
+    let first: u32 = NONE
+    let same = true
+    let void: u32 = 0
+    for k in 0..l.preds.to_u64() {
+        let p = e.preds[l.pred.to_u64() + k]
+        let v = e.work[from + k * step]
+        if v == 0 { continue }
+        if e.is_void(v) { void = v; continue }
+        let w = e.end_of(p)
+        let x = if e.vals[v].size > size { e.trunc(w, size, v) } else { e.zext(w, size, v) }
+        if e.vals[x].op == V_BAD { return e.brought_by_some(x, l.preds, from, step) }
+        e.work[from + k * step] = x
+        if first == NONE { first = x } else if first != x { same = false }
+    }
+    if first == NONE { return void }
+    if same && void == 0 { return first }
+    let at = e.args.len().to_u32()
+    let v = e.vals.len().to_u32()
+    for k in 0..l.preds.to_u64() { let x = e.work[from + k * step]; e.args.push(if x == 0 { v } else { x }) }
+    e.new_value(Value { op: V_PHI, size, a: at, b, c: l.preds, at: l.fx, block: b })
+}
+
+/// The low `size` bytes of a register in block `w.block`.
+fn Engine.reg(mut e: Engine, w: Where, r: u32, size: u8) -> u32 {
+    let x = e.entry(w.block, r)
+    let v = e.vals[x.value]
+    // Nothing was written over the lowest bytes of something.
+    if v.op == V_BAD && size > 1 && e.is_open_bad(r, x) { return e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_PART.to_u32(), r, 0) }
+    if v.op == V_BAD { return if x.above > OPEN && size > (if r < XMM { 1 } else { 4 }) && e.is_low_bad(x.value) { e.not_all(x.value) } else { x.value } }
+    if v.size == size { return x.value }
+    if v.size > size { return e.trunc(w, size, x.value) }
+    if r >= XMM {
+        if size > 16 { return e.whole_ymm(w, r - XMM) }
+        if size == 16 || x.above > OPEN { let t = e.whole_xmm(w, r - XMM); return if size == 16 || e.vals[t].op == V_BAD { t } else { e.lane(w, size, t, 0) } }
+        return if x.above == ZEROS { e.zext(w, size, x.value) } else { e.bad_above(w, W_PART, r, x.value) }
+    }
+    if x.above == ZEROS { return e.zext(w, size, x.value) }
+    // What nobody knows above it only matters if somebody looks at it: the walk backwards sees that.
+    let up = if x.above == OPEN { let l = e.blocks[w.block]; let which = if l.unsure >> r & 1 != 0 { UNKNOWN } else if l.killed >> r & 1 != 0 { BEHIND } else { 0 }; e.make_which(Where { block: 0, at: 0 }, V_BAD, 8, which, W_PART.to_u32(), r, w.block + 1) } else if e.vals[x.above].size >= size { e.trunc(w, size, x.above) } else { e.zext(w, size, x.above) }
+    e.make(w, V_JOIN, size, up, x.value, 1)
+}
+/// Write `v` to the low `size` bytes of a register. Four bytes clear the rest, one or two keep it.
+fn Engine.set_reg(mut e: Engine, b: u32, r: u32, size: u8, v: u32) {
+    let above = ZEROS
+    if size < 4 {
+        above = OPEN
+        // Somebody wants to know: then it has to be known here what stood there.
+        // `entry` does not note what a call has left, and that it may have left it alone counts here.
+        if e.careful >> r & 1 != 0 { let x = e.entry(b, r); if e.is_bad(x.value) && !e.is_gone(x.value) { e.set_entry(b, r, x) } }
+        // A byte or word that nobody has put anywhere may be anything, so also what stands there: the register stays as it is. Not one that may be an argument or a result,
+        // nor a place of the frame: perhaps somebody writes there through a pointer, and `learn` finds that only if it is asked for.
+        if e.vals[v].op == V_BAD && e.vals[v].b < 32 && e.blocks[b].valid & (1u32 << r) != 0 && e.is_void(v) {
+            let old = e.vals[e.regs[(b * 32 + r).to_u64()]]
+            if old.op != V_BAD && old.size > size { e.hollow_from(v, 0); return }
+        }
+        if e.blocks[b].valid & (1u32 << r) != 0 {
+            let k = (b * 32 + r).to_u64()
+            let s = e.vals[e.regs[k]].size
+            // A register that was cleared before: only zeros.
+            if e.vals[e.regs[k]].op == V_BAD { if !e.is_gone(e.regs[k]) { above = e.regs[k] } else if e.above[k] > OPEN { above = e.above[k] } } else if s == 4 && size < 4 && e.above[k] == OPEN && e.vals[e.regs[k]].op != V_CALL { let w = e.here(b); above = e.reg(w, r, 8) } else if s >= 4 { above = e.regs[k]; if e.is_const(above) && e.vals[above].number() & ~ones(size) == 0 { above = ZEROS } } else if s <= size { above = e.above[k] } else { let a = e.above[k]; let w = e.here(b); above = e.reg(w, r, if a > OPEN && e.vals[a].size == 8 || a == OPEN { 8 } else { 4 }) }
+        }
+    }
+    // Beside a bad value ZEROS says nothing: a whole register that nobody has set has that too.
+    if above == ZEROS && size < 4 && e.vals[v].op == V_BAD { above = e.number(e.here(b), 8, 0) }
+    e.note_home(v, r)
+    e.set_entry(b, r, Entry { value: v, above })
+}
+/// Value `v` is written to register `r`: the first one is its home, for alike.blood.
+@inline
+fn Engine.note_home(mut e: Engine, v: u32, r: u32) {
+    let i = v.to_u64()
+    if i >= e.homes_of.len() { e.more_homes(i) }
+    if e.homes_of[i] >> 8 != e.stamp { e.homes_of[i] = e.stamp << 8 | r.to_u64() }
+}
+@inline(never)
+priv fn Engine.more_homes(mut e: Engine, i: u64) { while e.homes_of.len() <= i * 2 + 64 { e.homes_of.push(0) } }
+/// Write a number with a point, or a part of a vector register; `clear`: the rest becomes 0.
+@inline
+fn Engine.set_xmm(mut e: Engine, b: u32, r: u32, v: u32, clear: bool) { let above = if clear { ZEROS } else { let x = e.entry(b, XMM + r); if e.is_bad(x.value) && !e.is_gone(x.value) { e.set_entry(b, XMM + r, x) }; e.kept_above(b, XMM + r, v) }; e.note_home(v, XMM + r); e.set_entry(b, XMM + r, Entry { value: v, above }) }
+/// Write the low four or eight bytes of a vector register and clear the rest. Beside a bad value ZEROS does not say that, for a whole register that nobody has set has it too.
+fn Engine.set_low(mut e: Engine, b: u32, r: u32, v: u32) {
+    e.set_xmm(b, r, v, true)
+    if e.vals[v].op == V_BAD { let z = e.number(e.here(b), 16, 0); e.set_entry(b, XMM + r, Entry { value: v, above: z }) }
+}
+/// What stays above a number that is written to the low bytes of a vector register, as far as this block knows it.
+fn Engine.kept_above(mut e: Engine, b: u32, r: u32, v: u32) -> u32 {
+    if e.blocks[b].valid & (1u32 << r) == 0 { return OPEN }
+    let k = (b * 32 + r).to_u64()
+    let old = e.vals[e.regs[k]]
+    // Nobody has set the low part, but somebody what is above it.
+    if old.op == V_BAD { if e.above[k] > OPEN && e.is_gone(e.regs[k]) { e.above[k] } else { e.regs[k] } } else if old.size == 16 { e.regs[k] }
+    // What nobody knows does not say how long it is.
+    else if old.size == e.vals[v].size && !e.is_bad(v) { e.above[k] } else { let w = e.here(b); let t = e.whole_xmm(w, r - XMM); if e.is_gone(t) { OPEN } else { t } }
+}
+
+// ---- The stack
+//
+// Four bytes at a time. What a block has written there, or found out, stands in one table by block and place.
+
+/// `part`: somebody has written fewer than its four bytes.
+@derive(Copy)
+struct Cell { stamp: u32 = 0, writes: u32 = 0, block: u32 = 0, value: u32 = 0, from: i32 = 0, part: bool = false }
+/// `from` is where on the stack `value` begins; `age` how many calls came before in this block.
+@derive(Copy)
+struct Slot {
+    key: u64 = 0
+    stamp: u32 = 0
+    value: u32 = 0
+    from: i32 = 0
+    calls: u32 = 0
+    /// 0 if all four bytes were written. Else how many, and times 8 the number in `Engine.older_slots`, from 1 on, of what this block had there before.
+    short: u32 = 0
+    /// Written in this block, and not only found at its start.
+    real: bool = false
+}
+
+const DEEPEST: u32 = 0x4_0000
+
+@inline
+fn cell_of(off: i32) -> u32 { let k = off >> 2; if k < 0 { ((-k) * 2 - 1).to_u32() } else { (k * 2).to_u32() } }
+@inline
+@overflow(wrap)
+fn Engine.slot_at(e: Engine, key: u64) -> u64 { ((key * 0x9e3779b97f4a7c15) >> 32) & e.slot_mask }
+
+/// Nobody knows what is at `off`: `which` says why, for a person. `Engine.learn` makes memory of the place then.
+fn Engine.lost_place(mut e: Engine, off: i32, which: u32) -> u32 { e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_SLOT.to_u32(), which, off.to_u32()) }
+fn Engine.fresh_stack(mut e: Engine) { e.given = e.lowest; e.read_low = FAR; e.used_slots = 0; e.older_slots.clear() }
+
+/// Note that `value`, which begins at `from`, is at the four bytes of `off` in block `b`.
+fn Engine.put_cell(mut e: Engine, b: u32, off: i32, value: u32, from: i32, real: bool, size: u8 = 4) {
+    let c = cell_of(off)
+    let stamp = e.stamp.to_u32()
+    if real {
+        while e.cells.len() <= c.to_u64() { e.cells.push(Cell {}) }
+        let x = e.cells[c]
+        if x.stamp != stamp { x = Cell { stamp } }
+        if x.writes == 0 || x.block != b { x.writes += 1 }
+        x.block = b
+        if size < 4 { x.part = true }
+        x.value = value
+        x.from = from
+        e.cells[c] = x
+    }
+    if (e.used_slots + 1) * 2 > e.slots.len() { e.grow_slots() }
+    let key = (b.to_u64() << 32) | c.to_u64()
+    let i = e.slot_at(key)
+    while e.slots[i].stamp == stamp && e.slots[i].key != key { i = (i + 1) & e.slot_mask }
+    let short: u32 = 0
+    if size < 4 { short = size.to_u32(); if e.slots[i].stamp == stamp { e.older_slots.push(e.slots[i]); short = short | (e.older_slots.len().to_u32() << 3) } }
+    if e.slots[i].stamp != stamp { e.used_slots += 1 }
+    e.slots[i] = Slot { key, stamp, value, from, calls: if real { e.blocks[b].calls } else { 0 }, short, real }
+}
+@inline(never)
+priv fn Engine.grow_slots(mut e: Engine) {
+    let old = std.mem.take(mut e.slots)
+    let n = old.len() * 2
+    e.slots = Vec.filled(n, Slot {})
+    e.slot_mask = n - 1
+    for s in old { if s.stamp == e.stamp.to_u32() { let i = e.slot_at(s.key); while e.slots[i].stamp == s.stamp { i = (i + 1) & e.slot_mask }; e.slots[i] = s } }
+}
+fn Engine.reaches_over(e: Engine, off: i32, size: u8) -> bool { !e.is_shared(off) && (off < 0 && off + size.to_i32() > e.leak || off >= 0 && e.leak_up != FAR && off + size.to_i32() > e.leak_up) }
+/// Nobody else may write there, or so it seemed.
+fn Engine.shared_after_all(mut e: Engine, off: i32) {
+    // The whole place of eight bytes: if only its upper half were memory, whoever writes both would show that one build later.
+    let o = off & ~7
+    if off < 0 { e.learned = std.num.min(e.learned, o) } else { e.learned_up = std.num.min(e.learned_up, o) }
+    e.again = true
+}
+/// Write `size` bytes at `off` from the first stack pointer.
+fn Engine.put_stack(mut e: Engine, w: Where, off: i32, size: u8, v: u32) {
+    if off.abs().to_u32() > DEEPEST { return }
+    // It reaches into what others may write: then all of it is memory.
+    if e.reaches_over(off, size) { e.shared_after_all(off) }
+    // Something that the survey did not see, and a loop could not know: from here on it is memory.
+    if e.has_loops && !e.is_shared(off) && !e.is_put(off, w.block, false) { e.shared_after_all(off) }
+    if size < 4 && (off & 3) + size.to_i32() > 4 || size >= 4 && off & 3 != 0 {
+        // Across two places: whoever reads there gets nothing certain.
+        let x = e.lost_place(off, 0)
+        let o = off & ~3
+        while o < off + size.to_i32() { e.put_cell(w.block, o, x, o, true); o += 4 }
+        return
+    }
+    if !e.told.spots.is_empty() { e.note_spot(off, size, v) }
+    let o = off & ~3
+    while o < off + size.to_i32() { e.put_cell(w.block, o, v, off, true, size); o += 4 }
+}
+/// What is at `size` bytes from `off` on, at the end of what block `w.block` has done so far.
+fn Engine.get_stack(mut e: Engine, w: Where, off: i32, size: u8) -> u32 {
+    if off.abs().to_u32() > DEEPEST { return e.lost_place(off, 1) }
+    if size < 4 && (off & 3) + size.to_i32() > 4 || size >= 4 && off & 3 != 0 { return e.lost_place(off, 2) }
+    if e.is_shared(off) && !e.is_kept_at(off) { let a = e.make(Where { block: 0, at: 0 }, V_STACK, 8, off.to_u32(), 0, 0); return e.load(w, a, size) }
+    if e.reaches_over(off, size) { e.shared_after_all(off) }
+    e.read_low = std.num.min(e.read_low, off)
+    e.look(w, off, size)
+}
+/// An argument on the stack for a call that comes now: only what was written there after the last call before it.
+fn Engine.get_argument(mut e: Engine, w: Where, off: i32, size: u8) -> u32 {
+    if e.calling { return e.passed_at(w, off, size) }
+    e.strict = true
+    let v = e.get_stack(w, off, size)
+    e.strict = false
+    v
+}
+/// Whether something was written there for another call and not again.
+fn Engine.is_stale(e: Engine, v: u32) -> bool { let x = e.vals[v]; x.op == V_BAD && x.a == W_SLOT.to_u32() && x.b == 3 }
+/// Whether somebody in the loop writes to the upper 16 of 32 bytes.
+@inline(never)
+priv fn Engine.is_put_above(mut e: Engine, off: i32, q: u32) -> bool { for k in 4..8i32 { if e.is_put(off + 4 * k, q, true) { return true } }; false }
+/// Whether block `q`, which has not written the first four of `size` bytes at `off`, has written some of the others.
+priv fn Engine.is_split(e: Engine, off: i32, size: u8, q: u32) -> bool {
+    let stamp = e.stamp.to_u32()
+    let o = off + 4
+    while o < off + size.to_i32() {
+        let c = cell_of(o)
+        o += 4
+        if c.to_u64() >= e.cells.len() || e.cells[c].stamp != stamp || e.cells[c].writes == 0 { continue }
+        let key = (q.to_u64() << 32) | c.to_u64()
+        let i = e.slot_at(key)
+        while e.slots[i].stamp == stamp && e.slots[i].key != key { i = (i + 1) & e.slot_mask }
+        if e.slots[i].stamp == stamp && e.slots[i].real { return true }
+    }
+    false
+}
+fn Engine.look(mut e: Engine, w: Where, off: i32, size: u8) -> u32 {
+    let c = cell_of(off)
+    let stamp = e.stamp.to_u32()
+    let safe = off >= e.given && !e.strict
+    let writes: u32 = 0
+    if c.to_u64() < e.cells.len() && e.cells[c].stamp == stamp {
+        let x = e.cells[c]
+        writes = x.writes
+        // Written in one block only, which everybody here has passed.
+        if safe && writes == 1 && !x.part && (!e.has_loops || e.is_put_once(off, size, x.block)) && e.over(x.block, w.block) { if e.fits(w, x.value, x.from, off, size) is .Some(v) { if size <= 4 || e.whole(w, x.block, x.value, x.from, off, size) { return v } } }
+    }
+    let q = w.block
+    let calls = false
+    let same = false
+    loop {
+        let key = (q.to_u64() << 32) | c.to_u64()
+        let i = e.slot_at(key)
+        while e.slots[i].stamp == stamp && e.slots[i].key != key { i = (i + 1) & e.slot_mask }
+        if e.slots[i].stamp == stamp {
+            let s = e.slots[i]
+            // A call may write to the places for its arguments.
+            if !safe && (calls || e.blocks[q].calls != s.calls) { return e.lost_place(off, 3) }
+            // Short ones that lie beside what is asked for say nothing about it: what was there before does.
+            let through = false
+            while s.short != 0 && (s.from >= off + size.to_i32() || s.from + (s.short & 7).to_i32() <= off) { if s.short < 8 { through = true; break }; s = e.older_slots[(s.short >> 3).to_u64() - 1] }
+            if !through {
+                if s.short != 0 && size.to_u32() > s.short & 7 && e.is_gone(s.value) { return e.not_all(s.value) }
+                if e.fits(w, s.value, s.from, off, size) is .Some(v) { if size <= 4 || e.whole(w, q, s.value, s.from, off, size) { return v } }
+                return e.halves(w, off, size)
+            }
+        }
+        if size > 4 && e.is_split(off, size, q) { return e.halves(w, off, size) }
+        let l = e.blocks[q]
+        if l.calls != 0 { calls = true }
+        if e.trying && e.is_handler(q) && !e.may_pass_try(q, off, size) { return e.lost_place(off, 4) }
+        if l.preds == 0 {
+            if !safe && calls { return e.lost_place(off, 3) }
+            // Nobody passes this function so much: it is below a room.
+            if off >= ROOM - 0x1000 { return e.lost_place(off, 3) }
+            return e.given_place(w, off, size)
+        }
+        if l.preds > 1 {
+            // Where another way leads into the circle, whoever takes that has not passed the block in front of this one, and nothing that is worked out there.
+            if !l.head || l.ring != q { break }
+            // Nobody in the loop writes there: it is what it was before.
+            if e.is_put(off, q, true) || size > 4 && e.is_put(off + 4, q, true) || size > 8 && (e.is_put(off + 8, q, true) || e.is_put(off + 12, q, true)) || size > 16 && e.is_put_above(off, q) { break }
+            let before = NONE
+            let ways: u32 = 0
+            for k in 0..l.preds { if e.preds[l.pred + k] < q { before = e.preds[l.pred + k]; ways += 1 } }
+            if !safe { break }
+            if ways != 1 { same = true; break }
+            q = before
+            continue
+        }
+        q = e.preds[l.pred]
+    }
+    if !safe && calls { return e.lost_place(off, 3) }
+    // Ways meet at the start of `q`. What is shorter than a place is remembered under a key of its own.
+    let l = e.blocks[q]
+    let short = (q.to_u64() << 32) | 0x8000_0000 | (c.to_u64() << 4) | ((off & 3).to_u64() << 2) | size.to_u64() & 3
+    if size < 4 { let i = e.slot_at(short); while e.slots[i].stamp == stamp { if e.slots[i].key == short { return e.slots[i].value }; i = (i + 1) & e.slot_mask } }
+    if l.head && !same {
+        if !safe { return e.lost_place(off, 3) }
+        let v = e.wait(q, size, Waiting { value: 0, off, size })
+        if size < 4 { e.keep_short(short, v, off); return v }
+        let o = off & ~3
+        while o < off + size.to_i32() { e.put_cell(q, o, v, off, false); o += 4 }
+        return v
+    }
+    e.depth += 1
+    if e.depth > 2000 { e.depth -= 1; return e.bad(w, W_DEEP, 0) }
+    let from = e.work.len()
+    for k in 0..l.preds {
+        let p = e.preds[l.pred + k]
+        if p >= q { e.work.push(0); continue }
+        let v = e.look(e.end_of(p), off, size)
+        // One way that nobody knows is enough. Without this every way through a row of branches is gone: what is not known is not kept, see below.
+        if e.strict && e.vals[v].op == V_BAD && !e.is_void(v) { e.depth -= 1; e.work.truncate(from); return v }
+        e.work.push(v)
+    }
+    e.depth -= 1
+    let v = e.join_ways(q, size, from, 1)
+    e.work.truncate(from)
+    // Lost only for whoever asks like this. That nobody ever wrote there holds for all.
+    if e.strict && e.vals[v].op == V_BAD && !e.is_void(v) { return v }
+    if size >= 4 { let o = off; while o < off + size.to_i32() { e.put_cell(q, o, v, off, false); o += 4 } }
+    else { e.keep_short(short, v, off) }
+    v
+}
+/// Fewer than four bytes at the start of a block, under a key of their own.
+priv fn Engine.keep_short(mut e: Engine, short: u64, value: u32, from: i32) {
+    if (e.used_slots + 1) * 2 > e.slots.len() { e.grow_slots() }
+    let stamp = e.stamp.to_u32()
+    let i = e.slot_at(short)
+    while e.slots[i].stamp == stamp { i = (i + 1) & e.slot_mask }
+    e.slots[i] = Slot { key: short, stamp, value, from }
+    e.used_slots += 1
+}
+/// The bytes that are asked for, if they lie in `value`, which begins at `from`.
+priv fn Engine.fits(mut e: Engine, w: Where, value: u32, from: i32, off: i32, size: u8) -> Option<u32> {
+    let v = e.vals[value]
+    if v.op == V_BAD { return .Some(value) }
+    let at = off - from
+    if at < 0 || at + size.to_i32() > v.size.to_i32() { return .None }
+    .Some(e.piece(w, size, value, at.to_u32()))
+}
+/// Whether the later places of what is asked for still hold the same value in block `b`.
+priv fn Engine.whole(e: Engine, w: Where, b: u32, value: u32, from: i32, off: i32, size: u8) -> bool {
+    let _ = w
+    let stamp = e.stamp.to_u32()
+    let o = off + 4
+    while o < off + size.to_i32() {
+        let key = (b.to_u64() << 32) | cell_of(o).to_u64()
+        let i = e.slot_at(key)
+        while e.slots[i].stamp == stamp && e.slots[i].key != key { i = (i + 1) & e.slot_mask }
+        if e.slots[i].stamp != stamp || e.slots[i].value != value || e.slots[i].from != from { return false }
+        // Perhaps written again on the way from there to here.
+        let c = cell_of(o).to_u64()
+        if b != w.block && c < e.cells.len() { let x = e.cells[c]; if x.stamp == stamp && (x.writes > 1 || x.writes == 1 && x.block != b) { return false } }
+        o += 4
+    }
+    true
+}
+/// Eight bytes that were written as two fours.
+priv fn Engine.halves(mut e: Engine, w: Where, off: i32, size: u8) -> u32 {
+    if size == 16 { return e.quarters(w, off) }
+    if size > 16 { let low = e.look(w, off, 16); let high = e.look(w, off + 16, 16); return e.both_halves(w, low, high) }
+    if size == 1 { return e.lost_place(off, 4) }
+    let half = size / 2
+    let low = e.look(w, off, half)
+    let high = e.look(w, off + half.to_i32(), half)
+    // Left there by an earlier call, it seems. But somebody has written this half by itself, which is done for no other argument: on some way it may be meant.
+    if e.strict && e.is_stale(high) && !e.is_bad(low) { let c = cell_of(off + half.to_i32()).to_u64(); if c < e.cells.len() && e.cells[c].stamp == e.stamp.to_u32() && e.cells[c].writes != 0 && e.cells[c].from == off + half.to_i32() { high = e.lost_place(off + half.to_i32(), 6) } }
+    let a = e.vals[low]
+    let b = e.vals[high]
+    // A half that nobody has written only matters if somebody looks at it.
+    // Of the lowest four bytes and fewer nobody can leave out only the lower ones: what nobody has written there may be anything, so it is 0.
+    if size <= 4 && b.op != V_BAD && e.is_unset(low) && e.is_void(low) { if b.op == V_CONST { return e.number(w, size, b.number() << (8 * half.to_u64())) }; let z = e.number(w, half, 0); return e.make(w, V_JOIN, size, high, z, 0) }
+    if a.op == V_BAD || b.op == V_BAD { return if a.op == V_BAD && b.op == V_BAD { if e.is_void(low) { high } else { low } } else { e.make(w, V_JOIN, size, high, low, 0) } }
+    if a.op == V_CONST && b.op == V_CONST { return e.number(w, size, a.number() | (b.number() << (8 * half.to_u64()))) }
+    // The two halves of one value.
+    if size == 8 && a.op == V_TRUNC && b.op == V_TRUNC { let s = e.vals[b.a]; if s.op == V_SHR && s.a == a.a && e.vals[a.a].size == 8 && e.is_const(s.b) && e.vals[s.b].number() == 32 { return a.a } }
+    e.make(w, V_JOIN, size, high, low, 0)
+}
+/// A place that nobody has written: an argument on the stack, or nothing.
+priv fn Engine.given_place(mut e: Engine, w: Where, off: i32, size: u8) -> u32 {
+    if off >= 0x28 {
+        let i = ((off - 0x28) / 8).to_u32() + 4
+        if i < e.own.count() {
+            let v = e.make(Where { block: 0, at: 0 }, V_PARAM, 8, i, 0, 0)
+            let at = (off & 7).to_u32()
+            if at + size.to_u32() <= 8 { return e.piece(w, size, v, at) }
+        }
+        return e.bad(w, W_OWN, i)
+    }
+    // What the caller's `call` has put there: `_ReturnAddress()`.
+    if off == 0 && size == 8 { return e.make_which(Where { block: 0, at: 0 }, V_NAMED, 8, N_BACK.to_u16(), 0, 0, 0) }
+    e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_REGISTER.to_u32(), 100, off.to_u32())
+}

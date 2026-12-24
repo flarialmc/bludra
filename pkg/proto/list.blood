@@ -1,0 +1,449 @@
+namespace proto
+
+// The places a calling convention has for parameters, or for the return value, and how they are given out.
+// Ported from the ParamList classes in fspec.cc.
+
+/// Numbered as in Ghidra's ParamList.
+@derive(Copy, Eq)
+pub enum ListKind { Standard, StandardOut, Register, RegisterOut, Merged }
+
+@derive(Eq)
+pub struct ParamList {
+    pub kind: ListKind
+    /// Number of slots.
+    pub groups: i32 = 0
+    /// Heritage passes to wait before every place can be looked at.
+    pub delay: i32 = 0
+    /// The `this` pointer comes before a hidden return pointer.
+    pub this_first: bool = false
+    pub auto_killed: bool = false
+    /// First slot of each section, and then the number of slots.
+    pub starts: Vec<i32>
+    pub entries: Vec<Entry>
+    pub rules: Vec<Rule>
+    pub stack: u32 = NONE
+    /// For a return value: no rule can recognise one, so look for the best single place.
+    pub fallback: bool = false
+    /// The rules of a copied list still point at the entries of the list it was copied from. That
+    /// shows in one place, `goto_stack`, which compares pointers.
+    pub copied: bool = false
+    /// Which entries cover which bytes, space after space, and where to look for each space.
+    parts: Vec<Part>
+    finders: Vec<Finder>
+    /// `ParamList.choose` can do it: see choose.blood. Then `registers` is the number of slots before the stack, and `holds` has the
+    /// place that stands for each if nothing is known of it, and again for functions that take more floats than other things.
+    pub plain: bool = false
+    registers: i32 = 0
+    holds: Vec<u32>
+}
+
+/// What happened when storage was wanted. Numbered as in Ghidra's AssignAction.
+@derive(Copy, Eq)
+pub enum Outcome { Success, Fail, NoAssignment, HiddenPointer, HiddenRegister, HiddenVoid }
+
+pub const IS_THIS: u32 = 1
+pub const HIDDEN_RETURN: u32 = 2
+pub const INDIRECT: u32 = 4
+pub const NAME_LOCK: u32 = 8
+pub const TYPE_LOCK: u32 = 16
+pub const SIZE_LOCK: u32 = 32
+
+/// Storage given to a parameter: Ghidra's ParameterPieces.
+@derive(Copy)
+pub struct Place { pub at: Addr, pub ty: u32 = NONE, pub flags: u32 = 0 }
+
+/// A function's types: Ghidra's PrototypePieces.
+pub struct Pieces {
+    pub model: u32 = NONE
+    pub name: str = ""
+    pub out: u32
+    pub ins: Vec<u32>
+    pub names: Vec<str>
+    /// The first variable argument, or -1.
+    pub varargs: i32 = -1
+}
+
+/// There is no room for a parameter of type `ty`. Unlike `Bad`, callers may recover from this.
+pub struct Unassigned { pub ty: u32, pub why: str }
+
+pub fn ParamList.new(kind: ListKind) -> ParamList { ParamList { kind, starts: [], entries: [], rules: [], parts: [], finders: [], holds: [] } }
+
+pub fn ParamList.duplicate(l: ParamList) -> ParamList { let c = l.clone(); c.copied = true; c }
+
+fn ParamList.is_out(l: ParamList) -> bool { l.kind is .StandardOut | .RegisterOut }
+
+/// Work out which entries cover which bytes.
+@overflow(wrap)
+fn ParamList.index(mut l: ParamList) {
+    let spaces: Vec<Vec<Part>> = []
+    let order: i32 = 0
+    for i in 0..l.entries.len() {
+        let at = l.entries[i].pieces.clone()
+        if at.is_empty() { at.push(l.entries[i].loc()) }
+        for p in at {
+            while spaces.len() <= p.space { spaces.push([]) }
+            add_part(mut spaces[p.space], p.offset, p.offset + (p.size - 1).to_i32().to_u64(), order, i.to_u32())
+            order += 1
+        }
+    }
+    l.parts = []
+    l.finders = []
+    for v in spaces {
+        let from = l.parts.len()
+        for p in v { l.parts.push(p) }
+        l.finders.push(finish_parts(mut l.parts, from))
+    }
+}
+
+/// The parts in a space.
+pub fn ParamList.parts_in(l: ParamList, space: u32) -> [Part] {
+    if space >= l.finders.len() { return l.parts.view_of()[0..0] }
+    l.parts.view_of()[l.finders[space].from.to_u64()..l.finders[space].to.to_u64()]
+}
+
+/// The first part in the finder's space that does not end before byte `at`, and the end of the space's parts.
+@inline
+priv fn ParamList.reach(l: ParamList, f: Finder, at: u64) -> u64 {
+    let i = f.find(at)
+    if i != NONE { i.to_u64() } else { f.from.to_u64() + seek(l.parts.view_of()[f.from.to_u64()..f.to.to_u64()], at, 0) }
+}
+
+/// Parts that contain byte `at`: from the first position up to the second. If there are none, both are that
+/// of the first part after it.
+@inline
+priv fn ParamList.around(l: ParamList, f: Finder, at: u64) -> (u64, u64) {
+    let i = l.reach(f, at)
+    if i == f.to.to_u64() || at < l.parts[i].first { (i, i) } else { (i, l.parts[i].stop.to_u64()) }
+}
+
+/// The first part that starts after byte `at`.
+@inline
+priv fn ParamList.beyond(l: ParamList, f: Finder, at: u64) -> u64 { l.around(f, at).1 }
+
+// Questions about a location.
+
+/// The first place that contains the location; at its least significant end if `exact`.
+fn ParamList.find(l: ParamList, m: Machine, a: Addr, size: i32, exact: bool) -> u32 {
+    if a.space >= l.finders.len() { return NONE }
+    let (i, end) = l.around(l.finders[a.space], a.offset)
+    for k in i..end {
+        let n = l.parts[k].entry
+        let e = l.entries[n]
+        if e.min_size <= size && (!exact || e.justified(m, a, size) == 0) { return n }
+    }
+    NONE
+}
+
+@overflow(wrap)
+pub fn ParamList.characterize(l: ParamList, m: Machine, a: Addr, size: i32) -> Fit {
+    if a.space >= l.finders.len() { return .No }
+    let f = l.finders[a.space]
+    let (i, end) = l.around(f, a.offset)
+    let inside = false
+    let holds = false
+    for k in i..end {
+        let e = l.entries[l.parts[k].entry]
+        let off = e.justified(m, a, size)
+        if off == 0 { return .Justified }
+        if off > 0 { inside = true }
+        if e.exclusive() && e.within(a, size) { holds = true }
+    }
+    if inside { return .Unjustified }
+    if holds { return .ContainedBy }
+    // The original walks off the end of its map if the range wraps around the end of the space.
+    for k in end..l.beyond(f, a.offset + (size - 1).to_u64()) {
+        let e = l.entries[l.parts[k].entry]
+        if e.exclusive() && e.within(a, size) { return .ContainedBy }
+    }
+    .No
+}
+
+/// Does the range run past the end of the numbers? Then a place can seem to contain it without containing its start.
+@overflow(wrap)
+priv fn wraps(a: Addr, size: i32) -> bool { a.offset + (size - 1).to_u64() < a.offset }
+
+pub fn ParamList.possible(l: ParamList, m: Machine, a: Addr, size: i32) -> bool {
+    if !l.is_out() { return l.find(m, a, size, true) != NONE }
+    if wraps(a, size) { for e in l.entries { if e.justified(m, a, size) >= 0 { return true } }; return false }
+    if a.space >= l.finders.len() { return false }
+    let (i, end) = l.around(l.finders[a.space], a.offset)
+    for k in i..end { if l.entries[l.parts[k].entry].justified(m, a, size) >= 0 { return true } }
+    false
+}
+
+/// The slot a location stands for and how many slots it takes, if it could be a parameter.
+pub fn ParamList.slot_of(l: ParamList, m: Machine, a: Addr, size: i32) -> Option<(i32, i32)> {
+    let i = l.find(m, a, size, true)
+    if i == NONE { return .None }
+    let e = l.entries[i]
+    .Some((e.slot(a, 0), if e.exclusive() { e.groups.len().to_i32() } else { (size - 1) / e.align + 1 }))
+}
+
+/// Could the two locations together be one parameter?
+@overflow(wrap)
+pub fn ParamList.can_join(l: ParamList, m: Machine, hi: Loc, lo: Loc) -> bool {
+    let hs = hi.size.to_i32()
+    let ls = lo.size.to_i32()
+    let h = l.find(m, hi.addr(), hs, true)
+    let k = l.find(m, lo.addr(), ls, true)
+    if h == NONE || k == NONE { return false }
+    let a = l.entries[h]
+    let b = l.entries[k]
+    if a.group() == b.group() {
+        return !a.exclusive() && !b.exclusive() && m.adjoin(hi, lo)
+            && (hi.offset - a.base) % a.align.to_u64() == 0 && (lo.offset - b.base) % b.align.to_u64() == 0
+    }
+    for e in l.entries { if e.size >= hs + ls && e.justified(m, lo.addr(), ls) == 0 && e.justified(m, hi.addr(), hs) == ls { return true } }
+    false
+}
+
+/// Could the location be two parameters that meet after `at` bytes?
+pub fn ParamList.can_split(l: ParamList, m: Machine, a: Addr, size: i32, at: i32) -> bool {
+    l.find(m, a, at, true) != NONE && l.find(m, m.plus(a, at.to_i64()), size - at, true) != NONE
+}
+
+/// The biggest place inside the location.
+pub fn ParamList.biggest_inside(l: ParamList, m: Machine, a: Addr, size: i32) -> Option<Loc> {
+    if a.space >= l.finders.len() { return .None }
+    let f = l.finders[a.space]
+    let last = m.plus(a, size.to_i64() - 1).offset
+    if last < a.offset { return .None }
+    let best = NONE
+    for k in l.reach(f, a.offset)..l.beyond(f, last) {
+        let n = l.parts[k].entry
+        let e = l.entries[n]
+        if e.within(a, size) && (best == NONE || e.size > l.entries[best].size) { best = n }
+    }
+    if best == NONE || !l.entries[best].exclusive() { .None } else { .Some(l.entries[best].loc()) }
+}
+
+/// The whole parameter around a location that is inside one, but not at its least significant end.
+pub fn ParamList.unjustified(l: ParamList, m: Machine, a: Addr, size: i32) -> Option<Loc> {
+    if wraps(a, size) { return l.unjustified_slow(m, a, size) }
+    if a.space >= l.finders.len() { return .None }
+    let (i, end) = l.around(l.finders[a.space], a.offset)
+    for k in i..end {
+        let e = l.entries[l.parts[k].entry]
+        if e.min_size > size { continue }
+        let off = e.justified(m, a, size)
+        if off == 0 { return .None }
+        // The original answers "yes" and leaves the location alone if there is no single container.
+        if off > 0 { return .Some(e.container(m, a, size) ?? Loc {}) }
+    }
+    .None
+}
+
+/// The original's way: ask every entry, not only those that have the first byte.
+priv fn ParamList.unjustified_slow(l: ParamList, m: Machine, a: Addr, size: i32) -> Option<Loc> {
+    for e in l.entries {
+        if e.min_size > size { continue }
+        let off = e.justified(m, a, size)
+        if off == 0 { return .None }
+        if off > 0 { return .Some(e.container(m, a, size) ?? Loc {}) }
+    }
+    .None
+}
+
+pub fn ParamList.extension(l: ParamList, m: Machine, a: Addr, size: i32) -> (u8, Loc) {
+    for e in l.entries {
+        if e.min_size > size { continue }
+        let x = e.extension(m, a, size)
+        if x.0 != COPY { return x }
+    }
+    (COPY, Loc {})
+}
+
+@overflow(wrap)
+fn ParamList.ranges_in(l: ParamList, space: u32, mut r: Ranges) {
+    for e in l.entries { if e.space == space { r.insert(Range { space, first: e.base, last: e.base + e.size.to_u64() - 1 }) } }
+}
+
+// Giving out storage.
+
+/// Single registers of a class.
+fn ParamList.tiles(l: ParamList, class: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        if e.exclusive() && e.class == class && e.groups.len() == 1 { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// The stack, which can only be the last entry.
+fn ParamList.stack_entry(l: ParamList, m: Machine) -> u32 {
+    if l.entries.is_empty() { return NONE }
+    let i = l.entries.len() - 1
+    if !l.entries[i].exclusive() && m.kind(l.entries[i].space) is .Stack { i.to_u32() } else { NONE }
+}
+
+/// Use the first free place of the class; general places take any class unless `exact`.
+/// The slot groups from `f` on say how much of each is taken, or -1 for all.
+fn ParamList.assign_plain(l: ParamList, m: Machine, t: types.Factory, mut w: Work, class: u8, ty: u32, exact: bool, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    let size = t.at(ty).align_size
+    let align = t.at(ty).align
+    for e in l.entries {
+        if class != e.class && (exact || e.class != GENERAL) { continue }
+        let g = f + e.first_slot()
+        if w.used[g] < 0 { continue }
+        res.at = e.take_plain(m, mut w.joins, mut w.used[g], size, align)?
+        if !res.at.valid() { continue }
+        if e.exclusive() { for k in e.groups { w.used[f + k.to_u64()] = -1 } }
+        res.ty = ty
+        res.flags = 0
+        return .Success
+    }
+    .Fail
+}
+
+/// Assign storage for parameter `pos`, or for the return value if it is -1: by the first rule that fits, or plainly.
+fn ParamList.assign(l: ParamList, m: Machine, mut t: types.Factory, mut w: Work, ty: u32, p: Pieces, pos: i32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    let meta = t.at(ty).meta
+    let size = t.at(ty).size
+    for r in l.rules {
+        if r.filter.rejects(meta, size) { continue }
+        let o = r.assign(l, m, mut t, mut w, ty, p, pos, f, mut res)?
+        if !(o is .Fail) { return o }
+    }
+    let class = class_of(meta)
+    l.assign_plain(m, t, mut w, class, ty, false, f, mut res)?
+}
+
+priv const NO_ROOM: str = "Cannot assign parameter address for "
+
+/// Storage for the parameters, after what the output list put into `res`.
+fn ParamList.assign_inputs(l: ParamList, m: Machine, mut t: types.Factory, mut w: Work, p: Pieces, mut res: Vec<Place>) fails { Bad, Unassigned } {
+    if l.kind is .Merged { fail Bad { why: "Cannot assign prototype before model has been resolved" } }
+    w.start(l.groups)
+    if res.len() == 2 {
+        let r = res[1]
+        let ty = r.ty
+        let o = if r.flags & HIDDEN_RETURN != 0 { l.assign_plain(m, t, mut w, HIDDENRET, ty, false, 0, mut r)? }
+            else { l.assign(m, mut t, mut w, ty, p, 0, 0, mut r)? }
+        if o is .Fail { fail Unassigned { ty: r.ty, why: NO_ROOM } }
+        r.flags |= HIDDEN_RETURN
+        res[1] = r
+    }
+    for i in 0..p.ins.len() {
+        let r = Place { at: Addr {} }
+        let o = l.assign(m, mut t, mut w, p.ins[i], p, i.to_i32(), 0, mut r)?
+        if o is .Fail | .NoAssignment { fail Unassigned { ty: p.ins[i], why: NO_ROOM } }
+        res.push(r)
+    }
+}
+
+/// Storage for the return value, and a second record for a hidden pointer if one is needed.
+fn ParamList.assign_output(l: ParamList, m: Machine, mut t: types.Factory, mut w: Work, p: Pieces, mut res: Vec<Place>) fails { Bad, Unassigned } {
+    if t.at(p.out).meta == types.TYPE_VOID { res.push(Place { at: Addr {}, ty: p.out }); return }
+    w.start(l.groups)
+    let r = Place { at: Addr {} }
+    let o = l.assign(m, mut t, mut w, p.out, p, -1, 0, mut r)?
+    if l.kind is .RegisterOut {
+        if !r.at.valid() { fail Unassigned { ty: p.out, why: NO_ROOM } }
+        res.push(r)
+        return
+    }
+    if o is .Success | .NoAssignment { res.push(r); return }
+    let s = if l.stack == NONE { m.data } else { l.stack }
+    let pointer = t.pointer(m.spaces[s].addr_size.to_i32(), p.out, m.spaces[s].word_size)
+    if o is .HiddenVoid { r.ty = t.void() } else {
+        r.ty = pointer
+        if l.assign(m, mut t, mut w, pointer, p, -1, 0, mut r)? is .Fail { fail Unassigned { ty: NONE, why: "Cannot assign return value as a pointer" } }
+    }
+    r.flags = INDIRECT
+    res.push(r)
+    res.push(Place { at: Addr {}, ty: pointer, flags: if o is .HiddenRegister | .HiddenVoid { HIDDEN_RETURN } else { 0 } })
+}
+
+// Reading a list.
+
+/// Read <input> or <output>. `effects` receives registers that hold parameters if they are to count as overwritten.
+@overflow(wrap)
+fn ParamList.read(mut l: ParamList, mut w: Walk, m: Machine, mut j: Joins, mut effects: Vec<Effect>, normal: bool) fails { Bad } {
+    if l.starts.len() > 0 { fail Bad { why: "two parameter lists of the same kind are not supported" } }
+    let pointer_max: i32 = 0
+    let split = true
+    let _ = w.enter()
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "pointermax" => pointer_max = w.int().to_i32(),
+            "thisbeforeretpointer" => l.this_first = w.flag(),
+            "killedbycall" => l.auto_killed = w.flag(),
+            "separatefloat" => split = w.flag(),
+            _ => {}
+        }
+    }
+    loop {
+        match w.peek() {
+            "" | "rule" => break,
+            "pentry" => { let g = l.groups; l.read_entry(mut w, m, mut j, mut effects, g, normal, split, false)? }
+            "group" => l.read_group(mut w, m, mut j, mut effects, normal, split)?,
+            _ => fail Bad { why: "the original never returns: unknown element in a parameter list" },
+        }
+    }
+    while !w.peek().is_empty() {
+        if w.peek() != "rule" { fail Bad { why: "<pentry> and <group> elements must come before any <modelrule>" } }
+        let r = Rule.read(mut w, m, l)?
+        l.rules.push(move r)
+    }
+    w.leave()
+    l.starts.push(l.groups)
+    for e in l.entries { if m.spaces[e.space].delay > l.delay { l.delay = m.spaces[e.space].delay } }
+    l.index()
+    l.look_plain()
+    if pointer_max > 0 { l.rules.push(Rule.too_big(pointer_max + 1, l.stack)) }
+    if l.is_out() {
+        l.fallback = true
+        for r in l.rules { if r.can_recognise() { l.fallback = false } }
+        if l.fallback { l.auto_killed = true }
+    }
+}
+
+@overflow(wrap)
+priv fn ParamList.read_entry(mut l: ParamList, mut w: Walk, m: Machine, mut j: Joins, mut effects: Vec<Effect>, group: i32, normal: bool, split: bool, grouped: bool) fails { Bad } {
+    let last = CLASS4
+    if l.entries.len() > 0 { let p = l.entries[l.entries.len() - 1]; last = if p.has(GROUPED) { GENERAL } else { p.class } }
+    let e = Entry.read(mut w, m, mut j, group, normal, grouped, l.entries)?
+    if split {
+        let class = if grouped { GENERAL } else { e.class }
+        if last < class { fail Bad { why: "parameter list entries must be ordered by storage class" } }
+        if last != class { l.starts.push(group) }
+    }
+    if m.kind(e.space) is .Stack { l.stack = e.space } else { if l.auto_killed { effects.push(Effect { at: e.loc(), kind: KILLED }) } }
+    let end = e.groups[e.groups.len() - 1] + 1
+    if end > l.groups { l.groups = end }
+    l.entries.push(move e)
+}
+
+priv fn ParamList.read_group(mut l: ParamList, mut w: Walk, m: Machine, mut j: Joins, mut effects: Vec<Effect>, normal: bool, split: bool) fails { Bad } {
+    let base = l.groups
+    let first = l.entries.len()
+    w.expect("group")?
+    while !w.peek().is_empty() {
+        l.read_entry(mut w, m, mut j, mut effects, base, normal, split, true)?
+        let k = l.entries.len() - 1
+        if m.kind(l.entries[k].space) is .Join { fail Bad { why: "<pentry> in the join space not allowed in <group> tag" } }
+        // Only the two entries before are compared.
+        if k > first { l.entries[k - 1].order_check(l.entries[k])? }
+        if k > first + 1 { l.entries[k - 2].order_check(l.entries[k])? }
+    }
+    w.leave()
+}
+
+/// Add the places of another list that are not covered yet.
+fn ParamList.fold(mut l: ParamList, o: ParamList) fails { Bad } {
+    if l.entries.is_empty() { l.stack = o.stack; l.entries = o.entries.clone(); return }
+    if l.stack != o.stack && o.stack != NONE { fail Bad { why: "Cannot merge prototype models with different stacks" } }
+    for e in o.entries {
+        let found = false
+        for i in 0..l.entries.len() {
+            let mine = l.entries[i].subsumes(e)
+            if !mine && !e.subsumes(l.entries[i]) { continue }
+            found = l.entries[i].min_size == e.min_size
+            if found && !mine { l.entries[i] = e.clone() }
+            break
+        }
+        if !found { l.entries.push(e.clone()) }
+    }
+}

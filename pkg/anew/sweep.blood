@@ -1,0 +1,420 @@
+namespace anew
+
+// One walk over all values, from the last to the first. Users have larger numbers than what they use, so when it comes to a value everything about
+// its users is known: whether there are any, how many bytes of it they look at, as what, and where it is evaluated.
+
+// How a value is used: as a number with a sign, without one, with a point, as an address, as an address with something added; and somewhere that is not
+// always reached inside of one expression.
+const U_SIGNED: u8 = 1
+/// Of a place on the stack: something is written there.
+const U_PUT: u8 = 1
+const U_UNSIGNED: u8 = 2
+const U_REAL: u8 = 4
+const U_ADDRESS: u8 = 8
+const U_BASE: u8 = 16
+const U_NUMBER: u8 = 32
+const U_MAYBE: u8 = 64
+
+// Time: four steps for each effect. Values in front of it; what copies at the end of a block read, and write; the effect itself.
+@inline
+fn time_before(fx: u32) -> u32 { fx * 4 }
+@inline
+fn time_of(fx: u32) -> u32 { fx * 4 + 3 }
+@inline
+fn time_copy(fx: u32) -> u32 { fx * 4 + 1 }
+
+@inline
+fn Engine.use_(mut e: Engine, x: u32, at: u32, need: u8, how: u8) {
+    // Field by field: a whole record that was just written in parts would have to wait for them.
+    let n = e.fates[x].uses
+    let last = e.fates[x].at
+    let by = e.reader
+    e.fates[x].uses = n + 1
+    if at > last || n == 0 { e.fates[x].at = at; e.fates[x].by = by } else if at == last && by > e.fates[x].by { e.fates[x].by = by }
+    if need > e.fates[x].need { e.fates[x].need = need }
+    e.fates[x].how = e.fates[x].how | how
+    let next = e.fates[x].first_use
+    e.fates[x].first_use = e.uses.len().to_u32()
+    e.uses.push(Use { time: at, by, next })
+}
+/// Somebody reads it at that time, for whoever asks how long it lives, and not as one more user.
+fn Engine.note_read(mut e: Engine, x: u32, time: u32, by: u32) { e.uses.push(Use { time, by, next: e.fates[x].first_use }); e.fates[x].first_use = e.uses.len().to_u32() - 1 }
+/// The same for everything that the text of `x` reads.
+fn Engine.note_text(mut e: Engine, x: u32, time: u32, by: u32) {
+    let f = e.fates[x]
+    let v = e.vals[x]
+    if f.named { e.note_read(x, time, by); return }
+    if v.op == V_CALL { return }
+    let k: u32 = 0
+    loop { let y = e.operand_of(v, k); if y == 0 { return }; e.note_text(y, time, by); k += 1 }
+}
+pub fn Engine.sweep(mut e: Engine) fails { Refused } {
+    e.known.clear()
+    for x in e.waiting { let _ = x.value; e.known.push(Fate {}) }
+    let turn: u32 = 0
+    loop {
+        e.sweep_once()?
+        // What comes round a loop has a larger number than the value at its head. So the walk is made again with what it has found there, until
+        // it finds nothing new.
+        let new = false
+        for k in 0..e.waiting.len() {
+            let f = e.fates[e.waiting[k].value]
+            let o = e.known[k]
+            if f.uses == 0 { continue }
+            let how = f.how & ~U_MAYBE | o.how
+            let need = std.num.max(f.need, o.need)
+            let elem = meet_types(o.elem, f.elem)
+            if o.uses == 0 || how != o.how || need != o.need || elem != o.elem { new = true; e.known[k] = Fate { uses: 1, how, need, elem } }
+        }
+        if !new { break }
+        turn += 1
+        if turn > 20 { fail Refused { why: W_LOOP, at: e.at } }
+        for b in mut e.blocks { b.named = 0; b.phis = 0 }
+        for x in mut e.fx { x.inside = false; x.reads = false; x.busy = false }
+    }
+}
+fn Engine.sweep_once(mut e: Engine) fails { Refused } {
+    e.uses.clear()
+    e.with_void.clear()
+    e.called_ways.clear()
+    e.back = 0
+    e.loose = false
+    e.uses.push(Use { time: 0, by: 0, next: 0 })
+    e.places.clear()
+    let n = e.vals.len()
+    e.reader = 0
+    let had = std.num.min(n, e.fates.len())
+    for i in 0..had { e.fates[i] = Fate {} }
+    while e.fates.len() < n { e.fates.push(Fate {}) }
+    for i in 0..e.fx.len().to_u32() {
+        let x = e.fx[i]
+        let t = time_of(i)
+        match x.kind {
+            E_STORE => { let ty = e.stored_type(x.b, x.size); e.points(x.a, t, if ty == 0 { T_RAW | log2(x.size) } else { ty }); e.puts_at(x.a); e.use_(x.b, t, x.size, if kind_of(ty) == T_REAL { U_REAL } else { 0 }) }
+            E_CALL => {
+                if e.vals[x.a].op == V_PHI { e.called_ways.push((x.a, x.at)) }
+                e.use_(x.a, t, 8, 0)
+                let h = if e.heard.is_empty() { NONE } else { e.heard_at(i) }
+                for k in 0..x.count { let v = e.args[x.first + k]; let real = k < 32 && (x.floats >> k) & 1 != 0; e.use_(v, t, if e.is_whole_result(v) { 8 } else { e.solid(v, 3) }, if real { U_REAL } else if h != NONE { e.how_told(h, k) } else { 0 }) }
+            }
+            E_LOCKED => { e.points(x.a, t, T_RAW | log2(x.size)); e.puts_at(x.a); e.use_(x.b, t, x.size, 0); if x.first != 0 { e.use_(x.first, t, x.size, 0) } }
+            E_NAMED if is_intrinsic(x.a) => e.intrinsic_uses(x.a, x.first, x.count, t, 0),
+            E_NAMED => { for k in 0..x.count { let v = e.args[x.first + k]; e.use_(v, t, e.vals[v].size, 0) } }
+            E_BRANCH => e.use_(x.a, t, 1, 0),
+            E_SWITCH => e.use_(x.a, t, x.size, 0),
+            E_RETURN => if x.b != 0 { if e.own.result() is .Float { e.use_(x.b, t, x.size, U_REAL) } else { let n = std.num.min(e.solid(x.b, 3), x.size); e.gives_back(x.b, n, x.size); e.use_(x.b, t, n, 0) } },
+            _ => {}
+        }
+    }
+    for k in 0..e.known.len() {
+        let f = e.known[k]
+        if f.uses == 0 { continue }
+        let x = e.waiting[k].value
+        let v = e.vals[x]
+        let l = e.blocks[v.b]
+        for j in 0..v.c {
+            let y = e.args[v.a + j]
+            if y < x || e.is_void(y) { continue }
+            if f.elem != 0 { e.fates[y].elem = meet_types(e.fates[y].elem, f.elem) }
+            // Of itself it needs nothing.
+            // But it has to be there still when that way is taken.
+            if y == x { e.note_read(x, time_copy(e.blocks[e.preds[l.pred + j]].end - 1), 0) }
+            if y != x { e.fates[y].round = true; e.use_(y, time_copy(e.blocks[e.preds[l.pred + j]].end - 1), f.need, f.how) }
+        }
+    }
+    let live: u64 = 0
+    e.reader = 0
+    let i = n.to_u32()
+    while i > 2 {
+        i -= 1
+        if e.fates[i].uses == 0 { continue }
+        live += 1
+        e.judge(i)?
+    }
+    e.count.live = live
+}
+
+@inline
+priv fn Engine.puts_at(mut e: Engine, a: u32) { if e.vals[a].op == V_STACK { e.fates[a].how = e.fates[a].how | U_PUT } }
+/// How many bytes of an argument, or of what the function gives back, somebody has put there. A truth value is passed in a register whose upper part
+/// has whatever was there before. If one way brings more than another, the shorter one gets zeros.
+priv fn Engine.solid(mut e: Engine, i: u32, deep: u32) -> u8 {
+    let v = e.vals[i]
+    if e.is_half_known(v) { return e.solid(v.b, deep) }
+    // With zeros that only `fill_up` has put there, in an earlier walk.
+    if v.op == V_ZEXT && v.c != 0 { return e.solid(v.a, deep) }
+    // The zeros above it are meant, also if nobody has set a part of what they stand above: `movzx` of two bytes, `mov edx, [rsp]` for eight.
+    if v.op == V_ZEXT { return v.size }
+    if v.op != V_PHI || deep == 0 || v.size == 1 || v.size > 8 { return v.size }
+    let most: u8 = 0
+    let least = v.size
+    for k in 0..v.c { let x = e.args[v.a + k]; if x != i { let y = e.vals[x]; if e.is_void(x) { continue }; let n = if y.op == V_CONST { std.num.min(v.size, if y.number() <= 0xff { 1 } else if y.number() <= 0xffff_ffff { 4 } else { 8 }) } else { e.solid(x, deep - 1) }; most = std.num.max(most, n); least = std.num.min(least, n) } }
+    if least < most { for k in 0..v.c { let x = e.args[v.a + k]; if x != i { e.fill_up(x, deep - 1) } } }
+    if most == 0 { v.size } else { most }
+}
+/// All of rax is an argument, and only the signature of the function that gave it says four bytes: `mov rcx, rax`. Of an `int` nobody copies more. `widen_results` asks
+/// for the rest. What we give back ourselves is left as it is: there the caller's word is missing.
+priv fn Engine.is_whole_result(e: Engine, i: u32) -> bool { let v = e.vals[i]; v.op == V_JOIN && v.c != 0 && v.size == 8 && e.vals[v.b].op == V_CALL && e.vals[v.b].size == 4 && e.fx[e.vals[v.b].a].kind == E_CALL }
+/// Whether only the lower part of a value was ever put there, and nobody knows what the rest is.
+priv fn Engine.is_half_known(e: Engine, v: Value) -> bool {
+    if v.op != V_JOIN { return false }
+    if v.c == 0 { e.is_unset(v.a) || e.is_stale(v.a) } else { e.is_empty(v.a, 3, e.vals[v.b].size) }
+}
+/// Whether that much is certain: on some way here nobody has put anything into it above its lowest `low` bytes. Then nobody can rely on it.
+priv fn Engine.is_garbage(e: Engine, i: u32, deep: u32, low: u8) -> bool {
+    let v = e.vals[i]
+    match v.op {
+        // Whether nobody has put it there or only nobody has looked: `look_above`.
+        V_BAD => e.is_gone(i) || v.a == W_PART.to_u32() && v.which != PARTLY && v.b < XMM && ((e.careful >> v.b) & 1 != 0 || v.c != 0 && e.is_lost_above(v.c - 1, v.b, low, v.which)),
+        V_TRUNC | V_ZEXT => e.is_garbage(v.a, deep, low),
+        // `mov ax, [rcx]; mov al, [rdx]`: the second byte is there.
+        V_JOIN => v.c != 0 && e.vals[v.b].size <= low && e.is_garbage(v.a, deep, low),
+        V_PHI => { if deep > 0 { for k in 0..v.c { let x = e.args[v.a + k]; if x != i && e.is_garbage(x, deep - 1, low) { return true } } }; false }
+        _ => false,
+    }
+}
+/// The same on every way: of two halves in the frame the upper one is only then nothing. Where one way has put both there and another neither, as with an optional
+/// that is empty, the reader wants both (18c7380 of Bedrock 26.52 lost half of a pointer).
+priv fn Engine.is_empty(e: Engine, i: u32, deep: u32, low: u8) -> bool {
+    let v = e.vals[i]
+    match v.op {
+        V_BAD => e.is_garbage(i, 0, low),
+        V_TRUNC | V_ZEXT => e.is_empty(v.a, deep, low),
+        V_PHI => { if deep == 0 { return false }; for k in 0..v.c { let x = e.args[v.a + k]; if x != i && !e.is_empty(x, deep - 1, low) { return false } }; true }
+        // Also not a byte put into what nobody knows: the byte is there, such as the flag of an optional.
+        _ => false,
+    }
+}
+/// `n` of the `size` bytes that the function gives back here were put there. If that is so everywhere, it gives back no more: `Engine.back`.
+priv fn Engine.gives_back(mut e: Engine, i: u32, n: u8, size: u8) {
+    let v = e.vals[i]
+    if v.op == V_CONST { if v.number() > 0xffff_ffff { e.back = 8 } else if v.number() > 0xff { e.back = std.num.max(e.back, 4) }; return }
+    if n < size { e.loose = true }
+    // Something shorter with zeros above it is as long as the others say.
+    e.back = std.num.max(e.back, if v.op == V_ZEXT && n == size { std.num.min(e.vals[v.a].size, 4) } else { n })
+}
+priv fn Engine.fill_up(mut e: Engine, i: u32, deep: u32) {
+    let v = e.vals[i]
+    if e.is_half_known(v) { e.hollow_from(v.a, 3); e.vals[i] = Value { op: V_ZEXT, a: v.b, b: 0, c: 1, ..v }; return }
+    if v.op == V_ZEXT { e.fill_up(v.a, deep) } else if v.op == V_PHI && deep > 0 { for k in 0..v.c { let x = e.args[v.a + k]; if x != i { e.fill_up(x, deep - 1) } } }
+}
+/// Whether value `i` at the head of a loop is read in the head itself, and so in the first round, although nobody in front of the loop has set that register:
+/// then somebody who calls the function has, if it is one that calls do not keep. That value, or 0.
+priv fn Engine.needs_first(e: Engine, i: u32, l: Block) -> u32 {
+    let v = e.vals[i]
+    let bad: u32 = 0
+    for k in 0..v.c { if e.preds[l.pred + k] < v.b { let x = e.args[v.a + k]; if e.vals[x].op != V_BAD || e.vals[x].a != W_REGISTER.to_u32() || e.vals[x].b >= 32 || (LOST >> e.vals[x].b) & 1 == 0 { return 0 }; bad = x } }
+    if bad == 0 { return 0 }
+    if e.is_read_in(i, v.b, 3) { bad } else { 0 }
+}
+/// Whether value `i` is read in block `b`, or in the block that everybody goes to from there, where it goes into another value.
+priv fn Engine.is_read_in(e: Engine, i: u32, b: u32, deep: u32) -> bool {
+    let l = e.blocks[b]
+    let u = e.fates[i].first_use
+    let on = false
+    while u != 0 { let y = e.uses[u]; if y.time >> 2 >= l.fx && y.time >> 2 < l.end { if y.time & 3 != 1 { return true }; on = true }; u = y.next }
+    if !on || deep == 0 || l.on == NONE || e.fx[l.end - 1].kind != E_JUMP { return false }
+    let j = e.blocks[l.on].phis
+    while j != 0 { let v = e.vals[j]; for k in 0..v.c { if e.args[v.a + k] == i && e.is_read_in(j, l.on, deep - 1) { return true } }; j = e.fates[j].next }
+    false
+}
+/// Everything that uses value `i` is known: decide what becomes of it, and tell its operands.
+priv fn Engine.judge(mut e: Engine, i: u32) fails { Refused } {
+    let v = e.vals[i]
+    let f = e.fates[i]
+    if f.need > v.size { f.need = v.size }
+    if v.op != V_STACK { f.need = if f.need == 3 { 4 } else if f.need > 4 && f.need < 8 { 8 } else { f.need } }
+    e.fates[i].need = f.need
+    e.reader = f.by
+    // Where its operands are evaluated, and as what else than what the operation says.
+    let at = f.at
+    let maybe = f.how & U_MAYBE
+    match v.op {
+        V_CONST => return,
+        V_BAD => { e.culprit = i; fail Refused { why: v.a.to_u8(), at: v.b } }
+        V_STACK => {
+            let off = v.a.to_i32()
+            if !e.is_shared(off) { e.shared_after_all(off); return }
+            e.places.push(Place { off, size: f.direct.to_u32(), ty: f.elem, taken: f.uses > f.next, roams: f.round, read: f.how & U_NUMBER != 0, put: f.how & U_PUT != 0 })
+            return
+        }
+        V_PARAM | V_THREAD => { e.fates[i].named = true; return }
+        V_PHI => {
+            e.fates[i].named = true
+            e.reader = 0
+            let l = e.blocks[v.b]
+            if l.head { let x = e.needs_first(i, l); if x != 0 { e.culprit = x; fail Refused { why: e.vals[x].a.to_u8(), at: e.vals[x].b } } }
+            e.fates[i].next = l.phis
+            e.blocks[v.b].phis = i
+            for k in 0..v.c {
+                let p = e.preds[l.pred + k]
+                let x = e.args[v.a + k]
+                if x == i { e.note_read(i, time_copy(e.blocks[p].end - 1), 0) }
+                if e.vals[x].op == V_BAD { e.with_void.push(i) }
+                if x >= i || e.is_void(x) { continue }
+                if e.vals[x].op == V_STACK { e.fates[x].round = true }
+                e.use_(x, time_copy(e.blocks[p].end - 1), f.need, f.how & ~U_MAYBE)
+                if f.elem != 0 { e.fates[x].elem = meet_types(e.fates[x].elem, f.elem) }
+            }
+            return
+        }
+        V_CALL => {
+            // Its value can stand inside of the next statement, if nothing there is read from memory and nothing stands between.
+            let k = v.a
+            let next = k + 1
+            if f.uses == 1 && at >> 2 == next && next < e.blocks[v.block].end && maybe == 0 && !e.fx[next].reads && !e.fx[next].busy { e.fx[k].inside = true } else { e.fates[i].named = true }
+            return
+        }
+        V_LOAD => {
+            let ty = type_from(f.how, f.need)
+            if f.uses == 2 && e.reads_again(v, f) {
+                let u = f.first_use
+                while u != 0 { let y = e.uses[u]; e.fx[y.time >> 2].reads = true; e.reader = y.by; e.points(v.a, y.time, ty); u = y.next }
+                if e.vals[v.a].op == V_STACK { e.fates[v.a].how = e.fates[v.a].how | U_NUMBER }
+                if maybe != 0 { e.fates[v.a].how = e.fates[v.a].how | U_MAYBE }
+                return
+            }
+            if f.uses == 1 && e.can_move(v, at >> 2) { e.fx[at >> 2].reads = true } else { at = e.set_named(i, v) }
+            e.points(v.a, at, ty)
+            if e.vals[v.a].op == V_STACK { e.fates[v.a].how = e.fates[v.a].how | U_NUMBER }
+            if maybe != 0 && !e.fates[i].named { e.fates[v.a].how = e.fates[v.a].how | U_MAYBE }
+            return
+        }
+        V_DATA => {
+            // Read from memory too: it stands where that is still the same.
+            if f.uses == 1 && e.can_move(v, at >> 2) { e.fx[at >> 2].reads = true } else { at = e.set_named(i, v) }
+            e.use_(v.a, at, 8, if maybe != 0 && !e.fates[i].named { U_MAYBE } else { 0 })
+            return
+        }
+        _ => {}
+    }
+    if f.round && (v.op == V_ZEXT || v.op == V_TRUNC) { e.fates[v.a].round = true }
+    let times: u32 = 1
+    if f.uses > 1 {
+        // Written again each time, if it is short.
+        let short = v.op == V_ADD && e.is_const(v.b) || v.op == V_TRUNC || v.op == V_ZEXT || v.op == V_SEXT || f.uses == 2 && v.op >= V_EQ && v.op <= V_SLE && e.is_const(v.b)
+        if short && !(f.round && v.op == V_ADD) { times = 2 } else { at = e.set_named(i, v); maybe = 0 }
+    }
+    if v.op == V_NAMED { if is_intrinsic(v.which.to_u32()) { e.intrinsic_uses(v.which.to_u32(), v.a, v.b, at, maybe); return }; let s = if v.which.to_u32() < N_LIBRARY { N_LOW } else { sign_of_named(v.which.to_u32()) }; let how = if is_real_name(v.which) { U_REAL } else if v.size == 8 || s == N_LOW { 0 } else if s == N_SIGNED { U_SIGNED } else { U_UNSIGNED }; for k in 0..v.b { let x = e.args[v.a + k]; e.use_(x, at, e.vals[x].size, how | maybe) }; return }
+    if v.op >= V_OTHER { e.other_uses(i, v, at, maybe)?; return }
+    let need = f.need
+    let size = v.size
+    let (need_a, how_a, need_b, how_b): (u8, u8, u8, u8) = match v.op {
+        V_ADD | V_SUB | V_MUL | V_AND | V_OR | V_XOR => (need, U_NUMBER, need, U_NUMBER),
+        V_NEG | V_NOT => (need, U_NUMBER, 0, 0),
+        V_SHL => (shift_width(e.is_const(v.b), e.vals[v.b].a, need, size), U_NUMBER, 1, 0),
+        V_SHR => (size, U_UNSIGNED, 1, 0),
+        V_SAR => (size, U_SIGNED, 1, 0),
+        V_DIV | V_REM => (size, U_UNSIGNED, size, U_UNSIGNED),
+        V_IDIV | V_IREM => (size, U_SIGNED, size, U_SIGNED),
+        V_ZEXT => { let s = e.vals[v.a].size; (std.num.min(need, s), if need > s { U_UNSIGNED } else { 0 }, 0, 0) }
+        V_SEXT => { let s = e.vals[v.a].size; (std.num.min(need, s), if need > s { U_SIGNED } else { 0 }, 0, 0) }
+        // What its lower half is used as, it is. One byte says nothing of the rest.
+        V_TRUNC => (need, if need < 4 || e.vals[v.a].op == V_STACK { 0 } else { f.how & (U_SIGNED | U_UNSIGNED | U_NUMBER) }, 0, 0),
+        V_JOIN => {
+            // The lower part alone, if nobody looks further.
+            let low = e.vals[v.b].size
+            if need <= low { e.use_(v.b, at, need, maybe); return }
+            // Whoever reads what nobody has put there does not care what it is. Behind a call it is what the call gives: `widen_results`.
+            if e.vals[v.b].op != V_CALL && e.is_empty(v.a, 3, low) { e.hollow_from(v.a, 3); e.vals[i] = Value { op: V_ZEXT, a: v.b, b: 0, c: 0, ..v }; e.use_(v.b, at, low, U_UNSIGNED | maybe); return }
+            (if v.c != 0 { need } else { e.vals[v.a].size }, 0, low, U_UNSIGNED)
+        }
+        // Compared with a number it is a number. With 0, or with each other, eight bytes may as well be addresses.
+        V_EQ | V_NE => { let s = e.vals[v.a].size; let how = if s < 8 || s == 8 && e.is_const(v.b) && e.vals[v.b].number() != 0 { U_NUMBER } else { 0u8 }; (s, how, s, how) }
+        V_LT | V_LE => { let s = e.vals[v.a].size; (s, U_UNSIGNED, s, U_UNSIGNED) }
+        V_SLT | V_SLE => { let s = e.vals[v.a].size; (s, U_SIGNED, s, U_SIGNED) }
+        V_FLT | V_FLE | V_FEQ => { let s = e.vals[v.a].size; (s, U_REAL, s, U_REAL) }
+        // Written as `NAN(a) || NAN(b)`.
+        V_FUNO => { let s = e.vals[v.a].size; (s, U_REAL, s, if v.a != v.b { U_REAL | U_MAYBE } else { U_REAL }) }
+        V_LNOT | V_EITHER | V_BOTH => (1, 0, 1, U_MAYBE),
+        V_PICK => (1, 0, need, (if f.how & U_LANES != 0 { f.how } else { f.how & (U_SIGNED | U_UNSIGNED | U_REAL | U_NUMBER) }) | U_MAYBE),
+        V_FADD | V_FSUB | V_FMUL | V_FDIV | V_FNEG | V_FABS | V_FSQRT => (size, U_REAL, size, U_REAL),
+        V_I2F => (e.vals[v.a].size, U_SIGNED, 0, 0),
+        V_F2I | V_F2F => (e.vals[v.a].size, U_REAL, 0, 0),
+        _ => fail Refused { why: W_INSTRUCTION, at: v.at }
+    }
+    // The address of a variable of the frame goes on from here to somewhere that nobody can tell.
+    if v.op == V_ADD && !e.is_const(v.b) || v.op == V_PICK { for x in [v.a, v.b, v.c] { if e.vals[x].op == V_STACK { e.fates[x].round = true } } }
+    // Sums of an address are addresses, as far as anybody knows; the sign of a number that is only added to does not show.
+    if need_a == 0 { need_a = 1 }
+    let two = v.op == V_ADD || v.op == V_SUB || v.op >= V_MUL && v.op <= V_SHL || v.op >= V_DIV && v.op <= V_IREM || v.op == V_SHR || v.op == V_SAR || v.op == V_JOIN || v.op >= V_EQ && v.op <= V_FUNO || v.op == V_EITHER || v.op == V_BOTH || v.op == V_PICK || v.op >= V_FADD && v.op <= V_FDIV
+    if times == 1 {
+        e.use_(v.a, at, need_a, how_a | maybe)
+        if two { e.use_(v.b, at, need_b, how_b | maybe) }
+    } else {
+        // Wherever its text stands, its operands are read.
+        let u = e.fates[i].first_use
+        while u != 0 {
+            let y = e.uses[u]
+            e.reader = y.by
+            e.use_(v.a, y.time, need_a, how_a | maybe)
+            if two { e.use_(v.b, y.time, need_b, how_b | maybe) }
+            u = y.next
+        }
+    }
+    if v.op == V_PICK { e.use_(v.c, at, need_b, how_b | maybe) }
+}
+/// How many bytes a left shift is calculated with: as few as somebody looks at, if C allows to shift them that far.
+@inline
+fn shift_width(known: bool, by: u32, need: u8, size: u8) -> u8 { if known && by < 32 { need } else { size } }
+/// Variables of a block are written in the order of their places, which is that of their numbers but for what was a value where ways meet and is read at the start
+/// of the block now (`V_DATA`): it may have been asked for late. Value `i` stands behind those.
+@inline(never)
+priv fn Engine.place_named(mut e: Engine, i: u32, v: Value) {
+    let k = e.blocks[v.block].named
+    let next = e.fates[k].next
+    while next != 0 && e.vals[next].at < v.at { k = next; next = e.fates[k].next }
+    e.fates[i].next = next
+    e.fates[k].next = i
+}
+/// It becomes a variable, which is written where the value was made. The time at which its operands are read.
+priv fn Engine.set_named(mut e: Engine, i: u32, v: Value) -> u32 {
+    e.fates[i].named = true
+    e.reader = i
+    let first = e.blocks[v.block].named
+    if first != 0 && e.vals[first].at < v.at { e.place_named(i, v) } else {
+        e.fates[i].next = first
+        e.blocks[v.block].named = i
+    }
+    e.fx[v.at].busy = true
+    time_before(v.at)
+}
+/// Whether both that use what `v` reads may read it for themselves: nothing was written since, the text is short, and nothing gets a name for it instead.
+priv fn Engine.reads_again(e: Engine, v: Value, f: Fate) -> bool {
+    if v.size > 8 || f.round || f.how & U_LANES != 0 || e.trying && e.handlers.labels { return false }
+    let u = f.first_use
+    // What goes into a variable where ways meet may be that variable.
+    while u != 0 { let y = e.uses[u]; if y.time & 3 == 1 || e.fx[y.time >> 2].age != v.b { return false }; u = y.next }
+    let a = e.vals[v.a]
+    let base = if a.op == V_ADD && e.is_const(a.b) { a.a } else { v.a }
+    let op = e.vals[base].op
+    // Used once more already, it has a name with two uses more.
+    op == V_CONST || op == V_PARAM || op == V_PHI || op == V_STACK || e.fates[base].uses > 0 && (op == V_LOAD || op == V_CALL)
+}
+/// Whether what was read by `v` is still the same right before effect `at`.
+fn Engine.can_move(e: Engine, v: Value, at: u32) -> bool {
+    // In a `__try` it can raise an exception: it stays there.
+    if e.trying && e.handlers.labels && (at < e.blocks[v.block].fx || at >= e.blocks[v.block].end) { return false }
+    if v.b == e.fx[at].age { return true }
+    // Stores in between that surely write somewhere else.
+    if at >= e.blocks[v.block].end || at < v.at || at - v.at > 8 { return false }
+    for k in v.at..at { if !e.passes(e.fx[k], v.a, if v.op == V_DATA { 32 } else { v.size }) { return false } }
+    true
+}
+/// Two stretches of memory that have the same base and do not touch.
+fn Engine.apart(e: Engine, a: u32, size_a: u8, b: u32, size_b: u8) -> bool {
+    let p = e.split(a)
+    let q = e.split(b)
+    // The frame is none of the program's own places.
+    if p.0 <= 1 && q.0 <= 1 && p.0 != q.0 { return true }
+    p.0 == q.0 && (p.1 + size_a.to_i64() <= q.1 || q.1 + size_b.to_i64() <= p.1)
+}
+/// An address as a base and a distance. Without a base it is 0, of the stack 1.
+@inline
+fn Engine.split(e: Engine, a: u32) -> (u32, i64) {
+    let v = e.vals[a]
+    if v.op == V_CONST { return (0, v.number().to_i64()) }
+    if v.op == V_STACK { return (1, v.a.to_i32().to_i64()) }
+    if v.op == V_ADD && e.is_const(v.b) { return (v.a, e.vals[v.b].number().to_i64()) }
+    (a, 0)
+}

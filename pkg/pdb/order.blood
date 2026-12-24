@@ -1,0 +1,244 @@
+namespace pdb
+
+// All types of a file in the order in which Ghidra makes them. Only for comparing with it: types made on demand are right without
+// this. Ported from MultiphaseDataTypeResolver and the checks in each applier for what must be there first.
+//
+// Two things in Ghidra depend on the order. A type that is asked for while it is half made has its size but not its alignment
+// yet, so a structure that holds it can get padding it needs no more later. And an enum whose integer type was not used by any
+// type before gets one byte.
+
+@derive(Default)
+priv struct Order {
+    /// Records to make, the next at the end. One that is asked for again moves there and leaves `NONE` behind.
+    todo: Vec<u32> = []
+    place: Map<u32, u64> = Map.new()
+    /// For each type held by value: the structures, unions and arrays that hold it.
+    holders: Map<u32, Vec<u32>> = Map.new()
+    /// How often each was looked at. A damaged file can have types that wait for each other.
+    looks: Map<u32, u32> = Map.new()
+    /// Something was missing.
+    waits: bool = false
+}
+
+priv fn Order.ask(mut o: Order, i: u32) {
+    if o.place.lookup(i) is .Some(at) { if at + 1 == o.todo.len() { return () }; o.todo[at] = NONE }
+    o.place.insert(i, o.todo.len())
+    o.todo.push(i)
+}
+
+/// Make every type of the file. A record that cannot be made is left out, and `failed` counts it.
+pub fn Types.make_all(mut t: Types, p: Pdb, d: [u8], mut failed: u32) {
+    t.in_order = true
+    let o = Order {}
+    for i in p.types.first..p.types.end {
+        let k = p.full(i)
+        if t.known.contains(k) { continue }
+        o.ask(k)
+        while o.todo.len() > 0 {
+            let x = o.todo[o.todo.len() - 1]
+            if x == NONE { o.todo.truncate(o.todo.len() - 1); continue }
+            o.waits = false
+            let n = o.looks.lookup(x) ?? 0
+            o.looks.insert(x, n + 1)
+            let done = if n < 1000 { try t.apply(p, d, x, mut o) } else { try bad<()>("types that wait for each other") }
+            match done {
+                .Ok(_) => { if o.waits { continue } }
+                .Err(e) => { if !e.why.starts_with("a record that is no type") { failed += 1 }; t.known.insert(x, NONE) }
+            }
+            // Others may have been asked for before it failed.
+            let at = o.place.remove(x) ?? 0
+            if at + 1 == o.todo.len() { o.todo.truncate(at) } else { o.todo[at] = NONE }
+        }
+    }
+    t.in_order = false
+}
+
+/// Ask for the type of record `number` if it is not there. `filled`: with its members, as a base class must be.
+priv fn Types.want(t: Types, p: Pdb, mut o: Order, number: u32, filled: bool) {
+    let i = p.full(number)
+    if t.known.lookup(i) is .Some(k) { if k == NONE || !filled || t.dts[k].state == DONE { return () } }
+    // No type has this number, and `todo` means nothing by it.
+    if i == NONE { return () }
+    o.ask(i)
+    o.waits = true
+}
+
+priv fn Types.apply(mut t: Types, p: Pdb, d: [u8], i: u32, mut o: Order) fails { Bad } {
+    if is_simple(i) { let _ = t.of(p, d, i)?; return () }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, i, mut buf)?
+    let kind = u16_at(r, 0)?
+    match kind {
+        LF_MODIFIER => t.want(p, mut o, read_modifier(r)?.of, false),
+        LF_POINTER => t.want(p, mut o, read_pointer(r)?.to, false),
+        LF_ARRAY | LF_STRIDED_ARRAY => t.want(p, mut o, read_array(r)?.of, false),
+        LF_BITFIELD => t.want(p, mut o, read_bits(r)?.of, false),
+        LF_PROCEDURE | LF_MFUNCTION => {
+            let s = read_signature(r)?
+            t.want(p, mut o, s.result, false)
+            if s.arguments != 0 {
+                let more = std.bytes.Bytes.new()
+                let a = p.types.record(p.msf, d, s.arguments, mut more)?
+                for k in 0..list_count(a)? { t.want(p, mut o, list_item(a, k)?, false) }
+            }
+            if kind == LF_MFUNCTION { t.want(p, mut o, s.this, false); t.want(p, mut o, s.class, false) }
+        }
+        LF_VTSHAPE => {}
+        _ => {
+            if is_enum(kind) {
+                // It does not ask for its integer type, but takes one byte if that is not there.
+                let g = read_tag(r)?
+                let k = t.known.lookup(p.full(g.base)) ?? NONE
+                let len = if k == NONE { 1 } else { std.num.max(t.length(k), 1) }
+                let e = t.enum_of(p, d, i, r, g, len)?
+                t.known.insert(i, e)
+                return ()
+            }
+            if !is_tag(kind) { return bad("a record that is no type is used as one")? }
+            return t.apply_tag(p, d, i, read_tag(r)?, mut o)?
+        }
+    }
+    if o.waits { return () }
+    let k = t.of(p, d, i)?
+    if t.dts[k].kind == .Array { o.hold(t.dts[k].of, k) }
+}
+
+priv fn Order.hold(mut o: Order, part: u32, whole: u32) {
+    let v = o.holders.remove(part) ?? []
+    if v.is_empty() || v[v.len() - 1] != whole { v.push(whole) }
+    o.holders.insert(part, move v)
+}
+
+priv fn Types.apply_tag(mut t: Types, p: Pdb, d: [u8], i: u32, g: Tag, mut o: Order) fails { Bad } {
+    let s = t.of(p, d, i)?
+    // First bases, then methods, members, static members and pointers to tables, of all lists.
+    let buf = std.bytes.Bytes.new()
+    for step in 0u32..5 {
+        let list = g.fields
+        let more: u32 = 0
+        while list != 0 {
+            let f = p.types.record(p.msf, d, list, mut buf)?
+            if u16_at(f, 0)? != LF_FIELDLIST { return bad("a type's list of members is something else")? }
+            let c = Take {}
+            list = 0
+            while next_member(f, mut c)? is .Some(m) {
+                match m.kind {
+                    LF_INDEX => { list = m.ty; more += 1; if more > 100_000 { return bad("a list of members has no end")? } }
+                    LF_BCLASS | LF_BINTERFACE => if step == 0 { t.want(p, mut o, m.ty, true) },
+                    LF_VBCLASS | LF_IVBCLASS => if step == 0 { t.want(p, mut o, m.other, false); t.want(p, mut o, m.ty, true) },
+                    LF_ONEMETHOD => if step == 1 { t.want(p, mut o, m.ty, false) },
+                    LF_METHOD => if step == 1 {
+                        let methods = std.bytes.Bytes.new()
+                        let l = p.types.record(p.msf, d, m.ty, mut methods)?
+                        let q = Take {}
+                        while next_overload(l, mut q)? is .Some(x) { t.want(p, mut o, x.ty, false) }
+                    },
+                    LF_MEMBER => if step == 2 { t.want(p, mut o, m.ty, false) },
+                    LF_STMEMBER => if step == 3 { t.want(p, mut o, m.ty, false) },
+                    LF_VFUNCTAB | LF_VFUNCOFF => if step == 4 { t.want(p, mut o, m.ty, false) },
+                    _ => {}
+                }
+            }
+        }
+    }
+    if o.waits { return () }
+    t.fill(p, d, s, false)?
+    // For a union Ghidra never notes that it is filled, which only matters to classes that would have it as a base.
+    t.dts[s].state = DONE
+    t.hold_parts(s, mut o)
+    t.spread(s, mut o)
+}
+
+priv fn Types.hold_parts(t: Types, s: u32, mut o: Order) {
+    for x in t.composite(s).parts { let k = t.dts[x.ty].kind; if k == .Struct || k == .Union || k == .Array { o.hold(x.ty, s); if t.dts[x.ty].record == NONE && k != .Array { t.hold_parts(x.ty, mut o) } } }
+}
+
+/// `s` has its final size and alignment. Tell those that hold it, and so on.
+priv fn Types.spread(mut t: Types, s: u32, mut o: Order) {
+    let next: Vec<u32> = [s]
+    let steps: u32 = 0
+    while next.len() > 0 && steps < 1_000_000 {
+        steps += 1
+        let x = next[next.len() - 1]
+        next.truncate(next.len() - 1)
+        let v = o.holders.lookup(x) ?? []
+        for h in v {
+            let len = t.dts[h].len
+            let align = t.dts[h].align
+            if t.dts[h].kind == .Array { t.dts[h].len = t.dts[h].count.wrapping_mul(t.aligned_length(x)) } else if t.dts[h].state == DONE { t.tell(h, x) }
+            if t.dts[h].kind == .Array || t.dts[h].len != len || t.dts[h].align != align { next.push(h) }
+        }
+    }
+}
+
+// ---- Types that are the same
+
+/// Which types repeat another of the same name, as Ghidra decides when it files them: for each, the first one like it, or itself.
+pub fn Types.merged(t: Types) -> Vec<u32> {
+    let out: Vec<u32> = [i for i in 0..t.len()]
+    let named: Map<str, Vec<u32>> = Map.new()
+    for i in 0..t.len() {
+        let d = t.dts[i]
+        if d.global || d.kind == .Pointer || d.kind == .Array || d.kind == .Bits || d.kind == .Plain { continue }
+        let key = "${d.space}/${d.name}"
+        let v = named.remove(key) ?? []
+        for k in v { if t.is_same(k, i, false, 0) { out[i] = k; break } }
+        if out[i] == i { v.push(i) }
+        named.insert(move key, move v)
+    }
+    move out
+}
+
+/// Do two types have the same scopes and name?
+priv fn Types.has_name_of(t: Types, a: u32, b: u32) -> bool {
+    let x = ""
+    let y = ""
+    t.name(a, mut x)
+    t.name(b, mut y)
+    let i = a
+    let k = b
+    while t.dts[i].kind == .Pointer || t.dts[i].kind == .Array { if t.dts[i].of == NONE { break }; i = t.dts[i].of }
+    while t.dts[k].kind == .Pointer || t.dts[k].kind == .Array { if t.dts[k].of == NONE { break }; k = t.dts[k].of }
+    x == y && t.dts[i].space == t.dts[k].space
+}
+
+priv fn Types.is_same(t: Types, a: u32, b: u32, inside: bool, depth: u32) -> bool {
+    if a == b || depth > 60 { return true }
+    let x = t.dts[a]
+    let y = t.dts[b]
+    if x.kind != y.kind { return false }
+    let next = depth + 1
+    match x.kind {
+        .Pointer => {
+            if x.len != y.len { return false }
+            if x.of == NONE || y.of == NONE { return x.of == y.of }
+            if !t.has_name_of(x.of, y.of) { return false }
+            // Behind a second pointer the name is enough.
+            inside || t.is_same(x.of, y.of, true, next)
+        }
+        .Array => x.count == y.count && t.is_same(x.of, y.of, inside, next),
+        .Typedef => x.name == y.name && x.space == y.space && t.is_same(x.of, y.of, inside, next),
+        .Enum => {
+            if x.len != y.len || x.name != y.name || x.values.len() != y.values.len() { return false }
+            for v in x.values { let found = false; for w in y.values { if w.value == v.value && w.name == v.name { found = true; break } }; if !found { return false } }
+            true
+        }
+        .Function => {
+            if x.name != y.name || x.convention != y.convention || x.params.len() != y.params.len() || !t.is_same(x.of, y.of, inside, next) { return false }
+            for i in 0..x.params.len() { if !t.is_same(x.params[i], y.params[i], inside, next) { return false } }
+            true
+        }
+        .Struct | .Union => {
+            let c = t.composite(a)
+            let e = t.composite(b)
+            if c.pack != e.pack || c.min != e.min || (c.pack < 0 && !c.union && c.len != e.len) || c.parts.len() != e.parts.len() { return false }
+            for i in 0..c.parts.len() {
+                let q = c.parts[i]
+                let w = e.parts[i]
+                if (c.pack < 0 && q.offset != w.offset) || q.name != w.name || q.comment != w.comment || q.bits != w.bits || !t.is_same(q.ty, w.ty, inside, next) { return false }
+            }
+            true
+        }
+        _ => x.name == y.name,
+    }
+}

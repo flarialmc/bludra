@@ -1,0 +1,275 @@
+namespace share
+
+// Walks a function's code and separates what its bytes say from the addresses they refer to.
+
+/// How an address is used: a memory operand, its address taken, a call, the start of more code.
+pub const READ: u8 = 1
+pub const ADDRESS: u8 = 2
+pub const CALL: u8 = 4
+pub const CODE: u8 = 8
+
+/// One use of an address outside the function: the field at `at` in `Scan.code`, and which of `Scan.refs` it is.
+@derive(Copy)
+pub struct Use { pub at: u32, pub of: u32, pub kind: u8 }
+
+/// An address the function refers to. `uses` has every way it does.
+@derive(Copy)
+pub struct Ref { pub rva: u32, pub uses: u8 }
+
+/// Code read in one go. `anchor` is the reference it was reached by (`NONE` for the function itself), `rva` that plus a distance
+/// the code itself fixes, `at` where it is in `Scan.code`.
+@derive(Copy)
+pub struct Block { pub rva: u32, pub size: u32, pub at: u32, pub anchor: u32 }
+
+/// An immediate: where it is in `Scan.code`, and its bytes.
+@derive(Copy)
+pub struct Imm { pub at: u32, pub size: u32 }
+
+@derive(Copy)
+struct Todo { rva: u32, anchor: u32 }
+
+/// Code further from its anchor than this counts as somewhere else.
+const LOCAL: u32 = 0x4000
+/// Give up on functions with more code than this.
+const MAX_CODE: u64 = 0x200000
+/// Or with more pieces of it. Bytes that are no code lead anywhere, and each piece is compared with all others.
+const MAX_BLOCKS: u64 = 2048
+
+/// Reusable working memory for one thread, and the result of the last `run`.
+pub struct Scan {
+    /// The code with every field that refers outside it set to zero.
+    pub code: Vec<u8>
+    pub uses: Vec<Use>
+    /// In the order they first appear.
+    pub refs: Vec<Ref>
+    /// The function's own range first, then code reached by jumps out of it, in the order it is found.
+    pub blocks: Vec<Block>
+    /// In the order of `code`.
+    pub imms: Vec<Imm>
+    pub insns: u32 = 0
+    /// Has a jump that may go through a table.
+    pub tables: bool = false
+    /// The code is ARM64: `imms` is empty, and no address stands in 4 bytes of its own.
+    words: bool = false
+    /// ARM64: pages that the code takes. Their place is not in the key.
+    pub pages: Vec<u32>
+    near: Pages
+    held: Vec<u64>
+    /// After `loose_key`: what that key leaves out about addresses that are only taken.
+    pub taken: u64 = 0
+    /// A key was made after the last `run`, so `taken` and `sorted` are of this function.
+    keyed: bool = false
+    todo: Vec<Todo>
+    sorted: Vec<u64>
+    // A table from address to `refs`: entries of older functions have another stamp.
+    slots: Vec<u32>
+    stamps: Vec<u32>
+    stamp: u32 = 0
+}
+
+pub fn Scan.new() -> Scan {
+    let s = Scan { code: [], uses: [], refs: [], blocks: [], imms: [], pages: [], near: Pages.new(), held: [], todo: [], sorted: [], slots: [], stamps: [] }
+    for i in 0..1024 { let _ = i; s.slots.push(0); s.stamps.push(0) }
+    move s
+}
+
+@overflow(wrap)
+fn Scan.find(mut s: Scan, rva: u32, kind: u8) -> u32 {
+    let mask = s.slots.len() - 1
+    let i = ((rva * 0x9e3779b1) >> 8).to_u64() & mask
+    while s.stamps[i] == s.stamp {
+        let k = s.slots[i]
+        if s.refs[k].rva == rva { s.refs[k].uses = s.refs[k].uses | kind; return k }
+        i = (i + 1) & mask
+    }
+    let k = s.refs.len().to_u32()
+    s.refs.push(Ref { rva, uses: kind })
+    s.stamps[i] = s.stamp
+    s.slots[i] = k
+    if s.refs.len() * 2 > s.slots.len() { s.grow() }
+    k
+}
+
+@overflow(wrap)
+@cold
+fn Scan.grow(mut s: Scan) {
+    let n = s.slots.len() * 2
+    s.slots.clear()
+    s.stamps.clear()
+    for i in 0..n { let _ = i; s.slots.push(0); s.stamps.push(0) }
+    s.stamp = 1
+    for k in 0..s.refs.len() {
+        let i = ((s.refs[k].rva * 0x9e3779b1) >> 8).to_u64() & (n - 1)
+        while s.stamps[i] == 1 { i = (i + 1) & (n - 1) }
+        s.stamps[i] = 1
+        s.slots[i] = k.to_u32()
+    }
+}
+
+/// Which block has `rva`, or `NONE`.
+pub fn Scan.block_of(s: Scan, rva: u32) -> u32 {
+    for i in 0..s.blocks.len() {
+        let b = s.blocks[i]
+        if rva >= b.rva && rva - b.rva < b.size { return i.to_u32() }
+    }
+    NONE
+}
+
+/// Walk the function at `first`, whose own code ends before `last`. False if it cannot be shared: code this does not know or cannot read.
+pub fn Scan.run(mut s: Scan, p: Program, d: [u8], first: u32, last: u32) -> bool {
+    s.code.clear()
+    s.uses.clear()
+    s.refs.clear()
+    s.blocks.clear()
+    s.imms.clear()
+    s.todo.clear()
+    s.insns = 0
+    s.tables = false
+    s.pages.clear()
+    s.words = p.words
+    s.keyed = false
+    if s.stamp == 0xffffffff { for x in mut s.stamps { x = 0 }; s.stamp = 0 }
+    s.stamp += 1
+    if !s.block(p, d, first, last, NONE) { return false }
+    while !s.todo.is_empty() {
+        let t = s.todo[s.todo.len() - 1]
+        s.todo.truncate(s.todo.len() - 1)
+        if s.block_of(t.rva) != NONE { continue }
+        if !s.block(p, d, t.rva, 0, t.anchor) || s.code.len() > MAX_CODE || s.blocks.len() > MAX_BLOCKS { return false }
+    }
+    // An address outside the program, from code that is none. Below its start, 32 bits do not say where it is.
+    let end = p.end()
+    for r in s.refs { if r.rva >= end { return false } }
+    true
+}
+
+/// Read code from `from` to `last`, or when that is 0 to the first instruction that never goes on to the next.
+fn Scan.block(mut s: Scan, p: Program, d: [u8], from: u32, last: u32, anchor: u32) -> bool {
+    if p.words { return s.words(p, d, from, last, anchor) }
+    let zi = p.zone(from)
+    if zi == NONE { return false }
+    let z = p.zones[zi]
+    let own = last != 0
+    // Where already known code starts after this, which ends the block.
+    let limit = if own { last } else { z.first + z.stored }
+    if !own { for b in s.blocks { if b.rva > from && b.rva < limit { limit = b.rva } } }
+    let far = if own { from } else if anchor == NONE { s.blocks[0].rva } else { s.refs[anchor].rva }
+    let start = s.code.len().to_u32()
+    let at = from
+    let flow: Flow = .Next
+    // The length is what an index says; there is no more to read than the zone has.
+    if own { s.code.reserve(std.num.min(last - from, z.stored).to_u64()) }
+    while at < limit {
+        if !stored(z, d, at, 32) { return false }
+        let f = z.at + (at - z.first).to_u64()
+        let i = insn(d, f)
+        if i.len == 0 { return false }
+        let here = s.code.len()
+        s.code.push_bytes(d[f..f + i.len.to_u64()])
+        s.insns += 1
+        if i.table { s.tables = true }
+        if i.imm != 0 { s.imms.push(Imm { at: here.to_u32() + i.imm, size: i.imm_size }) }
+        let next = at + i.len
+        if i.disp != 0 {
+            let t = next.wrapping_add(std.bytes.load_u32_le(d, f + i.disp.to_u64()))
+            // Both in the function itself: the distance is part of the code.
+            if !(own && t >= from && t < last) { s.refer(here, i.disp, 4, t, if i.lea { ADDRESS } else { READ }) }
+        } else if i.rel != 0 {
+            let t = if i.rel_size == 1 { next.wrapping_add(d[f + i.rel.to_u64()].to_i8().to_i32().to_u32()) } else { next.wrapping_add(std.bytes.load_u32_le(d, f + i.rel.to_u64())) }
+            if i.flow is .Call { if !(own && t >= from && t < last) { s.refer(here, i.rel, i.rel_size, t, CALL) } }
+            else if own { if t < from || t >= last { let k = s.refer(here, i.rel, i.rel_size, t, CODE); s.todo.push(Todo { rva: t, anchor: k }) } }
+            else if t >= far && t - far < LOCAL { s.todo.push(Todo { rva: t, anchor }) }
+            else { let k = s.refer(here, i.rel, i.rel_size, t, CODE); s.todo.push(Todo { rva: t, anchor: k }) }
+        }
+        at = next
+        flow = i.flow
+        if !own && (flow is .End || flow is .Jump) { break }
+    }
+    if at > limit && own { return false }
+    s.blocks.push(Block { rva: from, size: at - from, at: start, anchor })
+    // What follows the last instruction is reached if it can go on, as a call that never returns looks.
+    if !(flow is .End || flow is .Jump) { s.todo.push(Todo { rva: at, anchor }) }
+    true
+}
+
+@inline
+fn Scan.refer(mut s: Scan, here: u64, field: u32, size: u32, rva: u32, kind: u8) -> u32 {
+    let at = here + field.to_u64()
+    if size == 4 { s.code.put_u32_le(at, 0) } else { s.code[at] = 0 }
+    let of = s.find(rva, kind)
+    s.uses.push(Use { at: at.to_u32(), of, kind })
+    of
+}
+
+/// The value of an immediate, without a sign.
+@inline
+pub fn Scan.immediate(s: Scan, i: u64) -> u64 {
+    let m = s.imms[i]
+    let at = m.at.to_u64()
+    if m.size == 4 { std.bytes.load_u32_le(s.code, at).to_u64() } else if m.size == 1 { s.code[at].to_u64() } else if m.size == 8 { std.bytes.load_u64_le(s.code, at) } else { s.code[at].to_u64() | (s.code[at + 1].to_u64() << 8) }
+}
+
+/// Which of `imms` has its first byte at `rva`, or `NONE`.
+pub fn Scan.immediate_at(s: Scan, rva: u32) -> u32 {
+    let b = s.block_of(rva)
+    if b == NONE { return NONE }
+    let at = s.blocks[b].at + (rva - s.blocks[b].rva)
+    let lo: u64 = 0
+    let hi = s.imms.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.imms[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    if lo < s.imms.len() && s.imms[lo].at == at { lo.to_u32() } else { NONE }
+}
+
+fn Scan.set_immediate(mut s: Scan, i: u64, v: u64) {
+    let m = s.imms[i]
+    for j in 0..m.size.to_u64() { s.code[m.at.to_u64() + j] = (v >> (8 * j)).to_u8() }
+}
+
+/// Which of `uses` has its field at `at` in `code`, or `NONE`.
+fn Scan.use_at(s: Scan, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = s.uses.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.uses[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    if lo < s.uses.len() && s.uses[lo].at == at { lo.to_u32() } else { NONE }
+}
+
+/// Where the byte at `rva` of the function's code is in `code`, or `NONE`.
+fn Scan.code_at(s: Scan, rva: u32) -> u32 { let b = s.block_of(rva); if b == NONE { NONE } else { s.blocks[b].at + (rva - s.blocks[b].rva) } }
+
+/// The address that the `LEA` takes whose distance is at `at` in `code`, or `NONE`. ARM64 has two instructions for it and no such distance.
+fn Scan.place_at(s: Scan, at: u32) -> u32 {
+    if s.words || at.to_u64() + 4 > s.code.len() { return NONE }
+    let u = s.use_at(at)
+    if u != NONE { return if s.uses[u].kind == ADDRESS { s.refs[s.uses[u].of].rva } else { NONE } }
+    // Inside the function: the distance is written there. Such an instruction ends with it.
+    for b in s.blocks { if at >= b.at && at - b.at < b.size { return (b.rva + (at - b.at) + 4).wrapping_add(std.bytes.load_u32_le(s.code, at.to_u64())) } }
+    NONE
+}
+
+/// What the function has from `lo` bytes before `rva` to `hi` bytes behind it: which references and pieces of its own code, in which
+/// order, and how far away if that is near; and what the section there is like. `key` or `loose_key` has to come first.
+///
+/// It always looks `REACH` further. Whoever asks which variable contains an address does not say where that one begins, and what the
+/// function reads or writes becomes a variable there, as wide as a register at most.
+fn Scan.around(s: Scan, p: Program, rva: u32, lo: u64, hi: u64) -> u64 {
+    let from = rva.to_u64() - std.num.min(rva.to_u64(), std.num.min(lo, 0xffffffff) + REACH)
+    let to = std.num.min(rva.to_u64() + std.num.min(hi, 0xffffffff) + REACH, 0xffffffff)
+    let h = Hash {}.word(p.props(rva).to_u64()).word(p.props(from.to_u32()).to_u64()).word(p.props(to.to_u32()).to_u64())
+    let a: u64 = 0
+    let b = s.sorted.len()
+    while a < b { let mid = (a + b) / 2; if s.sorted[mid] >> 32 < from { a = mid + 1 } else { b = mid } }
+    // A piece of code can begin before the range and reach into it.
+    let inside = s.block_of(rva)
+    if inside != NONE { h = h.word(inside.to_u64()).word((rva - s.blocks[inside].rva).to_u64()) }
+    while a < s.sorted.len() && s.sorted[a] >> 32 <= to {
+        let w = s.sorted[a]
+        a += 1
+        let away = (w >> 32).wrapping_sub(rva.to_u64())
+        // Only called: it has no place but its order.
+        if w & REF != 0 && s.refs[w & 0xffffffff & ~REF].uses & ~CALL == 0 && away != 0 { h = h.word(w & 0xffffffff); continue }
+        h = h.word(w & 0xffffffff).word(if away.wrapping_add(NEAR.to_u64()) <= 2 * NEAR.to_u64() { away } else { FAR })
+    }
+    h.key().a
+}
+const REACH: u64 = 64
+const FAR: u64 = 0x6661_7200_0000_0000

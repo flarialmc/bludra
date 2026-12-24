@@ -1,0 +1,306 @@
+namespace pdb
+
+// Reading a function's instructions before the decompiler does: which addresses they mention, and where the stack pointer is behind the
+// prolog, which places of variables on the stack count from.
+
+/// One for each thread.
+pub struct Code {
+    base: u64
+    /// Bytes from `base` that belong to the program.
+    size: u32 = 0
+    lifter: Vec<sleigh.Lifter> = []
+    code: sleigh.Pcode = sleigh.Pcode.new()
+    /// Addresses in the code, as found.
+    pub refs: Vec<Ref> = []
+    /// Numbers in the code that would be addresses if counted from the start of the image.
+    offsets: Vec<u32> = []
+    /// Where code of the function jumps to outside of the part being read.
+    jumps: Vec<u32> = []
+    /// Where the instructions of a function begin, in order: of the one at `steps_of`, and of which stretches of it; none if all of it was read.
+    steps: Vec<Step> = []
+    steps_of: u32 = NONE
+    swept: Vec<(u32, u32)> = []
+    /// Registers of the processor by name.
+    registers: Map<str, proto.Loc> = Map.new()
+    values: Vec<Value> = []
+}
+/// An address in the code, from the start of the image, and how many bytes are read or written there; 0 if only its address is taken.
+@derive(Copy)
+pub struct Ref { pub rva: u32, pub size: u32 = 0 }
+@derive(Copy)
+struct Step { rva: u32 }
+/// What a register holds while the prolog runs: so much more than the stack pointer had at the start, or a number.
+@derive(Copy)
+struct Value { space: u32, offset: u64, stack: bool, value: i64 }
+
+pub fn Code.new(p: Pdb, env: ir.Env, base: u64) -> Code {
+    let f = Code { base }
+    for s in p.sections { f.size = std.num.max(f.size, s.rva.wrapping_add(std.num.max(s.size, s.raw))) }
+    for r in env.arch.machine.registers { f.registers.insert(r.1.clone(), r.0) }
+    f
+}
+
+priv fn Code.note(mut f: Code, at: u64, size: u32) { if at >= f.base && at - f.base < f.size.to_u64() { f.refs.push(Ref { rva: (at - f.base).to_u32(), size }) } }
+
+/// More instructions than any function has.
+priv const MOST_STEPS: u64 = 1_000_000
+/// Translate the code from `first` on, `size` bytes, or with `flow` up to where it leaves for good.
+priv fn Code.sweep(mut f: Code, env: ir.Env, first: u32, size: u32, flow: bool) {
+    if env.code.is_empty() { return () }
+    let code = env.arch.machine.code
+    let at: u32 = 0
+    while at < size && f.steps.len() < MOST_STEPS {
+        let addr = f.base + first.to_u64() + at.to_u64()
+        let b = env.memory.bytes(ir.Addr { space: code, offset: addr }, 16)
+        let buf: [u8; 16] = [0; 16]
+        if b.len() < 16 {
+            // The last instruction of a section may be shorter than that.
+            for k in 0u64..16 { let q = env.memory.bytes(ir.Addr { space: code, offset: addr + k }, 1); if q.len() == 1 { buf[k] = q[0] } }
+            b = buf
+        }
+        f.code.clear()
+        let r = try f.lifter[0].lift(env.code[0], addr, std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8), mut f.code)
+        let len = match r { .Ok(n) => std.num.max(n, 1), .Err(_) => 0 }
+        // Not an instruction: a table between them, or its rest.
+        if len == 0 { if flow { return () }; at += 1; continue }
+        f.steps.push(Step { rva: first + at })
+        at += len
+        let ends = false
+        for i in 0..f.code.ops.len() {
+            let op = f.code.ops[i]
+            let vars = op.first.to_u64()
+            let n = vars + op.outs.to_u64() + op.ins.to_u64()
+            for k in vars..n {
+                let v = f.code.vars[k]
+                if v.space == code { f.note(v.offset, if op.code == ir.opc.CALL || op.code == ir.opc.BRANCH || op.code == ir.opc.CBRANCH { 0 } else { v.size }) } else if v.space == 0 && v.size == 8 { f.note(v.offset, 0); if v.offset >= 0x1000 && v.offset < f.size.to_u64() { f.offsets.push(v.offset.to_u32()) } }
+            }
+            if (op.code == ir.opc.BRANCH || op.code == ir.opc.CBRANCH) && f.code.vars[vars].space == code {
+                let to = f.code.vars[vars].offset
+                let start = f.base + first.to_u64()
+                if to < start || to >= start + (if flow { at } else { size }).to_u64() {
+                    if to >= f.base && to - f.base < f.size.to_u64() { f.jumps.push((to - f.base).to_u32()) }
+                    if op.code == ir.opc.BRANCH { ends = true }
+                }
+            }
+            if op.code == ir.opc.BRANCHIND || op.code == ir.opc.RETURN { ends = true }
+        }
+        if flow && ends { return () }
+    }
+}
+// ---- The stack
+
+priv fn Code.value(f: Code, v: sleigh.Var) -> Option<Value> {
+    if v.space == 0 { return .Some(Value { space: 0, offset: 0, stack: false, value: v.offset.to_i64() }) }
+    for x in f.values { if x.space == v.space && x.offset == v.offset { return .Some(x) } }
+    .None
+}
+/// Follow the first `size` bytes of a function, and note how far each register then is from the stack pointer at its start.
+priv fn Code.follow(mut f: Code, env: ir.Env, first: u32, size: u32) {
+    f.values.clear()
+    let code = env.arch.machine.code
+    let .Some(sp) = f.registers.lookup("RSP") else { return () }
+    f.values.push(Value { space: sp.space, offset: sp.offset, stack: true, value: 0 })
+    let at: u32 = 0
+    while at < size {
+        let addr = f.base + first.to_u64() + at.to_u64()
+        let b = env.memory.bytes(ir.Addr { space: code, offset: addr }, 16)
+        if b.len() < 16 { return () }
+        f.code.clear()
+        let r = try f.lifter[0].lift(env.code[0], addr, std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8), mut f.code)
+        let .Ok(len) = r else { return () }
+        at += std.num.max(len, 1)
+        for i in 0..f.code.ops.len() {
+            let op = f.code.ops[i]
+            // A call in a prolog only touches the pages of a big frame; it puts its own return address on the stack and takes it off.
+            if op.code == ir.opc.CALL { for x in mut f.values { if x.space == sp.space && x.offset == sp.offset { x.value += 8 } }; continue }
+            if op.outs == 0 { continue }
+            let k = op.first.to_u64()
+            let out = f.code.vars[k]
+            let a = f.value(f.code.vars[k + 1])
+            let new: Option<(bool, i64)> = match op.code {
+                ir.opc.COPY | ir.opc.INT_ZEXT => if a is .Some(x) { .Some((x.stack, x.value)) } else { .None },
+                ir.opc.INT_ADD => if a is .Some(x) && f.value(f.code.vars[k + 2]) is .Some(y) { if x.stack && y.stack { .None } else { .Some((x.stack || y.stack, x.value.wrapping_add(y.value))) } } else { .None },
+                ir.opc.INT_SUB => if a is .Some(x) && f.value(f.code.vars[k + 2]) is .Some(y) { if y.stack { .None } else { .Some((x.stack, x.value.wrapping_sub(y.value))) } } else { .None },
+                _ => .None,
+            }
+            f.values.retain { x => x.space != out.space || x.offset + 8 <= out.offset || out.offset + out.size.to_u64() <= x.offset }
+            if new is .Some(n) { f.values.push(Value { space: out.space, offset: out.offset, stack: n.0, value: n.1 }) }
+        }
+    }
+}
+/// `.pdata`
+const PDATA: u64 = 0x61_7461_6470_2e
+fn Code.prepare(mut f: Code, env: ir.Env) {
+    if !f.lifter.is_empty() || env.code.is_empty() { return () }
+    let l = sleigh.Lifter.new(env.code[0])
+    l.set_context(env.arch.context.at(proto.Addr { space: env.arch.machine.code, offset: 0 }).vals)
+    f.lifter.push(move l)
+}
+/// Follow the prolog. Its length is in the exception table; what the symbol says can include more.
+priv fn Code.follow_prolog(mut f: Code, p: Pdb, env: ir.Env, b: Body) {
+    let n = f.prolog_of(p, env, b.first)
+    if n == 0 { n = b.prolog }
+    f.follow(env, b.first, std.num.min(std.num.min(n, b.size), 0x1000))
+}
+/// How far the stack pointer is from where it was at the start of a function, once the prolog has run. Nothing if that is not clear.
+pub fn Code.stack_after(mut f: Code, p: Pdb, env: ir.Env, b: Body) -> Option<i64> {
+    f.prepare(env)
+    f.follow_prolog(p, env, b)
+    let .Some(sp) = f.registers.lookup("RSP") else { return .None }
+    for x in f.values { if x.space == sp.space && x.offset == sp.offset && x.stack { return .Some(x.value) } }
+    .None
+}
+/// How long the prolog is by the exception table, or 0.
+priv fn Code.prolog_of(f: Code, p: Pdb, env: ir.Env, rva: u32) -> u32 {
+    for s in p.sections {
+        if s.name != PDATA { continue }
+        let lo: u32 = 0
+        let hi = std.num.min(s.size, s.raw) / 12
+        while lo < hi { let mid = (lo + hi) / 2; if (f.word(env, s.rva + 12 * mid) ?? std.u32.MAX) <= rva { lo = mid + 1 } else { hi = mid } }
+        if lo == 0 || f.word(env, s.rva + 12 * (lo - 1)) != .Some(rva) { return 0 }
+        let .Some(unwind) = f.word(env, s.rva + 12 * (lo - 1) + 8) else { return 0 }
+        return ((f.word(env, unwind) ?? 0) >> 8) & 255
+    }
+    0
+}
+priv fn Code.word(f: Code, env: ir.Env, rva: u32) -> Option<u32> {
+    let b = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: f.base + rva.to_u64() }, 4)
+    if b.len() == 4 { .Some(std.bytes.load_u32_le(b, 0)) } else { .None }
+}
+
+/// Read all code that the decompiler will take for the function's: it follows jumps wherever they lead, to cold parts that the linker
+/// put elsewhere and into other functions. Of code that has no size, as much as goes on without a jump.
+pub fn Code.read_code(mut f: Code, p: Pdb, d: [u8], env: ir.Env, rva: u32, size: u32) fails { Bad } {
+    let from = f.refs.len()
+    let parts: Vec<(u32, u32)> = []
+    f.jumps.clear()
+    f.jumps.push(rva)
+    f.offsets.clear()
+    let k: u64 = 0
+    while k < f.jumps.len() && parts.len() < 256 && f.steps.len() < MOST_STEPS {
+        let at = f.jumps[k]
+        k += 1
+        let known = false
+        for x in parts { if at >= x.0 && at < x.1 { known = true; break } }
+        if known { continue }
+        let (first, len) = if at == rva && size > 0 { (at, size) } else { p.code_part(d, at)? ?? (at, 0) }
+        // No more than its section has.
+        let .Some((section, offset)) = p.section_of(first) else { continue }
+        len = std.num.min(len, std.num.max(p.sections[section - 1].size, p.sections[section - 1].raw) - offset)
+        let steps = f.steps.len()
+        f.sweep(env, first, if len > 0 { len } else { 0x1_0000 }, len == 0)
+        parts.push((first, if len > 0 { first + len } else if f.steps.len() > steps { f.steps[f.steps.len() - 1].rva + 1 } else { at + 1 }))
+    }
+    // Tables are often read as `__ImageBase + 0x70608 + index`.
+    let based = false
+    for i in from..f.refs.len() { if f.refs[i].rva == 0 { based = true; break } }
+    if based { for x in f.offsets { f.refs.push(Ref { rva: x }) } }
+    // What leads into the function itself needs no name, but for its start.
+    let to = from
+    for i in from..f.refs.len() {
+        let r = f.refs[i]
+        let inside = false
+        for x in parts { if r.rva > x.0 && r.rva < x.1 { inside = true; break } }
+        if !inside { f.refs[to] = r; to += 1 }
+    }
+    f.refs.truncate(to)
+    f.steps.sort_by { a, b => a.rva.cmp(b.rva) }
+}
+/// Where the last instruction in front of `set` begins, in the function at `rva` with `size` bytes. Its code is only read if somebody asks.
+fn Code.step_before(mut f: Code, p: Pdb, d: [u8], env: ir.Env, rva: u32, size: u32, set: u32) -> Option<u32> fails { Bad } {
+    if f.steps_of != rva { f.steps.clear(); f.swept.clear(); f.swept.push((rva, 0)); f.steps_of = rva }
+    if set == 0 { return .None }
+    if !f.swept.is_empty() {
+        let there = false
+        for x in f.swept { if set > x.0 && set - x.0 <= x.1 { there = true; break } }
+        if !there {
+            let (first, len) = if set > rva && set - rva <= size { (rva, size) } else { p.code_part(d, set - 1)? ?? (0, 0) }
+            if len == 0 || f.swept.len() > 256 { return .None }
+            f.swept.push((first, len))
+            f.prepare(env)
+            f.sweep(env, first, len, false)
+            f.refs.clear()
+            f.steps.sort_by { a, b => a.rva.cmp(b.rva) }
+        }
+    }
+    let lo: u64 = 0
+    let hi = f.steps.len()
+    while lo < hi { let mid = (lo + hi) / 2; if f.steps[mid].rva < set { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { .None } else { .Some(f.steps[lo - 1].rva) }
+}
+/// The function, or the cold part of one, that has the code at `rva`: where it starts and how long it is.
+priv fn Pdb.code_part(p: Pdb, d: [u8], rva: u32) -> Option<(u32, u32)> fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    if p.function_at(d, rva)? is .Some(x) { let s = read_symbol(p.symbol(d, x.module, x.at, mut buf)?)?; return if s.size > 0 { .Some((x.rva, s.size)) } else { .None } }
+    let .Some((section, offset)) = p.section_of(rva) else { return .None }
+    let .Some(module) = p.module_of(d, section, offset)? else { return .None }
+    let w = p.walk(module)
+    while p.next_symbol(d, mut w, mut buf)? is .Some((_, s)) {
+        if s.kind == S_SEPCODE && s.section == section && offset >= s.offset && offset - s.offset < s.size { return .Some((rva - (offset - s.offset), s.size)) }
+    }
+    .None
+}
+
+/// A register by CodeView's number: where it is and how big, or nothing.
+fn Code.register(f: Code, number: u32) -> Option<proto.Loc> {
+    // Parts of XMM registers have numbers of their own, which LLVM's table lacks: XMM0_0 and so on are 4 bytes, XMM0L and XMM0H 8.
+    let n = ""
+    if number >= 162 && number < 194 || number >= 260 && number < 292 {
+        let k = number - (if number < 194 { 162 } else { 260 })
+        let last: [str; 4] = ["a", "b", "c", "d"]
+        n = "XMM${k / 4 + (if number < 194 { 0 } else { 8 })}_D${last[(k % 4).to_u64()]}"
+    } else if number >= 194 && number < 210 || number >= 292 && number < 308 {
+        let k = number - (if number < 210 { 194 } else { 292 })
+        n = "XMM${k % 8 + (if number < 210 { 0 } else { 8 })}_Q${if k < 8 { "a" } else { "b" }}"
+    } else {
+        n = register_name(number)
+        if n.starts_with("XMM") && !n.contains("_") { n = "${n}_Qa" }
+    }
+    f.registers.lookup(n)
+}
+
+/// The register that offsets in the frame count from when a symbol does not name it.
+fn Body.pointer(b: Body, parameter: bool) -> u32 { match (b.flags >> (if parameter { 16 } else { 14 })) & 3 { 2 => CV_RBP, 3 => CV_R13, _ => CV_RSP } }
+const CV_RBP: u32 = 334
+const CV_RSP: u32 = 335
+const CV_R13: u32 = 341
+
+/// The records of a function's parameters, `this` first.
+fn Pdb.argument_records(p: Pdb, d: [u8], record: u32, mut out: Vec<u32>) fails { Bad } {
+    if is_simple(record) { return () }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, record, mut buf)?
+    let kind = u16_at(r, 0)?
+    if kind != LF_PROCEDURE && kind != LF_MFUNCTION { return () }
+    let s = read_signature(r)?
+    if s.this != 0 { out.push(s.this) }
+    if s.arguments == 0 { return () }
+    let l = p.types.record(p.msf, d, s.arguments, mut buf)?
+    if u16_at(l, 0)? != LF_ARGLIST { return () }
+    for k in 0..list_count(l)? { let a = list_item(l, k)?; if a != 0 { out.push(a) } }
+}
+
+
+/// Every place that the code of the function at `rva` refers to, each once and in order, for `Layer.prepare`. `size` is 0 if it is not known.
+pub fn Code.places(mut f: Code, p: Pdb, d: [u8], env: ir.Env, rva: u32, size: u32, mut out: Vec<u32>) fails { Bad } {
+    out.clear()
+    f.prepare(env)
+    f.refs.clear()
+    f.steps.clear()
+    f.swept.clear()
+    f.steps_of = rva
+    f.read_code(p, d, env, rva, size)?
+    // The decompiler reads constants, so what a constant pointer leads to matters as well.
+    let none = symbols.Table.new(false)
+    let count = f.refs.len()
+    for i in 0..count {
+        let r = f.refs[i]
+        let at = ir.Addr { space: env.arch.machine.code, offset: f.base + r.rva.to_u64() }
+        if r.size != 8 || env.symbols.property(none, at.to_proto()) & symbols.flag.READONLY == 0 { continue }
+        let b = env.memory.bytes(at, 8)
+        if b.len() == 8 { f.note(std.bytes.load_u64_le(b, 0), 0) }
+    }
+    for r in f.refs { if r.rva != rva { out.push(r.rva) } }
+    out.sort_unstable()
+    out.dedup()
+}

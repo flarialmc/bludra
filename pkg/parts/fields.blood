@@ -1,0 +1,655 @@
+namespace parts
+
+// Places on the stack that are used both whole and in parts: docs/status/packed.md. Not in the original.
+//
+//   xStack_40 = 1;  Stack_3f = 0;  p[5] = CONCAT71(Stack_3f, xStack_40);      Ghidra: two variables, joined where all of it is read
+//   xStack_40.f_0 = 1;  p[5] = xStack_40;                                      one variable with fields
+//
+// Heritage leaves such a place whole (`refine_range` with `Work.keep_reads`). Here it gets a structure type, whose fields are the parts that somebody
+// writes or reads. The symbol is locked, so the layout of the stack stays; Ghidra's own rule `piecestructure` then writes each part to its field.
+// The pass runs once, behind `fullloop`, when types are known.
+
+/// A part of a place that is used by itself: where it begins, its size, the best type somebody has for it, and how often it is used.
+@derive(Copy)
+struct Part {
+    at: u32 = 0
+    size: u32 = 0
+    ty: u32 = ir.NONE
+    uses: u32 = 1
+    /// Only constants are written there and nobody reads it by itself. That says little: compilers write texts in any pieces.
+    weak: bool = false
+}
+/// 1, 2, 4 or 8 bytes at a multiple of that: how compilers lay out fields.
+@inline
+priv fn Part.is_even(p: Part) -> bool { p.size & (p.size - 1) == 0 && p.at % p.size == 0 }
+
+/// A place that gets fields: where its values and fields are in `Work.found` and `Work.all`.
+@derive(Copy)
+struct Place {
+    at: u64 = 0
+    size: u32 = 0
+    first: u64 = 0
+    last: u64 = 0
+    part: u64 = 0
+    end: u64 = 0
+    /// The type of a vector that a value of the whole has, or `NONE`.
+    lanes: u32 = ir.NONE
+}
+
+/// An array of bytes that the layout of the stack has made up because nothing is known, and that nobody counts through: one object with fields.
+@derive(Copy)
+struct Object { at: u64 = 0, size: u32 = 0, part: u64 = 0, end: u64 = 0 }
+
+/// Memory of this package, kept from function to function.
+@derive(Default)
+pub struct Work {
+    /// The place that is looked at.
+    at: ir.Addr = ir.Addr {}
+    parts: Vec<Part> = []
+    /// The type of a vector that a value of the whole place has.
+    lanes: u32 = ir.NONE
+    kept: Vec<Part> = []
+    values: Vec<u32> = []
+    uses: Vec<(u32, u32)> = []
+    places: Vec<Place> = []
+    objects: Vec<Object> = []
+    /// Of all places: values that are written in parts, and the fields.
+    found: Vec<u32> = []
+    /// Values that are written in parts, of places that get no fields, and where these are.
+    loose: Vec<(u32, u64)> = []
+    /// Places without fields, how big, and what their values are.
+    numbers: Vec<(u64, u32, u32)> = []
+    all: Vec<Part> = []
+    /// Neighbouring writes: rows.blood.
+    bits: Vec<Bit> = []
+    /// Blocks with a write of less than 8 bytes to the stack, and those with two.
+    small: Vec<u32> = []
+    rows: Vec<u32> = []
+    /// How often `narrow_values` changed something in this function.
+    rounds: i32 = 0
+    /// The symbols that were made for places.
+    symbols: Vec<u32> = []
+    /// How many places got a type in the last function.
+    pub made: i32 = 0
+}
+
+/// The largest place that gets fields, and the largest object.
+priv const MOST: u32 = 16
+priv const MOST_OBJECT: u32 = 128
+/// Values of one place that are followed. Each call that may change it makes one, so a function of 60 KB has thousands.
+const MANY: u64 = 20000
+
+/// Give a structure type to each place on the stack that is used whole and in parts. Gives how many there are.
+pub fn stack_fields(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.places.clear()
+    w.found.clear()
+    w.loose.clear()
+    w.numbers.clear()
+    w.all.clear()
+    w.symbols.clear()
+    w.made = 0
+    let space = env.arch.machine.stack
+    let it = fd.begin_loc_space(space)
+    // Varnodes come in order of address, small ones first where they begin together.
+    while it != ir.NONE {
+        let from = fd.vars[it].off(fd)
+        let end = from.wrapping_add(fd.vars[it].size.to_u64())
+        let first = it
+        while it != ir.NONE {
+            let v = fd.vars[it]
+            if v.off(fd).wrapping_sub(from) >= end.wrapping_sub(from) { break }
+            let e = v.off(fd).wrapping_add(v.size.to_u64())
+            if e.wrapping_sub(from) > end.wrapping_sub(from) { end = e }
+            it = fd.next_loc(it)
+        }
+        let size = end.wrapping_sub(from)
+        if size > MOST.to_u64() || size < 2 { continue }
+        // Where arguments are passed and registers are saved there are no variables.
+        if !fd.syms.owns(fd.base, fd.syms.local_scope(), proto.Addr { space, offset: from }, size.to_i32()) { continue }
+        let n = w.found.len()
+        if w.look(mut fd, first, it, from, size.to_u32()) { let a = w.all.len(); for k in 0..w.kept.len() { let x = w.kept[k]; w.all.push(x) }; w.places.push(Place { at: from, size: size.to_u32(), first: n, last: w.found.len(), part: a, end: w.all.len(), lanes: w.lanes }) } else { for k in n..w.found.len() { let x = w.found[k]; w.loose.push((x, from)) }; w.found.truncate(n) }
+    }
+    w.find_objects(mut fd, env)
+    // Only now, because new varnodes on the stack would come into the walk.
+    let n: i32 = 0
+    for i in 0..w.objects.len() {
+        let o = w.objects[i]
+        w.kept.clear()
+        for k in o.part..o.end { let x = w.all[k]; w.kept.push(x) }
+        let k: u64 = 0
+        let ty = w.structure(mut fd, 0, o.size, mut k) catch { types.Bad { why } => fail ir.Lowlevel { why } }
+        if name_place(mut fd, env, o.at, o.size.to_i32(), ty, mut w.symbols)? { n += 1; tie(mut fd, space, o.at, o.size) }
+    }
+    for i in 0..w.places.len() {
+        let p = w.places[i]
+        let at = ir.Addr { space, offset: p.at }
+        for k in p.first..p.last { let vn = w.found[k]; w.plain(mut fd, vn, at)? }
+        if w.in_object(p.at) { continue }
+        w.kept.clear()
+        for k in p.part..p.end { let x = w.all[k]; w.kept.push(x) }
+        let k: u64 = 0
+        let ty = if p.lanes != ir.NONE && w.are_lanes(fd) { p.lanes } else { w.structure(mut fd, 0, p.size, mut k) catch { types.Bad { why } => fail ir.Lowlevel { why } } }
+        if name_place(mut fd, env, p.at, p.size.to_i32(), ty, mut w.symbols)? { n += 1; tie(mut fd, space, p.at, p.size) }
+    }
+    for i in 0..w.numbers.len() { let (off, size, ty) = w.numbers[i]; if !w.in_object(off) && name_place(mut fd, env, off, size.to_i32(), ty, mut w.symbols)? { n += 1; tie(mut fd, space, off, size) } }
+    // Elsewhere too the bytes that stay when others are written are known to be where they were, so nothing is written for them.
+    for i in 0..w.loose.len() {
+        let (vn, off) = w.loose[i]
+        let at = ir.Addr { space, offset: off }
+        if fd.vars[vn].is_live() && fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.PIECE { bring_home(mut fd, vn, at)? }
+    }
+    w.made = n
+    n
+}
+priv fn Work.in_object(w: Work, at: u64) -> bool { for o in w.objects { if at.wrapping_sub(o.at) < o.size.to_u64() { return true } }; false }
+/// Look for objects around the places that were found.
+priv fn Work.find_objects(mut w: Work, mut fd: ir.Fd, env: ir.Env) {
+    w.objects.clear()
+    let last: u64 = 0
+    for i in 0..w.places.len() {
+        let p = w.places[i]
+        if w.in_object(p.at) { continue }
+        let e = fd.syms.find_overlap(fd.base, fd.syms.local_scope(), proto.Addr { space: env.arch.machine.stack, offset: p.at }, p.size.to_i32())
+        if e == ir.NONE { continue }
+        let x = fd.syms.entry(fd.base, e)
+        let y = fd.syms.symbol(fd.base, x.symbol)
+        let (at, size) = (x.offset, x.size.to_u32())
+        let far = p.at.wrapping_sub(at)
+        // The symbol may begin behind the place; then `far` is huge.
+        if at == last || size <= p.size || size > MOST_OBJECT || far >= size.to_u64() || far + p.size.to_u64() > size.to_u64() { continue }
+        if y.is_type_locked() || y.is_name_locked() || y.category >= 0 || fd.types.at(y.ty).meta != types.TYPE_ARRAY || fd.types.at(fd.types.at(y.ty).elem).size != 1 { continue }
+        last = at
+        let part = w.all.len()
+        if w.object(mut fd, env, at, size) { w.objects.push(Object { at, size, part, end: w.all.len() }) } else { w.all.truncate(part) }
+    }
+}
+/// The fields of an object of `size` bytes at `at`, into `Work.all`. False if somebody counts through it, or points or reads across what would be a field.
+priv fn Work.object(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: u64, size: u32) -> bool {
+    let space = env.arch.machine.stack
+    let part = w.all.len()
+    let it = fd.begin_loc_addr(ir.Addr { space, offset: at })
+    while it != ir.NONE {
+        let from = fd.vars[it].off(fd)
+        if fd.vars[it].space != space || from.wrapping_sub(at) >= size.to_u64() { break }
+        let first = it
+        let end = from
+        while it != ir.NONE {
+            let v = fd.vars[it]
+            if v.space != space || v.off(fd).wrapping_sub(from) >= (if end == from { 1 } else { end.wrapping_sub(from) }) { break }
+            let e = v.off(fd).wrapping_add(v.size.to_u64())
+            if e.wrapping_sub(from) > end.wrapping_sub(from) { end = e }
+            it = fd.next_loc(it)
+        }
+        let far = from.wrapping_sub(at).to_u32()
+        let whole = end.wrapping_sub(from).to_u32()
+        if whole > MOST || far + whole > size { return false }
+        let known = false
+        for i in 0..w.places.len() { let p = w.places[i]; if p.at == from && p.size == whole { for k in p.part..p.end { let x = w.all[k]; x.at += far; w.all.push(x) }; known = true } }
+        if known { continue }
+        let best = ir.NONE
+        let vn = first
+        while vn != it {
+            if fd.vars[vn].size == whole { let t = fd.ty(vn); if best == ir.NONE || fd.types.rank(t, best) < 0 { best = t } }
+            vn = fd.next_loc(vn)
+        }
+        if best == ir.NONE { return false }
+        w.all.push(Part { at: far, size: whole, ty: best })
+    }
+    let base = fd.find_spacebase_input(space)
+    if base == ir.NONE { return true }
+    let r = fd.begin_descend(base)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let c = fd.ops[op].code
+        if (c != ir.opc.PTRSUB && c != ir.opc.INT_ADD) || !fd.vars[fd.input(op, 1)].is_constant() { continue }
+        let far = fd.vars[fd.input(op, 1)].off(fd).wrapping_sub(at)
+        if far >= size.to_u64() { continue }
+        let starts = far == 0
+        for k in part..w.all.len() { if w.all[k].at.to_u64() == far { starts = true } }
+        if !starts || is_counted_from(fd, fd.ops[op].out) { return false }
+    }
+    true
+}
+/// Whether something that is not a constant is added to an address.
+priv fn is_counted_from(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        match fd.ops[op].code {
+            ir.opc.PTRADD | ir.opc.INT_ADD => return true,
+            ir.opc.CAST | ir.opc.COPY | ir.opc.PTRSUB => if fd.input(op, 0) == vn && is_counted_from(fd, fd.ops[op].out) { return true },
+            ir.opc.MULTIEQUAL => return true,
+            _ => {}
+        }
+    }
+    false
+}
+/// A pointer may reach one part of a place and not another, and values of the second kind may be kept anywhere. As one variable all of them
+/// are tied to its address if one is.
+priv fn tie(mut fd: ir.Fd, space: u32, off: u64, size: u32) {
+    for set in [false, true] {
+        let tied = false
+        let vn = fd.begin_loc_addr(ir.Addr { space, offset: off })
+        while vn != ir.NONE {
+            let v = fd.vars[vn]
+            if v.space != space || v.off(fd).wrapping_sub(off) >= size.to_u64() { break }
+            if v.is_addr_tied() { tied = true }
+            if set && !v.is_free() { let new = !v.is_addr_tied(); fd.set_flags(vn, ir.vf.ADDRTIED | ir.vf.MAPPED); if new { fd.note_tied(vn) } }
+            vn = fd.next_loc(vn)
+        }
+        if !set && !tied { return }
+    }
+}
+/// Whether the varnodes `first` up to `last` are a place to give fields, and then which: used whole and in parts, and nobody counts, compares or
+/// follows a value of all of it, or makes one that way: such a value is a number or a pointer, which a structure cannot be in C. The values of the
+/// place are followed through copies; those that are written in parts come into `found`.
+priv fn Work.look(mut w: Work, mut fd: ir.Fd, first: u32, last: u32, from: u64, size: u32) -> bool {
+    w.parts.clear()
+    w.values.clear()
+    w.at = ir.Addr { space: fd.vars[first].space, offset: from }
+    let vn = first
+    while vn != last {
+        let v = fd.vars[vn]
+        if !v.is_free() {
+            if v.size == size { fd.set_mark(vn); w.values.push(vn) } else { let t = fd.ty(vn); w.add(mut fd, (v.off(fd) - from).to_u32(), v.size, t, is_only_written(fd, vn)); w.used(fd, vn) }
+        }
+        vn = fd.next_loc(vn)
+    }
+    let number = w.values.len() == 0
+    let i: u64 = 0
+    while i < w.values.len() && !number {
+        let x = w.values[i]
+        i += 1
+        number = w.values.len() > MANY || !w.written(mut fd, x, size) || !w.read(mut fd, x)
+    }
+    w.lanes = ir.NONE
+    for x in w.values { fd.clear_mark(x); let t = fd.ty(x); if fd.types.at(t).has(types.T_LANES) && fd.types.at(t).align == 4 { w.lanes = t } }
+    if number && w.values.len() > 0 && size <= 8 { w.whole_type(mut fd, first, last, size) }
+    !number && w.parts.len() > 0 && w.settle(size)
+}
+/// A place that holds a number or a pointer and is used in parts as well: note the best type that a value of the whole has. The layout of the stack would
+/// see uses that contradict each other and call the variable unknown, while its values are used as pointers.
+priv fn Work.whole_type(mut w: Work, mut fd: ir.Fd, first: u32, last: u32, size: u32) {
+    let best = ir.NONE
+    let cut = w.parts.len() > 0
+    let tied = false
+    let vn = first
+    while vn != last {
+        if fd.vars[vn].size == size && !fd.vars[vn].is_free() {
+            if fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.PIECE { cut = true }
+            if fd.vars[vn].is_addr_tied() { tied = true }
+            let t = fd.ty(vn)
+            let m = fd.types.at(t).meta
+            if m != types.TYPE_UNKNOWN && m != types.TYPE_STRUCT && (best == ir.NONE || fd.types.rank(t, best) < 0) { best = t }
+        }
+        vn = fd.next_loc(vn)
+    }
+    // What is not tied to its address keeps its freedom: a symbol would tie it.
+    if cut && tied && best != ir.NONE { w.numbers.push((w.at.offset, size, best)) }
+}
+/// How a value of the whole place is made. False if by counting.
+priv fn Work.written(mut w: Work, mut fd: ir.Fd, vn: u32, size: u32) -> bool {
+    let op = fd.vars[vn].def
+    if !fd.vars[vn].is_written() { return true }
+    match fd.ops[op].code {
+        ir.opc.COPY | ir.opc.INDIRECT => w.also(mut fd, fd.input(op, 0)),
+        ir.opc.MULTIEQUAL => { for k in 0..fd.num_input(op) { w.also(mut fd, fd.input(op, k)) } }
+        // A small number, and zeros above it. That alone makes no fields.
+        ir.opc.INT_ZEXT => if rest_of(fd, op) > 0 { w.found.push(vn) },
+        ir.opc.SUBPIECE | ir.opc.LOAD | ir.opc.CALL | ir.opc.CALLIND | ir.opc.CALLOTHER => {}
+        ir.opc.PIECE => { w.found.push(vn); w.pieces(mut fd, op, 0) }
+        ir.opc.INT_LEFT | ir.opc.INT_AND => {
+            let m = mask_of(fd, op)
+            if m.keep == 0 { return size > 8 }
+            w.found.push(vn)
+            let none = fd.unknown_type(m.zero)
+            w.add(mut fd, m.zero_at, m.zero, none, true)
+            w.also(mut fd, if m.whole != ir.NONE { m.whole } else { vn })
+        }
+        _ => return size > 8,
+    }
+    true
+}
+/// How many zeros a ZEXT puts above its input, if that is as much as one field can have and lies evenly; or 0.
+priv fn rest_of(fd: ir.Fd, op: u32) -> u32 {
+    let v = fd.vars[fd.input(op, 0)]
+    let low = v.size
+    let n = fd.vars[fd.ops[op].out].size - low
+    // All of it 0 is one statement.
+    if (if v.is_constant() { v.equals(fd, 0) } else { v.is_free() }) || (n != 1 && n != 2 && n != 4 && n != 8) || low % n != 0 { 0 } else { n }
+}
+/// Who reads a value of the whole place. False if somebody counts with it or follows it.
+priv fn Work.read(mut w: Work, mut fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        match fd.ops[op].code {
+            ir.opc.COPY | ir.opc.MULTIEQUAL => w.also(mut fd, fd.ops[op].out),
+            ir.opc.INDIRECT => if fd.input(op, 0) == vn { w.also(mut fd, fd.ops[op].out) },
+            ir.opc.PIECE | ir.opc.CALL | ir.opc.CALLOTHER | ir.opc.RETURN => {}
+            ir.opc.CALLIND => if fd.input(op, 0) == vn { return false },
+            ir.opc.STORE => if fd.input(op, 1) == vn { return false },
+            // Somebody writes a part, and the rest stays; or somebody reads what the mask keeps.
+            ir.opc.INT_AND => {
+                let m = mask_of(fd, op)
+                if m.whole != vn { return false }
+                let none = fd.unknown_type(m.keep)
+                w.add(mut fd, if m.zero_at == 0 { m.zero } else { 0 }, m.keep, none, false)
+            }
+            ir.opc.SUBPIECE => {
+                let out = fd.ops[op].out
+                // What is left of the old value when a part is written is no use of it.
+                let next = fd.lone_descend(out)
+                if next != ir.NONE && (fd.ops[next].code == ir.opc.PIECE || fd.ops[next].code == ir.opc.INT_ZEXT) && w.stays(fd, next) { continue }
+                let t = fd.ty(out)
+                w.add(mut fd, fd.vars[fd.input(op, 1)].off(fd).to_u32(), fd.vars[out].size, t, false)
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+/// Whether a value that is put together goes back to the place that is looked at.
+priv fn Work.stays(w: Work, fd: ir.Fd, op: u32) -> bool {
+    let vn = fd.ops[op].out
+    for i in 0..4u32 {
+        let _ = i
+        if fd.vars[vn].is_at(fd, w.at) || fd.vars[vn].is_mark() { return true }
+        let next = fd.lone_descend(vn)
+        if next == ir.NONE || fd.ops[next].out == ir.NONE { return false }
+        vn = fd.ops[next].out
+    }
+    false
+}
+/// Follow a varnode too.
+fn Work.also(mut w: Work, mut fd: ir.Fd, vn: u32) {
+    let v = fd.vars[vn]
+    if v.is_mark() || v.is_constant() || v.is_free() { return }
+    fd.set_mark(vn)
+    w.values.push(vn)
+}
+/// Ghidra's rules write "the lowest byte becomes 0" as `x & 0xffffffffffffff00` or as `zext(x.f1) << 8`. `zero` bytes at `zero_at` become 0, and
+/// `keep` bytes stay: those of `whole`, or all of `part`, or a constant.
+@derive(Copy)
+struct Mask { keep: u32 = 0, zero: u32 = 0, zero_at: u32 = 0, whole: u32 = ir.NONE, part: u32 = ir.NONE, value: u64 = 0 }
+priv fn mask_of(fd: ir.Fd, op: u32) -> Mask {
+    let x = fd.input(op, 0)
+    let k = fd.vars[fd.input(op, 1)]
+    let size = fd.vars[fd.ops[op].out].size
+    if !k.is_constant() { return Mask {} }
+    let v = fd.vars[x]
+    if fd.ops[op].code == ir.opc.INT_LEFT {
+        let low = (k.off(fd) / 8).to_u32()
+        if k.off(fd) % 8 != 0 || low == 0 || low >= size || low > 8 { return Mask {} }
+        if v.is_constant() { return if size - low <= 8 && v.off(fd) & num.mask(size - low) == v.off(fd) { Mask { keep: size - low, zero: low, value: v.off(fd) } } else { Mask {} } }
+        if !v.is_written() || fd.ops[v.def].code != ir.opc.INT_ZEXT { return Mask {} }
+        let part = fd.input(v.def, 0)
+        return if fd.vars[part].size == size - low && !fd.vars[part].is_free() { Mask { keep: size - low, zero: low, part } } else { Mask {} }
+    }
+    if size > 8 || v.is_constant() || v.is_free() { return Mask {} }
+    let zeros = ~k.off(fd) & num.mask(size)
+    if zeros == 0 || zeros == num.mask(size) { return Mask {} }
+    let from = zeros.trailing_zeros().to_u32()
+    let to = 64 - zeros.leading_zeros().to_u32()
+    if from % 8 != 0 || to % 8 != 0 || zeros >> from.to_u64() != num.mask((to - from) / 8) || (from != 0 && to != size * 8) { return Mask {} }
+    Mask { keep: size - (to - from) / 8, zero: (to - from) / 8, zero_at: from / 8, whole: x }
+}
+/// A value of a place that gets fields is written in parts: make it a PIECE if it is a mask, and put it where the place is.
+priv fn Work.plain(mut w: Work, mut fd: ir.Fd, vn: u32, at: ir.Addr) fails { ir.Lowlevel } {
+    let _ = w.made
+    if !fd.vars[vn].is_live() || !fd.vars[vn].is_written() { return }
+    let op = fd.vars[vn].def
+    let c = fd.ops[op].code
+    if c == ir.opc.INT_ZEXT {
+        let n = rest_of(fd, op)
+        if n == 0 { return }
+        fd.op_set_opcode(op, ir.opc.PIECE)
+        fd.op_insert_input(op, fd.new_constant(n, 0), 0)?
+    }
+    if c == ir.opc.INT_LEFT || c == ir.opc.INT_AND {
+        let m = mask_of(fd, op)
+        if m.keep == 0 { return }
+        let zero = fd.new_constant(m.zero, 0)
+        let rest = m.part
+        if m.whole != ir.NONE {
+            let part = fd.new_op(2, fd.op_addr(op))
+            fd.op_set_opcode(part, ir.opc.SUBPIECE)
+            rest = fd.new_unique_out(m.keep, part)?
+            fd.op_set_input(part, m.whole, 0)?
+            fd.op_set_input(part, fd.new_constant(4, if m.zero_at == 0 { m.zero.to_u64() } else { 0 }), 1)?
+            fd.op_insert_before(part, op)
+        } else { if rest == ir.NONE { rest = fd.new_constant(m.keep, m.value) } }
+        let ext = if m.part != ir.NONE { fd.vars[fd.input(op, 0)].def } else { ir.NONE }
+        fd.op_set_opcode(op, ir.opc.PIECE)
+        fd.op_set_input(op, if m.zero_at == 0 { rest } else { zero }, 0)?
+        fd.op_set_input(op, if m.zero_at == 0 { zero } else { rest }, 1)?
+        if ext != ir.NONE && fd.vars[fd.ops[ext].out].has_no_descend() { fd.op_destroy(ext) }
+    }
+    bring_home(mut fd, vn, at)?
+}
+/// A value that is put together from parts, and what stays of the old one, are said to be at the place where they end up, if nothing else reads or
+/// writes it in between.
+priv fn bring_home(mut fd: ir.Fd, vn: u32, at: ir.Addr) fails { ir.Lowlevel } {
+    let op = fd.vars[vn].def
+    if fd.ops[op].code == ir.opc.PIECE { rehome(mut fd, op, 0, at, fd.vars[fd.input(op, 1)].size)?; rehome(mut fd, op, 1, at, 0)? }
+    if fd.vars[vn].is_at(fd, at) { return }
+    // A temporary that goes nowhere but there.
+    let to = fd.lone_descend(vn)
+    if to == ir.NONE && fd.ops[op].code == ir.opc.PIECE && may_reach(fd, fd.input(op, 0)) && may_reach(fd, fd.input(op, 1)) {
+        // Others read it too: what is copied to the place is put together there once more.
+        let copies: Vec<u32> = []
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE { let r = fd.reader(it); if fd.ops[r].code == ir.opc.COPY && fd.vars[fd.ops[r].out].is_at(fd, at) { copies.push(r) }; it = fd.next_descend(it) }
+        let (hi, lo) = (fd.input(op, 0), fd.input(op, 1))
+        for r in copies { fd.op_set_all_input(r, [hi, lo])?; fd.op_set_opcode(r, ir.opc.PIECE) }
+        return
+    }
+    if to == ir.NONE || (fd.ops[to].code != ir.opc.INDIRECT && fd.ops[to].code != ir.opc.MULTIEQUAL && fd.ops[to].code != ir.opc.COPY) || !fd.vars[fd.ops[to].out].is_at(fd, at) { return }
+    if !is_quiet(fd, op, to, at, fd.vars[vn].size) { return }
+    let slot = fd.get_slot(to, vn)
+    let t = fd.ty(vn)
+    let now = fd.new_varnode_typed(fd.vars[vn].size, at, t)?
+    fd.op_set_output(op, now)?
+    fd.op_set_input(to, fd.ops[op].out, slot)?
+    fd.delete_unused(vn)?
+}
+/// Bytes that stay as they were when others are written are where they were: say so, and nothing is printed for them.
+priv fn rehome(mut fd: ir.Fd, piece: u32, slot: u64, at: ir.Addr, off: u32) fails { ir.Lowlevel } {
+    let part = fd.input(piece, slot)
+    let v = fd.vars[part]
+    if !v.is_written() || fd.ops[v.def].code != ir.opc.SUBPIECE || fd.lone_descend(part) == ir.NONE { return }
+    let whole = fd.vars[fd.input(v.def, 0)]
+    let home = fd.addr_add(at, off.to_i64())
+    if fd.vars[fd.input(v.def, 1)].off(fd) != off.to_u64() || !whole.is_at(fd, at) || v.is_at(fd, home) { return }
+    if !is_quiet(fd, v.def, piece, at, whole.size) { return }
+    let op = v.def
+    let t = fd.ty(part)
+    let now = fd.new_varnode_typed(v.size, home, t)?
+    fd.op_set_output(op, now)?
+    fd.op_set_input(piece, fd.ops[op].out, slot)?
+    fd.delete_unused(part)?
+}
+/// Whether no op between `op` and `to` reads or writes the place, so that the value can be there already.
+priv fn is_quiet(fd: ir.Fd, op: u32, to: u32, at: ir.Addr, size: u32) -> bool {
+    let join = fd.ops[to].code == ir.opc.MULTIEQUAL
+    if !join && fd.ops[to].block != fd.ops[op].block { return false }
+    let left: i32 = 100
+    let o = fd.next_in_block(op)
+    while o != ir.NONE && (join || o != to) {
+        left -= 1
+        if left == 0 { return false }
+        if (fd.ops[o].is_call() || fd.ops[o].code == ir.opc.STORE) && fd.changes_quietly(o, at, size) { return false }
+        for i in 0..fd.num_input(o) { let v = fd.vars[fd.input(o, i)]; if v.space == at.space && v.off(fd).wrapping_sub(at.offset).to_i64() < size.to_i64() && at.offset.wrapping_sub(v.off(fd)).to_i64() < v.size.to_i64() { return false } }
+        if fd.ops[o].out != ir.NONE { let v = fd.vars[fd.ops[o].out]; if v.space == at.space && v.off(fd).wrapping_sub(at.offset).to_i64() < size.to_i64() && at.offset.wrapping_sub(v.off(fd)).to_i64() < v.size.to_i64() { return false } }
+        o = fd.next_in_block(o)
+    }
+    // Into a MULTIEQUAL only from the block right before it.
+    if join { let b = fd.blocks[fd.ops[op].block]; return b.size_out() == 1 && b.get_out(0) == fd.ops[to].block }
+    true
+}
+priv fn Work.pieces(mut w: Work, mut fd: ir.Fd, op: u32, base: u32) {
+    let hi = fd.input(op, 0)
+    let lo = fd.input(op, 1)
+    let below = fd.vars[lo].size
+    for (vn, at) in [(lo, base), (hi, base + below)] {
+        let v = fd.vars[vn]
+        if v.is_written() && fd.ops[v.def].code == ir.opc.PIECE && fd.lone_descend(vn) != ir.NONE { w.pieces(mut fd, v.def, at); continue }
+        // The part that stays as it was.
+        if v.is_written() && fd.ops[v.def].code == ir.opc.SUBPIECE && fd.vars[fd.input(v.def, 1)].off(fd) == at.to_u64() && fd.vars[fd.input(v.def, 0)].is_at(fd, w.at) { continue }
+        let t = fd.ty(vn)
+        w.add(mut fd, at, v.size, t, v.is_constant() || is_only_written(fd, vn))
+    }
+}
+/// Whether a varnode is a constant written to its place, which nobody takes from there but to put the whole together.
+priv fn is_only_written(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() || fd.ops[v.def].code != ir.opc.COPY && fd.ops[v.def].code != ir.opc.SUBPIECE || !fd.vars[fd.input(v.def, 0)].is_constant() { return false }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let c = fd.ops[fd.reader(it)].code; if c != ir.opc.PIECE && c != ir.opc.INDIRECT && c != ir.opc.MULTIEQUAL { return false }; it = fd.next_descend(it) }
+    true
+}
+/// Count those who read a part too: each of them writes its name.
+priv fn Work.used(mut w: Work, fd: ir.Fd, vn: u32) {
+    let v = fd.vars[vn]
+    let n: u32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE && n < 50 { let c = fd.ops[fd.reader(it)].code; if c != ir.opc.PIECE && c != ir.opc.INDIRECT && c != ir.opc.MULTIEQUAL { n += 1 }; it = fd.next_descend(it) }
+    let at = v.off(fd).wrapping_sub(w.at.offset).to_u32()
+    for i in 0..w.parts.len() { if w.parts[i].at == at && w.parts[i].size == v.size { w.parts[i].uses += n } }
+}
+priv fn Work.add(mut w: Work, mut fd: ir.Fd, at: u32, size: u32, ty: u32, weak: bool) {
+    // Nothing in C has 12 bytes: several stores that somebody has joined.
+    if size > 8 && size < 16 && at % 8 == 0 { let none = fd.unknown_type(8); w.add(mut fd, at, 8, none, weak); none = fd.unknown_type(size - 8); w.add(mut fd, at + 8, size - 8, none, weak); return }
+    for i in 0..w.parts.len() {
+        if w.parts[i].at != at || w.parts[i].size != size { continue }
+        if fd.types.rank(ty, w.parts[i].ty) < 0 { w.parts[i].ty = ty }
+        w.parts[i].uses += 1
+        if !weak { w.parts[i].weak = false }
+        return
+    }
+    w.parts.push(Part { at, size, ty, weak })
+}
+/// Choose parts of which none lies across another, those first that look like fields and are used most, and put them in order, big ones first
+/// where they begin together. The same bytes can hold different things in different parts of a function.
+fn Work.settle(mut w: Work, size: u32) -> bool {
+    let weak: u32 = 0
+    for p in w.parts { if p.weak { weak += 1 } }
+    // More than two constants in pieces are a text, and not fields.
+    if weak > 2 { w.parts.retain { p => !p.weak } }
+    w.parts.sort_by { a, b => if a.weak != b.weak { a.weak.cmp(b.weak) } else if a.is_even() != b.is_even() { b.is_even().cmp(a.is_even()) } else if a.uses != b.uses { b.uses.cmp(a.uses) } else if a.at != b.at { a.at.cmp(b.at) } else { b.size.cmp(a.size) } }
+    w.kept.clear()
+    for p in w.parts {
+        let across = p.at + p.size > size
+        for q in w.kept {
+            let apart = p.at + p.size <= q.at || q.at + q.size <= p.at
+            let within = (p.at >= q.at && p.at + p.size <= q.at + q.size) || (q.at >= p.at && q.at + q.size <= p.at + p.size)
+            if !apart && (!within || !p.is_even()) { across = true }
+        }
+        if !across { w.kept.push(p) }
+    }
+    w.kept.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { b.size.cmp(a.size) } }
+    // A number or a pointer of which the halves are used more often than all of it: the fields are the halves.
+    for i in 0..w.kept.len() {
+        let p = w.kept[i]
+        let inside: u32 = 0
+        for q in w.kept { if q.size == 4 && !q.weak && q.at >= p.at && q.at + q.size <= p.at + p.size { inside += q.uses } }
+        if p.size == 8 && inside > p.uses { w.kept[i].size = 0 }
+    }
+    w.kept.retain { p => p.size > 0 }
+    w.kept.len() > 0
+}
+/// Whether all parts in `kept` can be lanes of a vector: floats, or bytes that nobody knows.
+priv fn Work.are_lanes(w: Work, fd: ir.Fd) -> bool {
+    for p in w.kept { let t = fd.types.at(p.ty); if p.at % 4 != 0 || p.size % 4 != 0 || t.meta != types.TYPE_UNKNOWN && t.meta != types.TYPE_FLOAT && !t.has(types.T_LANES) { return false } }
+    true
+}
+/// How much of a hole one field takes: as far as its address is even.
+fn gap(from: u32, to: u32) -> u32 {
+    let n: u32 = 8
+    while n > 1 && (from % n != 0 || from + n > to) { n = n / 2 }
+    n
+}
+/// The structure of `size` bytes at `at` with the parts in `kept` from number `i` on: `fields_4_4` has two of 4 bytes, `f_0` and `f_4`. What
+/// nobody uses fills the rest. A part that has parts is a structure too, unless it is known to be a number or a pointer.
+priv fn Work.structure(mut w: Work, mut fd: ir.Fd, at: u32, size: u32, mut i: u64) -> u32 fails { types.Bad } {
+    // Nothing but floats of 4 bytes side by side.
+    let floats: u32 = 0
+    for k in i..w.kept.len() { let p = w.kept[k]; if p.at >= at + size { break }; if p.size != 4 || (p.at - at) % 4 != 0 || fd.types.at(p.ty).meta != types.TYPE_FLOAT { floats = 0; break }; floats += 1 }
+    if floats >= 2 && floats * 4 == size && (size == 8 || size == 16) { while i < w.kept.len() && w.kept[i].at < at + size { i += 1 }; return expr.vector_type(mut fd, ir.packed.F4, size) }
+    let list: Vec<types.Field> = []
+    let end = at
+    while end < at + size {
+        // What lies inside of the part before.
+        while i < w.kept.len() && w.kept[i].at < end { i += 1 }
+        let next = if i < w.kept.len() && w.kept[i].at < at + size { w.kept[i].at } else { at + size }
+        if end < next {
+            let n = gap(end, next)
+            push_field(mut fd, mut list, end - at, n, ir.NONE)
+            end += n
+            continue
+        }
+        let p = w.kept[i]
+        i += 1
+        let ty = p.ty
+        if i < w.kept.len() && w.kept[i].at < p.at + p.size && fd.types.at(ty).meta == types.TYPE_UNKNOWN { ty = w.structure(mut fd, p.at, p.size, mut i)? }
+        push_field(mut fd, mut list, end - at, p.size, ty)
+        end += p.size
+    }
+    let name = "fields"
+    for x in list { name.push("_${fd.types.at(x.ty).size}") }
+    // Two places with fields of the same sizes but other types have two types.
+    let base = name.clone()
+    let n: u32 = 1
+    loop {
+        let known = fd.types.find(name, 0)
+        if known == types.NONE { break }
+        let same = fd.types.at(known).fields.len() == list.len()
+        if same { for k in 0..list.len() { if fd.types.at(known).fields[k].ty != list[k].ty { same = false } } }
+        if same { return known }
+        n += 1
+        name = "${base}_v$n"
+    }
+    let ty = fd.types.structure(name)?
+    fd.types.set_fields(ty, move list, [], size.to_i32(), 1, types.T_WHOLE)?
+    ty
+}
+priv fn push_field(mut fd: ir.Fd, mut list: Vec<types.Field>, at: u32, size: u32, ty: u32) {
+    let t = ty
+    if t == ir.NONE || fd.types.at(t).size != size.to_i32() || (fd.types.at(t).is_pieces() && fd.types.at(t).meta != types.TYPE_STRUCT) { t = fd.types.base(size.to_i32(), types.TYPE_UNKNOWN) }
+    list.push(types.Field { ident: at.to_i32(), offset: at.to_i32(), name: part_name(at), ty: t })
+}
+/// `f_4`, `f_c`: the offset is hexadecimal, as in `p->f_38` for a member without a name.
+priv fn part_name(at: u32) -> str { let hex: str = "0123456789abcdef"; let (hi, lo) = ((at >> 4).to_u64(), (at & 15).to_u64()); if hi == 0 { "f_${hex[lo..lo + 1]}" } else { "f_${hex[hi..hi + 1]}${hex[lo..lo + 1]}" } }
+/// A symbol with this type at a place, in the way of nothing that somebody has said about it.
+priv fn name_place(mut fd: ir.Fd, env: ir.Env, off: u64, size: i32, ty: u32, mut made: Vec<u32>) -> bool fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    let at = proto.Addr { space: env.arch.machine.stack, offset: off }
+    let ok: Result<bool, symbols.Bad> = try {
+        loop {
+            let e = fd.syms.find_overlap(fd.base, s, at, size)
+            if e == ir.NONE { break }
+            let x = fd.syms.entry(fd.base, e)
+            let y = fd.syms.symbol(fd.base, x.symbol)
+            // Part of something bigger, such as an array, or named by somebody.
+            if y.is_type_locked() || y.is_name_locked() || y.category >= 0 || x.offset.wrapping_sub(off) >= size.to_u64() || x.offset.wrapping_sub(off) + x.size.to_u64() > size.to_u64() { return false }
+            fd.syms.remove_symbol(fd.base, x.symbol)
+        }
+        let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, s, "", ty, at, proto.Addr {})?
+        let y = fd.syms.entry(fd.base, e).symbol
+        fd.syms.set_attribute(fd.base, fd.types, y, ir.vf.TYPELOCK)
+        made.push(y)
+        true
+    }
+    match ok { .Ok(yes) => yes, .Err(e) => fail ir.Lowlevel { why: e.why } }
+}
+/// The function is started over: take away the symbols that were made. They are locked, so they would stay and be there from the first pass on, where
+/// they end what a pointer may reach; writes behind them would seem to have no reader. Call it before `clear_analysis`.
+pub fn Work.forget(mut w: Work, mut fd: ir.Fd) {
+    for y in w.symbols { fd.syms.remove_symbol(fd.base, y) }
+    w.symbols.clear()
+}
+/// A function begins, or begins again.
+pub fn Work.begin(mut w: Work) { w.rounds = 0; w.symbols.clear() }

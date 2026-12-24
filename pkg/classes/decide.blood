@@ -1,0 +1,545 @@
+namespace classes
+
+// From what functions do to what they are.
+//
+// A constructor calls those of the bases, then stores the tables of its class, then makes the members. A destructor does the same
+// backwards. So of the tables that end up at one place of an object, the last one a constructor stores and the first one a
+// destructor stores is that of the class; the others are those of bases that were compiled into it.
+
+/// A slot of a table, to look up by function.
+@derive(Copy)
+struct Slot { function: u32, table: u32, slot: u32 }
+
+/// A stretch of code that has only one start: which way it goes through the tables of one object.
+@derive(Copy, Eq)
+enum Way { Makes, Destroys, Unsure }
+
+/// A table stored at an offset of an object, and the loop around that.
+@derive(Copy)
+struct Put { offset: i64, table: u32, at: u32, around: u32 }
+
+/// What one function stores into one object: a stretch of `Mind.puts`, by offset and then in the order of the code.
+@derive(Copy)
+struct Group { body: u32, kind: ValKind, base: u32, first: u32, count: u32 }
+
+struct Mind {
+    w: Walk
+    /// Positions in `Walk.bodies`, in the order of their addresses, and those addresses.
+    order: Vec<u32>
+    starts: Vec<u32>
+    tables: Vec<Table>
+    slots: Vec<Slot>
+    news: Vec<u32>
+    deletes: Vec<u32>
+    /// Cells with a pointer to an object that `operator new` asks for memory, with the size as its second argument.
+    pools: Vec<u32>
+    pures: Vec<u32>
+    /// For each body: what it does with its first argument, and whether it frees it, and with what size.
+    ways: Vec<Way>
+    frees: Vec<bool>
+    sizes: Vec<u32>
+    /// How far before its first argument the object starts that a function frees. Not 0 if it is called for a base inside.
+    backs: Vec<u32>
+    puts: Vec<Put>
+    /// By body, then by object. `this` has the group of the first argument for each body, or `NONE`.
+    groups: Vec<Group>
+    this: Vec<u32>
+    /// Instructions that `reaches` has read.
+    read: u64
+}
+
+fn slots_of(tables: [Table], m: Image, d: [u8]) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for t in 0..tables.len() { for k in 0..tables[t].count { out.push(Slot { function: m.pointer(d, tables[t].rva + 8 * k), table: t.to_u32(), slot: k }) } }
+    out.sort_by({ (a: Slot, b: Slot) -> Ordering => if a.function == b.function { pair(a.table, a.slot).cmp(pair(b.table, b.slot)) } else { a.function.cmp(b.function) } })
+    move out
+}
+/// The first slot with a function, or `NONE`.
+fn slot_with(slots: [Slot], function: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = slots.len()
+    while lo < hi { let mid = (lo + hi) / 2; if slots[mid].function < function { lo = mid + 1 } else { hi = mid } }
+    if lo < slots.len() && slots[lo].function == function { lo.to_u32() } else { NONE }
+}
+
+/// Every address where a table may start, with what is known of it so far.
+fn find_tables(m: Image, d: [u8], r: Rtti, w: Walk) -> Vec<Table> {
+    let known = tables_of(r, m, d)
+    let code = code_cells(m, d)
+    // What anything refers to begins something.
+    let starts: Vec<u32> = []
+    for t in known { starts.push(t.rva) }
+    for x in w.named { if code.has(x) { starts.push(x) } }
+    let pointed: Vec<u32> = []
+    for p in m.pointers {
+        if m.is_code(p) { continue }
+        let t = m.relative(m.read64(d, p))
+        if code.has(t) { starts.push(t); pointed.push(t) }
+    }
+    starts.sort()
+    starts.dedup()
+    let stored: Vec<u32> = []
+    for s in w.stores { if code.has(s.what) { stored.push(s.what) } }
+    stored.sort()
+    stored.dedup()
+    pointed.sort()
+    pointed.dedup()
+    let out: Vec<Table> = []
+    for i in 0..starts.len() {
+        let at = starts[i]
+        let stop = if i + 1 < starts.len() { starts[i + 1] } else { NONE }
+        let k = table_at(known, at)
+        if k != NONE { out.push(Table { count: m.run(d, at, stop), ..known[k] }); continue }
+        let proof: Proof = if position(stored, at) != NONE { .Stored } else if position(pointed, at) != NONE { .Pointed } else { continue }
+        // A table with a locator that is not one: the cell before belongs to the table before it.
+        out.push(Table { rva: at, count: m.run(d, at, stop), proof })
+    }
+    move out
+}
+
+fn Mind.body_at(k: Mind, function: u32) -> u32 { let i = position(k.starts, function); if i == NONE { NONE } else { k.order[i] } }
+priv fn Mind.sort_bodies(mut k: Mind) {
+    k.order.clear()
+    k.starts.clear()
+    for i in 0..k.w.bodies.len() { k.order.push(i.to_u32()) }
+    let b = std.mem.take(mut k.order)
+    b.sort_by({ (x: u32, y: u32) -> Ordering => k.w.bodies[x].first.cmp(k.w.bodies[y].first) })
+    for i in b { k.starts.push(k.w.bodies[i].first) }
+    k.order = move b
+}
+
+/// Count how often each function was called in a certain way, and give those with the most calls first.
+fn most(mut votes: Vec<u32>) -> Vec<(u32, u32)> {
+    votes.sort()
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < votes.len() { let j = i; while j < votes.len() && votes[j] == votes[i] { j += 1 }; out.push(((j - i).to_u32(), votes[i])); i = j }
+    out.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => pair(b.0, a.1).cmp(pair(a.0, b.1)) })
+    move out
+}
+
+/// How many instructions `reaches` reads for one program, all questions together. Without a table of exceptions every function is a leaf of any
+/// size, and three calls deep that did not end in four minutes for a program of 500 KB that was cut off.
+const MOST_READ: u64 = 2_000_000
+
+/// Whether a function comes to one of these imports within a few direct calls.
+priv fn Mind.reaches(mut k: Mind, sla: sleigh.Sla, m: Image, d: [u8], function: u32, cells: [u32], depth: u32) -> bool {
+    if m.jump_cell(d, function) is .Some(c) { return position(cells, c) != NONE }
+    if k.read >= MOST_READ { return false }
+    let f = m.bounds(d, function + 1)
+    // Of a leaf function only the start is known; the walk finds its end.
+    if f.0 != function || (f.1 - f.0 > 0x400 && m.function_at(function) != NONE) { return false }
+    let n = k.w.bodies.len()
+    let s = k.w.stores.len()
+    let c = k.w.calls.len()
+    let before = k.w.instructions
+    k.w.body(sla, m, d, f.0, f.1)
+    k.read += k.w.instructions - before
+    let to: Vec<u32> = []
+    let hit = false
+    for i in c..k.w.calls.len() { let x = k.w.calls[i]; if x.imported { hit = hit || position(cells, x.target) != NONE } else if x.target != NONE { to.push(x.target) } }
+    k.w.bodies.truncate(n)
+    k.w.stores.truncate(s)
+    k.w.calls.truncate(c)
+    if hit { return true }
+    if depth == 0 { return false }
+    for t in to { if k.reaches(sla, m, d, t, cells, depth - 1) { return true } }
+    false
+}
+
+fn cells_named(m: Image, names: [str]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in names { let c = m.import_named(n); if c != NONE { out.push(c) } }
+    out.sort()
+    move out
+}
+
+/// Find `operator new` and `operator delete`: functions that many places call with a constant size, for memory that then gets a table or by
+/// a virtual function that is given the object, and that lead to the allocator.
+priv fn Mind.find_allocators(mut k: Mind, sla: sleigh.Sla, m: Image, d: [u8]) {
+    // Without inlining, the functions that free an object name no table: look at some virtual functions.
+    let some: u32 = 0
+    for b in k.w.bodies { if slot_with(k.slots, b.first) != NONE { some += 1 } }
+    if some < 1000 {
+        let sites: Vec<u32> = []
+        let done: Vec<u32> = []
+        for b in k.w.bodies { done.push(b.first) }
+        done.sort()
+        for i in 0..std.num.min(k.slots.len(), 4000) { if i == 0 || k.slots[i].function != k.slots[i - 1].function { sites.push(k.slots[i].function + 1) } }
+        k.w.functions_at(sla, m, d, sites, done)
+    }
+    let this = Val { kind: .Argument }
+    let given: Vec<u32> = []
+    let freed: Vec<u32> = []
+    let plain: Vec<u32> = []
+    for b in k.w.bodies {
+        for s in b.stores..b.stores + b.store_count {
+            let x = k.w.stores[s]
+            if x.to.kind is .Result && x.to.off == 0 && table_at(k.tables, x.what) != NONE {
+                let c = k.w.calls[x.to.base]
+                if c.target != NONE && !c.imported && c.a.kind is .Constant && c.a.off > 0 { given.push(c.target) }
+            }
+        }
+        if slot_with(k.slots, b.first) == NONE { continue }
+        let last = NONE
+        for i in b.calls..b.calls + b.call_count {
+            let c = k.w.calls[i]
+            if c.target != NONE && c.a == this { last = if c.imported { NONE } else { c.target } }
+            if c.target != NONE && !c.imported && c.a == this && c.b.kind is .Constant && c.b.off >= 8 && c.b.off < 0x7fff_ffff { freed.push(c.target) }
+        }
+        // Without a size: a deleting destructor returns the object, and freeing it is the last thing it does with it.
+        if last != NONE && b.gives == this { plain.push(last) }
+    }
+    let get = cells_named(m, ["malloc", "_aligned_malloc", "??2@YAPEAX_K@Z", "HeapAlloc"])
+    let give = cells_named(m, ["free", "_aligned_free", "??3@YAXPEAX@Z", "??3@YAXPEAX_K@Z", "HeapFree"])
+    k.news = k.elect(sla, m, d, most(mut given), get)
+    k.deletes = k.elect(sla, m, d, most(mut freed), give)
+    for v in most(mut plain) {
+        if v.0 * 20 < k.slots.len().to_u32() / 100 { break }
+        if position(k.deletes, v.1) == NONE && k.reaches(sla, m, d, v.1, give, 3) { k.deletes.push(v.1); k.deletes.sort() }
+    }
+    for f in k.news.clone() {
+        let g = m.bounds(d, f + 1)
+        let marks = (k.w.bodies.len(), k.w.stores.len(), k.w.calls.len())
+        k.w.body(sla, m, d, g.0, g.1)
+        for i in marks.2..k.w.calls.len() { let y = k.w.calls[i]; if y.target == NONE && y.a.kind is .Global && y.a.off == 0 && y.b == (Val { kind: .Argument }) { k.pools.push(y.a.base) } }
+        k.w.bodies.truncate(marks.0)
+        k.w.stores.truncate(marks.1)
+        k.w.calls.truncate(marks.2)
+    }
+    k.pools.sort()
+    k.news.sort()
+    k.deletes.sort()
+}
+
+/// What a call asks for if it is one for memory, or 0: of `operator new`, also that of a class or library, or of the program's allocator,
+/// where the compiler put `operator new` in its place.
+fn Mind.asks(k: Mind, m: Image, y: Call) -> u32 {
+    let size = Val {}
+    if y.target == NONE { if y.a.kind is .Global && y.a.off == 0 && position(k.pools, y.a.base) != NONE { size = y.b } }
+    else if y.imported { let i = m.import_at(y.target); if i != NONE { let n = m.import_name(i); if n.len() > 3 && n[0] == '?' && n[1] == '?' && n[2] == '2' { size = y.a } } }
+    else if position(k.news, y.target) != NONE { size = y.a }
+    if size.kind is .Constant && size.off > 0 && size.off < 0x7fff_ffff { size.off.to_u32() } else { 0 }
+}
+
+/// Those that lead to the allocator, and the first if it has most of the votes: a program may replace the operators with functions that
+/// call its own allocator through a pointer.
+priv fn Mind.elect(mut k: Mind, sla: sleigh.Sla, m: Image, d: [u8], votes: Vec<(u32, u32)>, cells: [u32]) -> Vec<u32> {
+    let all: u32 = 0
+    for v in votes { all += v.0 }
+    let out: Vec<u32> = []
+    for i in 0..std.num.min(votes.len(), 8) {
+        let v = votes[i]
+        if v.0 * 100 < votes[0].0 { break }
+        if (v.0 >= 10 && v.0 > all / 2) || k.reaches(sla, m, d, v.1, cells, 3) { out.push(v.1) }
+    }
+    move out
+}
+
+/// Sort what each body stores by the object it goes to.
+priv fn Mind.group(mut k: Mind) {
+    let list: Vec<(Val, Put)> = []
+    for i in 0..k.w.bodies.len() {
+        let b = k.w.bodies[i]
+        k.this.push(NONE)
+        list.clear()
+        for s in b.stores..b.stores + b.store_count {
+            let x = k.w.stores[s]
+            if x.to.kind is .Constant | .Unknown || x.to.off < -0x100_0000 || x.to.off >= 0x1000_0000 { continue }
+            let t = table_at(k.tables, x.what)
+            // Count from the start of the object, not of the base that the function is given.
+            if t != NONE { list.push((x.to, Put { offset: if x.to.kind is .Argument && x.to.base == 0 { x.to.off + k.backs[i].to_i64() } else { x.to.off }, table: t, at: x.at, around: x.loop_at })) }
+        }
+        if list.len() > 1 {
+            list.sort_by({ (a: (Val, Put), b: (Val, Put)) -> Ordering =>
+                let x = object_key(a.0)
+                let y = object_key(b.0)
+                if x != y { x.cmp(y) } else if a.1.offset != b.1.offset { a.1.offset.cmp(b.1.offset) } else { a.1.at.cmp(b.1.at) }
+            })
+        }
+        for j in 0..list.len() {
+            let v = list[j].0
+            if j == 0 || object_key(list[j - 1].0) != object_key(v) {
+                if v.kind is .Argument && v.base == 0 { k.this[i] = k.groups.len().to_u32() }
+                k.groups.push(Group { body: i.to_u32(), kind: v.kind, base: v.base, first: k.puts.len().to_u32(), count: 0 })
+            }
+            k.puts.push(list[j].1)
+            k.groups[k.groups.len() - 1].count += 1
+        }
+    }
+}
+@inline
+priv fn object_key(v: Val) -> u64 { pair(match v.kind { .Argument => 0, .Stack => 1, .Result => 2, _ => 3 }, v.base) }
+fn Mind.of(k: Mind, group: u32) -> [Put] { if group == NONE { k.puts.view_of()[0..0] } else { let g = k.groups[group]; k.puts.view_of()[g.first..g.first + g.count] } }
+
+fn lap(mut phases: Vec<(str, u64)>, mut t: u64, name: str) { let n = std.perf.now_ns(); phases.push((name.clone(), n - t)); t = n }
+
+@derive(Copy)
+pub struct Options {
+    /// Take no notice of type information, to see how well the rest does without it.
+    pub blind: bool = false
+}
+
+/// Read the whole program. `sla` is x86-64.sla.
+pub fn Program.read(d: [u8], sla: sleigh.Sla, options: Options) -> Program fails { Bad } {
+    let r = Reading.start(d, Walk.new(sla), options)?
+    r.second(d, sla, [])
+    r.finish(d, sla, [])
+}
+/// The same in steps, for a caller with several threads: it does `job` twice, see there, or leaves out what it likes.
+///
+///     let r = Reading.start(d, w, options)?;  r.second(d, sla, parts of r.job);  r.finish(d, sla, parts of r.job)
+pub struct Reading { pub image: Image, pub job: Job, rtti: Rtti, except: Except, names: Names, k: Mind, phases: Vec<(str, u64)>, t: u64 }
+pub fn Reading.start(d: [u8], move w: Walk, options: Options) -> Reading fails { Bad } {
+    let phases: Vec<(str, u64)> = []
+    let t = std.perf.now_ns()
+    let m = Image.parse(d)?
+    let r = if options.blind { Rtti {} } else { Rtti.find(m, d) }
+    let x = Except.find(m, d)
+    lap(mut phases, mut t, "data")
+    let names = r.names(m, d)
+    let job = Job.cells(m, d)
+    let k = Mind { w: move w, order: [], starts: [], tables: [], slots: [], news: [], deletes: [], pools: [], pures: [], ways: [], frees: [], sizes: [], backs: [], puts: [], groups: [], this: [], read: 0 }
+    Reading { image: move m, job: move job, rtti: move r, except: move x, names: move names, k: move k, phases: move phases, t }
+}
+pub fn Reading.second(mut r: Reading, d: [u8], sla: sleigh.Sla, parts: [Part]) {
+    r.k.w.gather(sla, r.image, d, r.job, parts)
+    lap(mut r.phases, mut r.t, "first round")
+    r.k.tables = find_tables(r.image, d, r.rtti, r.k.w)
+    r.k.slots = slots_of(r.k.tables, r.image, d)
+    r.k.find_allocators(sla, r.image, d)
+    lap(mut r.phases, mut r.t, "tables")
+    r.job = r.k.second_round(r.image, d)
+}
+pub fn Reading.finish(move all: Reading, d: [u8], sla: sleigh.Sla, parts: [Part]) -> Program {
+    let Reading { image: m, job, rtti: r, except: x, names, k, phases, t } = move all
+    k.w.gather(sla, m, d, job, parts)
+    lap(mut phases, mut t, "second round")
+    k.sort_bodies()
+    k.find_pures(m, d)
+    k.find_ways()
+    k.group()
+    let p = Program { image: move m, rtti: move r, except: move x, names: move names, tables: [], classes: [], links: [], roles: [], thunks: [], objects: [], phases: [] }
+    k.prove(p.image, d)
+    lap(mut phases, mut t, "proofs")
+    k.make_classes(mut p, d, mut phases, mut t)
+    p.tables = k.tables.clone()
+    p.phases = move phases
+    p.instructions = k.w.instructions
+    p.find_thunks(d)
+    k.find_objects(mut p, d)
+    move p
+}
+
+/// The callers of functions that store tables into their first argument, and virtual functions that free their object, are translated next.
+priv fn Mind.second_round(k: Mind, m: Image, d: [u8]) -> Job {
+    let makers: Vec<u32> = []
+    let done: Vec<u32> = []
+    for b in k.w.bodies {
+        done.push(b.first)
+        for s in b.stores..b.stores + b.store_count { let y = k.w.stores[s]; if y.to.kind is .Argument && y.to.base == 0 && table_at(k.tables, y.what) != NONE { makers.push(b.first); break } }
+    }
+    done.sort()
+    let targets = makers.clone()
+    for f in k.deletes { targets.push(f) }
+    targets.sort()
+    let sites: Vec<u32> = []
+    for s in sites_of_calls(m, d, targets) {
+        if position(k.deletes, s.1) != NONE && slot_with(k.slots, m.bounds(d, s.0).0) == NONE { continue }
+        sites.push(s.0)
+    }
+    sites.sort()
+    Job.of(m, d, move sites, move done, false)
+}
+
+priv fn Mind.find_pures(mut k: Mind, m: Image, d: [u8]) {
+    let cells = cells_named(m, ["_purecall"])
+    if cells.is_empty() { return }
+    let last = NONE
+    for s in k.slots {
+        if s.function == last { continue }
+        last = s.function
+        if m.jump_cell(d, s.function) is .Some(c) { if position(cells, c) != NONE { k.pures.push(s.function) } }
+    }
+}
+
+/// What each function does with its first argument.
+priv fn Mind.find_ways(mut k: Mind) {
+    let this = Val { kind: .Argument }
+    let destroyers: Vec<u32> = []
+    for i in 0..k.w.bodies.len() {
+        let b = k.w.bodies[i]
+        let frees = false
+        let size: u32 = 0
+        let back: u32 = 0
+        for c in b.calls..b.calls + b.call_count {
+            let y = k.w.calls[c]
+            if y.target == NONE || y.imported || !(y.a.kind is .Argument) || y.a.base != 0 || y.a.off > 0 || y.a.off < -0x100_0000 || position(k.deletes, y.target) == NONE { continue }
+            frees = true
+            back = (0 - y.a.off).to_u32()
+            if y.b.kind is .Constant && y.b.off > 0 && y.b.off < 0x7fff_ffff { size = y.b.off.to_u32() }
+        }
+        k.frees.push(frees)
+        k.sizes.push(size)
+        k.backs.push(back)
+        k.ways.push(if frees { .Destroys } else if b.gives == this && !b.popped { .Makes } else { .Unsure })
+        // What a function does to an object just before it frees it is to destroy it.
+        if frees { for c in b.calls..b.calls + b.call_count { let y = k.w.calls[c]; if y.target != NONE && !y.imported && y.a == (Val { off: 0 - back.to_i64(), ..this }) && position(k.deletes, y.target) == NONE { destroyers.push(y.target) } } }
+    }
+    // A destructor calls those of the bases with the same object.
+    let i: u64 = 0
+    let seen: Set<u32> = Set.new()
+    while i < destroyers.len() {
+        let f = destroyers[i]
+        i += 1
+        if !seen.insert(f) { continue }
+        let n = k.body_at(f)
+        // In code that is not optimised it may leave the object in RAX as a constructor does.
+        if n == NONE { continue }
+        k.ways[n] = .Destroys
+        let b = k.w.bodies[n]
+        let stored = false
+        let first: u32 = NONE
+        for s in b.stores..b.stores + b.store_count { let y = k.w.stores[s]; if y.to == this && table_at(k.tables, y.what) != NONE { stored = true; first = std.num.min(first, y.at) } }
+        if !stored { continue }
+        for c in b.calls..b.calls + b.call_count { let y = k.w.calls[c]; if y.target != NONE && !y.imported && y.a == this && y.at > first { destroyers.push(y.target) } }
+    }
+}
+
+/// Where a thunk goes and by how much it moves `this`, from its bytes.
+fn adjusts(m: Image, d: [u8], function: u32) -> Option<(i32, u32)> {
+    let .Some(at) = m.offset(function, 12) else { return .None }
+    if d[at] != 0x48 || d[at + 2] != 0xe9 { return .None }
+    let by: i32 = 0
+    let p = at
+    if d[at + 1] == 0x83 { by = d[at + 3].to_i8().to_i32(); p = at + 4 } else if d[at + 1] == 0x81 { by = u32_at(d, at + 3).to_i32(); p = at + 7 } else { return .None }
+    let next = function + (p - at).to_u32()
+    if d[p] == 0xe9 { return .Some((0 - by, next.wrapping_add(5).wrapping_add(u32_at(d, p + 1)))) }
+    if d[p] == 0xeb { return .Some((0 - by, next.wrapping_add(2).wrapping_add(d[p + 1].to_i8().to_i32().to_u32()))) }
+    .None
+}
+
+/// Raise the proof of tables that have one.
+priv fn Mind.prove(mut k: Mind, m: Image, d: [u8]) {
+    for t in 0..k.tables.len() {
+        let x = k.tables[t]
+        if x.proof is .Locator { continue }
+        for n in 0..x.count {
+            let f = m.pointer(d, x.rva + 8 * n)
+            if position(k.pures, f) != NONE { x.proof = .Pure; break }
+            let g = if adjusts(m, d, f) is .Some(j) { j.1 } else { f }
+            let b = k.body_at(g)
+            if b != NONE && k.frees[b] && (k.sizes[b] > 0 || k.w.bodies[b].gives == (Val { kind: .Argument, off: 0 - k.backs[b].to_i64() })) { x.proof = .Destructor; break }
+        }
+        k.tables[t].proof = x.proof
+    }
+    // What shares its place in an object with a proven table is one too. Repeat until nothing changes.
+    let pairs: Vec<(u32, u32)> = []
+    for i in 0..k.w.bodies.len() {
+        let g = k.this[i]
+        if g == NONE { continue }
+        let made = k.ways[i] is .Makes
+        for j in k.groups[g].first..k.groups[g].first + k.groups[g].count {
+            let x = k.puts[j]
+            if made && k.tables[x.table].proof is .Stored | .Pointed { k.tables[x.table].proof = .Maker }
+            if j > k.groups[g].first && x.offset == k.puts[j - 1].offset && x.table != k.puts[j - 1].table { pairs.push((k.puts[j - 1].table, x.table)) }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for g in pairs {
+            let a = k.tables[g.0].proof.is_sure()
+            let b = k.tables[g.1].proof.is_sure()
+            if a == b { continue }
+            k.tables[if a { g.1 } else { g.0 }].proof = .Related
+            changed = true
+        }
+    }
+}
+
+/// Stubs for imports, wherever they are, and functions that are a jump to another one: of those whose address the program takes, or that
+/// a table has.
+priv fn Program.find_thunks(mut p: Program, d: [u8]) {
+    let m = p.image
+    let out: Vec<Thunk> = []
+    if m.imports.len() > 0 {
+        for s in m.sections {
+            if !s.code || s.raw_size < 6 { continue }
+            let b = d[s.raw..s.raw + s.raw_size.to_u64()]
+            for i in 0..b.len() - 5 {
+                if b[i] != 0xff || b[i + 1] != 0x25 { continue }
+                let rva = s.rva + i.to_u32()
+                let cell = rva.wrapping_add(6).wrapping_add(std.bytes.load_u32_le(b, i + 2))
+                if m.import_at(cell) == NONE { continue }
+                // Inside of a function it is a tail call.
+                let f = m.function_of(rva)
+                if f != NONE && m.functions[f].first != rva { continue }
+                let first = if i > 0 && b[i - 1] == 0x48 { rva - 1 } else { rva }
+                // Before it lies the end of another function, padding, or nothing.
+                if first > s.rva && first % 16 != 0 { let c = d[s.raw + (first - s.rva).to_u64() - 1]; if c != 0xcc && c != 0xc3 && !after_jump(b, i - (rva - first).to_u64()) { continue } }
+                out.push(Thunk { function: first, target: cell, imported: true })
+            }
+        }
+    }
+    let starts = m.guards.clone()
+    for t in p.tables { for i in 0..t.count { starts.push(m.pointer(d, t.rva + 8 * i)) } }
+    starts.sort()
+    starts.dedup()
+    for f in starts {
+        let .Some(at) = m.offset(f, 5) else { continue }
+        if d[at] != 0xe9 { continue }
+        let t = f.wrapping_add(5).wrapping_add(u32_at(d, at + 1))
+        if m.is_code(t) { out.push(Thunk { function: f, target: t, imported: false }) }
+    }
+    out.sort_by({ (a: Thunk, b: Thunk) -> Ordering => a.function.cmp(b.function) })
+    p.thunks = move out
+}
+/// Whether a jump of five or six bytes ends here.
+priv fn after_jump(b: [u8], i: u64) -> bool { (i >= 5 && b[i - 5] == 0xe9) || (i >= 6 && b[i - 6] == 0xff && b[i - 5] == 0x25) }
+
+/// Objects in static memory with a table that is proven.
+priv fn Mind.find_objects(k: Mind, mut p: Program, d: [u8]) {
+    let out: Vec<Object> = []
+    for s in k.w.stores {
+        if !(s.to.kind is .Constant) { continue }
+        let t = table_at(p.tables, s.what)
+        let at = p.image.relative(s.to.off.to_u64())
+        // This may be what is left of a destructor.
+        if t != NONE && at != NONE { out.push(Object { rva: at, table: t, made: true, sure: false }) }
+    }
+    for c in k.w.calls {
+        if !(c.a.kind is .Constant) || c.target == NONE || c.imported { continue }
+        let at = p.image.relative(c.a.off.to_u64())
+        if at == NONE || p.image.is_code(at) { continue }
+        let b = k.body_at(c.target)
+        if b == NONE || !(k.ways[b] is .Makes) || k.this[b] == NONE { continue }
+        // One whose class is not known still says that something else lies there.
+        let c = k.class_of(b)
+        let t = if c == NONE { NONE } else { p.classes[c].table }
+        if t == NONE { out.push(Object { rva: at, table: k.of(k.this[b])[0].table, made: true, sure: false }) } else { out.push(Object { rva: at, table: t, made: true }) }
+    }
+    for q in p.image.pointers {
+        let i = p.image.section_of(q)
+        if i == NONE || p.image.sections[i].code { continue }
+        let t = table_at(p.tables, p.image.pointer(d, q))
+        if t != NONE { out.push(Object { rva: q, table: t, made: false }) }
+    }
+    out.sort_by({ (a: Object, b: Object) -> Ordering => a.rva.cmp(b.rva) })
+    // Where code puts one table after another, the last class is not known here: a base may have come first.
+    let i: u64 = 0
+    while i < out.len() {
+        let j = i
+        let best = out[i]
+        let good = true
+        while j < out.len() && out[j].rva == out[i].rva {
+            let x = out[j]
+            if x.table == best.table { best.sure = best.sure || x.sure }
+            else if p.derives(p.tables[x.table].class, p.tables[best.table].class) { best = x } else if !p.derives(p.tables[best.table].class, p.tables[x.table].class) { good = false }
+            j += 1
+        }
+        let t = p.tables[best.table]
+        if good && t.proof.is_sure() && t.offset == 0 && t.placed { p.objects.push(best) }
+        i = j
+    }
+}

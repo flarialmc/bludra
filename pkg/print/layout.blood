@@ -1,0 +1,876 @@
+namespace print
+
+// Decides where lines break and writes the text. Tokens wait in a queue until it is known whether the group they belong
+// to still fits on the line. This is Oppen's pretty printing algorithm as Ghidra has it. Ported from prettyprint.cc.
+//
+// Nearly every line fits, and then none of the sizes matter. So tokens are first only noted down, with their text and
+// spaces side by side in one buffer, and a group that ends in time is copied as a whole. Only when the line gets too long
+// are the notes gone through again with the full algorithm (`Layout.start_queue`). While nothing waits, a token whose
+// effect is certain is written at once. This gives the same output, because the queue only delays a token until its size
+// is known, and a token never depends on what comes after it but by that size.
+//
+// Ghidra's queues are rings that grow; these are arrays that start over whenever they run empty, which happens about once
+// per statement. One thing is not reproduced: when its token queue overflows while nothing in it awaits a size, the
+// original reads memory it never wrote. That takes 300 tokens without text in a row.
+
+@derive(Copy, Eq)
+enum Class {
+    /// `size` characters at `a` in `Layout.text`.
+    Text
+    /// `a` spaces, or a new line indented `b` columns deeper than the group.
+    Break
+    /// A new line indented `b` columns.
+    Line
+    Begin
+    End
+    BeginComment
+    EndComment
+    /// Following lines are indented `b` columns more.
+    Indent
+    Unindent
+}
+
+/// `size` is negative while unknown. For the start of a group or a break it becomes the width of what follows up to the
+/// matching end or the next break.
+@derive(Copy)
+struct Tok { class: Class, size: i32 = 0, a: i32 = 0, b: i32 = 0 }
+
+/// The width of a forced line break: more than any line has.
+const FORCED: i32 = 999_999
+
+/// Where an opening brace goes; as in `Emit::brace_style`.
+@derive(Copy, Eq)
+pub enum Brace { SameLine, NextLine, SkipLine }
+
+pub struct Layout {
+    /// What is finished.
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Marks in `out`, in order, if `marking`.
+    pub marks: Vec<share.Mark> = []
+    pub marking: bool = false
+    /// What is printed stands inside of a comment: `stay_within`.
+    within: bool = false
+    /// Tokens that wait without a size, because they all fit so far; their text is `text`, spaces included. `depth` groups of
+    /// them are open, `loose` says that a break outside of those is, and `turns` that the indentation changes among them.
+    notes: Vec<Tok> = []
+    used: i32 = 0
+    depth: u32 = 0
+    loose: bool = false
+    turns: bool = false
+    /// Between `start_try` and `finish_try`: text goes to `text` and nothing else is noted. `long` says that it does not fit.
+    trying: bool = false
+    long: bool = false
+    /// Write down in `told` where groups and breaks are, for `break_line`: the place from the start of the line on in the upper 20 bits. The
+    /// text starts at `told_at`.
+    noting: bool = false
+    told: Vec<u32> = []
+    told_at: u32 = 0
+    rooms_then: u64 = 0
+    after_then: bool = false
+    /// The full algorithm is at work, on tokens that are not all written: `toks[first..]`. `text` has their characters.
+    queued: bool = false
+    toks: Vec<Tok> = []
+    first: u64 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Tokens whose size is not known, oldest first: `open[oldest..]`.
+    open: Vec<u32> = []
+    oldest: u64 = 0
+    /// How much room a line has in each surrounding group and indent.
+    rooms: Vec<i32> = []
+    /// Columns left on the current line. Can be negative.
+    room: i32 = 100
+    width: i32 = 100
+    /// Columns written and columns seen, counted from an arbitrary start.
+    left: i32 = 1
+    right: i32 = 1
+    /// The last token was text, so the next text needs a possible break before it.
+    after_text: bool = false
+    in_comment: bool = false
+    /// Printed at the start of each further line of a comment.
+    fill: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Columns per indent.
+    step: i32 = 2
+    /// The brace that the next line break puts first.
+    brace: Option<Brace> = .None
+    /// Write down what each token is: tags.blood. What the next text is: kind, address, more.
+    pub tagging: bool = false
+    pub tags: std.bytes.Bytes = std.bytes.Bytes.new()
+    tag: u8 = 'P'
+    tag_at: u64 = 0
+    tag_more: std.bytes.Bytes = std.bytes.Bytes.new()
+    commenting: bool = false
+    /// Marks in `text`, and the first that is not in `marks` yet.
+    waiting: Vec<share.Mark> = []
+    waited: u64 = 0
+}
+
+pub fn Layout.new() -> Layout { Layout {} }
+
+/// Forget everything unfinished and the output, and keep the settings.
+pub fn Layout.clear(mut l: Layout) {
+    l.out.clear()
+    l.marks.clear()
+    l.forget_notes()
+    l.queued = false
+    l.trying = false
+    l.within = false
+    l.toks.clear()
+    l.first = 0
+    l.text.clear()
+    l.open.clear()
+    l.oldest = 0
+    l.rooms.clear()
+    l.room = l.width
+    l.left = 1
+    l.right = 1
+    l.after_text = false
+    l.in_comment = false
+    l.brace = .None
+    l.waiting.clear()
+    l.waited = 0
+}
+
+/// Characters per line, 100 unless set.
+pub fn Layout.set_width(mut l: Layout, width: i32) fails { ir.Lowlevel } {
+    if width < 20 || width > 10000 { fail ir.Lowlevel { why: "Bad maximum line size" } }
+    l.width = width
+    l.clear()
+}
+
+// ---- Writing
+
+/// A new line indented so that `room` columns are left.
+@overflow(wrap)
+priv fn Layout.start_line(mut l: Layout, room: i32) {
+    l.room = room
+    l.out.push_byte('\n')
+    l.blank(l.width - room)
+    if l.in_comment && l.fill.len() != 0 {
+        l.out.push_bytes(l.fill)
+        l.room -= l.fill.len().to_i32()
+    }
+}
+
+const BLANKS: [u8; 64] = b"                                                                "
+
+@inline
+priv fn Layout.blank(mut l: Layout, count: i32) { push_blanks(mut l.out, count) }
+priv fn push_blanks(mut out: std.bytes.Bytes, count: i32) {
+    if count <= 0 { return }
+    let n = count.to_u64()
+    while n > 64 {
+        out.push_bytes(BLANKS)
+        n -= 64
+    }
+    out.push_bytes(BLANKS[0..n])
+}
+
+/// The next piece of text does not fit. Give the groups around it at least half a line, and start a new line if that helps.
+@cold
+@overflow(wrap)
+priv fn Layout.overflow(mut l: Layout) {
+    let half = l.width / 2
+    let i = l.rooms.len()
+    while i > 0 && l.rooms[i - 1] < half {
+        i -= 1
+        l.rooms[i] = half
+    }
+    let room = if l.rooms.len() > 0 { l.rooms[l.rooms.len() - 1] } else { l.width }
+    if room == l.room || (l.in_comment && room == l.room + l.fill.len().to_i32()) { return }
+    l.start_line(room)
+}
+
+@overflow(wrap)
+priv fn Layout.write(mut l: Layout, t: Tok) {
+    match t.class {
+        .Text => {
+            if t.size > l.room { l.overflow() }
+            if l.marking { l.place_marks(t) }
+            let at = t.a.to_u64()
+            l.out.push_bytes(l.text.view_range(at, at + t.size.to_u64()))
+            l.room -= t.size
+        }
+        .Break => {
+            if t.size > l.room {
+                let room = l.rooms[l.rooms.len() - 1] - t.b
+                // Not worth a line if it gains fewer than ten columns.
+                if t.a > l.room || room - l.room >= 10 {
+                    l.rooms[l.rooms.len() - 1] = room
+                    l.start_line(room)
+                    return
+                }
+            }
+            l.blank(t.a)
+            l.room -= t.a
+        }
+        // Always wider than a line.
+        .Line => l.start_line(l.width - t.b)
+        .Begin => l.rooms.push(l.room)
+        .BeginComment => {
+            l.in_comment = true
+            l.rooms.push(l.room)
+        }
+        .Indent => l.rooms.push(l.rooms[l.rooms.len() - 1] - t.b)
+        .End | .Unindent => l.rooms.truncate(l.rooms.len() - 1)
+        .EndComment => {
+            l.in_comment = false
+            l.rooms.truncate(l.rooms.len() - 1)
+        }
+    }
+}
+
+priv fn Layout.place_marks(mut l: Layout, t: Tok) {
+    let end = t.a.to_u32() + t.size.to_u32()
+    while l.waited < l.waiting.len() && l.waiting[l.waited].at < end {
+        let m = l.waiting[l.waited]
+        m.at = l.out.len().to_u32() + (m.at - t.a.to_u32())
+        l.marks.push(m)
+        l.waited += 1
+    }
+}
+
+/// Write every token up to the first of unknown size.
+@overflow(wrap)
+priv fn Layout.advance(mut l: Layout) {
+    let i = l.first
+    let end = l.toks.len()
+    while i < end {
+        let t = l.toks[i]
+        if t.size < 0 { break }
+        l.write(t)
+        if t.class is .Text { l.left += t.size } else if t.class is .Break | .Line { l.left += t.a }
+        i += 1
+    }
+    if i < end { l.first = i } else { l.restart() }
+}
+
+priv fn Layout.restart(mut l: Layout) {
+    l.queued = false
+    l.toks.clear()
+    l.first = 0
+    l.text.clear()
+    l.waiting.clear()
+    l.waited = 0
+}
+
+/// Write everything that is left. All groups must be closed.
+pub fn Layout.flush(mut l: Layout) fails { ir.Lowlevel } {
+    if !l.queued && l.notes.len() > 0 { l.start_queue() }
+    for i in l.first..l.toks.len() {
+        let t = l.toks[i]
+        if t.size < 0 { fail ir.Lowlevel { why: "Cannot flush pretty printer. Missing group end" } }
+        l.write(t)
+    }
+    l.restart()
+    l.open.clear()
+    l.oldest = 0
+    l.after_text = false
+}
+
+// ---- Adding tokens to the queue
+
+@inline
+priv fn Layout.none_open(l: Layout) -> bool { l.oldest == l.open.len() }
+
+/// Take the newest token of unknown size.
+@inline
+priv fn Layout.pop_open(mut l: Layout) -> u32 {
+    let at = l.open.len() - 1
+    let t = l.open[at]
+    if at == l.oldest {
+        l.open.clear()
+        l.oldest = 0
+    } else { l.open.truncate(at) }
+    t
+}
+
+@overflow(wrap)
+@inline
+priv fn Layout.settle(mut l: Layout, t: u32) { l.toks[t].size += l.right }
+
+@overflow(wrap)
+priv fn Layout.queue(mut l: Layout, t: Tok) {
+    match t.class {
+        .Text => {
+            l.toks.push(t)
+            if l.none_open() { return }
+            l.right += t.size
+            // Whatever is pending from the oldest token on no longer fits a line.
+            while l.right - l.left > l.room {
+                let k = l.open[l.oldest]
+                l.oldest += 1
+                if l.none_open() {
+                    l.open.clear()
+                    l.oldest = 0
+                }
+                l.toks[k].size = FORCED
+                l.advance()
+                if l.none_open() { break }
+            }
+        }
+        .Break | .Line => {
+            if l.none_open() {
+                l.left = 1
+                l.right = 1
+            } else {
+                let k = l.open[l.open.len() - 1]
+                if l.toks[k].class is .Break | .Line {
+                    let _ = l.pop_open()
+                    l.settle(k)
+                }
+            }
+            l.open.push(l.toks.len().to_u32())
+            l.toks.push(Tok { size: 0 - l.right, ..t })
+            l.right += t.a
+        }
+        .Begin | .BeginComment => {
+            if l.none_open() {
+                l.left = 1
+                l.right = 1
+            }
+            l.open.push(l.toks.len().to_u32())
+            l.toks.push(Tok { size: 0 - l.right, ..t })
+        }
+        .End | .EndComment => {
+            l.toks.push(t)
+            if l.none_open() { return }
+            let k = l.pop_open()
+            l.settle(k)
+            if l.toks[k].class is .Break | .Line && !l.none_open() {
+                let outer = l.pop_open()
+                l.settle(outer)
+            }
+            if l.none_open() { l.advance() }
+        }
+        .Indent | .Unindent => l.toks.push(t)
+    }
+}
+
+// ---- Tokens that fit
+
+priv fn Layout.forget_notes(mut l: Layout) {
+    l.notes.clear()
+    l.used = 0
+    l.depth = 0
+    l.loose = false
+    l.turns = false
+}
+
+/// The tokens noted down do not all fit, or something came between them that needs their sizes: queue them.
+@cold
+priv fn Layout.start_queue(mut l: Layout) {
+    let notes = std.mem.take(mut l.notes)
+    l.queued = true
+    let i: u64 = 0
+    while i < notes.len() {
+        // Only the last one can empty the queue, for it would have been emptied before.
+        assert i == 0 || l.queued
+        l.queue(notes[i])
+        i += 1
+    }
+    notes.clear()
+    l.notes = move notes
+    l.used = 0
+    l.depth = 0
+    l.loose = false
+    l.turns = false
+}
+
+/// Nothing noted down is open any more: write it, or queue it if spaces at its end made it too long.
+@overflow(wrap)
+priv fn Layout.write_notes(mut l: Layout) {
+    if l.used > l.room {
+        l.start_queue()
+        return
+    }
+    if l.marking && l.waiting.len() > 0 {
+        for m in l.waiting { l.marks.push(share.Mark { at: l.out.len().to_u32() + m.at, ..m }) }
+        l.waiting.clear()
+    }
+    l.out.push_bytes(l.text)
+    l.text.clear()
+    l.room -= l.used
+    if l.turns { for t in l.notes { if t.class is .Indent { l.rooms.push(l.rooms[l.rooms.len() - 1] - t.b) } else if t.class is .Unindent { l.rooms.truncate(l.rooms.len() - 1) } } }
+    l.forget_notes()
+}
+
+/// Write one token now. Nothing waits.
+@inline
+priv fn Layout.write_now(mut l: Layout, t: Tok) {
+    l.write(t)
+    l.text.clear()
+    l.waiting.clear()
+    l.waited = 0
+}
+
+/// Add the characters of `text` from `at` on as one token.
+@overflow(wrap)
+@inline
+priv fn Layout.add_text(mut l: Layout, at: u64) {
+    if l.trying {
+        l.after_text = true
+        l.check_try()
+        if l.noting {
+            // Text that is empty would need a note of its own.
+            if at == l.text.len() { l.long = true }
+            l.tell(CUT)
+        }
+        return
+    }
+    if l.tagging { l.tag_text(at) }
+    let size = (l.text.len() - at).to_i32()
+    let t = Tok { class: .Text, size, a: at.to_i32() }
+    if l.queued { l.queue(t); return }
+    if l.notes.is_empty() { l.write_now(t); return }
+    l.notes.push(t)
+    l.used += size
+    if l.used > l.room { l.start_queue() }
+}
+
+@inline(never)
+priv fn Layout.tell(mut l: Layout, what: u32) { l.told.push(((l.told_at + l.text.len().to_u32()) << 12) | what) }
+
+/// Spaces, `FORCED` for a new line.
+@overflow(wrap)
+priv fn Layout.add_break(mut l: Layout, a: i32, b: i32) {
+    if l.queued && a != FORCED { l.queue(Tok { class: .Break, a, b }); return }
+    if a == FORCED {
+        // Always a new line, once it is known what stands before it.
+        l.add_other(Tok { class: .Break, a, b })
+        return
+    }
+    l.notes.push(Tok { class: .Break, a, b })
+    if a == 1 { l.text.push_byte(' ') } else if a > 0 { push_blanks(mut l.text, a) }
+    l.used += a
+    if l.depth == 0 { l.loose = true }
+}
+
+/// A token that is written as soon as what stands before it is: a new line, the end of a group that is written already.
+priv fn Layout.add_other(mut l: Layout, t: Tok) {
+    if !l.queued && l.notes.len() > 0 { if l.depth > 0 { l.start_queue() } else { l.write_notes() } }
+    if l.queued {
+        l.queue(t)
+        if t.a == FORCED { l.settle_all() }
+    } else { l.write(Tok { size: t.a, ..t }) }
+}
+/// The last token is a new line. So whatever has no size yet is wider than a line, and nothing has to wait any more.
+priv fn Layout.settle_all(mut l: Layout) {
+    for i in l.oldest..l.open.len() { l.toks[l.open[i]].size = FORCED }
+    l.open.clear()
+    l.oldest = 0
+    l.advance()
+}
+
+/// Start a comment. Its lines begin with something, so it goes through the queue.
+priv fn Layout.begin_queue(mut l: Layout, t: Tok) {
+    if !l.queued { l.start_queue() }
+    l.queued = true
+    l.queue(t)
+}
+
+@inline
+priv fn Layout.add_begin(mut l: Layout) {
+    let t = Tok { class: .Begin }
+    if l.queued { l.queue(t); return }
+    l.notes.push(t)
+    l.depth += 1
+}
+
+@inline
+priv fn Layout.add_end(mut l: Layout) {
+    let t = Tok { class: .End }
+    if l.queued || l.depth == 0 { l.add_other(t); return }
+    l.notes.push(t)
+    l.depth -= 1
+    if l.depth == 0 && !l.loose { l.write_notes() }
+}
+
+// ---- Lines that are known in full
+//
+// quick.blood writes a whole line and then has it broken here. With all of it there, the size of a break can be added up before anything
+// is written: it is the width up to the next break of its group or to the end of that. The queue finds the same, or knows only that it is
+// more than fits, which is all that is asked.
+
+/// Break the line that begins at `from` in `page` and goes on to its end. `told` has its groups and breaks. What stands before it is finished.
+/// Marks from `marks` on were made as if nothing was broken.
+@overflow(wrap)
+fn Layout.break_line(mut l: Layout, page: [u8], from: u64, marks: u64) {
+    let shift = l.out.len()
+    l.out.push_bytes(page[0..from])
+    // The tokens with their sizes.
+    let at = from
+    let right: i32 = 0
+    let after = l.after_text
+    let count = l.told.len()
+    for i in 0..count + 1 {
+        let x = if i < count { l.told[i] } else { ((page.len() - from).to_u32() << 12) | CUT }
+        let place = from + (x >> 12).to_u64()
+        if place > at {
+            if after { l.add_sized(0, 0, right) }
+            let size = (place - at).to_i32()
+            l.toks.push(Tok { class: .Text, size, a: at.to_i32() })
+            right += size
+            at = place
+            after = true
+        }
+        let kind = x & 15
+        if kind == BEGIN {
+            if after { l.add_sized(0, 0, right) }
+            after = false
+            l.open.push(l.toks.len().to_u32())
+            l.toks.push(Tok { class: .Begin })
+        } else if kind == END {
+            if !after { l.toks.push(Tok { class: .Text, a: at.to_i32() }) }
+            after = true
+            l.end_sized(right)
+            l.open.truncate(l.open.len() - 1)
+            l.toks.push(Tok { class: .End })
+        } else if kind == BREAK {
+            if !after { l.toks.push(Tok { class: .Text, a: at.to_i32() }) }
+            after = false
+            let a = ((x >> 4) & 15).to_i32()
+            l.add_sized(a, ((x >> 8) & 15).to_i32(), right)
+            right += a
+            at += a.to_u64()
+        } else if kind == INDENT { l.toks.push(Tok { class: .Indent, b: l.step }) }
+    }
+    l.end_sized(right)
+    // Write it: `start` to `at` is text that is decided on but not copied yet.
+    let start = from
+    let m = marks
+    at = from
+    for i in 0..l.toks.len() {
+        let t = l.toks[i]
+        match t.class {
+            .Text => {
+                if t.size > l.room {
+                    l.copy_piece(page, shift, start, at, mut m)
+                    start = at
+                    l.overflow()
+                }
+                l.room -= t.size
+                at += t.size.to_u32().to_u64()
+            }
+            .Break => {
+                let end = at
+                at += t.a.to_u32().to_u64()
+                if t.size > l.room {
+                    let top = l.rooms.len() - 1
+                    let room = l.rooms[top] - t.b
+                    // As in `write`.
+                    if t.a > l.room || room - l.room >= 10 {
+                        l.copy_piece(page, shift, start, end, mut m)
+                        start = at
+                        l.rooms[top] = room
+                        l.start_line(room)
+                        continue
+                    }
+                }
+                l.room -= t.a
+            }
+            .Begin => l.rooms.push(l.room)
+            .Indent => l.rooms.push(l.rooms[l.rooms.len() - 1] - t.b)
+            _ => l.rooms.truncate(l.rooms.len() - 1)
+        }
+    }
+    l.copy_piece(page, shift, start, at, mut m)
+    l.toks.clear()
+    l.open.clear()
+    l.told.clear()
+    l.after_text = true
+}
+/// A break, which ends the one before it in its group.
+@overflow(wrap)
+priv fn Layout.add_sized(mut l: Layout, a: i32, b: i32, right: i32) {
+    l.end_sized(right)
+    l.open.push(l.toks.len().to_u32())
+    l.toks.push(Tok { class: .Break, size: 0 - right, a, b })
+}
+/// If a break is open in the innermost group, its size is known now.
+@inline
+@overflow(wrap)
+priv fn Layout.end_sized(mut l: Layout, right: i32) {
+    let n = l.open.len()
+    if n == 0 { return }
+    let k = l.open[n - 1]
+    if l.toks[k].class is .Break {
+        l.toks[k].size += right
+        l.open.truncate(n - 1)
+    }
+}
+/// Copy from `start` to `end`, and move the marks of that text to where it stands now. They count from `shift` before the page.
+@overflow(wrap)
+priv fn Layout.copy_piece(mut l: Layout, page: [u8], shift: u64, start: u64, end: u64, mut m: u64) {
+    while m < l.marks.len() && l.marks[m].at.to_u64() - shift < end {
+        l.marks[m].at = (l.out.len() + (l.marks[m].at.to_u64() - shift - start)).to_u32()
+        m += 1
+    }
+    l.out.push_bytes(page[start..end])
+}
+
+// ---- Text that probably fits
+//
+// Most lines need no tokens at all. The printer can write what comes between two new lines as plain text, and only if it
+// gets too long do it again with tokens. That is the same as noting them down, because notes that fit are copied as they are.
+
+/// Start such a piece. The next token after it has to be a new line, or the end of a group that began before. False if
+/// something waits, and then tokens are needed.
+fn Layout.start_try(mut l: Layout) -> bool {
+    if l.queued || !l.notes.is_empty() || l.room <= 0 || l.brace.is_some() || l.tagging { return false }
+    l.trying = true
+    l.long = false
+    l.rooms_then = l.rooms.len()
+    l.after_then = l.after_text
+    true
+}
+/// End it. False if it did not fit: nothing is written then, and it has to be done again.
+@overflow(wrap)
+fn Layout.finish_try(mut l: Layout) -> bool {
+    l.trying = false
+    // Once more, for spaces at the end.
+    l.check_try()
+    if l.long {
+        l.text.clear()
+        l.waiting.clear()
+        l.rooms.truncate(l.rooms_then)
+        l.after_text = l.after_then
+        return false
+    }
+    l.used = l.text.len().to_i32()
+    l.write_notes()
+    true
+}
+/// Something comes that needs tokens: let the try fail. False if there is none.
+fn Layout.give_up(mut l: Layout) -> bool {
+    if l.trying { l.long = true }
+    l.trying
+}
+/// So far it is too long.
+@inline
+fn Layout.is_long(l: Layout) -> bool { l.trying && l.long }
+
+@inline
+fn Layout.check_try(mut l: Layout) { if l.text.len() > l.room.to_u64() { l.long = true } }
+
+/// Two pieces of text never touch, and neither do two breaks: these put an empty one of the other kind between.
+@inline
+priv fn Layout.before_text(mut l: Layout) {
+    if l.trying { return }
+    if l.after_text { l.add_break(0, 0) }
+    l.after_text = true
+}
+@inline
+priv fn Layout.before_begin(mut l: Layout) {
+    if l.after_text { l.add_break(0, 0) }
+    l.after_text = false
+}
+@inline
+priv fn Layout.before_end(mut l: Layout) {
+    if !l.after_text { l.add_text(l.text.len()) }
+    l.after_text = true
+}
+@inline
+priv fn Layout.before_break(mut l: Layout) {
+    if !l.after_text { l.add_text(l.text.len()) }
+    l.after_text = false
+}
+
+/// Text that is never split.
+pub fn Layout.print(mut l: Layout, s: [u8]) {
+    l.before_text()
+    let at = l.text.len()
+    l.text.push_bytes(s)
+    if l.within { l.stay_within(at) }
+    l.add_text(at)
+}
+
+/// Text written in pieces: append them to `text` between these two calls. `start_text` gives what `end_text` needs.
+@inline
+fn Layout.start_text(mut l: Layout) -> u64 {
+    l.before_text()
+    l.text.len()
+}
+@inline
+fn Layout.end_text(mut l: Layout, at: u64) { if l.within { l.stay_within(at) }; l.add_text(at) }
+/// C that stands inside of a comment: a text of the program with `*/` in it must not end that.
+@cold
+fn Layout.stay_within(mut l: Layout, at: u64) {
+    let i = at + 1
+    while i < l.text.len() {
+        if l.text.byte(i) == '/' && l.text.byte(i - 1) == '*' {
+            let rest = l.text.view_of()[i..].to_vec()
+            l.text.truncate(i)
+            l.text.push_byte(' ')
+            l.text.push_bytes(rest)
+            for k in 0..l.waiting.len() { if l.waiting[k].at.to_u64() >= i { l.waiting[k].at += 1 } }
+        }
+        i += 1
+    }
+}
+/// `len` characters from `at` on in `text`, which are not a token yet, stand for `value`.
+@inline
+fn Layout.mark(mut l: Layout, kind: share.MarkKind, value: u64, at: u64, len: u64) {
+    if l.marking && len > 0 { l.waiting.push(share.Mark { at: at.to_u32(), len: len.to_u32(), kind, value }) }
+}
+/// The same for a constant that has a number in the function's `share.Trail`.
+fn Layout.mark_number(mut l: Layout, value: u64, at: u64, len: u64, number: u32, form: num.Form) {
+    if l.marking && len > 0 { l.waiting.push(share.Mark { at: at.to_u32(), len: len.to_u32(), kind: .Hex, value, number, form, broken: true }) }
+}
+/// An operator between its operands.
+@overflow(wrap)
+fn Layout.infix(mut l: Layout, o: Oper) {
+    if l.trying {
+        let word = o.text[0].to_u64() | (o.text[1].to_u64() << 8) | (o.text[2].to_u64() << 16) | (0x20u64 << (8 * o.len).to_u64())
+        if o.spacing > 0 { word = (word << 8) | 0x20 }
+        let k = BREAK | (o.spacing.to_u32() << 4) | (o.bump.to_u32() << 8)
+        if l.noting { l.tell(k) }
+        let end = l.text.len() + (o.len + 2 * o.spacing).to_u64()
+        l.text.push_u64_le(word)
+        l.text.truncate(end)
+        if l.noting { l.told.push(((l.told_at + end.to_u32() - o.spacing.to_u32()) << 12) | k) }
+        l.after_text = false
+        return
+    }
+    l.spaces(o.spacing.to_i32(), o.bump.to_i32())
+    l.print(o.text[0..o.len.to_u64()])
+    l.spaces(o.spacing.to_i32(), o.bump.to_i32())
+}
+
+/// Lines that follow are indented by one more step. Only while nothing waits.
+@inline
+fn Layout.write_indent(mut l: Layout) { l.rooms.push(l.rooms[l.rooms.len() - 1] - l.step) }
+
+/// `count` spaces where a line can break. If it does, the next line is indented by `bump` more.
+pub fn Layout.spaces(mut l: Layout, count: i32, bump: i32) {
+    if l.trying {
+        l.after_text = false
+        if l.noting { if count > 15 { l.long = true }; l.tell(BREAK | ((count.to_u32() & 15) << 4) | (bump.to_u32() << 8)) }
+        push_blanks(mut l.text, count)
+        return
+    }
+    l.before_break()
+    l.add_break(count, bump)
+}
+
+/// A new line at the current indentation.
+pub fn Layout.line(mut l: Layout) {
+    if l.trying { l.long = true; return }
+    l.print_brace()
+    l.before_break()
+    l.add_break(FORCED, 0)
+}
+
+/// A new line indented `indent` columns.
+pub fn Layout.line_at(mut l: Layout, indent: i32) {
+    if l.trying { l.long = true; return }
+    l.print_brace()
+    l.before_break()
+    l.add_other(Tok { class: .Line, a: FORCED, b: indent })
+}
+
+/// Start something that is kept on one line if possible: a group, statement, declaration, prototype or whole function.
+pub fn Layout.begin(mut l: Layout) {
+    if l.trying {
+        l.after_text = false
+        if l.noting { l.tell(BEGIN) }
+        return
+    }
+    l.before_begin()
+    l.add_begin()
+}
+pub fn Layout.end(mut l: Layout) {
+    if l.trying {
+        l.after_text = true
+        if l.noting { l.tell(END) }
+        return
+    }
+    l.before_end()
+    l.add_end()
+}
+
+pub fn Layout.begin_comment(mut l: Layout) {
+    if l.trying { l.long = true; return }
+    l.before_begin()
+    l.commenting = true
+    l.begin_queue(Tok { class: .BeginComment })
+}
+pub fn Layout.end_comment(mut l: Layout) {
+    if l.trying { return }
+    l.before_end()
+    l.commenting = false
+    l.add_other(Tok { class: .EndComment })
+}
+
+/// A parenthesis or bracket, and a group for what is inside.
+pub fn Layout.open(mut l: Layout, paren: u8) {
+    l.begin()
+    let at = l.text.len()
+    l.text.push_byte(paren)
+    l.add_text(at)
+    l.after_text = true
+}
+pub fn Layout.close(mut l: Layout, paren: u8) {
+    l.before_text()
+    let at = l.text.len()
+    l.text.push_byte(paren)
+    l.add_text(at)
+    if !l.trying { l.add_end() } else if l.noting { l.tell(END) }
+}
+
+pub fn Layout.indent(mut l: Layout) { l.add_turn(Tok { class: .Indent, b: l.step }) }
+pub fn Layout.unindent(mut l: Layout) { l.add_turn(Tok { class: .Unindent }) }
+priv fn Layout.add_turn(mut l: Layout, t: Tok) {
+    // An indentation does not depend on where the line is.
+    if l.trying { l.write(t); return }
+    if l.queued || l.depth > 0 || l.notes.is_empty() { l.add_other(t); return }
+    l.notes.push(t)
+    l.turns = true
+}
+
+// ---- Braces
+
+priv fn Layout.before_brace(mut l: Layout, style: Brace) {
+    match style {
+        .SameLine => l.spaces(1, 0)
+        .NextLine => l.line()
+        .SkipLine => {
+            l.line()
+            l.line()
+        }
+    }
+}
+
+pub fn Layout.open_brace(mut l: Layout, style: Brace) {
+    l.before_brace(style)
+    l.print(b"{")
+}
+
+pub fn Layout.open_brace_indent(mut l: Layout, style: Brace) {
+    l.before_brace(style)
+    l.indent()
+    l.print(b"{")
+}
+
+pub fn Layout.close_brace_indent(mut l: Layout) {
+    l.unindent()
+    l.line()
+    l.print(b"}")
+}
+
+/// Print an opening brace before the next new line, unless it is taken back first. Ghidra's PendPrint.
+pub fn Layout.set_brace(mut l: Layout, style: Brace) { l.brace = .Some(style) }
+
+/// Take it back. False if it was printed already.
+pub fn Layout.take_brace(mut l: Layout) -> bool {
+    let there = l.brace.is_some()
+    l.brace = .None
+    there
+}
+
+@inline
+priv fn Layout.print_brace(mut l: Layout) {
+    if l.brace is .Some(style) {
+        l.brace = .None
+        l.open_brace_indent(style)
+    }
+}

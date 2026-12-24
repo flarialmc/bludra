@@ -1,0 +1,269 @@
+namespace sig
+
+// Ways to a function that a resolver script can go: from a text it uses, from its callers and callees, through a table of virtual
+// functions. Each is carried out before it is given.
+
+/// One way. `marks` is what each step gave.
+pub struct Route { pub steps: Vec<Step>, pub marks: Vec<Mark>, cost: u32 }
+
+/// What was found. `hints` are things that help a person but that no script can start from.
+pub struct Routes { pub routes: Vec<Route>, pub hints: Vec<str> }
+
+/// A way to the start of a function, not yet tried.
+struct Way { steps: Vec<Step>, cost: u32 }
+
+/// `known` is the best way to each function that was asked for, by address and depth. `left` is how many functions may still be read.
+struct Search { known: Map<u64, Option<Way>>, anchors: Map<u32, Option<(u32, str, u32)>>, left: u64, until: u64 }
+
+/// What a function's code has that leads somewhere.
+@derive(Copy)
+struct Edge { at: u32, to: u32, op: Op }
+
+/// The search ends after this time with what it has.
+const ENOUGH: u64 = 700_000_000
+
+/// A way that costs less is good: one text that few others use, and a step or two.
+const GOOD: u32 = 45
+
+/// More callers or callees than this are not tried.
+const FAN: u64 = 48
+
+
+/// The calls, jumps out and uses of data in the entry from `first` to `end`.
+fn Ground.edges(g: Ground, first: u32, end: u32) -> Vec<Edge> {
+    let v: Vec<Edge> = []
+    if !g.in_text(first) { return v }
+    let at = (first - g.text_rva).to_u64()
+    let stop = std.num.min((end - g.text_rva).to_u64(), g.text.len())
+    while at < stop {
+        let i = insn(g.text, at)
+        if i.op == .Bad { break }
+        if i.rel || i.rip {
+            let to = i.target(g.text, at) + g.text_rva.to_i64()
+            if to >= 0 && to < g.db.image.end.to_i64() && !(i.rel && to >= first.to_i64() && to < end.to_i64()) { v.push(Edge { at: g.text_rva + at.to_u32(), to: to.to_u32(), op: if i.rip && (i.op == .Call || i.op == .Jump) { .Other } else { i.op } }) }
+        }
+        at += i.len.to_u64()
+    }
+    v
+}
+
+/// The text at `rva`, if a script can name it.
+fn Ground.text(g: Ground, rva: u32) -> Option<str> {
+    let k = g.db.text_at(rva)
+    if k == program.NONE { return .None }
+    let t = g.db.text(k.to_u64())
+    if t.wide || t.size < 4 || t.size > 300 || rva < g.rdata_rva || (rva - g.rdata_rva).to_u64() >= g.rdata.len() { return .None }
+    (try std.bytes.to_str(g.db.image.bytes(g.db.exe, rva)[0..t.size.to_u64()])).ok()
+}
+
+fn Ground.anchor(g: Ground, mut s: Search, first: u32, end: u32) -> Option<(u32, str, u32)> {
+    if s.anchors.lookup(first) is .Some(x) { return x }
+    let a = g.best_text(first, end, g.edges(first, end))
+    s.anchors.insert(first, a.clone())
+    a
+}
+
+/// The use of a text in this entry that is the first of all, with the fewest others: where it is, the text, and what it costs.
+fn Ground.best_text(g: Ground, first: u32, end: u32, edges: [Edge]) -> Option<(u32, str, u32)> {
+    let best: Option<(u32, str, u32)> = .None
+    let uses: Vec<u32> = []
+    for e in edges {
+        if e.op == .Call || e.op == .Jump || e.op == .Branch { continue }
+        let .Some(t) = g.text(e.to) else { continue }
+        uses.clear()
+        g.uses(e.to, mut uses)
+        if uses.is_empty() || uses[0] != e.at { continue }
+        let others: u32 = 0
+        for u in uses { if u < first || u >= end { others += 1 } }
+        // A short text is more likely to turn up elsewhere in the next version.
+        let cost = std.num.min(others, 50) * 6 + (if t.len() < 8 { 8 } else if t.len() < 14 { 3 } else { 0 })
+        if best is .Some(b) { if b.2 <= cost { continue } }
+        best = .Some((e.at, t, cost))
+    }
+    best
+}
+
+/// Steps from the start of an entry to the instruction at `to`: by its kind if it is the first of it, by its bytes otherwise.
+fn Ground.lead(g: Ground, from: u32, to: u32, op: Op, mut w: Way) -> bool {
+    let at = (from - g.text_rva).to_u64()
+    let end = (to - g.text_rva).to_u64()
+    if op == .Call || op == .Jump {
+        let first = true
+        while at < end { let i = insn(g.text, at); if i.op == op { first = false; break }; at += i.len.to_u64() }
+        if first { w.steps.push(.Snap { what: if op == .Call { .Call } else { .Jump }, index: 0 }); w.cost += 4; return true }
+    }
+    let m = g.db.image
+    let .Some(p) = first_from(g.text, (from - g.text_rva).to_u64(), end, 64, 5, .Addresses, m.base, m.end.to_u64()) else { return false }
+    w.cost += 8 + p.len.to_u32() / 4
+    w.steps.push(.ScanInFunction { pattern: p.clone() })
+    true
+}
+
+/// The best way to the start of a function, over at most `depth` others.
+fn Ground.reach(g: Ground, mut s: Search, f: u32, depth: u32) -> Option<Way> {
+    let key = (f.to_u64() << 8) | depth.to_u64()
+    if s.known.get_view(key) is .Some(x) { return if x is .Some(w) { .Some(w.clone()) } else { .None } }
+    s.known.insert(key, .None)
+    let v = g.ways(mut s, f, depth, 1)
+    if v.is_empty() { return .None }
+    s.known.insert(key, .Some(v[0].clone()))
+    .Some(v[0].clone())
+}
+
+/// The best `most` ways to the start of a function, best first.
+fn Ground.ways(g: Ground, mut s: Search, f: u32, depth: u32, most: u64) -> Vec<Way> {
+    let v: Vec<Way> = []
+    if s.left == 0 || std.perf.now_ns() > s.until { return v }
+    s.left -= 1
+    let entry = g.entry(f)
+    let edges: Vec<Edge> = []
+    if entry is .Some(e) { if e.0 == f {
+        if depth > 0 { edges = g.edges(e.0, e.1) }
+        if g.anchor(mut s, e.0, e.1) is .Some(a) { v.push(Way { steps: [.StringAnchor { text: a.1.clone(), index: 0 }, .FunctionStart], cost: a.2 }) }
+    } }
+    if depth == 0 || std.perf.now_ns() > s.until || (most == 1 && !v.is_empty() && v[0].cost < 10) { return v }
+    // From a function it calls, back to the first use of that.
+    if !edges.is_empty() {
+        let seen: Set<u32> = Set.new()
+        let uses: Vec<u32> = []
+        for e in edges {
+            if !(e.op == .Call || e.op == .Jump) || seen.len() >= FAN || !seen.insert(e.to) { continue }
+            if std.perf.now_ns() > s.until { break }
+            uses.clear()
+            g.uses(e.to, mut uses)
+            if uses.is_empty() || uses[0] != e.at || uses.len() > 8 { continue }
+            let .Some(w) = g.reach(mut s, e.to, 0) else { continue }
+            w.steps.push(.ReferenceTo { index: 0 })
+            w.steps.push(.FunctionStart)
+            w.cost += 10 + (uses.len().to_u32() - 1) * 8
+            v.push(move w)
+        }
+    }
+    // From a function that calls it.
+    let uses: Vec<u32> = []
+    g.uses(f, mut uses)
+    let tried: Set<u32> = Set.new()
+    for u in uses {
+        if tried.len() >= FAN || std.perf.now_ns() > s.until { break }
+        let .Some(e) = g.entry(u) else { continue }
+        if e.0 == f || !tried.insert(e.0) { continue }
+        let i = insn(g.text, (u - g.text_rva).to_u64())
+        if i.op == .Call || i.op == .Jump || i.op == .Branch {
+            let .Some(w) = g.reach(mut s, e.0, depth - 1) else { continue }
+            // Right behind the text, without going back to the start.
+            if w.steps.len() == 2 {
+                if g.anchor(mut s, e.0, e.1) is .Some(a) { if a.0 < u {
+                    let near = Way { steps: [.StringAnchor { text: a.1.clone(), index: 0 }], cost: a.2 }
+                    if g.lead(a.0, u, i.op, mut near) { near.steps.push(.Follow); v.push(move near) }
+                } }
+            }
+            if g.lead(e.0, u, i.op, mut w) { w.steps.push(.Follow); w.cost += 3; v.push(move w) }
+        }
+    }
+    g.through_tables(mut s, f, depth, mut v)
+    v.sort_by { a, b => if a.cost != b.cost { a.cost.cmp(b.cost) } else { a.steps.len().cmp(b.steps.len()) } }
+    if v.len() > most { v.truncate(most) }
+    v
+}
+
+/// The start of the table that has a pointer at `p`: the nearest place before it that code uses. And which slot `p` is.
+fn Ground.table_of(g: Ground, p: u32) -> Option<(u32, u32)> {
+    let uses: Vec<u32> = []
+    for i in 0u32..1024 {
+        if p < i * 8 { break }
+        let a = p - i * 8
+        if i > 0 { let .Some(x) = g.pointer(a) else { break }; if !g.db.image.is_code(x) { break } }
+        g.uses(a, mut uses)
+        if !uses.is_empty() { return .Some((a, i)) }
+    }
+    .None
+}
+
+fn Ground.through_tables(g: Ground, mut s: Search, f: u32, depth: u32, mut v: Vec<Way>) {
+    let r = g.db.refs_to(f, f + 1)
+    let tried: u64 = 0
+    for k in r.0..r.1 {
+        let x = g.db.reference(k)
+        if x.1 != program.POINTER { continue }
+        tried += 1
+        if tried > 8 { break }
+        let .Some(t) = g.table_of(x.0) else { continue }
+        let uses: Vec<u32> = []
+        g.uses(t.0, mut uses)
+        for j in 0..std.num.min(uses.len(), 6) {
+            let u = uses[j]
+            let .Some(e) = g.entry(u) else { continue }
+            let i = insn(g.text, (u - g.text_rva).to_u64())
+            if i.op != .Lea { continue }
+            let .Some(w) = g.reach(mut s, e.0, depth - 1) else { continue }
+            if !g.lead(e.0, u, .Lea, mut w) { continue }
+            w.steps.push(.DataRef { index: 0 })
+            w.steps.push(.Slot { index: t.1.to_u64() })
+            // Slots move when a function is added before them.
+            w.cost += 6 + std.num.min(t.1, 60) / 4
+            v.push(move w)
+        }
+    }
+}
+
+/// The name of the class whose table starts at `t`, as the compiler wrote it, such as `.?AVLevel@@`.
+pub fn Ground.class_at(g: Ground, t: u32) -> Option<str> {
+    if t < 8 { return .None }
+    let .Some(l) = g.pointer(t - 8) else { return .None }
+    let m = g.db.image
+    let b = m.bytes(g.db.exe, l)
+    if b.len() < 24 || std.bytes.load_u32_le(b, 0) != 1 || std.bytes.load_u32_le(b, 20) != l { return .None }
+    let n = m.bytes(g.db.exe, std.bytes.load_u32_le(b, 12).wrapping_add(16))
+    if n.len() < 4 || n[0] != '.' || n[1] != '?' { return .None }
+    let end = n.find_byte(0, std.num.min(n.len(), 4096), 0)
+    (try std.bytes.to_str(n[0..end])).ok()
+}
+
+/// Up to `most` ways to the function that starts at `f`, best first, over at most `depth` other functions. Every one was carried out
+/// and ends there.
+pub fn Ground.path(g: Ground, f: u32, depth: u32, most: u64, until: u64) -> Routes needs { std.tasks.Tasks } fails { Late } {
+    let s = Search { known: Map.new(), anchors: Map.new(), left: 4000, until: std.num.min(until, std.perf.now_ns() + ENOUGH) }
+    let out = Routes { routes: [], hints: [] }
+    let marks: Vec<Mark> = []
+    // Near ones first. Going farther costs much more and seldom gives something better than a few short ways.
+    let ways: Vec<Way> = []
+    for d in 1..=std.num.max(depth, 1) {
+        ways = g.ways(mut s, f, d, most * 4)
+        if ways.len() >= most && ways[most - 1].cost < GOOD { break }
+    }
+    for w in ways {
+        if out.routes.len() >= most { break }
+        g.run(w.steps, mut marks, until) catch { BadStep { .. } => continue, Late {} => fail Late {} }
+        if marks.is_empty() || marks[marks.len() - 1].rva != f { continue }
+        out.routes.push(Route { steps: w.steps.clone(), marks: marks.clone(), cost: w.cost })
+    }
+    g.hints(f, mut out.hints)
+    out
+}
+
+/// What a script cannot start from: the class and slot, and imports that few functions use.
+fn Ground.hints(g: Ground, f: u32, mut out: Vec<str>) {
+    let base = g.db.image.base
+    let r = g.db.refs_to(f, f + 1)
+    for k in r.0..r.1 {
+        let x = g.db.reference(k)
+        if x.1 != program.POINTER || out.len() >= 4 { continue }
+        let .Some(t) = g.table_of(x.0) else { continue }
+        let name = g.class_at(t.0) ?? ""
+        out.push("slot ${t.1} of the table at 0x${hex(base + t.0.to_u64())}${if name.is_empty() { "" } else { ", class ${plain.quoted(name)}" }}")
+    }
+    let .Some(e) = g.entry(f) else { return }
+    let uses: Vec<u32> = []
+    for x in g.edges(e.0, e.1) {
+        if out.len() >= 8 { break }
+        let k = g.db.name_at(x.to)
+        if k == program.NONE { continue }
+        let n = g.db.name(k.to_u64())
+        if n.1 is .Export { continue }
+        uses.clear()
+        g.uses(x.to, mut uses)
+        if uses.len() > 4 { continue }
+        let line = "uses the import ${plain.quoted(std.text.from_utf8_lossy(n.2))}, as do ${uses.len() - 1} other places"
+        if !out.contains(line) { out.push(line) }
+    }
+}

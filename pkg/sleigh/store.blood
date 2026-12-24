@@ -1,0 +1,337 @@
+namespace sleigh
+
+// P-code templates, found by the answers to the questions that decided them; see `trace.blood`.
+//
+// The next question the engine asks follows from the answers to those before it, so every instruction
+// walks one tree: each node asks one question, and the answer picks the next node or a template. The
+// tree's edges are in one hash table. Nothing is evicted: when a limit is reached the store is emptied
+// and fills again with what the program uses now.
+
+/// Set in an edge whose lower bits are a template and not a node.
+priv const LEAF: u32 = 0x8000_0000
+/// Limits. With all of them reached a store takes about 30 MB.
+priv const MAX_EDGES: u64 = 524_288
+priv const MAX_VARS: u64 = 1_048_576
+priv const MAX_REST: u64 = 262_144
+priv const FIRST_BITS: u64 = 12
+/// Bits of an edge's target that hold the next question. The node is above them.
+priv const ASK_BITS: u32 = 13
+priv const ASK_MASK: u32 = 8191
+
+/// `vars[at].offset` is the value of `form`.
+@derive(Copy, Eq)
+struct Hole { form: Form, at: u32 }
+
+/// Where a template's parts are. Those that do not depend on the operands are shared between templates.
+@derive(Copy)
+struct Template {
+    vars: u32 = 0
+    ops: u32 = 0
+    holes: u32 = 0
+    temps: u32 = 0
+    var_count: u16 = 0
+    op_count: u16 = 0
+    hole_count: u16 = 0
+    temp_count: u16 = 0
+    len: u32 = 0
+    fault: Option<Fault> = .None
+}
+
+/// Where the work of `Lifter.lift` went, and how full the store is.
+@derive(Copy)
+pub struct Usage {
+    /// Instructions translated by the general engine, and how many of those could not become a template.
+    pub slow: u64 = 0
+    pub refused: u64 = 0
+    /// Templates that did not reproduce the instruction they were made from. Always 0 unless there is a bug.
+    pub wrong: u64 = 0
+    pub cleared: u64 = 0
+    pub templates: u64 = 0
+    pub nodes: u64 = 0
+    pub vars: u64 = 0
+    pub shared: u64 = 0
+    pub tests: u64 = 0
+}
+
+struct Templates {
+    /// Node and answer in the upper half, plus one; the target in the lower.
+    edges: Vec<u64>
+    /// See `find`. Empty at first.
+    front: Vec<u64> = []
+    /// 64 minus the number of bits in an index of `edges`.
+    shift: u64 = 0
+    used: u64 = 0
+    nodes: u32 = 1
+    /// The question the engine asks first.
+    first: u32 = 0
+    tests: Vec<Test>
+    /// Tests by a hash of what they are.
+    test_of: Map<u64, u32>
+    items: Vec<Template>
+    vars: Vec<Var>
+    ops: Vec<Op>
+    holes: Vec<Hole>
+    /// Entries of `vars` that take the address bits of temporaries.
+    temps: Vec<u32>
+    /// For checking a new template.
+    again: Pcode
+    /// Templates by a hash of their shared parts.
+    shapes: Map<u64, u32>
+    usage: Usage
+    decisions: Decisions
+    /// How many templates there were before those in `items`, which have been forgotten.
+    before: u32 = 0
+}
+
+fn Templates.new() -> Templates {
+    Templates { edges: Vec.filled(1 << FIRST_BITS, 0), shift: 64 - FIRST_BITS, tests: [], test_of: Map.new(), items: [], vars: [], ops: [], holes: [], temps: [], again: Pcode.new(), shapes: Map.new(), usage: Usage {}, decisions: Decisions.default() }
+}
+
+fn Templates.clear(mut k: Templates) {
+    if k.items.is_empty() { return }
+    k.before += k.items.len().to_u32()
+    for e in mut k.edges { e = 0 }
+    k.front.clear()
+    k.used = 0
+    k.nodes = 1
+    k.first = 0
+    k.tests.clear()
+    k.items.clear()
+    k.vars.clear()
+    k.ops.clear()
+    k.holes.clear()
+    k.temps.clear()
+    k.shapes = Map.new()
+    k.test_of = Map.new()
+}
+
+/// Where the edge for `key` is, or the free entry where it would go.
+@inline
+@overflow(wrap)
+priv fn Templates.slot(k: Templates, key: u64) -> u64 {
+    let last = k.edges.len() - 1
+    let i = (key * 0x9e3779b97f4a7c15) >> k.shift
+    loop {
+        let e = k.edges[i]
+        if e >> 32 == key || e == 0 { return i }
+        i = (i + 1) & last
+    }
+}
+
+@inline
+priv fn edge_key(node: u32, answer: u64) -> u64 { ((node.to_u64() << 8) | answer) + 1 }
+
+/// The bits that question `q` asks for, of an instruction given as two little-endian words.
+@inline
+priv fn span_at(w0: u64, w1: u64, q: u32) -> u64 { ((if q & 64 == 0 { w0 } else { w1 }) >> (q & 63).to_u64()) & (0xffu64 >> (q >> 7).to_u64()) }
+
+@inline
+priv fn Templates.answer(k: Templates, w0: u64, w1: u64, ask: u32) -> u64 {
+    if ask < TESTS { span_at(w0, w1, ask) } else { if k.tests[ask - TESTS].holds(w0, w1) { 1 } else { 0 } }
+}
+
+/// The template for these bytes, or `NONE`.
+///
+/// Most of the way through the tree is decided by the first three bytes, prefix, opcode and operands, and few of those there are make up most of a
+/// program. `front` has for them how far they lead: bytes plus one in the upper half, and the target of the last edge.
+@inline
+fn Templates.find(mut k: Templates, w0: u64, w1: u64) -> u32 {
+    let node: u32 = 0
+    let ask = k.first
+    if !k.front.is_empty() {
+        let b = w0 & 0xffffff
+        let e = k.front[front_of(b)]
+        let to = if e >> 32 == b + 1 { e.to_u32() } else { k.begin(w0, w1) }
+        if to & LEAF != 0 { return to ^ LEAF }
+        if to != 0 { node = to >> ASK_BITS; ask = to & ASK_MASK }
+    }
+    loop {
+        let to = k.edges[k.slot(edge_key(node, k.answer(w0, w1, ask)))].to_u32()
+        if to & LEAF != 0 { return to ^ LEAF }
+        if to == 0 { return NONE }
+        node = to >> ASK_BITS
+        ask = to & ASK_MASK
+    }
+}
+priv const FRONT_BITS: u64 = 14
+/// Templates that a store has when it is worth its while. One that is short-lived does without.
+priv const MANY: u64 = 256
+@inline
+priv fn front_of(b: u64) -> u64 { (b.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - FRONT_BITS) }
+/// How far the first three bytes lead, or 0 if the first question is about others or nothing is known yet.
+@inline(never)
+priv fn Templates.begin(mut k: Templates, w0: u64, w1: u64) -> u32 {
+    let node: u32 = 0
+    let ask = k.first
+    let far: u32 = 0
+    loop {
+        let early = if ask < TESTS { ask & 64 == 0 && (ask & 63) + 8 - (ask >> 7) <= 24 } else { let t = k.tests[ask - TESTS]; t.m0 >> 24 == 0 && t.m1 == 0 }
+        if !early { break }
+        let to = k.edges[k.slot(edge_key(node, k.answer(w0, w1, ask)))].to_u32()
+        if to == 0 { break }
+        far = to
+        if to & LEAF != 0 { break }
+        node = to >> ASK_BITS
+        ask = to & ASK_MASK
+    }
+    // What is known may grow where this ends, but the way there stays.
+    if far != 0 { let b = w0 & 0xffffff; k.front[front_of(b)] = ((b + 1) << 32) | far.to_u64() }
+    far
+}
+
+/// The bytes `find` asks for, as bits, or all of them if it finds nothing.
+fn Templates.path(k: Templates, w0: u64, w1: u64) -> u32 {
+    let node: u32 = 0
+    let ask = k.first
+    let seen: u32 = 0
+    loop {
+        if ask < TESTS { for b in (ask & 127) / 8..((ask & 127) + 7 - (ask >> 7)) / 8 + 1 { seen = seen | (1u32 << b) } }
+        let to = k.edges[k.slot(edge_key(node, k.answer(w0, w1, ask)))].to_u32()
+        if to & LEAF != 0 { return seen }
+        if to == 0 { return 0xffff }
+        node = to >> ASK_BITS
+        ask = to & ASK_MASK
+    }
+}
+
+priv fn Templates.grow(mut k: Templates) {
+    let old = std.mem.replace(mut k.edges, Vec.filled(k.edges.len() * 2, 0))
+    k.shift -= 1
+    for e in old { if e != 0 { let i = k.slot(e >> 32); k.edges[i] = e } }
+}
+
+/// The store's number for a question of `note`. `add` made room for its tests.
+priv fn Templates.question(mut k: Templates, note: Note, q: u32) -> u32 {
+    if q < TESTS { return q }
+    let t = note.tests[q - TESTS]
+    let h = mix(mix(mix(mix(1, t.m0), t.m1), t.v0), t.v1)
+    if k.test_of.lookup(h) is .Some(i) { if k.tests[i] == t { return TESTS + i } }
+    for i in 0..k.tests.len() { if k.tests[i] == t { return TESTS + i.to_u32() } }
+    k.test_of.insert(h, k.tests.len().to_u32())
+    k.tests.push(t)
+    TESTS + k.tests.len().to_u32() - 1
+}
+
+/// Make the answers to `note.asked` lead to template `item`. False if the tree already asks something else
+/// on the way, which would mean that the order of asking is not what this file claims.
+priv fn Templates.lead(mut k: Templates, note: Note, w0: u64, w1: u64, item: u32) -> bool {
+    let ask = k.question(note, note.asked[0])
+    if k.used == 0 { k.first = ask }
+    if k.first != ask { return false }
+    let node: u32 = 0
+    for i in 1..note.asked.len() + 1 {
+        if k.used * 2 >= k.edges.len() { k.grow() }
+        let key = edge_key(node, k.answer(w0, w1, ask))
+        let at = k.slot(key)
+        let to = k.edges[at].to_u32()
+        let last = i == note.asked.len()
+        if !last { ask = k.question(note, note.asked[i]) }
+        if to == 0 {
+            to = if last { LEAF | item } else { let n = k.nodes; k.nodes += 1; (n << ASK_BITS) | ask }
+            k.edges[at] = (key << 32) | to.to_u64()
+            k.used += 1
+        } else { if last || to & LEAF != 0 || to & ASK_MASK != ask { return false } }
+        node = to >> ASK_BITS
+    }
+    true
+}
+
+/// Copy `n` items of `from`, starting at `at`, to the end of `to`.
+@inline
+fn append<T: Copy>(mut to: Vec<T>, from: Vec<T>, at: u32, n: u16) {
+    to.reserve(n.to_u64())
+    to.items.copy_from_slice(to.len(), from.view_of(), at.to_u64(), n.to_u64())
+}
+
+/// Append the p-code of template `t` for the instruction at `addr`.
+@inline
+fn Templates.fill(k: Templates, t: Template, addr: u64, w0: u64, w1: u64, temp_bits: u64, mut out: Pcode) {
+    let base = out.vars.len()
+    append(mut out.vars, k.vars, t.vars, t.var_count)
+    for i in t.holes.to_u64()..t.holes.to_u64() + t.hole_count.to_u64() {
+        let h = k.holes[i]
+        out.vars[base + h.at.to_u64()].offset = h.form.value(addr, w0, w1)
+    }
+    if temp_bits != 0 {
+        for i in t.temps.to_u64()..t.temps.to_u64() + t.temp_count.to_u64() {
+            let at = base + k.temps[i].to_u64()
+            out.vars[at].offset = out.vars[at].offset | temp_bits
+        }
+    }
+    let from = out.ops.len()
+    append(mut out.ops, k.ops, t.ops, t.op_count)
+    for i in from..out.ops.len() { out.ops[i].first += base.to_u32() }
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { ((h ^ x) * 0x9e3779b97f4a7c15).rotate_left(29) }
+
+priv fn Templates.same_shape(k: Templates, a: Template, ops: [Op], holes: [Hole], temps: [u32]) -> bool {
+    if a.op_count != ops.len() || a.hole_count != holes.len() || a.temp_count != temps.len() { return false }
+    for i in 0..ops.len() { if k.ops[a.ops.to_u64() + i] != ops[i] { return false } }
+    for i in 0..holes.len() { if k.holes[a.holes.to_u64() + i] != holes[i] { return false } }
+    for i in 0..temps.len() { if k.temps[a.temps.to_u64() + i] != temps[i] { return false } }
+    true
+}
+
+/// Make a template of the instruction the general engine just translated into `p`, or could not translate
+/// because of `fault`. `srcs` belongs to `p.vars`, whose temporaries have no address bits yet.
+fn Templates.add(mut k: Templates, note: Note, p: Pcode, srcs: Vec<u32>, len: u32, fault: Option<Fault>, addr: u64, w0: u64, w1: u64) {
+    if note.loose || note.asked.is_empty() || srcs.len() > 65535 { k.usage.refused += 1; return }
+    if k.used + note.asked.len() > MAX_EDGES / 2 || k.tests.len() + note.tests.len() + TESTS.to_u64() > ASK_MASK || k.vars.len() + srcs.len() > MAX_VARS || k.items.len() >= MAX_REST || k.ops.len() + p.ops.len() > MAX_REST || k.holes.len() + srcs.len() > MAX_REST || k.temps.len() + srcs.len() > MAX_REST {
+        k.clear()
+        k.usage.cleared += 1
+    }
+    let t = Template { len, fault, vars: k.vars.len().to_u32(), ops: k.ops.len().to_u32(), holes: k.holes.len().to_u32(), temps: k.temps.len().to_u32() }
+    let hash: u64 = 0
+    let twin = NONE
+    if fault is .None {
+        for o in p.ops {
+            hash = mix(hash, o.first.to_u64() | (o.ins.to_u64() << 32) | (o.outs.to_u64() << 48) | (o.code.to_u64() << 56))
+            k.ops.push(o)
+        }
+        for i in 0..srcs.len() {
+            let v = p.vars[i]
+            let at = i.to_u32()
+            if srcs[i] == TEMP {
+                hash = mix(hash, at.to_u64())
+                k.temps.push(at)
+            } else { if srcs[i] != 0 {
+                let form = note.forms[srcs[i] - 1]
+                v.offset = 0
+                hash = mix(mix(mix(hash, at.to_u64() + 65536), form.base), form.mul ^ form.mask)
+                k.holes.push(Hole { form, at })
+            } }
+            k.vars.push(v)
+        }
+        t.op_count = (k.ops.len() - t.ops.to_u64()).to_u16()
+        t.var_count = srcs.len().to_u16()
+        t.hole_count = (k.holes.len() - t.holes.to_u64()).to_u16()
+        t.temp_count = (k.temps.len() - t.temps.to_u64()).to_u16()
+        twin = k.shapes.get(hash) ?? NONE
+        if twin != NONE {
+            let o = k.items[twin]
+            if k.same_shape(o, k.ops.view_of()[t.ops.to_u64()..], k.holes.view_of()[t.holes.to_u64()..], k.temps.view_of()[t.temps.to_u64()..]) {
+                k.ops.truncate(t.ops.to_u64())
+                k.holes.truncate(t.holes.to_u64())
+                k.temps.truncate(t.temps.to_u64())
+                t.ops = o.ops
+                t.holes = o.holes
+                t.temps = o.temps
+            }
+        }
+        // The template has to give back what it was made from.
+        let again = std.mem.replace(mut k.again, Pcode.new())
+        again.clear()
+        k.fill(t, addr, w0, w1, 0, mut again)
+        let same = again.vars.len() == srcs.len()
+        for i in 0..srcs.len() { if again.vars[i] != p.vars[i] { same = false } }
+        k.again = move again
+        if !same { k.usage.wrong += 1; return }
+    }
+    if fault is .None && twin == NONE { k.shapes.insert(hash, k.items.len().to_u32()) }
+    k.items.push(t)
+    if k.items.len() == MANY { k.front = Vec.filled(1 << FRONT_BITS, 0) }
+    k.keep_decisions(note)
+    if !k.lead(note, w0, w1, k.items.len().to_u32() - 1) { k.usage.wrong += 1 }
+}

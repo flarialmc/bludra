@@ -1,0 +1,432 @@
+namespace batch
+
+// What one worker does: decompile one function of each group and fill in the others.
+
+/// C that others may use. `Desk.tree` finds the right one.
+struct Template {
+    holes: Vec<u64>
+    text: std.bytes.Bytes
+    /// Its place in the chunk that is being filled, and which chunk that is.
+    place: u32 = 0
+    chunk: u64 = 0
+    /// The C is still in the file of another version of the program, there.
+    old: Option<store.Spot> = .None
+    /// For the file: the hash of the bytes that its layout names, the path, the layout.
+    front: Vec<u64>
+    /// With `World.known`: what its function asked. See `Desk.asked`.
+    asked: Vec<Question> = []
+    wanted: Vec<u32> = []
+    /// Its variables: `Answer.variables`.
+    variables: Vec<u8> = []
+}
+
+/// The memory of one worker.
+struct Desk {
+    scan: share.Scan
+    around: Around
+    draft: share.Draft
+    tracer: share.Tracer
+    answer: Answer
+    chunk: store.Chunk
+    /// Whether this worker has tried a function before.
+    tried: bool = false
+    /// How many chunks were finished.
+    chunks: u64 = 0
+    layouts: Vec<Vec<u64>>
+    templates: Vec<Template>
+    /// Which of `templates` answers for the function last scanned. Groups are told apart by `root`.
+    tree: share.Store
+    path: share.Path
+    root: share.Key = share.Key { a: 1, b: 1 }
+    /// The loose key of the function last scanned.
+    key: store.Key = store.Key { a: 0, b: 0 }
+    text: std.bytes.Bytes
+    out: std.bytes.Bytes
+    opened: store.Opened
+    words: Vec<u64>
+    /// Functions of the chunk by what the new engine said.
+    whys: [u32; 64] = [0; 64]
+}
+
+fn Desk.new(sla: sleigh.Sla) -> Desk {
+    Desk {
+        scan: share.Scan.new(), around: Around.new(), draft: share.Draft.new(), tracer: share.Tracer.new(sla), answer: Answer { text: std.bytes.Bytes.new(), marks: [], code: [], reads: [], trail: share.Trail { values: [], asks: [] } }, chunk: store.Chunk.new(),
+        layouts: [], templates: [], tree: share.Store.new(1 << 17, 1 << 22), path: share.Path.new(), text: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), opened: store.Opened.new(), words: [],
+    }
+}
+
+/// For tests: break outside of any function, until its first function counts as failed. The message is always the same.
+fn stumble(g: Group, i: u32, skip: [u8]) { if g.size % 64 == 21 && i % 61 == 7 && skip[i] != FAILED { let v: Vec<u32> = [i]; assert v[v.len()] == 0 } }
+
+/// `World.faults` with the real engines: the port breaks whenever it is asked for a name; it does so later, when it makes the C because it has the name.
+const BREAKS_ASKED: u64 = 1
+const BREAKS_NAMED: u64 = 2
+
+/// How many templates of another version a group looks at, at most. The largest group of Bedrock has some 5,000 kinds.
+const OLD: u64 = 16384
+/// Functions with one key whose C read different places, at most; as in pkg/share.
+const LAYOUTS: u64 = 8
+
+/// How C gets to whoever asked for it, and how the parent hears what a worker does.
+struct Line {
+    results: i32
+    beat: i32
+    slot: u64
+    /// Send every function at once, because somebody waits for it.
+    eager: bool
+    /// Why functions failed that are to be tried again with less effort.
+    before: Vec<Failure>
+    /// Groups whose functions are all in chunks that were sent, or in the one being filled.
+    groups: u64 = 0
+}
+
+/// Messages from a worker: how many bytes of a chunk follow, and how many groups are finished with it. No bytes: a piece of work is
+/// done and may still be in the chunk. With a chunk, there stand between both how many of its functions the new engine did and why not the others.
+const MESSAGE: u64 = 16
+const COUNTS: u64 = 4 * way.WHYS
+
+fn Line.send(mut l: Line, mut k: Desk) -> bool needs { Sys } {
+    k.out.clear()
+    k.out.push_u64_le(0)
+    k.out.push_u64_le(l.groups)
+    for n in k.whys { k.out.push_u32_le(n) }
+    k.chunk.seal(mut k.out)
+    k.chunks += 1
+    let bytes = k.out.len() - MESSAGE - COUNTS
+    // Whoever sees no bytes expects no counts.
+    if bytes == 0 { k.out.truncate(MESSAGE) }
+    k.out.put_u64_le(0, bytes)
+    k.whys = [0; 64]
+    write_all(l.results, k.out)
+}
+
+/// What a worker tells about itself, in 24 bytes of a file: the function it works on plus one, its processor time when that began,
+/// and the group plus one.
+const BEAT: u64 = 24
+
+fn Line.at_group(l: Line, g: u64) needs { Sys } { let b: [u8; 8] = [0; 8]; for j in 0..8u64 { b[j] = ((g + 1) >> (8 * j)).to_u8() }; let _ = try Sys.pwrite(l.beat, b, (l.slot * BEAT + 16).to_i64()) }
+
+/// Of `Pool.skip`: a function that failed; one with which the new engine broke, so that only the port may try it.
+const FAILED: u8 = 1
+const PORT: u8 = 2
+/// Beside a mark for less effort: the function has it from another one with the same code, and nobody has asked the new engine for this one yet.
+const UNASKED: u8 = 64
+/// Beside any mark: the port broke when it was asked whether it has a variable for a name. It is not asked again, and the C of the new engine stays.
+const VAIN: u8 = 128
+/// Functions that failed and are to be tried again with less effort: without types, and cut short after `CUTS[mark - SHORT]` instructions.
+/// Some small ones never end, in the original either, so the last cuts are short.
+const UNTYPED: u8 = 5
+const SHORT: u8 = 6
+const CUTS: [u32; 5] = [10_000, 3000, 1000, 300, 100]
+const SHORTEST: u8 = 10
+/// Before those, for a function that took too much: strictly, only its own code. That is all of it, and nothing to be said about it. It helps where flow runs on
+/// into other functions, which small ones do; one with more bytes than `MOST_STRICT` takes too much by itself, and would do so twice.
+const STRICT: u8 = 4
+const MOST_STRICT: u32 = 0x4000
+/// Before all of these, for a function that took too much with a PDB: as without one, but with its names. And for one that failed in whatever way with the types
+/// of the whole program (`whole_types`): without those.
+const PLAIN: u8 = 3
+/// How C that was made so begins.
+pub const WITHOUT_TYPES: str = "// incomplete, without the types "
+/// Of what `Line.now` says: the new engine is at work.
+const QUICK: u64 = 1 << 40
+/// The worker has not tried anything before: all memory in use is for this one.
+const ALONE: u64 = 1 << 41
+/// The port is at work for nothing but a name that the new engine has no variable for.
+const NAME: u64 = 1 << 42
+/// And from this bit on: the mark, if it is a try with less effort.
+const EFFORT: u64 = 44
+
+/// Beside the reasons of pkg/way: the old engine had this function and could not do it, so it is only tried with less effort now. And more C than the store takes.
+const NOT_AGAIN: u8 = 61
+const TOO_LONG: u8 = 60
+pub fn why_name(why: u8) -> str { match why { NOT_AGAIN => "not asked again once the old engine had failed", TOO_LONG => "too much C", _ => way.why_name(why) } }
+
+/// Try the new engine on function `i`. `without` says why it is not asked if it `broke`. True if there is C from it.
+fn quick<E: Engine>(mut e: E, mut k: Desk, l: Line, db: program.Db, w: World, i: u32, rva: u32, broke: bool, without: u8) -> bool needs { Sys } {
+    // Where somebody knows something, `told` is asked once that is found out.
+    if w.grounds.is_empty() || w.has_knowledge() { return false }
+    let why = without
+    if !broke {
+        l.now(i, k.begin() | QUICK)
+        why = e.quick(db, w, rva, mut k.answer)
+        l.now(program.NONE, 0)
+    }
+    if why != way.UNASKED { k.whys[why] += 1 }
+    if why != way.DONE { return false }
+    let _ = k.chunk.add(rva, store.NEW, k.answer.text)
+    true
+}
+
+/// `ALONE` for the first thing that this worker tries, 0 for all others.
+fn Desk.begin(mut k: Desk) -> u64 { let r = if k.tried { 0 } else { ALONE }; k.tried = true; r }
+
+/// The same with everything that is known, for the function that `Around.look` was just done for.
+fn told<E: Engine>(mut e: E, mut k: Desk, l: Line, db: program.Db, mut w: World, i: u32, rva: u32, known: bool, broke: bool, without: u8, vain: bool, mut better: bool) -> bool needs { Sys } {
+    better = false
+    if w.grounds.is_empty() || !w.has_knowledge() { return false }
+    let why = without
+    if !broke {
+        l.now(i, k.begin() | QUICK)
+        k.answer.lacks = false
+        why = e.told(db, mut w, rva, k.scan, known, mut k.around, mut k.answer)
+        l.now(program.NONE, 0)
+        // What a person or an agent has called something does not vanish: the port may have a variable for it, and makes the C if it shows more of these names. But
+        // it may break, where the new engine has C already: then that stays (`VAIN`), and the name has no place. All of this is rare, so what has to be made again is.
+        if why == way.DONE && k.answer.lacks && !vain {
+            l.now(i, k.begin() | NAME)
+            let r = e.shows_more(db, mut w, rva, k.scan, known, mut k.around)
+            if w.faults == BREAKS_ASKED && misbehave(rva.to_u64() >> 4 & 3) is .Some(x) { r = .Err(x) }
+            if r is .Err(x) && is_too_large(x) { Sys._exit(FULL_UP) }
+            better = r is .Ok(yes) && yes
+            if !better { l.now(i, k.begin() | QUICK); why = e.told(db, mut w, rva, k.scan, known, mut k.around, mut k.answer) } else { why = way.KNOWN_FIRST + U_NAME }
+            l.now(program.NONE, 0)
+        }
+    }
+    if why != way.UNASKED { k.whys[why] += 1 }
+    if why != way.DONE { return false }
+    let place = k.chunk.add(rva, store.NEW, k.answer.text)
+    k.chunk.more(place, k.answer.variables)
+    k.note(db, w, place)
+    true
+}
+
+/// Tell the parent what is being worked on, and since when in processor time.
+fn Line.now(l: Line, i: u32, how: u64) needs { Sys } {
+    let b: [u8; 16] = [0; 16]
+    let t = if i == program.NONE { 0u64 } else { cpu_now() }
+    let v = if i == program.NONE { 0 } else { (i.to_u64() + 1) | how }
+    for j in 0..8u64 { b[j] = (v >> (8 * j)).to_u8(); b[j + 8] = (t >> (8 * j)).to_u8() }
+    let _ = try Sys.pwrite(l.beat, b, (l.slot * BEAT).to_i64())
+}
+
+/// One group. `skip` has a mark for each function that must not be tried. `old` is C of another version of the program, or none.
+fn group<E: Engine>(mut e: E, mut k: Desk, mut l: Line, db: program.Db, mut w: World, p: Plan, g: Group, skip: [u8], old: store.Book) -> bool needs { Sys } {
+    k.layouts.clear()
+    k.templates.clear()
+    k.root.b += 1
+    if k.tree.is_half_full() { k.tree.clear() }
+    let first = true
+    if w.faults > BREAKS_NAMED && p.shares { stumble(g, p.members[g.first], skip) }
+    for m in g.first.to_u64()..(g.first + g.count).to_u64() {
+        let i = p.members[m]
+        let mark = skip[i] & ~(UNASKED | VAIN)
+        let broke = mark != 0 && skip[i] & UNASKED == 0
+        // Why the new engine is not asked, if it is not.
+        let without = if mark == PORT { way.BROKE } else { NOT_AGAIN }
+        if mark == FAILED { continue }
+        let f = db.function(i.to_u64())
+        if quick(mut e, mut k, l, db, w, i, f.rva, broke, without) {
+            if k.chunk.size() > store.FULL && !l.send(mut k) { return false }
+            continue
+        }
+        let known = read_function(mut k.scan, db, w, f)
+        k.around.look(db, w, k.scan, known, f.rva)
+        let better = false
+        if told(mut e, mut k, l, db, mut w, i, f.rva, known, broke, without, skip[i] & VAIN != 0 || mark != 0, mut better) {
+            if k.chunk.size() > store.FULL && !l.send(mut k) { return false }
+            continue
+        }
+        if mark >= PLAIN {
+            let kind = store.ERROR
+            let why = "nothing noted"
+            for x in l.before { if x.i == i { kind = x.kind; why = x.why.clone() } }
+            last_resort(mut e, mut k, l, db, mut w, i, f.rva, known, mark, kind, why)
+            if k.chunk.size() > store.FULL && !l.send(mut k) { return false }
+            continue
+        }
+        if known { let x = k.scan.loose_key(w.zones, k.around.env, w.config, 0); k.key = store.Key { a: x.a, b: x.b } }
+        if known && first && !old.is_empty() { first = false; k.remember(old) }
+        if !(known && k.reuse(db, w, f.rva, old)) { decompile(mut e, mut k, l, db, mut w, i, f.rva, known, g.count > 1, if better { NAME } else { 0 }) }
+        if k.chunk.size() > store.FULL && !l.send(mut k) { return false }
+    }
+    l.groups += 1
+    !l.eager || l.send(mut k)
+}
+
+/// Fill in the function last scanned from another one of the group, or from another version of the program.
+fn Desk.reuse(mut k: Desk, db: program.Db, w: World, rva: u32, old: store.Book) -> bool {
+    for y in 0..k.layouts.len() {
+        let .Some(c) = k.scan.contents(k.layouts[y], w.zones, db.exe) else { continue }
+        let leaf = k.tree.climb(k.root.with(c.a, c.b), k.scan, w.zones, mut k.path)
+        if leaf == 0 { continue }
+        let t = k.tree.first(leaf)
+        if !k.ask_again(w, k.templates[t].asked.clone(), k.templates[t].wanted.clone()) { return false }
+        // Numbers of another length may need a text whose lines are broken elsewhere.
+        let form: u64 = 0
+        while !k.fits(t, w, old) {
+            form += 1
+            leaf = k.tree.another(k.path, form)
+            if leaf == 0 { return false }
+            t = k.tree.first(leaf)
+        }
+        if k.templates[t].old is .None && k.templates[t].chunk == k.chunks {
+            let i = k.chunk.like(rva, k.templates[t].place, k.text, k.path.moves)
+            if know.carry_variables(k.templates[t].variables, k.templates[t].text, k.text) is .Some(v) { k.chunk.more(i, v) }
+            k.note(db, w, i)
+            return true
+        }
+        // The C that it differs from is not in this chunk: this is the one that the next ones differ from.
+        k.path.follow(mut k.templates[t].holes)
+        if k.templates[t].old is .Some(s) {
+            // `fits` has opened it.
+            let was = std.bytes.Bytes.new()
+            if (try k.opened.text(s.i.to_u64(), mut was)).is_ok() { k.templates[t].text = move was; k.templates[t].variables = k.opened.more(s.i.to_u64()).to_vec() }
+        }
+        if know.carry_variables(k.templates[t].variables, k.templates[t].text, k.text) is .Some(v) { k.templates[t].variables = move v }
+        k.templates[t].place = k.chunk.add(rva, if k.templates[t].old is .Some(_) { store.TAKEN } else { store.WHOLE }, k.text)
+        k.chunk.more(k.templates[t].place, k.templates[t].variables)
+        k.templates[t].chunk = k.chunks
+        k.templates[t].text.clear()
+        k.templates[t].text.push_bytes(k.text)
+        if k.templates[t].old is .Some(_) {
+            k.templates[t].old = .None
+            k.chunk.template(k.templates[t].place, k.key, k.templates[t].front, k.templates[t].holes)
+        }
+        k.note(db, w, k.templates[t].place)
+        return true
+    }
+    false
+}
+
+/// Fill template `t` in for the function last scanned, into `k.text`.
+fn Desk.fits(mut k: Desk, t: u64, w: World, old: store.Book) -> bool {
+    k.text.clear()
+    if k.templates[t].old is .Some(s) {
+        if (try { old.open_chunk(s, mut k.opened)?; k.opened.text(s.i.to_u64(), mut k.text)? }).is_err() { return false }
+    } else { k.text.push_bytes(k.templates[t].text) }
+    k.path.fill(k.scan, k.templates[t].holes, w.zones, k.around.names, mut k.text)
+}
+
+/// Offer the group what another version of the program has for functions like the one last scanned. Their C is read when it is wanted.
+fn Desk.remember(mut k: Desk, old: store.Book) {
+    let n: u64 = 0
+    while n < OLD && old.template(k.key, n) is .Some(s) {
+        n += 1
+        let front = try { old.open_chunk(s, mut k.opened)?; k.opened.template(s.i.to_u64(), mut k.words)? } catch { store.Damaged {} => { continue } }
+        if front < 3 || k.words[2] > front - 3 { continue }
+        let path = 3 + k.words[2]
+        let words: [u64] = k.words
+        k.path.set(words[3..path])
+        k.offer(Template { holes: words[front..].to_vec(), text: std.bytes.Bytes.new(), old: .Some(s), front: words[0..front].to_vec() }, path)
+    }
+}
+
+/// Let the rest of the group use a template. `k.path` has its path, and its layout stands in `front` from `at` on.
+fn Desk.offer(mut k: Desk, move t: Template, at: u64) {
+    let layout: Vec<u64> = t.front.view_of()[at..].to_vec()
+    let y: u64 = 0
+    while y < k.layouts.len() && k.layouts[y] != layout { y += 1 }
+    if y == k.layouts.len() { if y == LAYOUTS { return }; k.layouts.push(move layout) }
+    if k.tree.plant(k.root.with(t.front[0], t.front[1]), mut k.path, [k.templates.len()]) { k.templates.push(move t) }
+}
+
+/// Decompile function `i`, which was just scanned if `known`, and keep the C and what makes it a template. If any of that breaks, it
+/// is this function's failure. `how`: for `Line.now`.
+fn decompile<E: Engine>(mut e: E, mut k: Desk, l: Line, db: program.Db, mut w: World, i: u32, rva: u32, known: bool, more: bool, how: u64) needs { Sys } {
+    l.now(i, k.begin() | how)
+    if how != 0 && w.faults == BREAKS_NAMED { let _ = misbehave(1 + (rva.to_u64() >> 4) % 3) }
+    let r = finish_one(mut e, mut k, db, mut w, rva, known, more)
+    if r is .Some(why) && is_too_large(why) { Sys._exit(FULL_UP) }
+    l.now(program.NONE, 0)
+    if r is .Some(why) { last_resort(mut e, mut k, l, db, mut w, i, rva, known, if w.port_has_types() { PLAIN } else { SHORT }, store.ERROR, why) }
+}
+
+/// C for a function that failed before, with less effort, and with less still if that ends with a message. It is for this one alone, and says
+/// itself what it is. If nothing helps, the first reason stays: `kind` and `why`.
+fn last_resort<E: Engine>(mut e: E, mut k: Desk, l: Line, db: program.Db, mut w: World, i: u32, rva: u32, known: bool, mark: u8, kind: u8, why: str) needs { Sys } {
+    let place = store.NONE
+    // Without `whole` only the types are taken away.
+    for m in mark..(if w.env.options.better.whole { SHORTEST } else { PLAIN }) + 1 {
+        if m > mark && m <= UNTYPED { continue }
+        w.effort = if m == PLAIN { .Plain } else if m == STRICT { .Strict } else if m == UNTYPED { .Untyped } else { .Cut(CUTS[(m - SHORT).to_u64()]) }
+        l.now(i, k.begin() | (m.to_u64() << EFFORT))
+        let r = e.decompile(db, mut w, rva, k.scan, known, mut k.around, mut k.answer)
+        if r is .Some(why) && is_too_large(why) { Sys._exit(FULL_UP) }
+        l.now(program.NONE, 0)
+        if r is .Some(_) { continue }
+        if m == STRICT { if k.answer.text.len() > store.LARGEST { continue }; place = k.chunk.add(rva, store.TEXT, k.answer.text); k.chunk.more(place, k.answer.variables); break }
+        k.text.clear()
+        k.text.push_str(if m == PLAIN { if w.symbols.is_none() { "${WITHOUT_TYPES}of the whole program, as with them it failed: " } else if w.port_has_types() { "${WITHOUT_TYPES}of the PDB and of the whole program, as with them it failed: " } else { "${WITHOUT_TYPES}of the PDB, as with them it failed: " } } else if m == UNTYPED { "// incomplete, without types, as all of it failed: " } else { "// incomplete, cut after ${CUTS[(m - SHORT).to_u64()]} instructions, as all of it failed: " })
+        push_why(mut k.text, why)
+        k.text.push_str("\n")
+        k.text.push_bytes(k.answer.text)
+        if k.text.len() > store.LARGEST { continue }
+        place = k.chunk.add(rva, store.LAST, k.text)
+        k.chunk.more(place, k.answer.variables)
+        break
+    }
+    w.effort = .Full
+    if place == store.NONE { place = k.chunk.add(rva, kind, why) }
+    k.note(db, w, place)
+}
+
+/// The message, if it failed with one and is to be tried with less effort.
+fn finish_one<E: Engine>(mut e: E, mut k: Desk, db: program.Db, mut w: World, rva: u32, known: bool, more: bool) -> Option<str> {
+    let r = e.decompile(db, mut w, rva, k.scan, known, mut k.around, mut k.answer)
+    if r is .Some(why) && (w.env.options.better.whole || w.port_has_types()) { return .Some(why.clone()) }
+    // Longer than the store takes: a part of it is better than nothing. Without `whole` it is a failure, and no template for anybody.
+    let long = r is .None && k.answer.text.len() > store.LARGEST
+    if long && w.env.options.better.whole { return .Some(store.too_long(k.answer.text.len())) }
+    let place = if r is .Some(why) { k.chunk.add(rva, store.ERROR, why) } else { k.chunk.add(rva, store.TEXT, k.answer.text) }
+    if r is .None { k.chunk.more(place, k.answer.variables) }
+    // For whoever comes after it: before `note` adds to it.
+    let asked = if w.known.is_none() || !known { [] } else { k.asked(w) }
+    let wanted = k.answer.rest.names.clone()
+    k.note(db, w, place)
+    if r is .Some(_) || long || !known || k.answer.alone { return .None }
+    // An address that no reference leads to may come from an immediate that others have another of.
+    if k.answer.trail.whole { for x in asked { if share.is_fixed(x.place) { return .None } } }
+    let arithmetic = k.tracer.calculates(w.env.code[0], k.scan, w.zones, db.exe)
+    if !(k.draft.learn_loose(k.scan, w.zones, db.exe, k.answer.marks, k.answer.code, k.answer.reads, arithmetic, k.answer.trail, k.answer.text, mut k.path, 0) is .Shared) { return .None }
+    let .Some(c) = k.scan.contents(k.draft.layout_words(), w.zones, db.exe) else { return .None }
+    let front: Vec<u64> = [c.a, c.b, k.path.words.len()]
+    front.append_copy(k.path.words)
+    let at = front.len()
+    for x in k.draft.layout_words() { front.push(x) }
+    k.chunk.template(place, k.key, front, k.draft.hole_words())
+    if more { k.offer(Template { holes: k.draft.hole_words().to_vec(), text: k.answer.text.clone(), place, chunk: k.chunks, front: move front, asked: move asked, wanted: move wanted, variables: k.answer.variables.clone() }, at) }
+    .None
+}
+
+fn is_too_large(why: str) -> bool { why.starts_with(ir.TOO_LARGE) }
+/// Exit codes of a worker, other than what a crash gives.
+const DONE: i32 = 0
+/// It uses too much memory from earlier functions; another one goes on.
+const WORN: i32 = 3
+/// Its function reached `World.most_held`. The memory is full of it, so nothing else can be done here.
+const FULL_UP: i32 = 4
+const NO_READER: i32 = 5
+
+/// Do pieces of work until there are no more. `spare` is how much memory may stay in use between functions.
+fn serve<E: Engine>(mut e: E, mut k: Desk, mut l: Line, jobs: i32, db: program.Db, mut w: World, p: Plan, skip: [u8], old: store.Book, spare: u64) -> i32 needs { Sys, std.sys.Fs } {
+    let before = data_size()
+    let since: u64 = 0
+    loop {
+        let b: [u8; 8] = [0; 8]
+        let n = Sys.read(jobs, mut b) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return NO_READER } }
+        if n < 8 { break }
+        let from = std.bytes.load_u32_le(b, 0).to_u64()
+        let to = std.bytes.load_u32_le(b, 4).to_u64()
+        for g in from..to {
+            l.at_group(g)
+            if !group(mut e, mut k, mut l, db, mut w, p, p.groups[g], skip, old) { return NO_READER }
+            since += p.groups[g].size.to_u64()
+        }
+        // A piece of work is done; what it gave may wait for the chunk to fill.
+        let m: [u8; 16] = [0; 16]
+        if !write_all(l.results, m) { return NO_READER }
+        // Looking takes 20 us, so not after every small piece.
+        if since > 16384 { since = 0; if data_size() > before + spare { return if l.send(mut k) { WORN } else { NO_READER } } }
+    }
+    if l.send(mut k) { DONE } else { NO_READER }
+}
+
+/// The reason, on the one line that says so. It can have words out of a claim or a PDB in it, and they stay in that line.
+fn push_why(mut b: std.bytes.Bytes, why: str) {
+    let safe = plain.remark(why, true)
+    let odd = safe is .Some(_)
+    let own = safe ?? std.bytes.Bytes.new()
+    let d: [u8] = if odd { own } else { why }
+    for c in d { b.push_byte(if c == '\n' { ' ' } else { c }) }
+}

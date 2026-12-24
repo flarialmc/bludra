@@ -1,0 +1,107 @@
+namespace facts
+
+/// Fill in `ir.Facts.library`: what is known by its code. Only for ELF.
+fn library_of(db: program.Db, mut l: ir.Library) {
+    l.exists = true
+    l.low_bit = !db.image.is_apple()
+    let base = db.image.base
+    // Known by its code: a compiler puts them into every library, and they are not exported.
+    if db.image.unit() == 4 {
+        for i in 0..db.functions() {
+            let f = db.function(i)
+            if f.size < 20 || f.size > 64 { continue }
+            let w = locked_by(db.image.bytes(db.exe, f.rva))
+            if w != 0 { l.locks.push((base + f.rva.to_u64(), w)) }
+        }
+        // By name, where a program takes them from another library, as Firefox does.
+        for i in 0..db.names() {
+            let n = db.name(i)
+            if !db.image.is_code(n.0) { continue }
+            let w = locked_called(n.2)
+            if w != 0 { l.locks.push((base + n.0.to_u64(), w)) }
+        }
+    }
+    l.locks.sort()
+    l.locks.dedup_by { a, b => a.0 == b.0 }
+    // Stubs that lead to one of them.
+    let places: Vec<u32> = []
+    db.image.stubs(db.exe, mut places)
+    let more: Vec<(u64, u32)> = []
+    for at in places {
+        let to = db.image.jump_of(db.exe, at)
+        let k = if to == program.NONE { 0u32 } else { ir.role_at(l.locks, base + to.to_u64()) }
+        if k != 0 { more.push((base + at.to_u64(), k)) }
+    }
+    for x in more { l.locks.push(x) }
+    l.locks.sort()
+    l.locks.dedup()
+    if db.image.unit() != 4 { return }
+    find_frees(db, places, mut l)
+    for i in 0..db.switches() {
+        let t = db.switch_at(i)
+        let b = db.image.bytes(db.exe, t.at)
+        let first = l.goals.len().to_u32()
+        for k in 0..t.count { let to = t.goal(b, k); if to == program.NONE { break }; l.goals.push(to) }
+        l.switches.push(ir.Switch { site: base + t.site.to_u64(), table: base + t.at.to_u64(), width: t.width(), first, count: l.goals.len().to_u32() - first })
+    }
+    l.switches.sort_by { a, b => a.site.cmp(b.site) }
+}
+/// Who gives memory back, by name, and all that do nothing but go on to one of them: stubs, and `operator delete` of a program that has libc++ in itself.
+priv fn find_frees(db: program.Db, places: [u32], mut l: ir.Library) {
+    let known: Set<u32> = Set.new()
+    for i in 0..db.names() {
+        let n = db.name(i)
+        if !db.image.is_code(n.0) { continue }
+        let end = std.bytes.find_byte(n.2, 0, n.2.len(), '@')
+        let s = std.text.from_utf8_lossy(n.2[..end])
+        if s == "free" || s.starts_with("_ZdlPv") || s.starts_with("_ZdaPv") { if known.insert(n.0) { l.frees.push(db.image.base + n.0.to_u64()) } }
+    }
+    for _ in 0..3 {
+        let more: Vec<u32> = []
+        for at in places { let to = db.image.jump_of(db.exe, at); if to != program.NONE && known.contains(to) { more.push(at) } }
+        for i in 0..db.functions() {
+            let f = db.function(i)
+            if f.size > 8 { continue }
+            let b = db.image.bytes(db.exe, f.rva)
+            if b.len() < 8 { continue }
+            // `bti c`, or nothing, and a jump.
+            let k: u64 = if std.bytes.load_u32_le(b, 0) == 0xd503_245f { 4 } else { 0 }
+            let w = std.bytes.load_u32_le(b, k)
+            if f.size.to_u64() != k + 4 || w >> 26 != 5 { continue }
+            if known.contains(f.rva.wrapping_add(k.to_u32()).wrapping_add(((w << 6).to_i32() >> 4).to_u32())) { more.push(f.rva) }
+        }
+        for at in more { if known.insert(at) { l.frees.push(db.image.base + at.to_u64()) } }
+    }
+    l.frees.sort()
+}
+/// `__aarch64_ldadd4_acq_rel` and its like: the instruction that does the same with the registers of its arguments, or 0. How memory is ordered is left out.
+fn locked_called(name: [u8]) -> u32 {
+    let s = std.text.from_utf8_lossy(name)
+    if !s.starts_with("__aarch64_") { return 0 }
+    // X0 is what is added or expected and takes the old value; X1 is the address, and for CAS X1 is the new value and X2 the address.
+    for x in [("cas", 0x08a0_7c41u32), ("swp", 0x3820_8020), ("ldadd", 0x3820_0020), ("ldclr", 0x3820_1020), ("ldeor", 0x3820_2020), ("ldset", 0x3820_3020)] {
+        let n = 10 + x.0.len()
+        if !s[10..].starts_with(x.0) || name.len() < n + 2 || name[n + 1] != '_' { continue }
+        return match name[n] { '1' => x.1, '2' => x.1 | 0x4000_0000, '4' => x.1 | 0x8000_0000, '8' => x.1 | 0xc000_0000, _ => 0 }
+    }
+    0
+}
+/// `ADRP X16; LDRB W16, [X16, ...]; CBZ W16, +12; an instruction of ARMv8.1; RET`: that instruction, or 0.
+fn locked_by(b: [u8]) -> u32 {
+    if b.len() < 20 || std.bytes.load_u32_le(b, 0) & 0x9f00_001f != 0x9000_0010 { return 0 }
+    if std.bytes.load_u32_le(b, 4) & 0xffc0_03ff != 0x3940_0210 || std.bytes.load_u32_le(b, 8) != 0x3400_0070 || std.bytes.load_u32_le(b, 16) != 0xd65f_03c0 { return 0 }
+    let w = std.bytes.load_u32_le(b, 12)
+    if w & 0x3fa0_7c00 == 0x08a0_7c00 || w & 0x3f20_0c00 == 0x3820_0000 { w } else { 0 }
+}
+
+test "small functions with one locked operation are known by their code" {
+    let v: [u32; 5] = [0xb000_05b0, 0x3951_a210, 0x3400_0070, 0xf8e0_0020, 0xd65f_03c0]
+    let b: Vec<u8> = []
+    for w in v { for i in 0..4u32 { b.push(((w >> (8 * i)) & 255).to_u8()) } }
+    assert locked_by(b) == 0xf8e0_0020 && locked_by(b[4..]) == 0
+    // ldrb with another register.
+    b[4] = 0x11
+    assert locked_by(b) == 0
+    assert locked_called(b"__aarch64_ldadd4_acq_rel") == 0xb820_0020 && locked_called(b"__aarch64_cas8_relax") == 0xc8a0_7c41
+    assert locked_called(b"__aarch64_cas16_acq") == 0 && locked_called(b"__aarch64_ldadd") == 0
+}

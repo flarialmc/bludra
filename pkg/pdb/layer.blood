@@ -1,0 +1,653 @@
+namespace pdb
+
+// What a PDB knows, laid over a function that is about to be decompiled: its own prototype and variables, and names, types and prototypes
+// of what its code refers to.
+//
+//   let l = pdb.Layer.new(p, env, base, pdb.LayerOptions {})      // one for each thread, and it goes with one Decompiler
+//   // for each function
+//   loop {
+//       l.prepare(p, d, env, mut dc.fd.now.types, rva, places)?   // `places`: what the code refers to, or from `l.code.read`
+//       dc.begin(env, base + rva)?
+//       l.lay(mut env, mut dc.fd.now)?
+//       dc.analyze(env)?
+//       dc.printer.function(dc.fd.now, env)?
+//       if !l.learn(p, d, mut dc.fd.now)? { break }
+//   }
+//
+// **What is made is kept.** Data types lie in the thread's lower factory, which goes from function to function, and what was found out about
+// an address is remembered here. So a function costs only what nobody asked before.
+//
+// **Only what is looked at is made.** A structure has its name and size, and its members when somebody looks at a value of its type or at a
+// pointer to one: `types/lazy.blood`. `learn` fills those that were looked at too early, and has the function done once more. At the end
+// the C is what it would be if everything had been there from the start, whatever was done before.
+
+@derive(Copy)
+pub struct LayerOptions {
+    /// Members of bases, typed tables of virtual functions, `...`, small classes that C++ returns through memory, and names a person can
+    /// read. Without it everything is as Ghidra makes it, to compare with it.
+    pub better: bool = true
+    /// Names and types of the function's own variables.
+    pub variables: bool = true
+    /// Types with their scopes, `mce::UUID`.
+    pub full_names: bool = false
+    /// Make every structure that hangs together with what is asked for, at once. Slow; to compare with.
+    pub eager: bool = false
+}
+
+/// What stands at an address.
+pub struct Item {
+    pub rva: u32
+    pub kind: u8 = NOTHING
+    /// With its scopes.
+    pub name: str = ""
+    /// A function's type and that of data, by record; 0 for none. Two functions with one record and one name are treated alike.
+    pub record: u32 = 0
+    /// The type of data, or `NONE`.
+    ty: u32 = NONE
+    /// Position in `Layer.ready`, or `NONE`.
+    ready: u32 = NONE
+    pub no_return: bool = false
+    /// What stands in for a call of it, or -1.
+    inject: i32 = -1
+}
+pub const NOTHING: u8 = 0
+pub const FUNCTION: u8 = 1
+pub const DATA: u8 = 2
+
+/// A prototype with places for all parameters.
+priv struct Ready { func: proto.Func, pieces: proto.Pieces, joined: bool }
+
+/// A variable in a register: from behind the instruction at `from`, that is from `behind`, up to `to`. `whole` is its number among the function's variables, from 1 on.
+struct Kept { at: proto.Addr, from: u64, behind: u64, to: u64, gaps: Vec<(u64, u64)>, size: i32, name: str, whole: u32, ty: u32 }
+
+/// The function being worked on.
+struct Own {
+    rva: u32 = NONE
+    item: u32 = NONE
+    /// False for one of which only the name is known.
+    typed: bool = false
+    pieces: proto.Pieces = proto.Pieces { out: NONE, ins: [], names: [] }
+    /// Variables on the stack: from the stack pointer at the start, name and type.
+    stack: Vec<(i64, str, u32)> = []
+    /// Names for values in registers.
+    registers: Vec<Kept> = []
+}
+
+pub struct Layer {
+    pub options: LayerOptions
+    /// Lay down names alone, without any type: for a function that the decompiler cannot finish with them.
+    pub names_only: bool = false
+    /// Nothing stands in for calls of `__chkstk` and the like. Then a frame of many kilobytes stays unknown, as without a PDB: the C is poor, but it takes
+    /// little, where each of thousands of calls could change each of thousands of variables.
+    pub no_fixups: bool = false
+    /// Whoever asks does not need to know which instruction sets a register, only what is behind it.
+    pub no_steps: bool = false
+    /// Places on the function's stack that somebody knows better.
+    pub leave: Vec<i64> = []
+    /// Items that somebody else lays down, by address from the start of the image.
+    pub silent: Vec<u32> = []
+    /// Names that hold in place of those of the PDB, by address from the start of the image, in order.
+    pub names: Vec<(u32, str)> = []
+    base: u64
+    pub code: Code
+    types: Types
+    maker: Maker = Maker {}
+    finder: Finder = Finder {}
+    items: Vec<Item> = []
+    /// Which item is at an address, or around it.
+    at: Map<u32, u32> = Map.new()
+    ready: Vec<Ready> = []
+    protos: Map<u32, u32> = Map.new()
+    own: Own = Own {}
+    /// Items of the current function, each once.
+    here: Vec<u32> = []
+    /// Places that the decompiler asked for and nobody had seen in the code of `own`.
+    extra: Vec<u32> = []
+    wanted: Vec<u32> = []
+    /// Runs over the current function so far.
+    runs: u32 = 0
+    places: Vec<symbols.AskedPlace> = []
+    asked: Vec<symbols.AskedName> = []
+    work: Vec<proto.Work> = []
+    spare: Vec<ir.KnownFunction> = []
+    /// Places that mean something else to whoever uses this, such as slots of imports, in order. Nothing is said of them.
+    pub apart: Vec<u32> = []
+    /// How often a function had to be done again, and structures that got their members, since the start.
+    pub again: u64 = 0
+    pub filled: u64 = 0
+}
+
+pub fn Layer.new(p: Pdb, env: ir.Env, base: u64, options: LayerOptions) -> Layer {
+    Layer { options, base, finder: Finder.new(options.better), code: Code.new(p, env, base), types: Types.new(Options { bases: options.better, varargs: options.better }), maker: Maker { exact: !options.better, full_names: options.full_names, eager: options.eager }, work: [proto.Work.new(env.arch)] }
+}
+/// Where the things begin that will be laid around the function, after `prepare`.
+pub fn Layer.around(l: Layer) -> Vec<u32> { [l.items[i].rva for i in l.here if i != l.own.item] }
+/// Is the prototype of the function itself known, after `prepare`?
+pub fn Layer.is_typed(l: Layer) -> bool { l.own.typed }
+
+/// Did the function that was worked on last ask for something that nobody had seen in its code? Another one with the same code may ask for
+/// something else then.
+pub fn Layer.asked_more(l: Layer) -> bool { !l.extra.is_empty() }
+/// How many data types it holds. A program that runs for long can put a new one, with a new Decompiler, in the place of a large one.
+pub fn Layer.held(l: Layer) -> u64 { l.types.len().to_u64() }
+/// The item at an address that was among the places of `prepare`.
+pub fn Layer.item(l: Layer, rva: u32) -> Option<view Item> from { l } { if l.at.lookup(rva) is .Some(i) { .Some(l.items[i]) } else { .None } }
+
+/// Every place that the code of the function at `rva` refers to, for `prepare`, if nobody else has read the code.
+pub fn Layer.read(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, rva: u32, mut places: Vec<u32>) fails { Bad } {
+    let a = l.finder.about(p, d, rva)?
+    l.code.places(p, d, env, rva, if a.thunk_of == 0 { a.size } else { 0 }, mut places)?
+}
+/// The prototype of the function at an address that was among the places of `prepare`, if the PDB has one.
+pub fn Layer.prototype(l: Layer, rva: u32) -> Option<view proto.Func> from { l } {
+    if l.at.lookup(rva) is .Some(i) { let k = l.items[i].ready; if k != NONE { return .Some(l.ready[k].func) } }
+    .None
+}
+
+/// Find out what stands at `rva` and at all `places`, and make the types for it in the lower factory of `f`, whose own types are forgotten.
+pub fn Layer.prepare(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut f: types.Factory, rva: u32, places: [u32]) fails { Bad, types.Bad, proto.Bad } {
+    if l.own.rva != rva { l.extra.clear(); l.runs = 0 }
+    let b = f.lend_base()?
+    // Somebody put another factory in its place: then nothing made before is there any more.
+    if l.maker.held != 0 && b.len() != l.maker.held { l.maker.forget(); l.items.clear(); l.at.clear(); l.ready.clear(); l.protos.clear() }
+    let before = (b.len(), l.maker.filled)
+    let w = l.work.try_pop() ?? proto.Work.new(env.arch)
+    let r = {
+        let c = proto.Conventions { arch: env.arch, work: move w }
+        let r = l.look(p, d, env, mut b, mut c, rva, places)
+        l.work.push(std.mem.replace(mut c.work, proto.Work.empty(proto.Joins.new())))
+        r
+    }
+    l.maker.held = b.len()
+    let changed = before != (b.len(), l.maker.filled)
+    l.filled = l.maker.filled.to_u64()
+    f.return_base(move b, changed)
+    match r { .None => (), .Some(why) => fail Bad { why } }
+}
+/// The work of `prepare`. Why it failed, if it did.
+priv fn Layer.look(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32, places: [u32]) -> Option<str> {
+    let r = try {
+        l.here.clear()
+        l.itself(p, d, env, mut fac, mut c, rva)?
+        for x in places { l.place(p, d, env, mut fac, mut c, x)? }
+        for i in 0..l.extra.len() { let x = l.extra[i]; l.place(p, d, env, mut fac, mut c, x)? }
+        l.maker.fill_all(mut l.types, p, d, mut fac, mut c)?
+        l.here.sort_unstable()
+        l.here.dedup()
+        ""
+    } catch { Bad { why } => why.clone(), types.Bad { why } => why.clone(), proto.Bad { why } => why.clone() }
+    if r.is_empty() { .None } else { .Some(r) }
+}
+priv fn Layer.place(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32) fails { Bad, types.Bad, proto.Bad } {
+    if !l.apart.is_empty() && (try l.apart.binary_search(rva)).is_ok() { return }
+    let i = if l.at.lookup(rva) is .Some(k) { k } else { l.find(p, d, env, mut fac, mut c, rva)? }
+    if l.items[i].kind != NOTHING { l.here.push(i) }
+}
+
+/// What is at `rva`, looked up for the first time.
+priv fn Layer.find(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32) -> u32 fails { Bad, types.Bad, proto.Bad } {
+    let start = rva
+    let a = l.finder.about(p, d, start)?
+    if a.is_empty() {
+        // Inside of something bigger, whatever else is called so there.
+        if p.data_around(d, mut l.types, rva)? is .Some(x) { start = x }
+    }
+    let i = if start == rva { NONE } else { l.at.lookup(start) ?? NONE }
+    if i == NONE {
+        if start != rva { a = l.finder.about(p, d, start)? }
+        let x = l.make_item(p, d, env, mut fac, mut c, start, move a)?
+        i = l.items.len().to_u32()
+        l.items.push(move x)
+        l.at.insert(start, i)
+    }
+    if start != rva { l.at.insert(rva, i) }
+    i
+}
+priv fn Layer.make_item(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32, move a: About) -> Item fails { Bad, types.Bad, proto.Bad } {
+    let y = l.finder.said(p, d, rva, mut a)?
+    let x = Item { rva, kind: y.kind, no_return: y.no_return, name: y.name.clone() }
+    if y.kind == NOTHING { return move x }
+    if y.kind == FUNCTION {
+        x.record = y.record
+        let short = last_name(x.name)
+        if l.options.better { x.inject = fixup(env, short) }
+        // With Ghidra's rules a prototype depends on the name too.
+        let known = if l.options.better { l.protos.lookup(a.type_index) ?? NONE } else { NONE }
+        if known == NONE && a.type_index != 0 {
+            if l.pieces(p, d, env, mut fac, mut c, a.type_index, a.name())? is .Some(y) {
+                number_names(mut y)
+                let q = proto.Func.new(env.arch, mut fac, env.arch.default_model)
+                q.set_pieces(env.arch, mut fac, mut c.work, y)?
+                let joined = false
+                for z in mut q.ins {
+                    if z.has(proto.HIDDEN_RETURN) { z.name = RETURNED.clone() }
+                    if !z.name.starts_with("param_") { z.flags |= proto.NAME_LOCK }
+                    if z.at.space != NONE && env.arch.machine.kind(z.at.space) is .Join { joined = true }
+                }
+                q.flags |= proto.MODEL_LOCK
+                // Its arguments and its result will have these types.
+                l.maker.near(mut l.types, p, d, mut fac, mut c, y.out)?
+                for k in 0..y.ins.len() { let ty = y.ins[k]; l.maker.near(mut l.types, p, d, mut fac, mut c, ty)? }
+                known = l.ready.len().to_u32()
+                l.ready.push(Ready { func: move q, pieces: move y, joined })
+                if l.options.better { l.protos.insert(a.type_index, known) }
+            }
+        }
+        x.ready = known
+        return move x
+    }
+    if a.data_type != 0 {
+        let k = l.types.of(p, d, a.data_type)?
+        if l.types.length(k) > 0 { x.ty = l.maker.whole(mut l.types, p, d, mut fac, mut c, k)?; x.record = a.data_type; l.maker.near(mut l.types, p, d, mut fac, mut c, x.ty)? }
+    }
+    // A pointer that Windows sets to a function of another file.
+    if x.ty == NONE && l.options.better && x.name.starts_with("__imp_") { let to = fac.code(); x.ty = fac.pointer(8, to, 1) }
+    if x.ty == NONE && !l.options.better { x.ty = fac.base_named(1, types.TYPE_UNKNOWN, "undefined")? }
+    x
+}
+
+/// Some functions of the runtime are not called as others are, and the compiler's specification says what a call of them does: `__chkstk`
+/// for big frames, the check of the stack's cookie, and the jump to the address in RAX that calls over pointers go through.
+/// The part behind the last scope.
+fn last_name(s: str) -> str { let q = split_operators(s); q[q.len() - 1].clone() }
+
+priv fn fixup(env: ir.Env, name: str) -> i32 {
+    // With the check turned off it is the same jump.
+    let n = if name.starts_with("_guard_dispatch_icall") || name.starts_with("_guard_xfg_dispatch_icall") { "_guard_dispatch_icall" } else { name.clone() }
+    for i in 0..env.arch.injects.len() { let x = env.arch.injects[i]; if x.kind is .CallFixup { for t in x.targets { if t == n { return i.to_i32() } } } }
+    -1
+}
+
+/// The prototype that a record describes, or nothing if it is no function.
+priv fn Layer.pieces(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, record: u32, name: str) -> Option<proto.Pieces> fails { Bad, types.Bad } {
+    if record == 0 { return .None }
+    let k = l.types.of(p, d, record)?
+    if l.types.at(k).kind != .Function { return .None }
+    let x = l.maker.signature(mut l.types, p, d, mut fac, mut c, k)?
+    if l.maker.exact && x.names.len() > 0 && x.names[0] == "this" && l.types.at(k).this != NONE {
+        // Ghidra looks for the class by the function's scopes, and does not always find it.
+        let class = l.types.at(l.types.at(k).this).of
+        while class != NONE && l.types.at(class).kind == .Typedef { class = l.types.at(class).of }
+        let parts = split_name(name)
+        let path = std.text.join(parts.slice(0, parts.len() - 1), "::")
+        let whole = if class == NONE { "" } else { let x = l.types.at(class); let n = std.text.join(split_name(x.name), "::"); if x.space.len() > 0 { "${x.space.replace("\\/", "\u{1}").replace("/", "::").replace("\u{1}", "/")}::$n" } else { n } }
+        if class == NONE || whole != path { let void = fac.void(); x.types[0] = fac.pointer(8, void, 1) }
+    }
+    let model = if x.model.len() == 0 { env.arch.default_model } else { env.arch.model(x.model) }
+    .Some(proto.Pieces { model: if model == NONE { env.arch.default_model } else { model }, out: x.out, ins: x.types.clone(), names: x.names.clone(), varargs: x.varargs })
+}
+
+/// The function that will be decompiled: its prototype and its variables.
+priv fn Layer.itself(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32) fails { Bad, types.Bad, proto.Bad } {
+    let o = std.mem.replace(mut l.own, Own {})
+    o.rva = rva
+    o.typed = false
+    o.stack.clear()
+    o.registers.clear()
+    l.place(p, d, env, mut fac, mut c, rva)?
+    // Its own item is laid in a way of its own.
+    l.here.clear()
+    o.item = l.at.lookup(rva) ?? NONE
+    if o.item != NONE && l.items[o.item].kind == FUNCTION {
+        let k = l.items[o.item].ready
+        if k != NONE { o.pieces = l.ready[k].pieces.clone(); o.typed = true }
+        if l.options.variables {
+            let a = l.finder.about(p, d, rva)?
+            if a.thunk_of == 0 && a.symbol.module != 0 {
+                if o.typed { for i in 0..o.pieces.names.len() { if o.pieces.names[i].starts_with("param_") { o.pieces.names[i] = "" } } }
+                l.variables(p, d, env, mut fac, mut c, a, mut o)?
+                number_names(mut o.pieces)
+            }
+        }
+    }
+    l.own = move o
+}
+/// `token *token` is C++, but behind it C has no word for the type any more.
+priv fn Layer.hides_its_type(mut l: Layer, p: Pdb, d: [u8], ty: u32, name: str) -> bool fails { Bad } {
+    let k = l.types.of(p, d, ty)?
+    for _ in 0..16 {
+        let x = l.types.at(k)
+        if x.kind != .Pointer && x.kind != .Array || x.of == NONE { return x.kind != .Plain && x.name.ends_with(name) && l.maker.shown(x) == name }
+        k = x.of
+    }
+    false
+}
+/// The name of a variable. The compiler calls those of `for (x : list)` `<begin>$L0`, which is no word of C.
+priv fn Layer.word_for(l: Layer, s: str) -> str {
+    let d: [u8] = s
+    let word = !l.options.better || d.is_empty() || !(d[0] >= '0' && d[0] <= '9')
+    if l.options.better { for c in d { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128) { word = false } } }
+    if word { return clean_name(s) }
+    let out = std.bytes.Bytes.new()
+    for c in d {
+        let good = c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128
+        if out.is_empty() && c >= '0' && c <= '9' { out.push_byte('_') }
+        if good { out.push_byte(c) } else if c != '<' && c != '>' && !out.is_empty() { out.push_byte('_') }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Names for parameters without one. Ghidra does not count those that the compiler adds.
+priv fn number_names(mut x: proto.Pieces) {
+    let n: u32 = 1
+    for i in 0..x.names.len() {
+        if x.names[i] == "this" || x.names[i] == RETURNED || x.names[i] == MAKES_BASES { continue }
+        if x.names[i].len() == 0 { x.names[i] = "param_$n" }
+        n += 1
+    }
+}
+priv fn Layer.variables(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, a: About, mut o: Own) fails { Bad, types.Bad } {
+    let b = p.body(d, a.symbol)?
+    if b.variables.is_empty() { return () }
+    let depth = l.code.stack_after(p, env, b)
+    let frame = l.code.values.clone()
+    // The compiler says how big the frame is. If that is not what the code makes, places in it cannot be told.
+    if depth is .Some(n) && b.flags != 0 && n != 0 - b.frame.to_i64() && n != 0 - b.frame.to_i64() - b.saved.to_i64() { frame.clear() }
+    // Which parameter each is. The records' types tell them apart when the compiler lists only some.
+    let args: Vec<u32> = []
+    if o.typed { p.argument_records(d, b.ty, mut args)? }
+    // The compiler adds something in front of them, and sometimes behind.
+    let own = o.pieces.names.len()
+    if own > 0 && o.pieces.names[own - 1] == MAKES_BASES { own -= 1 }
+    let shift = own - std.num.min(args.len(), own)
+    let next: u64 = 0
+    // The places on the stack that are taken, with name and type, to leave out those that two share.
+    let homes: Vec<(i64, i64, u64)> = []
+    for i in 0..b.variables.len() {
+        let v = b.variables[i]
+        let name = l.word_for(v.name)
+        if name.len() == 0 { continue }
+        if l.options.better && l.hides_its_type(p, d, v.ty, name)? { name.push("_") }
+        if v.parameter && v.inlined == 0 {
+            let k = next
+            while k < args.len() && p.full(args[k]) != p.full(v.ty) { k += 1 }
+            if k < args.len() { let n = if k == 0 { 0 } else { k + shift }; if n < o.pieces.names.len() && o.pieces.names[n].len() == 0 { o.pieces.names[n] = name.clone() }; next = k + 1 }
+        }
+        for home in 0..v.homes.len() {
+            let h = v.homes[home]
+            if h.is_part || v.hidden { continue }
+            let number = if h.register == NIL { b.pointer(v.parameter) } else { h.register }
+            let .Some(r) = l.code.register(number) else { continue }
+            if h.kind == S_REGISTER || h.kind == S_DEFRANGE_REGISTER {
+                let set = if h.kind == S_REGISTER { NONE } else { p.rva(d, h.range.section, h.range.offset) ?? NONE }
+                if set == NONE || (v.parameter && v.inlined == 0) { continue }
+                // The range begins behind the instruction that sets the register.
+                let from = set
+                if !l.no_steps { let .Some(x) = l.code.step_before(p, d, env, a.rva, a.size, set)? else { continue }; from = x }
+                let k = l.types.of(p, d, v.ty)?
+                // How long an enumeration is, its members say.
+                if l.types.length(k) <= 0 { l.types.complete(p, d, k)? }
+                let size = std.num.min(l.types.length(k), r.size.to_i32())
+                if size > 0 { o.registers.push(Kept { at: proto.Addr { space: r.space, offset: r.offset }, from: l.base + from.to_u64(), behind: l.base + set.to_u64(), to: l.base + set.to_u64() + h.range.size.to_u64(), gaps: [(l.base + set.to_u64() + g.1.to_u64(), l.base + set.to_u64() + g.1.to_u64() + g.2.to_u64()) for g in v.gaps if g.0.to_u64() == home], size, name: name.clone(), whole: i.to_u32() + 1, ty: l.maker.whole(mut l.types, p, d, mut fac, mut c, k)? }) }
+                continue
+            }
+            // Before the prolog is through, the stack pointer is somewhere else.
+            if h.range.size != 0 { if p.rva(d, h.range.section, h.range.offset) is .Some(from) { if from < b.first + b.prolog { continue } } }
+            for x in frame {
+                if !x.stack || x.space != r.space || x.offset != r.offset { continue }
+                let at = x.value + h.offset.to_i64()
+                // The caller keeps 8 bytes for each parameter behind the return address.
+                if at >= 8 && v.inlined == 0 { let n = ((at - 8) / 8).to_u64(); if at % 8 == 0 && n < o.pieces.names.len() && o.pieces.names[n].len() == 0 { o.pieces.names[n] = name.clone() }; continue }
+                let k = l.types.of(p, d, v.ty)?
+                l.types.complete(p, d, k)?
+                let size = l.types.length(k).to_i64()
+                if at < 0 && size > 0 && at + size <= 0 { homes.push((at, size, i)) }
+                break
+            }
+        }
+    }
+    if l.options.better {
+        for i in 1..o.pieces.names.len() {
+            let n: u32 = 0
+            let first = o.pieces.names[i].clone()
+            if first.is_empty() { continue }
+            loop {
+                let taken = false
+                for j in 0..i { if o.pieces.names[j] == o.pieces.names[i] { taken = true; break } }
+                if !taken { break }
+                n += 1
+                o.pieces.names[i] = "${first}_$n"
+            }
+        }
+    }
+    homes.sort()
+    homes.dedup()
+    let i: u64 = 0
+    while i < homes.len() {
+        // All that overlap, directly or over others.
+        let (at, size, n) = homes[i]
+        let end = at + size
+        let v = b.variables[n]
+        let shared = false
+        i += 1
+        while i < homes.len() && homes[i].0 < end {
+            let w = b.variables[homes[i].2]
+            // One function compiled in several times has its variables several times.
+            if homes[i].0 != at || w.name != v.name || p.full(w.ty) != p.full(v.ty) { shared = true }
+            end = std.num.max(end, homes[i].0 + homes[i].1)
+            i += 1
+        }
+        if shared { continue }
+        let k = l.types.of(p, d, v.ty)?
+        let ty = l.maker.whole(mut l.types, p, d, mut fac, mut c, k)?
+        let name = l.word_for(v.name)
+        // Of functions compiled into this one, some have variables of the same name.
+        if l.options.better {
+            let n: u32 = 0
+            let first = name.clone()
+            loop {
+                let taken = false
+                for x in o.pieces.names { if x == name { taken = true; break } }
+                for x in o.stack { if x.1 == name { taken = true; break } }
+                if !taken { break }
+                n += 1
+                name = "${first}_$n"
+            }
+        }
+        o.stack.push((at, name, ty))
+    }
+}
+// ---- Over the function
+
+/// Lay everything over the function that `Decompiler.begin` has just made. `env.functions` gets the functions it can call.
+pub fn Layer.lay(mut l: Layer, mut env: ir.Env, mut fd: ir.Fd) fails { symbols.Bad, proto.Bad } {
+    while env.functions.try_pop() is .Some(x) { l.spare.push(move x) }
+    l.lay_own(env, mut fd)?
+    l.lay_around(mut env, mut fd)?
+}
+/// The first half: the function itself.
+pub fn Layer.lay_own(mut l: Layer, env: ir.Env, mut fd: ir.Fd) fails { symbols.Bad, proto.Bad } {
+    // Large functions go from type to type; a few short runs find most of them.
+    l.runs += 1
+    fd.types.hurry = l.runs <= SHORT_RUNS && !l.options.eager
+    l.lay_itself(env, mut fd)?
+}
+/// The second half: what is around it, added to `env.functions`.
+pub fn Layer.lay_around(mut l: Layer, mut env: ir.Env, mut fd: ir.Fd) fails { symbols.Bad, proto.Bad } {
+    let spare = std.mem.take(mut l.spare)
+    for k in 0..l.here.len() { let i = l.here[k]; if i != l.own.item && !l.silent.contains(l.items[i].rva) { l.lay_item(mut env, mut fd, l.items[i], mut spare)? } }
+    l.spare = move spare
+    env.functions.sort_by { x, y => x.entry.offset.cmp(y.entry.offset) }
+}
+
+const SHORT_RUNS: u32 = 8
+
+/// Lay one item over the function. False if there is nothing to say. `spare` are functions whose memory can be used again.
+pub fn Layer.lay_item(l: Layer, mut env: ir.Env, mut fd: ir.Fd, x: Item, mut spare: Vec<ir.KnownFunction>) -> bool fails { symbols.Bad, proto.Bad } {
+    if x.kind == NOTHING { return false }
+    let at = proto.Addr { space: env.arch.machine.code, offset: l.base + x.rva.to_u64() }
+    let better = l.name_for(x)
+    let (scope, from) = l.scope_for(mut fd, better)?
+    if x.kind == DATA {
+        let ty = if x.ty == NONE || l.names_only { fd.types.base(1, types.TYPE_UNKNOWN) } else { x.ty }
+        let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, scope, l.shown(better, from), ty, at, proto.Addr {})?
+        fd.syms.set_attribute(fd.base, fd.types, fd.syms.entry(fd.base, e).symbol, if x.ty == NONE || l.names_only || x.record == 0 && !l.options.better { symbols.flag.NAMELOCK } else { symbols.flag.NAMELOCK | symbols.flag.TYPELOCK })
+        if scope != fd.syms.global_scope() { fd.syms.add_range(fd.base, scope, at.space, at.offset, at.offset + std.num.max(fd.types.at(ty).size, 1).to_u64() - 1) }
+        return true
+    }
+    let name = l.shown(better, from)
+    let y = fd.syms.add_function(fd.base, env.arch, fd.storage.joins, mut fd.types, scope, at, name)?
+    if scope != fd.syms.global_scope() { fd.syms.add_range(fd.base, scope, at.space, at.offset, at.offset) }
+    let k = spare.try_pop() ?? ir.KnownFunction { proto: proto.Func.new(env.arch, mut fd.types, env.arch.default_model) }
+    if x.ready == NONE || l.names_only { k.proto.reset(env.arch, mut fd.types, env.arch.default_model) } else {
+        let q = l.ready[x.ready]
+        // Storage in several places is a record of the function's own.
+        if q.joined { k.proto.reset(env.arch, mut fd.types, env.arch.default_model); k.proto.set_pieces(env.arch, mut fd.types, mut fd.storage, q.pieces)?; k.proto.flags |= proto.MODEL_LOCK } else { k.proto.assign_from(q.func) }
+    }
+    if x.no_return { k.proto.flags |= proto.NO_RETURN }
+    // What is put in place of a call counts as inlined.
+    if x.inject >= 0 && !l.no_fixups { k.proto.inject = x.inject; k.proto.flags |= proto.IS_INLINE }
+    k.entry = ir.Addr { space: at.space, offset: at.offset }
+    k.name.clear()
+    k.name.push(name)
+    k.store.kind = .Symbols
+    k.store.scope = fd.syms.symbol(fd.base, y).id
+    env.functions.push(move k)
+    true
+}
+/// The name of an item: that of the PDB, unless `names` has another for it.
+priv fn Layer.name_for(l: Layer, x: Item) -> str {
+    let lo: u64 = 0
+    let hi = l.names.len()
+    while lo < hi { let mid = (lo + hi) / 2; if l.names[mid].0 < x.rva { lo = mid + 1 } else { hi = mid } }
+    if lo < l.names.len() && l.names[lo].0 == x.rva { l.names[lo].1.clone() } else { x.name.clone() }
+}
+priv fn Layer.shown(l: Layer, name: str, from: u64) -> str { let s: str = name[from..].clone(); if l.options.better { s } else { legal_name(s) } }
+
+/// Where a name goes: names with their scopes stand in the global one, as people write them. Ghidra makes scopes. The second number is
+/// where the name begins that goes there.
+priv fn Layer.scope_for(l: Layer, mut fd: ir.Fd, name: str) -> (u32, u64) fails { symbols.Bad } {
+    let s = fd.syms.global_scope()
+    if l.options.better { return (s, 0) }
+    let parts = split_name(name)
+    let from: u64 = 0
+    for i in 0..parts.len() - 1 {
+        if parts[i].len() == 0 { continue }
+        let id = symbols.hash_scope_name(fd.syms.scope(fd.base, s).id, parts[i])
+        s = fd.syms.scope_or_new(fd.base, id, parts[i], s)?
+    }
+    (s, name.len() - parts[parts.len() - 1].len())
+}
+
+/// The function itself: its name, prototype and variables.
+fn Layer.lay_itself(l: Layer, env: ir.Env, mut fd: ir.Fd) fails { symbols.Bad, proto.Bad } {
+    let o = l.own
+    if o.item == NONE || l.items[o.item].kind != FUNCTION { return () }
+    let x = l.items[o.item]
+    if l.options.better {
+        let y = fd.syms.query_function(fd.base, fd.syms.global_scope(), fd.addr.to_proto())
+        if y != NONE { fd.syms.rename(fd.base, y, x.name) }
+        fd.name.clear()
+        fd.name.push(x.name)
+    } else {
+        // In a scope of its own from the start, as `begin` would have made it if the program had it there.
+        fd.syms.reset(fd.base)
+        let at = fd.addr.to_proto()
+        let (scope, from) = l.scope_for(mut fd, x.name)?
+        let name = l.shown(x.name, from)
+        let y = fd.syms.add_function(fd.base, env.arch, fd.storage.joins, mut fd.types, scope, at, name)?
+        if scope != fd.syms.global_scope() { fd.syms.add_range(fd.base, scope, at.space, at.offset, at.offset) }
+        let id = fd.syms.symbol(fd.base, y).id
+        fd.name.clear()
+        fd.name.push(name)
+        fd.store.scope = id
+        let _ = fd.syms.add_local_scope(fd.base, id, name, scope, env.arch.machine.stack)?
+        fd.reset_local_window(env)
+    }
+    let scope = fd.syms.local_scope()
+    let using = fd.addr_add(fd.addr, -1).to_proto()
+    if o.typed && !l.names_only {
+        fd.syms.set_pieces(fd.base, env.arch, mut fd.storage, mut fd.types, scope, using, mut fd.proto, o.pieces)?
+        fd.proto.flags |= proto.MODEL_LOCK
+        for i in 0..fd.proto.ins.len() {
+            let y = fd.param_symbol(i.to_u32())
+            if y == NONE { continue }
+            if fd.proto.ins[i].has(proto.HIDDEN_RETURN) { fd.syms.rename(fd.base, y, RETURNED) }
+            // Names of parameters are certain, even those that only count them, and no other value goes by one.
+            fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NAMELOCK)
+            fd.syms.set_isolated(fd.base, fd.types, y, true)
+        }
+        fd.refresh_params()
+        fd.set_effects(env)
+    }
+    if x.no_return { fd.proto.flags |= proto.NO_RETURN }
+    if l.names_only { return }
+    for v in o.stack {
+        if l.leave.contains(v.0) { continue }
+        let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, scope, v.1, v.2, proto.Addr { space: env.arch.machine.stack, offset: v.0.to_u64() }, proto.Addr {})?
+        let y = fd.syms.entry(fd.base, e).symbol
+        fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NAMELOCK | symbols.flag.TYPELOCK)
+        fd.syms.set_isolated(fd.base, fd.types, y, true)
+    }
+    let id = NAME_ID
+    for v in o.registers { fd.syms.local.names.push(symbols.NameHint { at: v.at, using: proto.Addr { space: env.arch.machine.code, offset: v.from }, size: v.size, id, name: v.name.clone(), behind: v.behind, to: v.to, gaps: v.gaps.clone(), whole: v.whole, ty: v.ty }); id += 1 }
+}
+/// Symbols that come from outside have a number; these are nobody else's.
+priv const NAME_ID: u64 = 0x5044_4200_0000_0001
+
+/// After the function was decompiled: did it look at a structure that had no members yet, or, if questions are noted
+/// (`Decompiler.note_questions`), ask about something that has a name and was not told? Then it has to be done once more, from `prepare`
+/// on. What `fd` holds is of no use then.
+pub fn Layer.learn(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fd: ir.Fd) -> bool fails { Bad, types.Bad } {
+    let more = false
+    if fd.asked.on {
+        l.places.clear()
+        l.asked.clear()
+        let _ = fd.asked.list(mut l.places, mut l.asked)
+        for k in 0..l.places.len() {
+            let x = l.places[k]
+            if x.space != fd.addr.space || x.first < l.base || x.first - l.base >= l.code.size.to_u64() { continue }
+            let rva = (x.first - l.base).to_u32()
+            // What was looked up is laid already, unless another function asked for it.
+            let i = l.at.lookup(rva) ?? NONE
+            if i != NONE && (l.items[i].kind == NOTHING || i == l.own.item || (try l.here.binary_search(i)).is_ok()) { continue }
+            if i == NONE && !p.data_or_code(d, rva)? && p.data_around(d, mut l.types, rva)? is .None { continue }
+            if l.extra.contains(rva) || (try l.apart.binary_search(rva)).is_ok() { continue }
+            l.extra.push(rva)
+            more = true
+        }
+    }
+    let want = std.mem.take(mut l.wanted)
+    fd.types.take_wanted(mut want)
+    if want.len() > 0 {
+        let b = fd.types.lend_base()?
+        let w = l.work.try_pop() ?? proto.Work.new(env.arch)
+        let c = proto.Conventions { arch: env.arch, work: move w }
+        for i in want { let _: Option<()> = try l.maker.fill_type(mut l.types, p, d, mut b, mut c, i) }
+        l.work.push(std.mem.replace(mut c.work, proto.Work.empty(proto.Joins.new())))
+        l.maker.held = b.len()
+        l.filled = l.maker.filled.to_u64()
+        fd.types.return_base(move b, true)
+        more = true
+    }
+    l.wanted = move want
+    if more { l.again += 1 }
+    more
+}
+
+/// Does the PDB name what is at `rva`, or a variable around it?
+fn Pdb.data_or_code(p: Pdb, d: [u8], rva: u32) -> bool fails { Bad } {
+    let i = p.first_place(rva)
+    if i < p.places.len() && p.places[i].rva == rva { return true }
+    let .Some((section, offset)) = p.section_of(rva) else { return false }
+    p.publics_at(d, section, offset)?.len() > 0
+}
+
+/// The start of the variable that contains `rva`, if it does not start there. Needs `index_places`.
+fn Pdb.data_around(p: Pdb, d: [u8], mut t: Types, rva: u32) -> Option<u32> fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    let i = p.first_place(rva)
+    let tries: u32 = 0
+    while i > 0 && tries < 16 {
+        i -= 1
+        tries += 1
+        let x = p.places[i]
+        let s = read_symbol(p.symbol(d, x.module, x.at, mut buf)?)?
+        if is_procedure(s.kind) { return .None }
+        if !is_data(s.kind) || s.ty == 0 { continue }
+        let k = t.of(p, d, s.ty)?
+        t.complete(p, d, k)?
+        return if rva - x.rva < std.num.max(t.length(k), 0).to_u32() { .Some(x.rva) } else { .None }
+    }
+    .None
+}
+

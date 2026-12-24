@@ -1,0 +1,264 @@
+namespace heritage
+
+// Linking every read to the value that reaches it. Ported from Heritage::rename and renameRecurse, turned inside out.
+//
+// The original walks all ops of the function along the dominator tree, with a stack of values for each address. That is also the
+// quickest way where there is much to link; see fresh.blood. Later passes mostly link few varnodes. Then each place is linked by
+// itself: its reads and writes are sorted as that walk would meet them, and go past one stack. Ops that have nothing to do with the
+// place are never looked at. The result is the same down to the order of readers, because the order between places shows in one
+// thing only: the numbers of new inputs of the function. So those are made at the end, in the order in which the walk would have
+// needed them.
+//
+// An empty input of an INDIRECT or a MULTIEQUAL stands for the placeholder that the original makes there.
+
+/// Where the walk meets a read or write: the block's number in the walk, 1 for the end of the block, the order of the op or
+/// the number of the edge that leaves, 1 for a write.
+const STEP: u64 = 34
+const END: u64 = 0x2_0000_0000
+/// `Event.slot` of a write.
+const WRITE: u32 = ir.NONE
+
+/// `setActiveHeritage`: `vn` is to be linked with the place being worked on.
+@inline
+fn Work.activate(mut w: Work, vn: u32) { w.active.push(vn) }
+/// The same for something that is read there.
+@inline
+fn Work.want(mut w: Work, vn: u32) { w.readers += 1; w.active.push(vn) }
+
+/// Start with a new place.
+fn Work.begin_place(mut w: Work, fd: ir.Fd) { w.events.clear(); w.stamp = fd.renumbered }
+/// Note where the varnodes in `active` are used, in `events`, and keep these sorted.
+fn Work.meet(mut w: Work, mut fd: ir.Fd, place: ir.Addr) {
+    for vn in w.active {
+        let v = fd.vars[vn]
+        // Ranges that overlap, which come from the first one of all as `cover` says, have varnodes of each other.
+        if v.off(fd) != place.offset { w.others.push(vn); w.exits = true; continue }
+        let op = v.def
+        if op == ir.NONE {
+            let it = fd.begin_descend(vn)
+            // Its reader was taken away since. The mark stays then, in the original too.
+            if it == ir.NONE { fd.set_active_heritage(vn); continue }
+            op = fd.reader(it)
+        }
+        let o = fd.ops[op]
+        let step = if o.block == ir.NONE { ir.NONE } else { w.step_of[o.block] }
+        // What the walk never meets stays marked in the original.
+        if step == ir.NONE { fd.set_active_heritage(vn); if v.def == ir.NONE { w.late.push(vn) }; continue }
+        let at = (step.to_u64() << STEP) | (o.order.to_u64() << 1)
+        if v.def == ir.NONE {
+            let slot = fd.get_slot(op, vn).to_u32()
+            if o.code == ir.opc.MULTIEQUAL { w.meet_edge(fd, o.block, op, slot, vn) } else { w.events.push(Event { key: at, op, vn, slot }) }
+            continue
+        }
+        let by = ir.NONE
+        if o.code == ir.opc.INDIRECT {
+            by = fd.vars[fd.input(op, 1)].off(fd).to_u32()
+            if fd.input(op, 0) == ir.NONE { w.events.push(Event { key: at, op, slot: 0 }) }
+        } else if o.code == ir.opc.MULTIEQUAL && fd.input(op, 0) == ir.NONE {
+            for slot in 0..o.num_input().to_u32() { w.meet_edge(fd, o.block, op, slot, ir.NONE) }
+        }
+        if w.lowest[step] < step { w.exits = true }
+        w.events.push(Event { key: at | 1, op, vn, slot: WRITE, by })
+    }
+    w.active.clear()
+    w.sort_events(fd)
+}
+/// A MULTIEQUAL reads at the end of the block before.
+@inline
+priv fn Work.meet_edge(mut w: Work, fd: ir.Fd, bl: u32, op: u32, slot: u32, vn: u32) {
+    let step = w.step_of[fd.blocks[bl].get_in(slot.to_u64())]
+    if step == ir.NONE { return }
+    w.events.push(Event { key: (step.to_u64() << STEP) | END | fd.blocks[bl].get_in_rev_index(slot.to_u64()).to_u64(), op, vn, slot })
+}
+/// Whether two events are in order. An op reads its inputs one after the other and then writes. Of two MULTIEQUALs behind one edge
+/// the first in its block comes first.
+@inline(always)
+fn in_order(fd: ir.Fd, a: Event, b: Event) -> bool { if (a.key ^ b.key) > 1 { a.key < b.key } else { in_order_there(fd, a, b) } }
+@inline(always)
+priv fn in_order_there(fd: ir.Fd, a: Event, b: Event) -> bool {
+    if a.op == b.op && (a.key & END) == 0 && (a.key >> 1) == (b.key >> 1) { a.slot <= b.slot } else { in_order_near(fd, a, b) }
+}
+@inline(never)
+priv fn in_order_near(fd: ir.Fd, a: Event, b: Event) -> bool {
+    if (a.key >> 1) != (b.key >> 1) || ((a.key & END) != 0 && a.key != b.key) { return a.key < b.key }
+    if a.op != b.op { return comes_before(fd, a.op, b.op) }
+    a.slot <= b.slot
+}
+/// Whether `a` is before `b` in their block. Where many ops were put before one, the original can give two the same order.
+fn comes_before(fd: ir.Fd, a: u32, b: u32) -> bool {
+    if fd.ops[a].order != fd.ops[b].order { return fd.ops[a].order < fd.ops[b].order }
+    let at = a
+    while at != ir.NONE && fd.ops[at].order == fd.ops[a].order { if at == b { return true }; at = fd.next_in_block(at) }
+    false
+}
+/// Reads and writes are noted one after the other, each nearly in order. So merge neighbouring runs that are in order until one is
+/// left.
+fn Work.sort_events(mut w: Work, fd: ir.Fd) {
+    let n = w.events.len()
+    let mid: u64 = 1
+    while mid < n && in_order(fd, w.events[mid - 1], w.events[mid]) { mid += 1 }
+    if mid >= n { return }
+    loop {
+        let runs = merge_events(fd, w.events, mut w.event_room)
+        std.mem.swap(mut w.events, mut w.event_room)
+        if runs == 1 { return }
+    }
+}
+priv fn merge_events(fd: ir.Fd, from: [Event], mut to: Vec<Event>) -> u64 {
+    let n = from.len()
+    to.clear()
+    let i: u64 = 0
+    let runs: u64 = 0
+    while i < n {
+        let mid = i + 1
+        while mid < n && in_order(fd, from[mid - 1], from[mid]) { mid += 1 }
+        let end = if mid < n { mid + 1 } else { n }
+        while end < n && in_order(fd, from[end - 1], from[end]) { end += 1 }
+        let a = i
+        let b = mid
+        while a < mid && b < end { if in_order(fd, from[a], from[b]) { to.push(from[a]); a += 1 } else { to.push(from[b]); b += 1 } }
+        while a < mid { to.push(from[a]); a += 1 }
+        while b < end { to.push(from[b]); b += 1 }
+        runs += 1
+        i = end
+    }
+    runs
+}
+
+/// Note the varnodes of a place, which are all reads and writes that heritage has to look at, with those of `group`. They are linked
+/// when everything is made.
+fn Work.link_later(mut w: Work, fd: ir.Fd, at: ir.Addr, size: u32, group: u32) {
+    // `find_live` has moved some from `active` to `events`.
+    let from = w.linked.len().to_u32()
+    for e in w.events { if e.vn != ir.NONE { w.linked.push(e.vn) } }
+    for vn in w.active { if fd.vars[vn].off(fd) == at.offset { w.linked.push(vn) } else { w.others.push(vn) } }
+    w.places.push(Place { at, size, first: from, last: w.linked.len().to_u32(), group, peeked: w.peeked })
+    w.peeked = false
+    w.events.clear()
+    w.active.clear()
+}
+/// Link all places, by a walk over all ops if there is much to link.
+fn Work.link_places(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if w.peeking && w.sort_peeks(fd) { return w.link_peeked(mut fd)? }
+    if w.linked.len() * WALK_FROM > fd.num_ops().to_u64() { return w.link_by_walk(mut fd)? }
+    w.links.clear()
+    let empty: u64 = 0
+    for k in 0..w.places.len() {
+        let p = w.places[k]
+        w.events.clear()
+        if w.others.len() > 0 { w.take_others(fd, p.at) }
+        for i in p.first..p.last { let vn = w.linked[i]; w.active.push(vn) }
+        empty += w.link_place(mut fd, p)
+    }
+    while w.others.len() > 0 {
+        let v = fd.vars[w.others[0]]
+        w.events.clear()
+        w.take_others(fd, v.at(fd))
+        empty += w.link_place(mut fd, Place { at: v.at(fd), size: v.size })
+    }
+    w.make_inputs(mut fd)?
+    fd.link_many(mut w.links, empty)?
+}
+/// Linking a varnode by itself costs more than walking over this many ops.
+priv const WALK_FROM: u64 = 6
+/// Find the value of each read in `active` and in the group, all of one place. Gives how many inputs are empty.
+priv fn Work.link_place(mut w: Work, mut fd: ir.Fd, p: Place) -> u64 {
+    let waiting = w.waits.len()
+    let empty: u64 = 0
+    w.held.clear()
+    if w.active.len() == 0 && p.group != ir.NONE { link_group(w.accesses, w.last_step, w.groups[p.group].first, mut w.held, mut w.links, mut w.waits) } else {
+        w.meet(mut fd, p.at)
+        if p.group != ir.NONE { w.mix_in(fd, p.group) }
+        empty = link_events(w.events, w.last_step, mut w.held, mut w.links, mut w.waits)
+    }
+    if w.waits.len() > waiting {
+        let first = w.links[w.waits[waiting]]
+        w.bases.push(Base { op: first.op, slot: first.slot, at: p.at, size: p.size, first: waiting.to_u32(), last: w.waits.len().to_u32() })
+    }
+    empty
+}
+/// Go past the events of a place with one stack of values.
+priv fn link_events(events: [Event], last_step: [u32], mut held: Vec<Held>, mut links: Vec<ir.NewLink>, mut waits: Vec<u32>) -> u64 {
+    let empty: u64 = 0
+    for e in events {
+        let now = (e.key >> STEP).to_u32()
+        // Values from blocks that do not dominate this one.
+        let top = held.len()
+        while top > 0 && now > last_step[held[top - 1].step] { top -= 1 }
+        held.truncate(top)
+        if e.slot == WRITE { held.push(Held { vn: e.vn, step: now, by: e.by }); continue }
+        if e.vn == ir.NONE { empty += 1 }
+        // INDIRECTs happen at the same time as the op they belong to, so that one still sees the value before.
+        if top > 0 && held[top - 1].by == e.op && (e.key & END) == 0 { top -= 1 }
+        if top == 0 { waits.push(links.len().to_u32()) }
+        links.push(ir.NewLink { op: e.op, slot: e.slot, to: if top == 0 { ir.NONE } else { held[top - 1].vn } })
+    }
+    empty
+}
+/// The same for a group as it was noted, to which nothing was added. Its accesses are in order.
+priv fn link_group(accesses: [Access], last_step: [u32], first: u32, mut held: Vec<Held>, mut links: Vec<ir.NewLink>, mut waits: Vec<u32>) {
+    // The value on top, which is all there is in most cases, and its block.
+    let vn = ir.NONE
+    let from: u32 = 0
+    let i = first
+    while i != ir.NONE {
+        let a = accesses[i]
+        let now = (a.key >> STEP).to_u32()
+        while vn != ir.NONE && now != from && now > last_step[from] { if held.try_pop() is .Some(h) { vn = h.vn; from = h.step } else { vn = ir.NONE } }
+        if a.slot == WRITE {
+            // In the same block it takes the place of the one before for good.
+            if vn != ir.NONE && now != from { held.push(Held { vn, step: from }) }
+            vn = i
+            from = now
+        } else {
+            if vn == ir.NONE { waits.push(links.len().to_u32()) }
+            links.push(ir.NewLink { op: a.op, slot: a.slot, to: vn })
+        }
+        i = a.next
+    }
+}
+/// Merge the accesses of a group, which are in order, into `events`.
+fn Work.mix_in(mut w: Work, fd: ir.Fd, group: u32) {
+    let same = w.noted == fd.renumbered
+    w.event_room.clear()
+    let i = w.groups[group].first
+    let k: u64 = 0
+    while i != ir.NONE {
+        let a = w.accesses[i]
+        let e = Event { key: if same { a.key } else { (a.key & ~ORDER) | (fd.ops[a.op].order.to_u64() << 1) }, op: a.op, vn: i, slot: a.slot }
+        while k < w.events.len() && in_order(fd, w.events[k], e) { let x = w.events[k]; w.event_room.push(x); k += 1 }
+        w.event_room.push(e)
+        i = a.next
+    }
+    while k < w.events.len() { let x = w.events[k]; w.event_room.push(x); k += 1 }
+    std.mem.swap(mut w.events, mut w.event_room)
+}
+/// The bits of a key that have the order of the op.
+priv const ORDER: u64 = 0x1_ffff_fffe
+fn Work.take_others(mut w: Work, fd: ir.Fd, at: ir.Addr) {
+    let n: u64 = 0
+    for i in 0..w.others.len() { let vn = w.others[i]; if fd.vars[vn].is_at(fd, at) { w.active.push(vn) } else { w.others[n] = vn; n += 1 } }
+    w.others.truncate(n)
+}
+/// Make the inputs of the function that something reads, in the order in which the walk would have needed them.
+fn Work.make_inputs(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if w.bases.len() == 0 { return }
+    w.events.clear()
+    for i in 0..w.bases.len() {
+        let b = w.bases[i]
+        let o = fd.ops[b.op]
+        if o.code == ir.opc.MULTIEQUAL { w.meet_edge(fd, o.block, b.op, b.slot, i.to_u32()) } else {
+            w.events.push(Event { key: (w.step_of[o.block].to_u64() << STEP) | (o.order.to_u64() << 1), op: b.op, slot: b.slot, vn: i.to_u32() })
+        }
+    }
+    w.sort_events(fd)
+    for i in 0..w.events.len() {
+        let b = w.bases[w.events[i].vn]
+        let now = w.new_input(mut fd, b.at, b.size)?
+        for k in b.first..b.last { w.links[w.waits[k]].to = now }
+        w.bases[w.events[i].vn].made = now
+    }
+    for x in mut w.behind { if x.base != ir.NONE { x.link.to = w.bases[x.base].made } }
+    w.bases.clear()
+    w.waits.clear()
+}

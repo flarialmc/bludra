@@ -1,0 +1,228 @@
+namespace live
+
+// Which bits of each varnode may be one. Ported from `Funcdata::calcNZMask`, which `pkg/ir` has as `calc_nz_mask`.
+//
+// The result is the least one that satisfies the equations of all ops, which any order of evaluation gives. The original begins
+// with a pass that leaves out loops, and INT_REM can then see a divisor of 0 and give more bits than in the end. It is the only
+// op whose output can lose bits when its input gains some. Where that could matter, the original's own way is taken. It cannot if the
+// divisor has bits in that first pass already, for from there on they only become more.
+
+/// Bits of a varnode's entry in `Work.seen` during a sweep.
+priv const DONE: u8 = 1
+priv const EARLY: u8 = 2
+priv const QUEUED: u8 = 4
+
+/// The equations for `Fix`.
+@derive(Default)
+struct Masks { odd: bool = false }
+impl Equations for Masks {
+    @inline(always)
+    fn value(e: Self, fd: ir.Fd, vn: u32) -> Bits { let _ = e; Bits { m: fd.nzm[vn] } }
+    @inline(always)
+    fn put(mut e: Self, mut fd: ir.Fd, vn: u32, x: Bits) { let _ = e; fd.put_nzm(vn, x.m) }
+    /// What nobody writes gets its bits when an op reads it.
+    fn is_fixed(e: Self, fd: ir.Fd, vn: u32) -> bool {
+        let _ = e
+        let v = fd.vars[vn]
+        if v.is_written() { return fd.ops[v.def].is_dead() }
+        fd.nzm[vn] == fd.nz_mask_unwritten(vn) || !is_read(fd, vn)
+    }
+    @inline(always)
+    fn is_whole(e: Self, fd: ir.Fd, vn: u32) -> bool { let _ = e; fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code != ir.opc.MULTIEQUAL }
+    fn eval(mut e: Self, fd: ir.Fd, vn: u32, first: bool, second: bool) -> Bits {
+        let op = fd.vars[vn].def
+        let c = fd.ops[op].code
+        if !ir.nz_known(c) { return Bits { m: fd.nz_mask_of(op, 0, 0) } }
+        // A divisor with fewer bits gives more.
+        if !second && (c == ir.opc.INT_REM || c == ir.opc.INT_DIV) { return Bits {} }
+        let m = fd.nz_mask_of(op, if first { fd.nzm[fd.input(op, 0)] } else { 0 }, if second && fd.num_input(op) > 1 { fd.nzm[fd.input(op, 1)] } else { 0 })
+        // A divisor that the solver has taken away for now would give too much.
+        if c == ir.opc.INT_REM && (is_odd(fd, op, m) || !fd.vars[fd.input(op, 1)].is_constant() && fd.nzm[fd.input(op, 1)] == 0) { e.odd = true }
+        Bits { m }
+    }
+    fn gather(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, mut out: Vec<u32>) -> Bits {
+        let _ = e
+        let _ = env
+        let v = fd.vars[vn]
+        if !v.is_written() { return Bits { m: fd.nz_mask_unwritten(vn) } }
+        let n = fd.num_input(v.def)
+        for i in 0..n { out.push(fd.input(v.def, i)) }
+        if n == 0 { Bits { m: num.mask(v.size) } } else { Bits {} }
+    }
+    fn total(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, enough: Bits) -> Bits {
+        let _ = e
+        let _ = env
+        let v = fd.vars[vn]
+        if !v.is_written() { return Bits { m: fd.nz_mask_unwritten(vn) } }
+        let ins = fd.inputs_of(v.def)
+        if ins.len() == 0 { return Bits { m: num.mask(v.size) } }
+        let m: u64 = 0
+        for x in ins { m |= fd.nzm[x]; if (enough.m & ~m) == 0 { break } }
+        Bits { m }
+    }
+    @inline(always)
+    fn most(e: Self, fd: ir.Fd, vn: u32) -> Bits { let _ = e; Bits { m: num.mask(fd.vars[vn].size) } }
+    @inline(always)
+    fn part(mut e: Self, fd: ir.Fd, vn: u32, from: u32) -> Bits { let _ = e; let _ = vn; Bits { m: fd.nzm[from] } }
+    fn users(e: Self, fd: ir.Fd, vn: u32, mut out: Vec<u32>) { let _ = e; outputs_of_readers(fd, vn, mut out) }
+}
+fn outputs_of_readers(fd: ir.Fd, vn: u32, mut out: Vec<u32>) {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let x = fd.ops[fd.reader(it)].out; if x != ir.NONE { out.push(x) }; it = fd.next_descend(it) }
+}
+fn is_read(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { if !fd.ops[fd.reader(it)].is_dead() { return true }; it = fd.next_descend(it) }
+    false
+}
+/// Whether an INT_REM may have given more bits at some point than the `m` it gives now.
+@inline
+priv fn is_odd(fd: ir.Fd, op: u32, m: u64) -> bool { !fd.vars[fd.input(op, 1)].is_constant() && m != num.mask(fd.vars[fd.ops[op].out].size) && least_bits(fd, fd.input(op, 1), 6) == 0 }
+/// Bits that a varnode has however few those before it in a loop have: the equations without what comes round a loop, for a few steps
+/// back. No op but INT_REM and INT_DIV gives fewer bits for more.
+priv fn least_bits(fd: ir.Fd, vn: u32, depth: u32) -> u64 {
+    if !fd.vars[vn].is_written() { return fd.nz_mask_unwritten(vn) }
+    let op = fd.vars[vn].def
+    let c = fd.ops[op].code
+    if c == ir.opc.MULTIEQUAL {
+        let m: u64 = 0
+        if depth > 0 { for i in 0..fd.num_input(op) { if !fd.blocks[fd.ops[op].block].is_loop_in(i) { m |= least_bits(fd, fd.input(op, i), depth - 1) } } }
+        return m
+    }
+    if c == ir.opc.INDIRECT || !ir.nz_known(c) { return fd.nz_mask_of(op, 0, 0) }
+    if depth == 0 || c == ir.opc.INT_REM || c == ir.opc.INT_DIV { return 0 }
+    fd.nz_mask_of(op, least_bits(fd, fd.input(op, 0), depth - 1), if fd.num_input(op) > 1 { least_bits(fd, fd.input(op, 1), depth - 1) } else { 0 })
+}
+
+/// Compute everything, going through the blocks in order: most ops are looked at once. False if an INT_REM is in the way.
+priv fn Work.sweep_masks(mut w: Work, mut fd: ir.Fd) -> bool {
+    extend(mut w.next, fd.num_vars(), 0)
+    refill(mut w.seen, fd.num_vars(), 0)
+    w.changed.clear()
+    if !w.compute_masks(fd) { return false }
+    let listen = fd.is_watched()
+    for vn in w.changed { if fd.nzm[vn] != w.next[vn] { fd.put_nzm(vn, w.next[vn]); if listen { fd.tell_nzm(vn) } else { fd.list_nzm(vn) } } }
+    true
+}
+/// The first look at every op, in the order of the blocks. Slices of `fd`, because each write elsewhere would load its pointers again.
+@inline(never)
+priv fn pass_masks(fd: ir.Fd, vars: [ir.Var], ops: [ir.Op], links: [ir.Link], slots: [u32], old: [u64], mut next: [u64], mut seen: [u8], mut changed: Vec<u32>, mut list: Vec<u32>) -> bool {
+    for b in 0..fd.blocks[fd.flow].parts.len() {
+        let op = fd.begin_op(fd.blocks[fd.flow].parts[b])
+        while op != ir.NONE {
+            let o = ops[op]
+            let n = o.count.to_u64()
+            let first = o.near[0].to_u64()
+            let any: u64 = 0
+            for i in 0..n {
+                let vn = if n <= 3 { o.near[i] } else { slots[first + i] }
+                if (seen[vn] & DONE) == 0 {
+                    // Written but not known yet: it has to tell. Until then it has no bits, where the search for the least solution begins.
+                    if vars[vn].is_written() { seen[vn] |= EARLY; next[vn] = 0 } else {
+                        let m = fd.nz_mask_unwritten(vn)
+                        next[vn] = m
+                        if m != old[vn] { changed.push(vn) }
+                        seen[vn] = DONE
+                    }
+                }
+                any |= next[vn]
+            }
+            if o.out != ir.NONE {
+                let c = o.code
+                let m = if c == ir.opc.MULTIEQUAL && n > 0 || c == ir.opc.COPY { any } else {
+                    if c == ir.opc.INDIRECT || c == ir.opc.LOAD || c == ir.opc.MULTIEQUAL { num.mask(vars[o.out].size) } else {
+                        if ir.nz_known(c) { fd.nz_mask_of(op, next[o.near[0]], if n > 1 { next[o.near[1]] } else { 0 }) } else { fd.nz_mask_of(op, 0, 0) }
+                    }
+                }
+                if c == ir.opc.INT_REM && (is_odd(fd, op, m) || !vars[o.near[1]].is_constant() && next[o.near[1]] == 0) { return false }
+                if m != old[o.out] { changed.push(o.out) }
+                next[o.out] = m
+                // Someone has used a value of 0 for it.
+                if (seen[o.out] & EARLY) != 0 && m != 0 { list.push(o.out) }
+                seen[o.out] = DONE
+            }
+            op = links[op].next
+        }
+    }
+    true
+}
+priv fn Work.compute_masks(mut w: Work, fd: ir.Fd) -> bool {
+    w.list.clear()
+    let next = std.mem.take(mut w.next)
+    let seen = std.mem.take(mut w.seen)
+    let n = fd.vars.len()
+    let good = pass_masks(fd, fd.vars.view_of(), fd.ops.view_of(), fd.in_block.view_of(), fd.slots.view_of(), fd.nzm.view_of(), mut next.items.slice_mut(0, n), mut seen.items.slice_mut(0, n), mut w.changed, mut w.list)
+    w.next = move next
+    w.seen = move seen
+    if !good { return false }
+    while w.list.try_pop() is .Some(vn) {
+        w.seen[vn] &= ~QUEUED
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let out = fd.ops[op].out
+            if out == ir.NONE || (w.seen[out] & DONE) == 0 { continue }
+            let m = w.mask_of(fd, op)
+            if fd.ops[op].code == ir.opc.INT_REM && is_odd(fd, op, m) { return false }
+            if m == w.next[out] { continue }
+            w.next[out] = m
+            w.changed.push(out)
+            if (w.seen[out] & QUEUED) == 0 { w.seen[out] |= QUEUED; w.list.push(out) }
+        }
+    }
+    true
+}
+/// Bits of an op's output, from `next`.
+@inline
+priv fn Work.mask_of(w: Work, fd: ir.Fd, op: u32) -> u64 {
+    let o = fd.ops[op]
+    if o.code == ir.opc.COPY { return w.next[fd.input(op, 0)] }
+    if o.code == ir.opc.INDIRECT || o.code == ir.opc.LOAD { return num.mask(fd.vars[o.out].size) }
+    if o.code == ir.opc.MULTIEQUAL {
+        let n = o.num_input()
+        if n == 0 { return num.mask(fd.vars[o.out].size) }
+        let m: u64 = 0
+        for i in 0..n { m |= w.next[fd.input(op, i)] }
+        return m
+    }
+    if !ir.nz_known(o.code) { return fd.nz_mask_of(op, 0, 0) }
+    fd.nz_mask_of(op, w.next[fd.input(op, 0)], if o.num_input() > 1 { w.next[fd.input(op, 1)] } else { 0 })
+}
+
+/// `ActionNonzeroMask`, looking only at what changed since the last time.
+pub fn non_zero_mask(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let n = fd.changed(ir.on.MASKS)
+    if n == 0 && !w.always_full { w.idle += 1; return w.check_masks(mut fd)? }
+    if w.takes(mut fd, ir.on.MASKS, !w.masks.odd) {
+        // An op stands for its output, and for inputs that it is the first to read.
+        for op in w.ops {
+            if !fd.op_is_live(op) || fd.ops[op].is_dead() { continue }
+            if fd.ops[op].out != ir.NONE { w.vars.push(fd.ops[op].out) }
+            for vn in fd.inputs_of(op) { if !fd.vars[vn].is_written() { w.vars.push(vn) } }
+        }
+        w.fix.begin(fd)
+        w.fix.only_once(fd, mut w.vars, 0)
+        w.fix.solve(mut w.masks, mut fd, env, w.vars, w.fresh)
+        if !w.masks.odd {
+            fd.pin_masks()
+            for x in w.fix.touched { if fd.nzm[x.0] != x.1.m { fd.tell_nzm(x.0) } }
+            return w.check_masks(mut fd)?
+        }
+        w.fix.undo(mut w.masks, mut fd)
+    }
+    w.masks.odd = !w.sweep_masks(mut fd)
+    if w.masks.odd { fd.calc_nz_mask() } else { fd.pin_masks() }
+    w.check_masks(mut fd)?
+}
+/// In checking mode, compute everything as the original does and stop if that is different.
+priv fn Work.check_masks(mut w: Work, mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    if !w.checking { return 0 }
+    w.next.clear()
+    for vn in 0..fd.num_vars() { w.next.push(fd.nzm(vn)) }
+    fd.calc_nz_mask()
+    for vn in 0..fd.num_vars() { if fd.nzm(vn) != w.next[vn] { fail ir.Lowlevel { why: "check: non-zero bits of varnode $vn (${describe(fd, vn)}): ${w.next[vn]}, should be ${fd.nzm(vn)}" } } }
+    0
+}
+/// `ActionNonzeroMask` just as the original does it.
+pub fn non_zero_mask_plain(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } { fd.calc_nz_mask(); 0 }

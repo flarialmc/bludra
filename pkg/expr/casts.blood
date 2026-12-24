@@ -1,0 +1,432 @@
+namespace expr
+
+// Where C needs a cast between a value and the op that uses it. Ported from the CastStrategyC methods in cast.cc that look at
+// ops, and from getInputCast and getOutputToken in typeop.cc. The rules between two types are in pkg/types/cast.blood.
+// Everything here is about the types of HighVariables, which are brought up to date when asked for: hence `mut fd`.
+
+// How a value smaller than an int is widened when C computes with it: Ghidra's IntPromotionCode.
+pub const NO_PROMOTION: i32 = -1
+pub const UNKNOWN_PROMOTION: i32 = 0
+pub const UNSIGNED_EXTENSION: i32 = 1
+pub const SIGNED_EXTENSION: i32 = 2
+pub const EITHER_EXTENSION: i32 = 3
+
+@inline
+priv fn read_type_meta(mut fd: ir.Fd, vn: u32, op: u32) -> u8 { let t = fd.high_read_type(vn, op); fd.types.at(t).meta }
+/// Unknown bytes, or a part that is written as such.
+@inline
+pub fn is_vague(meta: u8) -> bool { meta == types.TYPE_UNKNOWN || meta == types.TYPE_PARTIALSTRUCT || meta == types.TYPE_PARTIALUNION }
+/// `signbit_negative`. For more than 8 bytes the original shifts too far, which leaves the top bit.
+@inline
+priv fn sign_bit(size: u32) -> u64 { 0x80u64 << (8 * (size - 1) & 63).to_u64() }
+priv fn negative(v: u64, size: u32) -> bool { v & (0x80u64 << (8 * (size - 1) & 63).to_u64()) != 0 }
+/// `castStandard` for C.
+@inline
+fn cast(fd: ir.Fd, want: u32, have: u32, sign: bool, pointer: bool) -> u32 { fd.types.cast_to(.C, want, have, sign, pointer) }
+
+/// `localExtensionType`: how `vn` counts as widened where `op` reads it, from the op that made it alone.
+pub fn local_extension(mut fd: ir.Fd, vn: u32, op: u32) -> i32 {
+    // The original reads the type for a constant's only reader, which is always there for a constant in an op.
+    let meta = read_type_meta(mut fd, vn, op)
+    let natural = if meta == types.TYPE_UINT || meta == types.TYPE_BOOL || is_vague(meta) { UNSIGNED_EXTENSION } else if meta == types.TYPE_INT { SIGNED_EXTENSION } else { return UNKNOWN_PROMOTION }
+    let v = fd.vars[vn]
+    if v.is_constant() { return if !v.has_none(fd, sign_bit(v.size)) { natural } else { EITHER_EXTENSION } }
+    if v.is_explicit() { return natural }
+    if !v.is_written() { return UNKNOWN_PROMOTION }
+    let d = fd.ops[v.def]
+    if d.is_bool_output() { return EITHER_EXTENSION }
+    if d.code == ir.opc.CAST || d.code == ir.opc.LOAD || d.is_call() { return natural }
+    if d.code == ir.opc.INT_AND {
+        let c = fd.vars[fd.input(v.def, 1)]
+        if c.is_constant() { return if !c.has_none(fd, sign_bit(c.size)) { natural } else { EITHER_EXTENSION } }
+    }
+    UNKNOWN_PROMOTION
+}
+/// `intPromotionType`: how C widens `vn`, looking into the expression that makes it.
+pub fn promotion(mut fd: ir.Fd, vn: u32) -> i32 {
+    let v = fd.vars[vn]
+    if v.size.to_i32() >= fd.types.sizes.int { return NO_PROMOTION }
+    if v.is_constant() { return local_extension(mut fd, vn, fd.lone_descend(vn)) }
+    if v.is_explicit() { return NO_PROMOTION }
+    if !v.is_written() { return UNKNOWN_PROMOTION }
+    let op = v.def
+    match fd.ops[op].code {
+        // INT_AND: one side widened with zeros is enough.
+        27 => if (side_extension(mut fd, op, 1) & UNSIGNED_EXTENSION) != 0 || (side_extension(mut fd, op, 0) & UNSIGNED_EXTENSION) != 0 { UNSIGNED_EXTENSION } else { UNKNOWN_PROMOTION },
+        // INT_RIGHT, INT_SRIGHT: that of the value shifted, if it fits.
+        30 => { let e = side_extension(mut fd, op, 0); if (e & UNSIGNED_EXTENSION) != 0 { e } else { UNKNOWN_PROMOTION } }
+        31 => { let e = side_extension(mut fd, op, 0); if (e & SIGNED_EXTENSION) != 0 { e } else { UNKNOWN_PROMOTION } }
+        // INT_XOR, INT_OR, INT_DIV, INT_REM: both sides.
+        26 | 28 | 33 | 35 => both_extended(mut fd, op, UNSIGNED_EXTENSION),
+        // INT_SDIV, INT_SREM
+        34 | 36 => both_extended(mut fd, op, SIGNED_EXTENSION),
+        // INT_2COMP, INT_NEGATE
+        24 | 25 => if (side_extension(mut fd, op, 0) & SIGNED_EXTENSION) != 0 { SIGNED_EXTENSION } else { UNKNOWN_PROMOTION },
+        // INT_ADD, INT_SUB, INT_LEFT, INT_MULT
+        19 | 20 | 29 | 32 => UNKNOWN_PROMOTION,
+        _ => NO_PROMOTION,
+    }
+}
+priv fn side_extension(mut fd: ir.Fd, op: u32, slot: u64) -> i32 { let vn = fd.input(op, slot); local_extension(mut fd, vn, op) }
+priv fn both_extended(mut fd: ir.Fd, op: u32, kind: i32) -> i32 { if (side_extension(mut fd, op, 0) & kind) != 0 && (side_extension(mut fd, op, 1) & kind) != 0 { kind } else { UNKNOWN_PROMOTION } }
+
+/// `checkIntPromotionForCompare`: must an input of a comparison be cast because C would widen it otherwise?
+pub fn promotes_for_compare(mut fd: ir.Fd, op: u32, slot: u64) -> bool {
+    let vn = fd.input(op, slot)
+    let mine = promotion(mut fd, vn)
+    if mine == NO_PROMOTION { return false }
+    if mine == UNKNOWN_PROMOTION { return true }
+    let other = fd.input(op, 1 - slot)
+    let theirs = promotion(mut fd, other)
+    // NO_PROMOTION has every bit, and then both sides are widened as this one is.
+    (mine & theirs) == 0
+}
+/// `checkIntPromotionForExtension`: the same for the input of an INT_ZEXT or INT_SEXT.
+pub fn promotes_for_extension(mut fd: ir.Fd, op: u32) -> bool {
+    let vn = fd.input(op, 0)
+    let how = promotion(mut fd, vn)
+    if how == NO_PROMOTION { return false }
+    if how == UNKNOWN_PROMOTION { return true }
+    let code = fd.ops[op].code
+    !(((how & UNSIGNED_EXTENSION) != 0 && code == ir.opc.INT_ZEXT) || ((how & SIGNED_EXTENSION) != 0 && code == ir.opc.INT_SEXT))
+}
+/// `isExtensionCastImplied`: does C widen the output of extension `op` by itself where `reader` (which may be `NONE`) uses it?
+pub fn extension_is_implied(mut fd: ir.Fd, op: u32, reader: u32) -> bool {
+    let out = fd.ops[op].out
+    if fd.vars[out].is_explicit() || reader == ir.NONE { return false }
+    let meta = read_type_meta(mut fd, out, reader)
+    let code = fd.ops[reader].code
+    if code == ir.opc.PTRADD { return true }
+    let known = (code >= ir.opc.INT_EQUAL && code <= ir.opc.INT_LESSEQUAL) || code == ir.opc.INT_ADD || code == ir.opc.INT_SUB || code == ir.opc.INT_MULT
+        || code == ir.opc.INT_DIV || code == ir.opc.INT_AND || code == ir.opc.INT_OR || code == ir.opc.INT_XOR
+    if !known { return false }
+    let other = fd.input(reader, 1 - fd.get_slot(reader, out))
+    let v = fd.vars[other]
+    // A constant does not show its size, and one bigger than an int is not widened.
+    if if v.is_constant() { v.size.to_i32() > fd.types.sizes.int } else { !v.is_explicit() } { return false }
+    read_type_meta(mut fd, other, reader) == meta
+}
+
+/// `markExplicitUnsigned`: mark a constant input that has to be written with a `U`. True if it is.
+pub fn mark_unsigned(mut fd: ir.Fd, op: u32, slot: u64) -> bool {
+    let vn = fd.input(op, slot)
+    if !fd.vars[vn].is_constant() { return false }
+    let o = fd.ops[op]
+    let first_only = ir.inherits_sign_first_param_only(o.code)
+    if !ir.inherits_sign(o.code) || (slot == 1 && first_only) { return false }
+    let ty = fd.high_read_type(vn, op)
+    let t = fd.types.at(ty)
+    if (t.meta != types.TYPE_UINT && !is_vague(t.meta)) || t.is_char_print() || t.has(types.T_ENUM) { return false }
+    if o.num_input() == 2 && !first_only {
+        // The other side makes the operation unsigned anyway.
+        let other = fd.input(op, 1 - slot)
+        let meta = read_type_meta(mut fd, other, op)
+        if meta == types.TYPE_UINT || is_vague(meta) { return false }
+    }
+    if o.out != ir.NONE {
+        if fd.vars[o.out].is_explicit() { return false }
+        let lone = fd.lone_descend(o.out)
+        if lone != ir.NONE && !ir.inherits_sign(fd.ops[lone].code) { return false }
+    }
+    fd.set_unsigned_print(vn)
+    true
+}
+/// `markExplicitLongSize`: mark a constant that is shifted and has to be written with an `L`. True if it is.
+pub fn mark_long(mut fd: ir.Fd, op: u32, slot: u64) -> bool {
+    if slot != 0 || !ir.is_shift_op(fd.ops[op].code) { return false }
+    let vn = fd.input(op, 0)
+    let v = fd.vars[vn]
+    let int = fd.types.sizes.int
+    if !v.is_constant() || v.size.to_i32() <= int { return false }
+    let ty = fd.high_type(vn)
+    let meta = fd.types.at(ty).meta
+    if meta != types.TYPE_UINT && meta != types.TYPE_INT && !is_vague(meta) { return false }
+    // A number too big for an int is a long by itself.
+    if meta == types.TYPE_INT && negative(v.off(fd), v.size) { if num.high_bit(~v.off(fd) & num.mask(v.size)) >= int * 8 - 1 { return false } }
+    else if num.high_bit(v.off(fd)) >= int * 8 { return false }
+    fd.set_long_print(vn)
+    true
+}
+
+/// `arithmeticOutputStandard`: what C gives an arithmetic op: the most specific type among its inputs, with a bool as an int.
+pub fn arithmetic_type(mut fd: ir.Fd, op: u32) -> u32 {
+    let a = fd.input(op, 0)
+    let best = no_bool(mut fd, a, op)
+    for i in 1..fd.num_input(op) {
+        let vn = fd.input(op, i)
+        let t = fd.high_read_type(vn, op)
+        if fd.types.at(t).meta != types.TYPE_BOOL && fd.types.rank(t, best) < 0 { best = t }
+    }
+    best
+}
+priv fn no_bool(mut fd: ir.Fd, vn: u32, op: u32) -> u32 {
+    let ty = fd.high_read_type(vn, op)
+    let t = fd.types.at(ty)
+    if t.meta == types.TYPE_BOOL { fd.types.base(t.size, types.TYPE_INT) } else { ty }
+}
+
+/// `TypeOpFloatInt2Float::absorbZext`: the INT_ZEXT that is written as part of a FLOAT_INT2FLOAT, or `NONE`.
+pub fn absorbed_zext(fd: ir.Fd, op: u32) -> u32 {
+    let v = fd.v(fd.arg(op, 0))
+    if v.is_written() && v.is_implied() && fd.o(v.def).code == ir.opc.INT_ZEXT { v.def } else { ir.NONE }
+}
+/// `TypeOpFloatInt2Float::preferredZextSize`: how far to widen an unsigned number of `size` bytes before making it a float.
+pub fn preferred_zext_size(size: u32) -> u32 { if size < 4 { 4 } else if size < 8 { 8 } else { size + 1 } }
+
+/// `getOutputToken`: the type C gives the output of an op.
+pub fn out_token(mut fd: ir.Fd, env: ir.Env, op: u32) -> u32 {
+    let o = fd.ops[op]
+    match o.code {
+        // COPY, PTRADD, SEGMENTOP
+        1 | 65 => { let a = fd.input(op, 0); fd.high_read_type(a, op) }
+        67 => { let a = fd.input(op, 2); fd.high_read_type(a, op) }
+        // LOAD: what the pointer points to. If the size is wrong, a cast will make it that of the output.
+        2 => {
+            let p = fd.input(op, 1)
+            let ty = fd.high_read_type(p, op)
+            let t = fd.types.at(ty)
+            if t.meta == types.TYPE_PTR && fd.types.at(t.elem).size == fd.vars[o.out].size.to_i32() { t.elem } else { fd.high_def_type(o.out) }
+        }
+        // INT_ADD, INT_SUB, INT_2COMP, INT_NEGATE, INT_XOR, INT_AND, INT_OR, INT_MULT
+        19 | 20 | 24 | 25 | 26 | 27 | 28 | 32 => arithmetic_type(mut fd, op),
+        // INT_LEFT, INT_RIGHT, INT_SRIGHT
+        29 | 30 | 31 => { let a = fd.input(op, 0); no_bool(mut fd, a, op) }
+        // PIECE is a cast to its output, or to an unsigned number.
+        62 => {
+            let ty = fd.high_def_type(o.out)
+            let meta = fd.types.at(ty).meta
+            if meta == types.TYPE_INT || meta == types.TYPE_UINT { ty } else { fd.types.base(fd.vars[o.out].size.to_i32(), types.TYPE_UINT) }
+        }
+        // SUBPIECE is a field, or a cast to its output, or to a signed number.
+        63 => {
+            let a = fd.input(op, 0)
+            let ty = fd.high_read_type(a, op)
+            let size = fd.vars[o.out].size.to_i32()
+            if find_truncation(fd, ty, subpiece_offset(fd, op).to_i64(), size, op, 1) is .Some(c) && fd.types.at(c.ty).size == size { return c.ty }
+            let out = fd.high_def_type(o.out)
+            if fd.types.at(out).meta != types.TYPE_UNKNOWN { out } else { fd.types.base(size, types.TYPE_INT) }
+        }
+        66 => ptrsub_token(mut fd, env, op),
+        // A locked operation gives what the pointer points to.
+        9 if fd.is_atomic_op(op) => { let t = atomic_place(mut fd, op); if t != ir.NONE { t } else { out_type(mut fd, env, op) } }
+        // INSERT, ZPULL, SPULL
+        70 | 71 | 74 => fd.high_def_type(o.out),
+        _ => out_type(mut fd, env, op),
+    }
+}
+priv fn ptrsub_token(mut fd: ir.Fd, env: ir.Env, op: u32) -> u32 {
+    let a = fd.input(op, 0)
+    let ty = fd.high_read_type(a, op)
+    let t = fd.types.at(ty)
+    if t.meta != types.TYPE_PTR { return out_type(mut fd, env, op) }
+    let word = t.word
+    let s = down_chain(mut fd, ty, fd.vars[fd.input(op, 1)].as_component(fd, is_whole_space(fd, ty)).wrapping_mul(word.to_u64()).to_i64(), false)
+    if s.off == 0 && s.ty != ir.NONE { return s.ty }
+    let byte = fd.types.base(1, types.TYPE_UNKNOWN)
+    fd.types.pointer(fd.vars[fd.ops[op].out].size.to_i32(), byte, word)
+}
+
+/// `getInputCast`: the type an input has to be cast to, or `NONE`.
+pub fn in_cast(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    let o = fd.ops[op]
+    let vn = fd.input(op, slot)
+    // Lanes that a plain op takes for one number: `(ulong)(a == b) & 1`. Without the cast the number stands for all lanes.
+    if fd.vars[vn].size == 8 && o.code >= ir.opc.INT_EQUAL && o.code <= ir.opc.INT_SREM && makes_lanes(fd, vn) { return fd.types.base(8, if o.code == ir.opc.INT_SRIGHT { types.TYPE_INT } else { types.TYPE_UINT }) }
+    match o.code {
+        // COPY: the type of the output.
+        1 => {
+            let want = fd.high_def_type(o.out)
+            let have = fd.high_read_type(vn, op)
+            cast(fd, want, have, false, true)
+        }
+        9 if fd.is_atomic_op(op) => atomic_cast(mut fd, env, op, slot),
+        2 => if slot != 1 { ir.NONE } else { load_cast(mut fd, env, op, vn) },
+        3 => if slot == 0 || fd.op_does_special_printing(op) { ir.NONE } else { store_cast(mut fd, env, op, slot) },
+        // INT_EQUAL, INT_NOTEQUAL: the more specific type of the two.
+        11 | 12 => {
+            let a = fd.input(op, 0)
+            let b = fd.input(op, 1)
+            let want = fd.high_read_type(a, op)
+            let other = fd.high_read_type(b, op)
+            if fd.types.rank(other, want) < 0 { want = other }
+            // Bits are compared here, and not numbers: -0.0 == 0.0, and what is no number is not equal to itself. Ghidra writes `f == 0.0`.
+            if fd.types.at(want).meta == types.TYPE_FLOAT && (env.options.better.float_bits || env.options.better.packed) { want = fd.types.base(fd.types.at(want).size, types.TYPE_UINT) }
+            if promotes_for_compare(mut fd, op, slot) { return want }
+            let have = fd.high_read_type(vn, op)
+            cast(fd, want, have, false, false)
+        }
+        // INT_SLESS, INT_SLESSEQUAL, INT_LESS, INT_LESSEQUAL
+        13 | 14 | 15 | 16 => {
+            let want = in_type(mut fd, env, op, slot)
+            if promotes_for_compare(mut fd, op, slot) { return want }
+            let have = fd.high_read_type(vn, op)
+            cast(fd, want, have, true, o.code <= ir.opc.INT_SLESSEQUAL)
+        }
+        // INT_ZEXT, INT_SEXT
+        17 | 18 => {
+            let want = in_type(mut fd, env, op, slot)
+            if promotes_for_extension(mut fd, op) { return want }
+            let have = fd.high_read_type(vn, op)
+            cast(fd, want, have, true, false)
+        }
+        // INT_RIGHT, INT_DIV, INT_REM; INT_SRIGHT, INT_SDIV, INT_SREM
+        30 | 33 | 35 => if o.code == ir.opc.INT_RIGHT && slot != 0 { plain_cast(mut fd, env, op, slot) } else { signed_cast(mut fd, env, op, slot, UNSIGNED_EXTENSION) },
+        31 | 34 | 36 => if o.code == ir.opc.INT_SRIGHT && slot != 0 { plain_cast(mut fd, env, op, slot) } else { signed_cast(mut fd, env, op, slot, SIGNED_EXTENSION) },
+        // FLOAT_INT2FLOAT: the sign only matters if the top bit may be set.
+        54 => {
+            if absorbed_zext(fd, op) != ir.NONE { return ir.NONE }
+            let want = in_type(mut fd, env, op, slot)
+            let have = fd.high_read_type(vn, op)
+            let size = fd.vars[vn].size
+            cast(fd, want, have, size > 8 || (fd.nzm(vn) >> (8 * size - 1).to_u64()) & 1 != 0, true)
+        }
+        // PIECE, SUBPIECE, SEGMENTOP, INSERT, ZPULL, SPULL
+        62 | 63 | 67 | 70 | 71 | 74 => ir.NONE,
+        65 | 66 => if slot != 0 { plain_cast(mut fd, env, op, slot) } else { base_cast(mut fd, op, vn, o.code) },
+        _ => plain_cast(mut fd, env, op, slot),
+    }
+}
+/// `TypeOp::getInputCast`.
+priv fn plain_cast(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    let vn = fd.input(op, slot)
+    if fd.vars[vn].is_annotation() { return ir.NONE }
+    let want = in_type(mut fd, env, op, slot)
+    let have = fd.high_read_type(vn, op)
+    if fd.ops[op].code == ir.opc.CALLOTHER && slot > 0 { let v = lanes_cast(mut fd, op, slot, have); if v != ir.NONE { return v } }
+    cast(fd, want, have, false, true)
+}
+/// Whether 8 bytes are lanes in C because of what makes them: a shuffle, a comparison.
+priv fn makes_lanes(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.size != 8 || !v.is_written() { return false }
+    // Half of a vector: `v.zw`.
+    if fd.ops[v.def].code == ir.opc.SUBPIECE { let x = fd.input(v.def, 0); return fd.vars[x].size == 16 && fd.types.at(fd.ty(x)).has(types.T_LANES) && fd.types.at(fd.ty(x)).align == 4 }
+    if fd.ops[v.def].code != ir.opc.CALLOTHER { return false }
+    let id = fd.vars[fd.input(v.def, 0)].off(fd)
+    let what = ir.packed.op_of(id)
+    ir.packed.is_one(id) && ir.packed.lane_size(id) < 8 && what != ir.packed.SIGNS && what != ir.packed.ALL && what != ir.packed.ANY
+}
+/// Lanes have names, `v.yyww`, only if the value has the type of a vector with as many. Moving lanes gives no type, so a register that nobody knows needs a cast.
+priv fn lanes_cast(mut fd: ir.Fd, op: u32, slot: u64, have: u32) -> u32 {
+    let id = fd.vars[fd.input(op, 0)].off(fd)
+    let what = ir.packed.op_of(id)
+    if !ir.packed.is_one(id) { return ir.NONE }
+    // Bytes and words in something that looks like lanes of 4: `(u8vec8)splat(x) == y`.
+    // And a plain number beside lanes stands for all of them, so one that is lanes itself has to say so: `(u8vec8)x == u8vec8(0x2f, 0, ...)`.
+    let much = fd.vars[fd.input(op, slot)].size
+    // `(ivec4)(a ^ b) & ivec4(m)`: 16 bytes without a type beside a row of lanes.
+    if much == 16 && what >= ir.packed.AND && what <= ir.packed.XOR && slot < 3 && !fd.types.at(have).has(types.T_LANES) && !fd.types.at(have).has(types.T_WHOLE) {
+        let by = fd.input(op, 3 - slot)
+        if fd.vars[by].is_written() && fd.ops[fd.vars[by].def].code == ir.opc.CALLOTHER {
+            let from = fd.vars[fd.input(fd.vars[by].def, 0)].off(fd)
+            if ir.packed.is_one(from) && (ir.packed.op_of(from) == ir.packed.SPLAT || ir.packed.op_of(from) == ir.packed.MAKE) { return vector_type(mut fd, ir.packed.kind_of(from), much) }
+        }
+    }
+    // `x ^ v.wx` for a plain `x` of 8 bytes: one number on both sides.
+    if much == 8 && what >= ir.packed.AND && what <= ir.packed.XOR && slot < 3 && makes_lanes(fd, fd.input(op, slot)) && !makes_lanes(fd, fd.input(op, 3 - slot)) && !fd.types.at(fd.high_read_type(fd.input(op, 3 - slot), op)).has(types.T_WHOLE) { return fd.types.base(8, types.TYPE_UINT) }
+    if ir.packed.lane_size(id) < 4 && much > ir.packed.lane_size(id) && !(what >= ir.packed.SHL && what <= ir.packed.SAR && slot == 2) {
+        let want = vector_type(mut fd, ir.packed.kind_of(id), much)
+        let m = fd.types.at(have).meta
+        if have == want { return ir.NONE }
+        // Lanes of 4 that were moved have no type, but in C they are lanes of 4.
+        let v = fd.vars[fd.input(op, slot)]
+        if v.is_written() && fd.ops[v.def].code == ir.opc.CALLOTHER { let by = fd.vars[fd.input(v.def, 0)].off(fd); if ir.packed.is_one(by) && ir.packed.kind_of(by) != ir.packed.kind_of(id) { return want } }
+        if (fd.types.at(have).has(types.T_LANES) || much <= 8 && (m == types.TYPE_INT || m == types.TYPE_UINT)) { return want }
+        return ir.NONE
+    }
+    // `m ? a : (vec2)x`, `0.0 < (vec2)x`: a plain `x` would stand for each lane. Two plain numbers of which only the bits are taken stay what they are.
+    let bits = what >= ir.packed.AND && what <= ir.packed.NOT
+    if much == 8 && ir.packed.lane_size(id) == 4 && ir.packed.is_lanewise(what) && !bits && !(what == ir.packed.SELECT && slot == 1) && !(what >= ir.packed.SHL && what <= ir.packed.SAR && slot == 2) && !makes_lanes(fd, fd.input(op, slot)) {
+        let m = fd.types.at(have).meta
+        if m == types.TYPE_INT || m == types.TYPE_UINT || m == types.TYPE_UNKNOWN { return vector_type(mut fd, ir.packed.kind_of(id), much) }
+    }
+    if ir.packed.lane_size(id) < 4 || !(what == ir.packed.SWIZZLE && slot == 1 || what == ir.packed.SHUFFLE && slot < 3) { return ir.NONE }
+    let size = fd.vars[fd.input(op, slot)].size
+    let t = fd.types.at(have)
+    if size <= ir.packed.lane_size(id) || t.has(types.T_LANES) && t.fields.len() == (size / ir.packed.lane_size(id)).to_u64() { return ir.NONE }
+    vector_type(mut fd, ir.packed.kind_of(id), size)
+}
+/// For an op whose result depends on how its input is widened.
+priv fn signed_cast(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64, kind: i32) -> u32 {
+    let vn = fd.input(op, slot)
+    let want = in_type(mut fd, env, op, slot)
+    let have = fd.high_read_type(vn, op)
+    let how = promotion(mut fd, vn)
+    if how != NO_PROMOTION && (how & kind) == 0 { return want }
+    cast(fd, want, have, true, true)
+}
+/// The pointer of a LOAD: cast it here, or cast what is loaded?
+priv fn load_cast(mut fd: ir.Fd, env: ir.Env, op: u32, vn: u32) -> u32 {
+    let want = fd.high_def_type(fd.ops[op].out)
+    let v = fd.vars[vn]
+    let have = fd.high_read_type(vn, op)
+    let word = target_word(fd, op)
+    if fd.types.at(have).meta != types.TYPE_PTR { return fd.types.pointer(v.size.to_i32(), want, word) }
+    have = fd.types.at(have).elem
+    if env.options.better.declared_types && is_code(fd, have) && !is_code(fd, want) { return fd.types.pointer(v.size.to_i32(), want, word) }
+    let h = fd.types.at(have)
+    if have != want && h.size == fd.types.at(want).size && h.meta != types.TYPE_STRUCT && h.meta != types.TYPE_ARRAY && h.meta != types.TYPE_SPACEBASE && h.meta != types.TYPE_UNION
+        && (!v.is_implied() || !v.is_written() || fd.ops[v.def].code != ir.opc.CAST) { return ir.NONE }
+    let to = cast(fd, want, have, false, true)
+    if to == ir.NONE { to } else { fd.types.pointer(v.size.to_i32(), to, word) }
+}
+/// What the pointer of a locked operation points to, if that is one value of the right size, else `NONE`.
+priv fn atomic_place(mut fd: ir.Fd, op: u32) -> u32 {
+    let p = fd.input(op, 1)
+    if fd.vars[p].is_annotation() { return ir.NONE }
+    let ty = fd.high_read_type(p, op)
+    let t = fd.types.at(ty)
+    if t.meta != types.TYPE_PTR { return ir.NONE }
+    let to = fd.types.at(t.elem)
+    if to.size != fd.vars[fd.input(op, 2)].size.to_i32() || to.meta == types.TYPE_STRUCT || to.meta == types.TYPE_ARRAY || to.meta == types.TYPE_SPACEBASE || to.meta == types.TYPE_UNION { ir.NONE } else { t.elem }
+}
+/// The pointer and the operands of a locked operation, as for a STORE: the pointer need not be cast if it points to one value of this size.
+priv fn atomic_cast(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    if slot == 0 { return ir.NONE }
+    let to = atomic_place(mut fd, op)
+    if to == ir.NONE { return plain_cast(mut fd, env, op, slot) }
+    if slot == 1 { return ir.NONE }
+    let vn = fd.input(op, slot)
+    let have = fd.high_read_type(vn, op)
+    let id = fd.vars[fd.input(op, 0)].off(fd)
+    if id != ir.EXCHANGE && id != ir.COMPARE_EXCHANGE { return ir.NONE }
+    cast(fd, to, have, false, true)
+}
+/// The pointer or the value of a STORE.
+priv fn store_cast(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    let vn = fd.input(op, 1)
+    let v = fd.vars[vn]
+    let pointer = fd.high_read_type(vn, op)
+    let value_vn = fd.input(op, 2)
+    let value = fd.high_read_type(value_vn, op)
+    let word = target_word(fd, op)
+    let p = fd.types.at(pointer)
+    let to = if p.meta == types.TYPE_PTR { p.elem } else { ir.NONE }
+    if to == ir.NONE || fd.types.at(to).size != fd.types.at(value).size || env.options.better.declared_types && is_code(fd, to) && !is_code(fd, value) { return if slot == 1 { fd.types.pointer(v.size.to_i32(), value, word) } else { ir.NONE } }
+    if slot != 1 { return cast(fd, to, value, false, true) }
+    // A cast is there already. Is it to the right type?
+    if v.is_written() && fd.ops[v.def].code == ir.opc.CAST && v.is_implied() && fd.lone_descend(vn) == op {
+        let want = fd.types.pointer(v.size.to_i32(), value, word)
+        if pointer != want { return want }
+    }
+    ir.NONE
+}
+/// The pointer of a PTRADD or PTRSUB: it was made for the type of the varnode, not for that of its variable.
+priv fn base_cast(mut fd: ir.Fd, op: u32, vn: u32, code: u8) -> u32 {
+    let want = fd.read_type(vn, op)
+    let have = fd.high_read_type(vn, op)
+    if code == ir.opc.PTRSUB && want == have { return ir.NONE }
+    if fd.types.at(want).meta != types.TYPE_PTR || fd.types.at(have).meta != types.TYPE_PTR { return want }
+    let a = fd.types.at(want).elem
+    let b = fd.types.at(have).elem
+    if code == ir.opc.PTRADD { return if fd.types.at(a).align_size == fd.types.at(b).align_size { ir.NONE } else { want } }
+    if fd.types.at(a).meta == types.TYPE_ARRAY && fd.types.at(b).meta == types.TYPE_ARRAY { a = fd.types.at(a).elem; b = fd.types.at(b).elem }
+    if untypedef(fd, a) == untypedef(fd, b) { ir.NONE } else { want }
+}
+/// The type behind typedefs.
+@inline
+pub fn untypedef(fd: ir.Fd, ty: u32) -> u32 {
+    let t = ty
+    while fd.types.at(t).typedef_of != ir.NONE { t = fd.types.at(t).typedef_of }
+    t
+}

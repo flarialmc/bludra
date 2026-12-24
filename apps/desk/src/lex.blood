@@ -1,0 +1,620 @@
+/// C and disassembly of the server as lines of coloured words, ready to paint.
+/// A `Page` owns one cleaned copy of the text; lines and words are places in it.
+namespace desk
+
+pub const PLAIN: u8 = 0u8
+pub const KEYWORD: u8 = 1u8
+pub const FUNC: u8 = 2u8
+pub const GLOBAL: u8 = 3u8
+pub const TYPE: u8 = 4u8
+pub const TEXT: u8 = 5u8
+pub const NUMBER: u8 = 6u8
+pub const COMMENT: u8 = 7u8
+pub const FAINT: u8 = 8u8
+pub const LABEL: u8 = 9u8
+pub const PARAMETER: u8 = 10u8
+pub const MEMBER: u8 = 11u8
+
+/// What the server says about a word: docs/MARKS.md. `at` is the instruction it comes from, 0 if none;
+/// `address` that of a function, a global or a label.
+@derive(Copy)
+pub struct Mark { pub from: u32, pub to: u32, pub kind: u8, pub address: u64 = 0, pub at: u64 = 0 }
+
+@derive(Copy)
+pub struct Word { pub from: u32, pub to: u32, pub kind: u8 }
+
+/// One line as it is shown. `number` is its line in the C of the server, 0 for one that we put in.
+@derive(Copy)
+pub struct Line { pub from: u32, pub to: u32, pub word: u32, pub word_end: u32, pub number: u32, pub at: u64 = 0 }
+
+pub struct Page {
+    pub text: Vec<u8> = []
+    pub lines: Vec<Line> = []
+    pub words: Vec<Word> = []
+    /// Characters in the longest line.
+    pub wide: u64 = 0
+    /// How many declarations of variables are behind the one line that stands for them.
+    pub folded: u64 = 0
+    /// What a reader has to know before the first line: that this C is not all of the function.
+    pub notice: str = ""
+    /// Marks of the words that have an address or an instruction, by their place in `text`. Empty for most C: then the look decides.
+    pub marks: Vec<Mark> = []
+}
+
+const KEYWORDS: [str; 27] = [
+    "if", "else", "while", "do", "for", "switch", "case", "default", "goto", "break", "continue", "return",
+    "try", "catch", "throw", "__try", "__except", "__finally", "sizeof", "struct", "union", "enum", "typedef",
+    "true", "false", "const", "nullptr",
+]
+
+const TYPES: [str; 42] = [
+    "void", "bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed", "byte", "uchar", "ushort",
+    "uint", "ulong", "longlong", "ulonglong", "code", "undefined", "undefined1", "undefined2", "undefined4", "undefined8",
+    "wchar_t", "size_t", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "word", "dword", "qword", "sbyte", "string",
+    "wchar16", "wchar32", "BOOL", "HANDLE",
+]
+
+/// Operations that have a name and no address: docs/OUR-C.md.
+const OPERATIONS: [str; 14] = [
+    "rotl", "rotr", "CONCAT", "SUB", "ZEXT", "SEXT", "CARRY", "SCARRY", "SBORROW", "asint", "asuint", "asfloat", "asdouble", "exact_div",
+]
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+pub fn starts_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128 || c == '`' }
+fn goes_on(c: u8) -> bool { starts_name(c) || is_digit(c) }
+
+pub fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn begins(a: [u8], b: [u8]) -> bool { a.len() >= b.len() && same_bytes(a[0..b.len()], b) }
+
+fn listed(word: [u8], list: [str]) -> bool {
+    for s in list { let b: [u8] = s; if same_bytes(word, b) { return true } }
+    false
+}
+
+/// `undefined8`, `vec4`, `raw64`, `std::string`: a word that names a type by its look.
+fn looks_type(w: [u8]) -> bool {
+    if listed(w, TYPES) { return true }
+    if w.len() > 2 && w[w.len() - 2] == '_' && w[w.len() - 1] == 't' { return true }
+    let raw: [u8] = "raw"
+    let vec: [u8] = "vec"
+    if begins(w, raw) && w.len() > 3 && is_digit(w[3]) { return true }
+    // vec4, ivec4, i16vec8, u8vec16
+    for i in 0..w.len() {
+        if i + 3 < w.len() && begins(w[i..w.len()], vec) && is_digit(w[i + 3]) { return i < 4 }
+    }
+    let s: [u8] = "S_1"
+    let cl: [u8] = "Class_"
+    let un: [u8] = "undefined"
+    begins(w, s) || begins(w, cl) || begins(w, un)
+}
+
+const WORDS_OF_OURS: [str; 19] = [
+    "NAN", "umin", "umax", "smin", "smax", "min_ss", "max_ss", "memcpy", "memmove", "memset", "zip_low", "zip_high", "pshufb",
+    "static_uninitialized", "tls", "teb", "_ReturnAddress", "SQRT", "sqrt",
+]
+const BEGIN_LIKE_OURS: [str; 6] = ["atomic_", "builtin_", "_mm", "ref_count::", "shared_ptr::", "string::"]
+
+fn looks_operation(w: [u8]) -> bool {
+    if listed(w, WORDS_OF_OURS) { return true }
+    for s in BEGIN_LIKE_OURS { let b: [u8] = s; if begins(w, b) { return true } }
+    for s in OPERATIONS {
+        let b: [u8] = s
+        if begins(w, b) {
+            let rest = true
+            for i in b.len()..w.len() { if !is_digit(w[i]) { rest = false } }
+            if rest { return true }
+        }
+    }
+    false
+}
+
+/// What the name says by itself: `FUN_140001000`, `g_141234000`, `LAB_140001010`.
+pub fn by_prefix(w: [u8]) -> Option<u8> {
+    let fun: [u8] = "FUN_"; let func: [u8] = "func_0x"; let thunk: [u8] = "thunk_"; let sub: [u8] = "SUB_"
+    if begins(w, fun) || begins(w, func) || begins(w, thunk) || begins(w, sub) { return .Some(FUNC) }
+    let g: [u8] = "g_"; let gg: [u8] = "_g_"; let dat: [u8] = "DAT_"; let ddat: [u8] = "_DAT_"
+    let ptr: [u8] = "PTR_"; let unk: [u8] = "UNK_"; let s: [u8] = "s_"; let u: [u8] = "u_"
+    if begins(w, g) || begins(w, gg) || begins(w, dat) || begins(w, ddat) || begins(w, ptr) || begins(w, unk) { return .Some(GLOBAL) }
+    if (begins(w, s) || begins(w, u)) && hex_tail(w) is .Some(_) { return .Some(GLOBAL) }
+    let lab: [u8] = "LAB_"
+    if begins(w, lab) { return .Some(LABEL) }
+    if w.len() > 1 && w[0] == 'L' && is_digit(w[1]) {
+        for i in 1..w.len() { if !is_digit(w[i]) { return .None } }
+        return .Some(LABEL)
+    }
+    .None
+}
+
+/// The address at the end of a name: 5 to 16 hexadecimal digits behind `_` or `x`.
+pub fn hex_tail(w: [u8]) -> Option<u64> {
+    let i = w.len()
+    while i > 0 && is_hex(w[i - 1]) { i -= 1 }
+    let n = w.len() - i
+    if n < 5 || n > 16 || i == 0 || (w[i - 1] != '_' && w[i - 1] != 'x') { return .None }
+    parse_hex(w[i..w.len()])
+}
+
+pub fn parse_hex(w: [u8]) -> Option<u64> {
+    if w.len() == 0 || w.len() > 16 { return .None }
+    let v: u64 = 0
+    for c in w {
+        let d: u64 = if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+/// `0x` and digits at the start of `b`, and where they end.
+pub fn read_address(b: [u8]) -> Option<(u64, u64)> {
+    if b.len() < 3 || b[0] != '0' || b[1] != 'x' { return .None }
+    let i: u64 = 2
+    while i < b.len() && is_hex(b[i]) { i += 1 }
+    match parse_hex(b[2..i]) { .Some(v) => .Some((v, i)), .None => .None }
+}
+
+const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// A character that acts on what is around it instead of being seen: other line ends, marks and changes of direction.
+fn acts(c: u32) -> bool {
+    (c >= 0x200bu32 && c <= 0x200fu32) || (c >= 0x2028u32 && c <= 0x202eu32) || (c >= 0x2060u32 && c <= 0x206fu32) || c == 0xfeffu32 || (c >= 0x80u32 && c < 0xa0u32)
+        || c == 0x61cu32
+}
+
+/// Adds `src` to `out` with everything that is not to be seen, or would move what is beside it, as `\u{..}`.
+/// Bytes that are no UTF-8 become `?`. Text of the server comes from people and programs.
+pub fn clean(src: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if c >= 32 && c < 127 { out.push(c); i += 1; continue }
+        if c == '\t' { out.push(' '); out.push(' '); out.push(' '); out.push(' '); i += 1; continue }
+        if c == '\r' { i += 1; continue }
+        if c < 128 { escape(c.to_u32(), mut out); i += 1; continue }
+        let n: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc2 { 2 } else { 0 }
+        let good = n > 0 && c < 0xf5 && i + n <= src.len()
+        let v: u32 = if n == 4 { (c & 7).to_u32() } else if n == 3 { (c & 15).to_u32() } else { (c & 31).to_u32() }
+        if good {
+            for k in 1..n {
+                let d = src[i + k]
+                if d & 0xc0 != 0x80 { good = false }
+                v = (v << 6u32) | (d & 0x3f).to_u32()
+            }
+        }
+        if good && ((n == 3 && v < 0x800u32) || (n == 4 && (v < 0x10000u32 || v > 0x10ffffu32)) || (v >= 0xd800u32 && v < 0xe000u32)) { good = false }
+        if !good { out.push('?'); i += 1; continue }
+        if acts(v) { escape(v, mut out) } else { for k in 0..n { out.push(src[i + k]) } }
+        i += n
+    }
+}
+
+fn escape(c: u32, mut out: Vec<u8>) {
+    out.push('\\'); out.push('u'); out.push('{')
+    let shift: u32 = 20u32
+    let begun = false
+    loop {
+        let d = (c >> shift) & 15u32
+        if d != 0u32 || begun || shift == 0u32 { out.push(HEX[d.to_u64()]); begun = true }
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    out.push('}')
+}
+
+pub fn push_all(mut out: Vec<u8>, s: [u8]) { out.push_bytes(s) }
+
+/// How many characters `b` has: each takes one place of the monospace grid.
+pub fn chars_in(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The byte where character `col` of `b` begins, its end if there are fewer.
+pub fn byte_of_column(b: [u8], col: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] & 0xc0 != 0x80 { if n == col { return i }; n += 1 }
+    }
+    b.len()
+}
+
+/// Where the name that begins at `i` ends: with its templates and `::` parts, rule 5 of docs/MARKS.md.
+fn name_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    loop {
+        if i < b.len() && b[i] == '`' {
+            i += 1
+            while i < b.len() && b[i] != '\'' { i += 1 }
+            if i < b.len() { i += 1 }
+        }
+        while i < b.len() && goes_on(b[i]) && b[i] != '`' { i += 1 }
+        let op: [u8] = "operator"
+        if i >= 8 && same_bytes(b[i - 8..i], op) && i < b.len() && (i == 8 || !goes_on(b[i - 9])) {
+            let k = i
+            if i + 1 < b.len() && ((b[i] == '(' && b[i + 1] == ')') || (b[i] == '[' && b[i + 1] == ']')) { k = i + 2 }
+            else { while k < b.len() && k < i + 3 && is_sign(b[k]) { k += 1 } }
+            if k > i { i = k; continue }
+        }
+        if i < b.len() && b[i] == '<' {
+            match template_end(b, i) { .Some(e) => i = e, .None => return i }
+            // `vector<int>_2` is one name.
+            if i < b.len() && goes_on(b[i]) { continue }
+        }
+        if i + 2 < b.len() && b[i] == ':' && b[i + 1] == ':' {
+            if starts_name(b[i + 2]) { i += 2; continue }
+            if b[i + 2] == '~' && i + 3 < b.len() && starts_name(b[i + 3]) { i += 3; continue }
+            if b[i + 2] == '{' {
+                let k = i + 2
+                while k < b.len() && b[k] != '}' { k += 1 }
+                if k < b.len() { i = k + 1; continue }
+            }
+        }
+        return i
+    }
+}
+
+/// What `operator` can be about, but for brackets.
+fn is_sign(c: u8) -> bool { c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' || c == '&' || c == '|' || c == '~' || c == '!' || c == '=' || c == '<' || c == '>' || c == ',' }
+
+fn template_end(b: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for k in from..b.len() {
+        let c = b[k]
+        if c == '<' { depth += 1 }
+        else if c == '>' {
+            if b[k - 1] == '-' { continue }
+            depth -= 1
+            if depth == 0 { return .Some(k + 1) }
+        } else if c == ';' || c == '"' || (c == '{' && b[k - 1] != ':') { return .None }
+        else if c == ' ' && k > from && (b[k - 1] == '<' || k == from + 1) { return .None }
+    }
+    .None
+}
+
+/// Words of one line of C, from byte `from` of `b` on. `inside` is true within a comment of several lines.
+fn words_of_c(b: [u8], from: u64, to: u64, own: [str], mut inside: bool, mut out: Vec<Word>) {
+    let i = from
+    while i < to {
+        let c = b[i]
+        if inside {
+            let k = i
+            while k < to && !(b[k] == '*' && k + 1 < to && b[k + 1] == '/') { k += 1 }
+            if k < to { k += 2; inside = false }
+            word(i, k, COMMENT, mut out)
+            i = k
+            continue
+        }
+        if c == ' ' { i += 1; continue }
+        if c == '/' && i + 1 < to && b[i + 1] == '/' { word(i, to, COMMENT, mut out); return }
+        if c == '/' && i + 1 < to && b[i + 1] == '*' {
+            let k = i + 2
+            while k + 1 < to && !(b[k] == '*' && b[k + 1] == '/') { k += 1 }
+            let maybe: [u8] = "/* maybe"
+            let kind = if begins(b[i..to], maybe) { FAINT } else { COMMENT }
+            if k + 1 < to { word(i, k + 2, kind, mut out); i = k + 2 } else { word(i, to, kind, mut out); inside = true; return }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let k = i + 1
+            while k < to && b[k] != c { k += if b[k] == '\\' { 2u64 } else { 1u64 } }
+            k = if k < to { k + 1 } else { to }
+            word(i, k, TEXT, mut out)
+            i = k
+            continue
+        }
+        if is_digit(c) {
+            let k = i + 1
+            while k < to && (goes_on(b[k]) || b[k] == '.') { k += 1 }
+            word(i, k, NUMBER, mut out)
+            i = k
+            continue
+        }
+        if starts_name(c) {
+            let k = name_end(b[0..to], i)
+            let w = b[i..k]
+            let member = i > from && (b[i - 1] == '.' || (b[i - 1] == '>' && i > from + 1 && b[i - 2] == '-'))
+            let kind = if member { if by_prefix(w) is .Some(p) && p != GLOBAL { p } else { MEMBER } } else if listed(w, KEYWORDS) { KEYWORD } else {
+                match by_prefix(w) {
+                    .Some(p) => p
+                    .None => if is_parameter(w) || listed(w, own) { PARAMETER } else if looks_type(w) { TYPE } else if looks_operation(w) { FAINT }
+                        else if k < to && b[k] == '(' { FUNC } else if named_type(b[0..to], k) { TYPE } else { PLAIN }
+                }
+            }
+            if kind != PLAIN { word(i, k, kind, mut out) }
+            i = k
+            continue
+        }
+        i += 1
+    }
+}
+
+/// `param_1`, `a1`: what the two engines call a parameter that nobody has named.
+fn is_parameter(w: [u8]) -> bool {
+    let long: [u8] = "param_"
+    let from: u64 = if begins(w, long) { long.len() } else if w[0] == 'a' { 1 } else { return false }
+    if w.len() == from || w.len() > from + 3 { return false }
+    for i in from..w.len() { if !is_digit(w[i]) { return false } }
+    true
+}
+
+/// The names in the first line of a function: `int f(Lemel *self, int (*call)(int), char text[8])` has self, call and text.
+fn parameters_of(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = std.bytes.find_byte(line, 0, line.len(), '(')
+    let i = open + 1
+    let depth: u64 = 0
+    let last: [u8] = line[0..0]
+    let words: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if starts_name(c) {
+            let e = name_end(line, i)
+            if e == i { i += 1; continue }
+            // In a pointer to a function the first name in brackets is its own; those behind it are types.
+            if depth == 0 || words < 2 { last = line[i..e]; words += 1 }
+            i = e
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if (c == ',' || c == ')') && depth == 0 {
+            if words > 1 { out.push(std.text.from_utf8_slice(last) ?? "") }
+            words = 0
+            if c == ')' { return out }
+        }
+        if c == ')' && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    out
+}
+
+/// `Name *x` and `Name x`: a name and then another one, or stars and one that begins no calculation.
+fn named_type(b: [u8], end: u64) -> bool {
+    let i = end
+    if i >= b.len() { return false }
+    if b[i] != ' ' { return b[i] == '*' && i + 1 < b.len() && (b[i + 1] == ')' || b[i + 1] == '*') }
+    i += 1
+    let stars = false
+    while i < b.len() && b[i] == '*' { i += 1; stars = true }
+    if i >= b.len() { return false }
+    if stars { return starts_name(b[i]) || b[i] == ')' }
+    starts_name(b[i])
+}
+
+fn word(from: u64, to: u64, kind: u8, mut out: Vec<Word>) {
+    if to > from { out.push(Word { from: from.to_u32(), to: to.to_u32(), kind }) }
+}
+
+/// `CALL qword ptr [0x141234000] ; name`
+fn words_of_asm(b: [u8], from: u64, to: u64, mut out: Vec<Word>) {
+    let i = from
+    let first = true
+    let jumps = false
+    while i < to {
+        let c = b[i]
+        if c == ' ' || c == ',' || c == '[' || c == ']' { i += 1; continue }
+        if c == ';' { word(i, to, COMMENT, mut out); return }
+        if c == '"' { word(i, to, TEXT, mut out); return }
+        let k = i + 1
+        while k < to && b[k] != ' ' && b[k] != ',' && b[k] != '[' && b[k] != ']' && b[k] != ';' { k += 1 }
+        let w = b[i..k]
+        if first { word(i, k, KEYWORD, mut out); first = false; let call: [u8] = "CALL"; jumps = b[i] == 'J' || same_bytes(w, call) }
+        else if is_digit(c) || (c == '-' && w.len() > 1 && is_digit(w[1])) {
+            // In brackets or behind a jump it is a place; a bare number is one only if it is as large as our programs lie.
+            let place = (i > from && b[i - 1] == '[') || jumps
+            let far = match read_address(w) { .Some((v, _)) => if place { v >= 0x10000 } else { v >= 0x100000000 && v < 0x800000000000 }, .None => false }
+            word(i, k, if far { GLOBAL } else { NUMBER }, mut out)
+        } else if by_prefix(w) is .Some(p) { word(i, k, p, mut out) }
+        else {
+            let ptr: [u8] = "ptr"; let q: [u8] = "qword"; let d: [u8] = "dword"; let y: [u8] = "byte"; let x: [u8] = "xmmword"; let o: [u8] = "word"; let ym: [u8] = "ymmword"
+            if same_bytes(w, ptr) || same_bytes(w, q) || same_bytes(w, d) || same_bytes(w, y) || same_bytes(w, x) || same_bytes(w, o) || same_bytes(w, ym) { word(i, k, FAINT, mut out) }
+        }
+        i = k
+    }
+}
+
+/// A declaration of a variable: two blanks, no more, and `;` without `=` or a call.
+fn declares(b: [u8]) -> bool {
+    if b.len() < 5 || b[0] != ' ' || b[1] != ' ' || b[2] == ' ' || b[b.len() - 1] != ';' { return false }
+    if !starts_name(b[2]) { return false }
+    let ret: [u8] = "  return"
+    let go: [u8] = "  goto"
+    if begins(b, ret) || begins(b, go) { return false }
+    let blank = false
+    for i in 2..b.len() {
+        if b[i] == '=' { return false }
+        if b[i] == ' ' { blank = true }
+        if b[i] == '(' && i + 1 < b.len() && b[i + 1] != '*' && !(b[i - 1] != ' ' && i > 2 && blank) { return false }
+    }
+    blank
+}
+
+fn close_line(mut p: Page, from: u64, word_from: u64, number: u64, at: u64) {
+    let n = chars_in(p.text.view_of()[from..p.text.len()])
+    if n > p.wide { p.wide = n }
+    p.lines.push(Line { from: from.to_u32(), to: p.text.len().to_u32(), word: word_from.to_u32(), word_end: p.words.len().to_u32(), number: number.to_u32(), at })
+}
+
+/// `// incomplete: "cut after 10000 instructions, ..."` in words.
+fn notice_of(raw: [u8], places: u64) -> str {
+    let cut_: [u8] = "cut after "
+    let i = std.bytes.find(raw, 0, raw.len(), cut_)
+    let where_ = if places > 0 { " and breaks off at ${many(places, "place")}" } else { "" }
+    if i < raw.len() {
+        let k = i + cut_.len()
+        let n = number(raw, mut k)
+        return "This C is cut short: it ends after ${grouped(n)} instructions${where_}"
+    }
+    let head: [u8] = "// incomplete"
+    let why: Vec<u8> = []
+    clean(raw[head.len()..raw.len()], mut why)
+    let said = (std.text.from_utf8_slice(why.view_of()) ?? "").replace("\"", "").trim().clone()
+    "This C is not all of the function${if said.starts_with(":") || said.starts_with(",") { "" } else { " " }}${said}"
+}
+
+/// A page from an answer to `c`: without the server's own first line. With `fold`, the declarations at the top are one line.
+pub fn page_of_c(src: [u8], fold: bool) -> Page { page_of_marked(src, fold, []) }
+
+/// The same with the server's marks, whose places are bytes of `src`.
+pub fn page_of_marked(src: [u8], fold: bool, marks: [Mark]) -> Page {
+    let p = Page {}
+    p.text.reserve(src.len() + 64)
+    let i: u64 = 0
+    let number: u64 = 0
+    let inside = false
+    // 0 before the body, 1 in the declarations, 2 behind them
+    let state: u8 = 0
+    let kept: u64 = 0
+    let held: u64 = 0
+    let head: [u8] = "== "
+    let begun = false
+    let broken: u64 = 0
+    let own: Vec<str> = []
+    let mark: u64 = 0
+    let first_from: u64 = 0
+    let first_to: u64 = 0
+    let part: [u8] = "// incomplete"
+    let breaks: [u8] = "Truncating flow here"
+    while i < src.len() {
+        let e = i
+        while e < src.len() && src[e] != '\n' { e += 1 }
+        let raw = src[i..e]
+        let line_from = i
+        i = e + 1
+        if number < 4 && begins(raw, part) { first_from = line_from; first_to = e }
+        if raw.len() > 24 && std.bytes.find(raw, 0, raw.len(), breaks) < raw.len() { broken += 1 }
+        if !begun && (begins(raw, head) || raw.len() == 0) { continue }
+        begun = true
+        number += 1
+        let head_line = state == 0 && raw.len() > 0 && starts_name(raw[0]) && std.bytes.find_byte(raw, 0, raw.len(), '(') < raw.len()
+        if head_line && own.len() == 0 { own = parameters_of(raw) }
+        // The body begins on a line of its own, or at the end of the first one.
+        let opens = state == 0 && raw.len() > 0 && raw[raw.len() - 1] == '{' && (raw.len() == 1 || head_line)
+        if opens && !fold { state = 2 }
+        if fold && opens {
+            c_line(mut p, raw, number, own.view_of(), marks, mut mark, line_from, mut inside)
+            state = 1
+            kept = i
+            continue
+        }
+        if state == 1 {
+            if declares(raw) { held += 1; continue }
+            state = 2
+            if held > 0 && held < 4 {
+                // Few: not worth a line that hides them.
+                let k = kept
+                let line = number - held
+                while k < e - raw.len() {
+                    let ke = k
+                    while src[ke] != '\n' { ke += 1 }
+                    { let m = first_mark_from(marks, k); c_line(mut p, src[k..ke], line, own.view_of(), marks, mut m, k, mut inside) }
+                    line += 1
+                    k = ke + 1
+                }
+            } else if held > 0 {
+                p.folded = held
+                let from = p.text.len()
+                let said = "  ${held} variables"
+                push_all(mut p.text, said)
+                let w = p.words.len()
+                word(from, p.text.len(), FAINT, mut p.words)
+                close_line(mut p, from, w, 0, 0)
+            }
+        }
+        mark = first_mark_from(marks, line_from)
+        c_line(mut p, raw, number, own.view_of(), marks, mut mark, line_from, mut inside)
+    }
+    if first_to > 0 { p.notice = notice_of(src[first_from..first_to], broken) }
+    while p.lines.len() > 0 && p.lines[p.lines.len() - 1].from == p.lines[p.lines.len() - 1].to { p.lines.truncate(p.lines.len() - 1) }
+    p
+}
+
+fn first_mark_from(marks: [Mark], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = marks.len()
+    while lo < hi { let m = (lo + hi) / 2; if marks[m].to.to_u64() <= at { lo = m + 1 } else { hi = m } }
+    lo
+}
+
+fn c_line(mut p: Page, raw: [u8], number: u64, own: [str], marks: [Mark], mut mark: u64, at: u64, mut inside: bool) {
+    let from = p.text.len()
+    let w = p.words.len()
+    clean(raw, mut p.text)
+    // A line that had to be cleaned is longer than the server's: its marks would lie beside their words.
+    if marks.len() > 0 && p.text.len() - from == raw.len() {
+        while mark < marks.len() && marks[mark].from.to_u64() < at + raw.len() {
+            let m = marks[mark]
+            let a = if m.from.to_u64() < at { 0 } else { m.from.to_u64() - at }
+            let z = std.num.min<u64>(m.to.to_u64() - at, raw.len())
+            let kind = if m.kind == COMMENT { let maybe: [u8] = "/* maybe"; if begins(raw[a..raw.len()], maybe) { FAINT } else { COMMENT } } else { m.kind }
+            if kind != PLAIN { word(from + a, from + z, kind, mut p.words) }
+            if m.at != 0 || m.address != 0 { p.marks.push(Mark { from: (from + a).to_u32(), to: (from + z).to_u32(), kind, address: m.address, at: m.at }) }
+            // A comment over several lines goes on in the next one.
+            if m.to.to_u64() > at + raw.len() { break }
+            mark += 1
+        }
+    } else { words_of_c(p.text.view_of(), from, p.text.len(), own, mut inside, mut p.words) }
+    close_line(mut p, from, w, number, 0)
+}
+
+/// The mark of the word that begins at byte `from` of the page.
+pub fn mark_at(p: Page, from: u32) -> Option<Mark> {
+    let i = first_mark_from(p.marks.view_of(), from.to_u64())
+    if i < p.marks.len() && p.marks[i].from <= from { .Some(p.marks[i]) } else { .None }
+}
+
+/// A page from an answer to `asm`: the address of each line goes into `Line.at` and not into the text.
+pub fn page_of_asm(src: [u8]) -> Page {
+    let p = Page {}
+    p.text.reserve(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let e = i
+        while e < src.len() && src[e] != '\n' { e += 1 }
+        let raw = src[i..e]
+        i = e + 1
+        let (at, skip): (u64, u64) = match read_address(raw) { .Some((v, n)) => (v, n + 1), .None => (0, 0) }
+        if at == 0 {
+            let head: [u8] = "== "
+            if raw.len() == 0 || begins(raw, head) { continue }
+        }
+        let from = p.text.len()
+        let w = p.words.len()
+        let cut_off = if at == 0 && raw.len() > 0 && raw[0] == '#' { total_of(raw) } else { 0 }
+        if cut_off > 0 { let said = "The first ${grouped(p.lines.len())} of ${grouped(cut_off)} instructions are shown"; p.text.push_str(said) }
+        else if skip < raw.len() { clean(raw[skip..raw.len()], mut p.text) }
+        if at == 0 { word(from, p.text.len(), FAINT, mut p.words) } else { words_of_asm(p.text.view_of(), from, p.text.len(), mut p.words) }
+        close_line(mut p, from, w, 0, at)
+    }
+    p
+}
+
+/// The word of line `row` that covers byte `at` of the text: a coloured one, or a plain name.
+pub fn word_at(p: Page, row: u64, at: u64) -> Option<Word> {
+    if row >= p.lines.len() { return .None }
+    let l = p.lines[row]
+    for k in l.word.to_u64()..l.word_end.to_u64() {
+        let w = p.words[k]
+        if at >= w.from.to_u64() && at < w.to.to_u64() { return .Some(w) }
+    }
+    plain_at(p, l, at)
+}
+
+/// The name around byte `at` of line `l`, whatever it is.
+pub fn plain_at(p: Page, l: Line, at: u64) -> Option<Word> {
+    let b = p.text.view_of()
+    let from = l.from.to_u64()
+    let to = l.to.to_u64()
+    if at < from || at >= to || !goes_on(b[at]) { return .None }
+    let a = at
+    while a > from && goes_on(b[a - 1]) { a -= 1 }
+    let z = at
+    while z < to && goes_on(b[z]) { z += 1 }
+    .Some(Word { from: a.to_u32(), to: z.to_u32(), kind: PLAIN })
+}

@@ -1,0 +1,200 @@
+namespace ir
+
+// Expressions over values of a function that no pass sees.
+//
+// A note such as `// on unwind: ~string(name)` says something about values that the code around it may not use any more, or only once. An op that reads
+// them would change that code: a value with two readers becomes a variable, its type counts, a store that nobody needs stays. So notes are kept out
+// of the graph from the start until everything is decided. Until then they are trees. A leaf is a place in the frame, or a varnode. Wherever an op goes,
+// or a varnode is replaced by another, `note_going` and `note_moved` write down what the trees that name it say from then on. pkg/tries/notes.blood makes
+// ops of them at the end.
+
+/// `Const`: `v`. `Frame`: the address `v` in the stack space. `Own`: an address in the stack of the handler itself. `Place`: what is stored there, `Weak.places[v]`. `Cell`: what is stored at the address `v` of the
+/// program. `Var`: a varnode. `Info`, `Code`: what `GetExceptionInformation()` and `GetExceptionCode()` give. `Op`: `code` of the trees `a` and `b`; a LOAD has only `a`.
+@derive(Copy, Eq)
+pub enum Twig { Unknown, Const, Frame, Own, Place, Cell, Var, Op, Info, Code }
+@derive(Copy)
+pub struct Tree { pub kind: Twig = .Unknown, pub code: u8 = 0, pub size: u32 = 0, pub a: u32 = NONE, pub b: u32 = NONE, pub v: u64 = 0 }
+/// A store to one of `places` that went away because nothing read it: what it stored, and the address of the instruction.
+@derive(Copy)
+pub struct Lost { pub place: u32 = 0, pub tree: u32 = 0, pub at: u64 = 0 }
+@derive(Default)
+pub struct Weak {
+    /// Whether anybody has to be asked at all.
+    pub on: bool = false
+    pub trees: Vec<Tree> = []
+    /// Offset and size.
+    pub places: Vec<(u64, u32)> = []
+    pub lost: Vec<Lost> = []
+    space: u32 = NONE
+    /// Of each varnode, whether a tree names it.
+    marks: Vec<bool> = []
+}
+/// So many trees and no more: what comes then is unknown.
+priv const MOST_TREES: u64 = 20000
+
+pub fn Weak.clear(mut w: Weak) { w.on = false; w.trees.clear(); w.places.clear(); w.lost.clear(); w.marks.clear(); w.space = NONE }
+/// From here on ops are asked. `space` is that of the frame.
+pub fn Weak.begin(mut w: Weak, space: u32) { w.on = w.places.len() > 0; w.space = space }
+pub fn Weak.put(mut w: Weak, t: Tree) -> u32 {
+    if w.trees.len() >= MOST_TREES { w.trees[MOST_TREES - 1] = Tree {}; return (MOST_TREES - 1).to_u32() }
+    w.trees.push(t)
+    w.trees.len().to_u32() - 1
+}
+pub fn Weak.constant(mut w: Weak, v: u64, size: u32) -> u32 { w.put(Tree { kind: .Const, v: if size >= 8 { v } else { v & ((1u64 << (size.to_u64() * 8)) - 1) }, size }) }
+/// The number of a place in `places`.
+pub fn Weak.place(mut w: Weak, off: u64, size: u32) -> u32 {
+    for i in 0..w.places.len() { if w.places[i] == (off, size) { return i.to_u32() } }
+    w.places.push((off, size))
+    w.places.len().to_u32() - 1
+}
+/// Varnodes have new numbers: renumber.blood.
+fn Weak.follow(mut w: Weak, r: Ranks) {
+    w.marks.clear()
+    for i in 0..w.trees.len() {
+        let t = w.trees[i]
+        if !(t.kind is .Var) { continue }
+        let vn = r.new_var(t.v.to_u32())
+        if vn == NONE { w.trees[i] = Tree {}; continue }
+        w.trees[i].v = vn.to_u64()
+        while w.marks.len() <= vn { w.marks.push(false) }
+        w.marks[vn] = true
+    }
+}
+priv fn Weak.is_marked(w: Weak, vn: u32) -> bool { vn < w.marks.len() && w.marks[vn] }
+
+/// A tree for a varnode as it is.
+priv fn Fd.tree_of_var(mut fd: Fd, vn: u32) -> u32 {
+    if vn == NONE { return fd.tries.weak.put(Tree {}) }
+    let v = fd.vars[vn]
+    if v.is_constant() { return fd.tries.weak.constant(v.off(fd), v.size) }
+    if !v.is_live() || v.is_annotation() { return fd.tries.weak.put(Tree {}) }
+    while fd.tries.weak.marks.len() <= vn { fd.tries.weak.marks.push(false) }
+    fd.tries.weak.marks[vn] = true
+    fd.tries.weak.put(Tree { kind: .Var, v: vn.to_u64(), size: v.size })
+}
+/// What an op makes, as a tree over its inputs.
+pub fn Fd.tree_of_op(mut fd: Fd, op: u32) -> u32 {
+    let o = fd.ops[op]
+    let n = fd.num_input(op)
+    if o.out == NONE || o.is_marker() || o.is_call() || n == 0 { return fd.tries.weak.put(Tree {}) }
+    let size = fd.vars[o.out].size
+    if o.code == opc.COPY || o.code == opc.CAST { return fd.tree_of_var(fd.input(op, 0)) }
+    if o.code == opc.LOAD { let a = fd.tree_of_var(fd.input(op, 1)); return fd.tries.weak.put(Tree { kind: .Op, code: opc.LOAD, size, a }) }
+    if o.code == opc.PTRADD && n == 3 && fd.input(op, 1) != NONE && fd.input(op, 2) != NONE && fd.vars[fd.input(op, 1)].is_constant() && fd.vars[fd.input(op, 2)].is_constant() {
+        let a = fd.tree_of_var(fd.input(op, 0))
+        let k = fd.vars[fd.input(op, 1)].off(fd).wrapping_mul(fd.vars[fd.input(op, 2)].off(fd))
+        let b = fd.tries.weak.constant(k, size)
+        return fd.tries.weak.put(Tree { kind: .Op, code: opc.INT_ADD, size, a, b })
+    }
+    if n > 2 || o.code >= opc.CBRANCH && o.code <= opc.RETURN || o.code == opc.STORE { return fd.tries.weak.put(Tree {}) }
+    let a = fd.tree_of_var(fd.input(op, 0))
+    let b = if n == 2 { fd.tree_of_var(fd.input(op, 1)) } else { NONE }
+    fd.tries.weak.put(Tree { kind: .Op, code: if o.code == opc.PTRSUB { opc.INT_ADD } else { o.code }, size, a, b })
+}
+/// `op` is about to be destroyed.
+@inline(never)
+fn Fd.note_going(mut fd: Fd, op: u32) { fd.note_store(op); let _ = fd.note_value(op) }
+/// A store to a place that a tree names.
+fn Fd.note_store(mut fd: Fd, op: u32) {
+    let o = fd.ops[op]
+    if o.out == NONE || o.is_marker() || fd.vars[o.out].space != fd.tries.weak.space { return }
+    let off = fd.vars[o.out].off(fd)
+    let size = fd.vars[o.out].size
+    for i in 0..fd.tries.weak.places.len() {
+        if fd.tries.weak.places[i] != (off, size) { continue }
+        let at = fd.op_addr(op).offset
+        let tree = fd.tree_of_op(op)
+        fd.tries.weak.lost.push(Lost { place: i.to_u32(), tree, at })
+    }
+}
+/// A value that trees name: from now on they say how it is made. Whether there was one.
+fn Fd.note_value(mut fd: Fd, op: u32) -> bool {
+    let out = fd.ops[op].out
+    if out == NONE || !fd.tries.weak.is_marked(out) { return false }
+    fd.tries.weak.marks[out] = false
+    let n = fd.tries.weak.trees.len()
+    let k = fd.tree_of_op(op)
+    let t = fd.tries.weak.trees[k]
+    for i in 0..n { let x = fd.tries.weak.trees[i]; if x.kind is .Var && x.v == out.to_u64() { fd.tries.weak.trees[i] = Tree { size: x.size, ..t } } }
+    true
+}
+/// Many ops are about to be destroyed at once. One can use what another makes.
+@inline(never)
+fn Fd.note_all_going(mut fd: Fd, list: [u32]) {
+    for op in list { fd.note_store(op) }
+    loop { let any = false; for op in list { if fd.note_value(op) { any = true } }; if !any { break } }
+}
+/// Everybody who read `vn` reads `now` instead.
+@inline(never)
+fn Fd.note_moved(mut fd: Fd, vn: u32, now: u32) {
+    if !fd.tries.weak.is_marked(vn) { return }
+    let n = fd.tries.weak.trees.len()
+    let k = fd.tree_of_var(now)
+    let t = fd.tries.weak.trees[k]
+    for i in 0..n { let x = fd.tries.weak.trees[i]; if x.kind is .Var && x.v == vn.to_u64() { fd.tries.weak.trees[i] = t } }
+    if vn != now { fd.tries.weak.marks[vn] = false }
+}
+
+// ---- Making them
+
+/// The tree for an op on others, simpler if it can be. `b` is `NONE` for ops with one input.
+pub fn Weak.apply(mut w: Weak, code: u8, size: u32, a: u32, b: u32) -> u32 {
+    let x = w.trees[a]
+    let y = if b == NONE { Tree {} } else { w.trees[b] }
+    if x.kind is .Unknown || b != NONE && y.kind is .Unknown { return w.put(Tree {}) }
+    if x.kind is .Own && !(code == opc.INT_ADD || code == opc.INT_SUB || code == opc.COPY) || b != NONE && y.kind is .Own && !(code == opc.INT_ADD && x.kind is .Const) { return w.put(Tree {}) }
+    match code {
+        opc.COPY => return a
+        opc.INT_ADD | opc.INT_SUB => {
+            if x.kind is .Const && code == opc.INT_ADD && !(y.kind is .Const) { return w.apply(code, size, b, a) }
+            if y.kind is .Const {
+                let k = if code == opc.INT_ADD { y.v } else { 0u64.wrapping_sub(y.v) }
+                if x.kind is .Const { return w.constant(x.v.wrapping_add(k), size) }
+                if x.kind is .Frame | .Own { return w.put(Tree { v: x.v.wrapping_add(k), ..x }) }
+                if x.kind is .Op && x.code == opc.INT_ADD && w.trees[x.b].kind is .Const { let s = w.constant(w.trees[x.b].v.wrapping_add(k), size); return w.put(Tree { b: s, ..x }) }
+                if k == 0 { return a }
+                let s = w.constant(k, size)
+                return w.put(Tree { kind: .Op, code: opc.INT_ADD, size, a, b: s })
+            }
+        }
+        opc.INT_AND | opc.INT_OR => { if w.is_same(a, b) { return a }; if x.kind is .Const && y.kind is .Const { return w.constant(if code == opc.INT_AND { x.v & y.v } else { x.v | y.v }, size) } }
+        opc.INT_XOR => if w.is_same(a, b) { return w.constant(0, size) }
+        opc.INT_EQUAL | opc.INT_NOTEQUAL => if y.kind is .Const && x.kind is .Op && x.code == opc.INT_ADD && w.trees[x.b].kind is .Const {
+            let k = w.constant(y.v.wrapping_sub(w.trees[x.b].v), y.size)
+            return w.apply(code, size, x.a, k)
+        }
+        opc.INT_ZEXT => if x.kind is .Const { return w.constant(x.v, size) }
+        opc.SUBPIECE => if y.v == 0 {
+            if x.kind is .Const { return w.constant(x.v, size) }
+            if x.kind is .Place { let p = w.places[x.v]; let q = w.place(p.0, size); return w.put(Tree { kind: .Place, v: q.to_u64(), size }) }
+            if x.kind is .Cell { return w.put(Tree { size, ..x }) }
+            if x.kind is .Op && x.code == opc.INT_ZEXT { let z = w.trees[x.a]; if z.size == size { return x.a }; if z.size > size { return w.apply(code, size, x.a, b) } }
+        }
+        opc.BOOL_NEGATE => if x.kind is .Op {
+            if x.code == opc.INT_EQUAL || x.code == opc.INT_NOTEQUAL { return w.put(Tree { code: opc.INT_EQUAL + opc.INT_NOTEQUAL - x.code, ..x }) }
+            if x.code == opc.BOOL_NEGATE { return x.a }
+        }
+        _ => {}
+    }
+    w.put(Tree { kind: .Op, code, size, a, b })
+}
+/// Whether two trees say the same.
+pub fn Weak.is_same(w: Weak, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == NONE || b == NONE { return false }
+    let (x, y) = (w.trees[a], w.trees[b])
+    if x.kind != y.kind || x.kind is .Unknown || x.v != y.v || x.size != y.size { return false }
+    !(x.kind is .Op) || x.code == y.code && w.is_same(x.a, y.a) && w.is_same(x.b, y.b)
+}
+/// A sum with a constant, taken apart.
+pub fn Weak.parted(w: Weak, k: u32) -> (u32, u64) { let t = w.trees[k]; if t.kind is .Op && t.code == opc.INT_ADD && w.trees[t.b].kind is .Const { (t.a, w.trees[t.b].v) } else { (k, 0) } }
+/// `*(*object + offset)`.
+pub fn Weak.is_entry(w: Weak, k: u32, object: u32, offset: u64) -> bool {
+    let t = w.trees[k]
+    if !(t.kind is .Op) || t.code != opc.LOAD { return false }
+    let (table, off) = w.parted(t.a)
+    let u = w.trees[table]
+    off == offset && u.kind is .Op && u.code == opc.LOAD && w.is_same(u.a, object)
+}
+/// `value != 0`.
+pub fn Weak.is_set(w: Weak, k: u32, value: u32) -> bool { let t = w.trees[k]; t.kind is .Op && t.code == opc.INT_NOTEQUAL && w.trees[t.b].kind is .Const && w.trees[t.b].v == 0 && w.is_same(t.a, value) }

@@ -1,0 +1,439 @@
+namespace guest
+
+// The machine. It works until the script is done, has failed, or asks for something about a program: then `run` comes back, whoever runs it finds
+// the answer, and it goes on. So a script can reach nothing but what is handed to it here.
+//
+//   let g = guest.Guest.start(text, guest.Limits {})?
+//   loop { match g.run() { .Ask => { ...; g.answer(v) }, .Done | .Failed {..} => break } }
+//   g.out                                                                                   // what it printed
+
+@derive(Copy)
+pub struct Limits {
+    /// Steps of the machine, and whatever else depends on the size of something.
+    pub steps: u64 = 400_000_000
+    pub memory: u64 = 268_435_456
+    /// Characters.
+    pub output: u64 = 16_000
+    /// When it must be done, by `std.perf.now_ns`. 0 for no limit.
+    pub until: u64 = 0
+}
+
+@derive(Copy)
+struct Frame { pc: u32, base: u32, env: u32, tries: u32, def: u32, hook: u8 }
+@derive(Copy)
+struct Try { pc: u32, height: u32, frames: u32 }
+
+pub enum Step {
+    Done
+    Ask
+    Failed { kind: str, line: u32, why: str }
+}
+
+/// What the script wants to know: `what.name`, or `what.name(args, name=value)`.
+pub struct Ask { pub what: V, pub name: str, pub call: bool, pub args: Vec<V>, pub named: Vec<(str, V)> }
+
+pub struct Guest {
+    code: Vec<u32>
+    lines: Vec<(u32, u32)>
+    consts: Vec<V>
+    starts: Vec<Start>
+    /// The names of the parameters of each function.
+    params: Vec<Vec<u32>>
+    words: Vec<Vec<u8>>
+    pub heap: Heap
+    globals: Vec<V>
+    stack: Vec<V>
+    frames: Vec<Frame>
+    tries: Vec<Try>
+    now: Frame
+    pub out: std.bytes.Bytes
+    limits: Limits
+    pub ask: Ask
+    wrong: Option<Fault>
+    /// Where the helpers that are written in the language itself are.
+    helpers: [u32; 4]
+}
+
+/// These functions call others, so they are written in the language.
+const PRELUDE: str = r#"def map(f, a, b=None):
+    return [f(x) for x in a] if b is None else [f(x, y) for x, y in zip(a, b)]
+def filter(f, a):
+    return [x for x in a if (x if f is None else f(x))]
+def sorted(a, key=None, reverse=False):
+    a = list(a)
+    return _sort(a, None if key is None else [key(x) for x in a], reverse)
+def reduce(f, a, first=None):
+    for x in a: first = x if first is None else f(first, x)
+    return first
+def _best(a, key, last, other):
+    a = list(a)
+    return _pick(a, [key(x) for x in a], last, other)
+def _order(a, key=None, reverse=False):
+    _put(a, sorted(a, key, reverse))
+"#
+const PRELUDE_LINES: u32 = 15
+const MOST_FRAMES: u64 = 400
+const MOST_STACK: u64 = 1 << 20
+
+/// Read a script. `names` are things that it finds under a name of their own, such as `db`.
+pub fn Guest.start(text: str, names: [(str, V)], limits: Limits) -> Guest fails { Bad } {
+    let whole = PRELUDE
+    whole.push(text)
+    let m = own_line(try { make(read(whole)?)? })?
+    let g = Guest { code: [], lines: [], consts: [], starts: [], params: [], words: [], heap: Heap.new(limits.memory, limits.steps), globals: [], stack: [], frames: [], tries: [], now: Frame { pc: 0, base: 0, env: NO, tries: 0, def: 0, hook: 0 }, out: std.bytes.Bytes.new(), limits, ask: Ask { what: V {}, name: "", call: false, args: [], named: [] }, wrong: .None, helpers: [NO, NO, NO, NO] }
+    for c in m.consts { if c.text is .Some(b) { let v = g.heap.str(b.clone()) catch { Fault { why, .. } => { fail Bad { line: 0, why } } }; g.consts.push(v) } else { g.consts.push(c.v) } }
+    g.code = m.code.clone()
+    g.lines = m.lines.clone()
+    g.starts = m.starts.clone()
+    for f in m.s.defs { g.params.push(f.params.clone()) }
+    g.words = m.s.words.clone()
+    for _ in 0..g.words.len() { g.globals.push(V { t: UNSET }) }
+    for i in 0..g.words.len() {
+        let w = g.words[i].view_of()
+        for k in 0..NATIVES.len() { if w == std.bytes.of_str(NATIVES[k]) { g.globals[i] = V { t: NATIVE, x: k } } }
+        for k in 0..MODULE_NAMES.len() { if w == std.bytes.of_str(MODULE_NAMES[k]) { g.globals[i] = V { t: MODULE, x: k } } }
+        for n in names { if w == std.bytes.of_str(n.0) { g.globals[i] = n.1 } }
+        if w == std.bytes.of_str("_best") { g.helpers[0] = i.to_u32() }
+        if w == std.bytes.of_str("_order") { g.helpers[1] = i.to_u32() }
+    }
+    let s = g.starts[0]
+    g.enter_vars(s, []) catch { Fault { why, .. } => { fail Bad { line: 0, why } } }
+    move g
+}
+/// Lines are counted from where the script of the user begins.
+fn own_line(move r: Result<Maker, Bad>) -> Maker fails { Bad } { match move r { .Ok(m) => m, .Err(e) => { fail Bad { line: e.line - std.num.min(e.line, PRELUDE_LINES), why: e.why.clone() } } } }
+
+/// Places for the variables of a function whose first ones are given.
+fn Guest.enter_vars(mut g: Guest, s: Start, given: [V]) fails { Fault } {
+    if s.inner {
+        let v: Vec<V> = []
+        for x in given { v.push(x) }
+        while v.len() < s.vars { v.push(V { t: UNSET }) }
+        let n = v.len()
+        let e = g.heap.add(Obj { items: move v, outer: g.now.env }, n * 16)?
+        g.now.env = e.x.to_u32()
+    } else { for x in given { g.stack.push(x) }; for _ in given.len()..s.vars.to_u64() { g.stack.push(V { t: UNSET }) } }
+}
+
+/// The line of the script that is worked on.
+fn Guest.line(g: Guest) -> u32 {
+    let pc = g.now.pc
+    let n = g.frames.len()
+    loop {
+        let l: u32 = 0
+        let lo: u64 = 0
+        let hi = g.lines.len()
+        while lo < hi { let k = (lo + hi) / 2; if g.lines[k].0 < pc { lo = k + 1; l = g.lines[k].1 } else { hi = k } }
+        // Inside of a helper the line that called it counts.
+        if l > PRELUDE_LINES || n == 0 { return l - std.num.min(l, PRELUDE_LINES) }
+        n -= 1
+        pc = g.frames[n].pc
+    }
+}
+
+pub fn Guest.run(mut g: Guest) -> Step {
+    loop {
+        let r: Result<bool, Fault> = if std.mem.take(mut g.wrong) is .Some(e) { .Err(e.clone()) } else { try g.go() }
+        match r {
+            .Ok(done) => return if done { .Done } else { .Ask }
+            .Err(e) => {
+                // Limits end a script whatever it does about errors.
+                if e.kind == LIMIT || g.tries.is_empty() { return .Failed { kind: e.kind.clone(), line: g.line(), why: e.why.clone() } }
+                let line = g.line()
+                // To catch an error costs more than a step, and an error in the place of an error must come to an end too.
+                let deep = g.frames.len()
+                if (try g.heap.work(200 + deep * 8)).is_err() { return .Failed { kind: LIMIT, line, why: "the script took too many steps" } }
+                if g.limits.until != 0 && std.perf.now_ns() > g.limits.until { return .Failed { kind: LIMIT, line, why: "the script took too long" } }
+                let t = g.tries[g.tries.len() - 1]
+                g.tries.truncate(g.tries.len() - 1)
+                while g.frames.len() > t.frames { let k = g.frames.len() - 1; g.now = g.frames[k]; g.frames.truncate(k) }
+                g.now.pc = t.pc
+                g.stack.truncate(t.height.to_u64())
+                // An error is a tuple: its kind, its text, its line.
+                let v = try { let a = g.heap.text(e.kind)?; let b = g.heap.text(e.why)?; g.heap.tuple([a, b, int(line.to_i64())])? }
+                match v { .Ok(x) => g.stack.push(x), .Err(f) => return .Failed { kind: f.kind.clone(), line, why: f.why.clone() } }
+            }
+        }
+    }
+}
+
+/// The answer to what was asked.
+pub fn Guest.answer(mut g: Guest, v: V) { g.stack.push(v) }
+/// It cannot be answered; a `try` of the script can catch that. With `LIMIT` as the kind it cannot.
+pub fn Guest.refuse(mut g: Guest, kind: str, why: str) { g.wrong = .Some(fault(kind, why)) }
+
+@inline
+fn Guest.pop(mut g: Guest) -> V { let k = g.stack.len() - 1; let v = g.stack[k]; g.stack.truncate(k); v }
+
+fn Guest.collect(mut g: Guest) {
+    g.heap.begin_marks()
+    for v in g.stack { g.heap.mark(v) }
+    for v in g.globals { g.heap.mark(v) }
+    for v in g.consts { g.heap.mark(v) }
+    if g.now.env != NO { let e = g.now.env; g.heap.mark_at(e) }
+    for f in g.frames { if f.env != NO { g.heap.mark_at(f.env) } }
+    g.heap.spread()
+    g.heap.sweep()
+}
+
+/// Work until something is asked (false) or the end (true).
+fn Guest.go(mut g: Guest) -> bool fails { Fault } {
+    let ticks: u32 = 0
+    loop {
+        ticks += 1
+        if ticks & 1023 == 0 && g.limits.until != 0 && std.perf.now_ns() > g.limits.until { fail fault(LIMIT, "the script took too long") }
+        if g.heap.used > g.heap.collect_at { let n = g.heap.objs.len(); g.heap.work(n)?; g.collect() }
+        g.heap.work(1)?
+        let w = g.code[g.now.pc]
+        g.now.pc += 1
+        let n = (w >> 8).to_u64()
+        match w & 255 {
+            O_CONST => { let v = g.consts[n]; g.stack.push(v) }
+            O_LOAD => { let v = g.stack[g.now.base.to_u64() + n]; if v.t == UNSET { fail g.no_value() }; g.stack.push(v) }
+            O_STORE => { let v = g.pop(); let k = g.now.base.to_u64() + n; g.stack[k] = v }
+            O_LOAD_OUT => { let e = g.env_of(n >> 16); let v = g.heap.objs[e].items[n & 0xffff]; if v.t == UNSET { fail g.no_value() }; g.stack.push(v) }
+            O_STORE_OUT => { let e = g.env_of(n >> 16); let v = g.pop(); let k = n & 0xffff; g.heap.objs[e].items[k] = v }
+            O_LOAD_ALL => { let v = g.globals[n]; if v.t == UNSET { fail g.unknown(n) }; g.stack.push(v) }
+            O_STORE_ALL => { let v = g.pop(); g.globals[n] = v }
+            O_POP => { let _ = g.pop() }
+            O_COPY => { let v = g.stack[g.stack.len() - 1 - n]; g.stack.push(v) }
+            O_UNARY => { let v = g.pop(); let r = unary(n.to_u32(), v)?; g.stack.push(r) }
+            O_BINARY => { let b = g.pop(); let a = g.pop(); let r = g.heap.binary((n & 0xffff).to_u32(), a, b, n & 0x10000 != 0)?; g.stack.push(r) }
+            O_COMPARE => { let b = g.pop(); let a = g.pop(); let r = g.heap.compare(n.to_u32(), a, b)?; g.stack.push(bool_(r)) }
+            O_NOT => { let v = g.pop(); let t = g.heap.truth(v); g.stack.push(bool_(!t)) }
+            O_JUMP => g.now.pc = n.to_u32()
+            O_IF_NOT => { let v = g.pop(); if !g.heap.truth(v) { g.now.pc = n.to_u32() } }
+            O_AND => { let v = g.stack[g.stack.len() - 1]; if g.heap.truth(v) { let _ = g.pop() } else { g.now.pc = n.to_u32() } }
+            O_OR => { let v = g.stack[g.stack.len() - 1]; if g.heap.truth(v) { g.now.pc = n.to_u32() } else { let _ = g.pop() } }
+            O_LIST => { let v = g.taken(n); let l = g.heap.list(move v)?; g.stack.push(l) }
+            O_TUPLE => { let v: Vec<V> = if n == 0xffffff { let l = g.pop(); g.heap.items(l).to_vec() } else { g.taken(n) }; let l = g.heap.tuple(move v)?; g.stack.push(l) }
+            O_SET => { let v = g.taken(n); let l = g.heap.dict(SET)?; for x in v { g.heap.put(l, x, V {})? }; g.stack.push(l) }
+            O_DICT => { let v = g.taken(n * 2); let l = g.heap.dict(DICT)?; for i in 0..n { g.heap.put(l, v[i * 2], v[i * 2 + 1])? }; g.stack.push(l) }
+            O_ADD_LIST => { let v = g.pop(); let l = g.stack[g.stack.len() - 1 - n]; g.heap.room(16)?; g.heap.objs[l.x].items.push(v) }
+            O_ADD_SET => { let v = g.pop(); let l = g.stack[g.stack.len() - 1 - n]; g.heap.put(l, v, V {})? }
+            O_ADD_DICT => { let v = g.pop(); let k = g.pop(); let l = g.stack[g.stack.len() - 1 - n]; g.heap.put(l, k, v)? }
+            O_ADD_ALL => { let v = g.pop(); let l = g.stack[g.stack.len() - 1]; let all = g.heap.all_of(v)?; g.heap.room(all.len() * 16)?; for x in all { g.heap.objs[l.x].items.push(x) } }
+            O_ITER => { let v = g.pop(); let i = g.heap.iterator(v)?; g.stack.push(i) }
+            O_NEXT => { let i = g.stack[g.stack.len() - 1]; let v = g.heap.next(i)?; if v is .Some(x) { g.stack.push(x) } else { let _ = g.pop(); g.now.pc = n.to_u32() } }
+            O_UNPACK => g.unpack(n & 0xfff, n >> 12)?
+            O_CALL => {
+                let named = n >> 12
+                let k = g.spread(n & 0xfff, named)?
+                let at = g.stack.len() - 1 - k - named * 2
+                // `program("26.52")`
+                if g.stack[at].t == THING { g.ask_call(at, k, named, ""); return false }
+                g.call(at, k, named)?
+            }
+            O_CALL_NAME => { let word = g.code[g.now.pc]; g.now.pc += 1; let k = g.spread(n & 0xfff, n >> 12)?; if !g.call_name(word, k, n >> 12)? { return false } }
+            O_ATTR => { let v = g.pop(); if v.t == THING { g.ask = Ask { what: v, name: g.word(n), call: false, args: [], named: [] }; return false }; let name = g.word(n); let r = g.heap.attribute(v, name)?; g.stack.push(r) }
+            O_INDEX => g.index()?
+            O_SET_INDEX => { let a = g.pop(); let b = g.pop(); let c = g.pop(); if n == 0 { g.heap.set_index(b, a, c)? } else { g.heap.set_index(c, b, a)? } }
+            O_DROP_INDEX => { let k = g.pop(); let v = g.pop(); g.heap.drop_index(v, k)? }
+            O_SLICE => { let c = g.pop(); let b = g.pop(); let a = g.pop(); let v = g.pop(); let r = g.heap.slice(v, a, b, c)?; g.stack.push(r) }
+            O_FUNC => { let d = g.taken(n >> 12); let k = d.len(); let f = g.heap.add(Obj { items: move d, x: (n & 0xfff).to_i64(), outer: g.now.env }, k * 16)?; g.stack.push(V { t: FUNC, ..f }) }
+            O_RETURN => {
+                let v = g.pop()
+                g.stack.truncate(g.now.base.to_u64())
+                let hook = g.now.hook
+                g.tries.truncate(g.now.tries.to_u64())
+                let k = g.frames.len() - 1
+                g.now = g.frames[k]
+                g.frames.truncate(k)
+                // The value for a key that was missing.
+                if hook == 1 { let key = g.pop(); let d = g.pop(); g.heap.put(d, key, v)? }
+                g.stack.push(v)
+            }
+            O_TRY => { if g.tries.len() > 4000 { fail fault(LIMIT, "too many `try` in each other") }; g.tries.push(Try { pc: n.to_u32(), height: g.stack.len().to_u32(), frames: g.frames.len().to_u32() }) }
+            O_TRY_END => g.tries.truncate(g.tries.len() - 1)
+            O_RAISE => { let v = g.pop(); let k = if n == 1 { "AssertionError" } else { "Exception" }; let e = g.raised(v, k)?; fail e }
+            O_IS_KIND => { let k = g.pop(); let e = g.pop(); let r = g.is_kind(e, k, 0); g.stack.push(bool_(r)) }
+            O_ERROR_TEXT => { let e = g.pop(); let t = g.heap.items(e)[1]; g.stack.push(t) }
+            O_RERAISE => { let e = g.pop(); let a = g.heap.items(e)[0]; let b = g.heap.items(e)[1]; fail Fault { kind: g.heap.text_of(a) ?? "", why: g.heap.text_of(b) ?? "" } }
+            O_FORMAT => { let f = g.pop(); let v = g.pop(); let b = std.bytes.Bytes.new(); let spec = g.heap.bytes(f).to_vec(); g.heap.format(v, spec, n & 1 != 0, mut b)?; let r = g.heap.str(b.into_vec())?; g.stack.push(r) }
+            O_JOIN => { let v = g.taken(n); let b: Vec<u8> = []; for x in v { let l = g.heap.bytes(x).len(); g.heap.fits(b.len() + l)?; b.push_bytes(g.heap.bytes(x)) }; let r = g.heap.str(move b)?; g.stack.push(r) }
+            O_ROT => { let k = g.stack.len(); let a = g.stack[k - 1]; g.stack[k - 1] = g.stack[k - 2]; g.stack[k - 2] = a }
+            _ => return true
+        }
+        if g.stack.len() > MOST_STACK { fail fault(LIMIT, "too much at once") }
+    }
+}
+
+fn Guest.word(g: Guest, n: u64) -> str { std.text.from_utf8_lossy(g.words[n]) }
+fn Guest.no_value(g: Guest) -> Fault { let _ = g.now; fault("UnboundLocalError", "a variable is used before it has a value") }
+fn Guest.unknown(g: Guest, n: u64) -> Fault { fault("NameError", "nothing is called `${g.word(n)}`") }
+
+fn Guest.env_of(g: Guest, out: u64) -> u64 { let e = g.now.env; for _ in 0..out { e = g.heap.objs[e].outer }; e.to_u64() }
+
+/// The top so many, off the stack.
+fn Guest.taken(mut g: Guest, n: u64) -> Vec<V> { let at = g.stack.len() - n; let v = g.stack.view_of()[at..].to_vec(); g.stack.truncate(at); v }
+
+fn Guest.unpack(mut g: Guest, n: u64, star: u64) fails { Fault } {
+    let v = g.pop()
+    let all = g.heap.all_of(v)?
+    if star == 0 {
+        if all.len() != n { fail fault("ValueError", "${all.len()} values cannot be taken apart into $n") }
+        for i in 0..n { g.stack.push(all[n - 1 - i]) }
+        return
+    }
+    if all.len() + 1 < n { fail fault("ValueError", "${all.len()} values are too few for this") }
+    let rest = all.len() - (n - 1)
+    for i in 0..n {
+        let k = n - 1 - i
+        if k + 1 == star { let l = g.heap.list(all.view_of()[k..k + rest].to_vec())?; g.stack.push(l) } else { g.stack.push(all[if k + 1 < star { k } else { k + rest - 1 }]) }
+    }
+}
+
+fn Guest.ask_call(mut g: Guest, at: u64, n: u64, named: u64, name: str) {
+    let names: Vec<(str, V)> = []
+    for i in 0..named { let k = g.stack[at + 1 + n + i * 2]; names.push((g.heap.text_of(k) ?? "", g.stack[at + 2 + n + i * 2])) }
+    let args = g.stack.view_of()[at + 1..at + 1 + n].to_vec()
+    let what = g.stack[at]
+    g.stack.truncate(at)
+    g.ask = Ask { what, name: name.clone(), call: true, args, named: names }
+}
+
+/// Arguments that were made as a list are put onto the stack, below those with names. How many there are.
+fn Guest.spread(mut g: Guest, n: u64, named: u64) -> u64 fails { Fault } {
+    if n != IN_LIST { return n }
+    let pairs = g.taken(named * 2)
+    let l = g.pop()
+    let all = g.heap.all_of(l)?
+    if g.stack.len() + all.len() > MOST_STACK { fail fault(LIMIT, "too many arguments") }
+    g.stack.append_copy(all)
+    g.stack.append_copy(pairs)
+    all.len()
+}
+
+/// Call what lies at `at`, with `n` arguments and `named` pairs of a name and a value behind it.
+fn Guest.call(mut g: Guest, at: u64, n: u64, named: u64) fails { Fault } {
+    let f = g.stack[at]
+    if f.t == NATIVE {
+        if named > 0 && (f.x == N_MIN || f.x == N_MAX) { g.call_best(at, n, named, f.x == N_MAX)?; return }
+        let names: Vec<(str, V)> = []
+        for i in 0..named { let k = g.stack[at + 1 + n + i * 2]; names.push((g.heap.text_of(k) ?? "", g.stack[at + 2 + n + i * 2])) }
+        let args = g.stack.view_of()[at + 1..at + 1 + n].to_vec()
+        g.stack.truncate(at)
+        let r = g.native(f.x, args, names)?
+        g.stack.push(r)
+        return
+    }
+    if f.t != FUNC { fail type_error("a ${type_name(f)} cannot be called${if f.t == LIST || f.t == STR || f.t == INT { "; leave the brackets out" } else { "" }}") }
+    let i = g.heap.objs[f.x].x.to_u64()
+    let s = g.starts[i]
+    if g.frames.len() >= MOST_FRAMES { fail fault("RecursionError", "functions call each other too deep") }
+    let p = s.params.to_u64()
+    let given: Vec<V> = []
+    for k in 0..std.num.min(n, if s.rest { p - 1 } else { p }) { given.push(g.stack[at + 1 + k]) }
+    if n > p && !s.rest { fail type_error("${g.name_of(s)} takes $p arguments, not $n") }
+    while given.len() < p { given.push(V { t: UNSET }) }
+    if s.rest { let more: Vec<V> = []; for k in std.num.min(n, p - 1)..n { more.push(g.stack[at + 1 + k]) }; given[p - 1] = g.heap.tuple(move more)? }
+    for k in 0..named {
+        let w = g.stack[at + 1 + n + k * 2]
+        let v = g.stack[at + 2 + n + k * 2]
+        let found = false
+        for j in 0..p { if g.param_is(i, j, w) { if given[j].t != UNSET { fail type_error("an argument is there twice") }; given[j] = v; found = true } }
+        if !found { fail type_error("${g.name_of(s)} has no parameter `${g.heap.text_of(w) ?? ""}`") }
+    }
+    let d = g.heap.objs[f.x].items.len()
+    // The one with `*` has no value of its own among the defaults.
+    let q = if s.rest { p - 1 } else { p }
+    for j in 0..q { if given[j].t == UNSET { if j + d < q { fail type_error("${g.name_of(s)} needs $p arguments") }; given[j] = g.heap.objs[f.x].items[j + d - q] } }
+    g.stack.truncate(at)
+    let now = g.now
+    g.frames.push(now)
+    g.now = Frame { pc: s.pc, base: at.to_u32(), env: g.heap.objs[f.x].outer, tries: g.tries.len().to_u32(), def: i.to_u32(), hook: 0 }
+    g.enter_vars(s, given)?
+}
+fn Guest.name_of(g: Guest, s: Start) -> str { if s.name == NO { "this function" } else { "`${g.word(s.name.to_u64())}`" } }
+/// Whether parameter `j` of function `i` has this name.
+fn Guest.param_is(g: Guest, i: u64, j: u64, w: V) -> bool { g.words[g.params[i][j]].view_of() == g.heap.bytes(w) }
+
+/// `min` and `max` with `key` or `default`.
+fn Guest.call_best(mut g: Guest, at: u64, n: u64, named: u64, last: bool) fails { Fault } {
+    let key = V {}
+    let other = V { t: UNSET }
+    for i in 0..named { let k = g.heap.text_of(g.stack[at + 1 + n + i * 2]) ?? ""; let v = g.stack[at + 2 + n + i * 2]; if k == "key" { key = v } else if k == "default" { other = v } else { fail type_error("min and max take `key` and `default`, not `$k`") } }
+    let a = if n == 1 { g.stack[at + 1] } else { let v = g.stack.view_of()[at + 1..at + 1 + n].to_vec(); g.heap.tuple(move v)? }
+    g.stack.truncate(at)
+    if key.t == NONE {
+        let all = g.heap.all_of(a)?
+        if all.is_empty() { if other.t == UNSET { fail fault("ValueError", "min or max of nothing") }; g.stack.push(other); return }
+        let r = g.heap.best(all, all, last)?
+        g.stack.push(all[r])
+        return
+    }
+    g.stack.push(g.globals[g.helpers[0]])
+    g.stack.push(a)
+    g.stack.push(key)
+    g.stack.push(bool_(last))
+    // Without `default` an empty list is an error, and the helper is told so by a value that no script has.
+    g.stack.push(if other.t == UNSET { V { t: MODULE, x: 0 } } else { other })
+    g.call(at, 4, 0)?
+}
+
+/// `x.name(...)`. False if somebody else has to answer.
+fn Guest.call_name(mut g: Guest, word: u32, n: u64, named: u64) -> bool fails { Fault } {
+    let at = g.stack.len() - 1 - n - named * 2
+    let v = g.stack[at]
+    let name = g.word(word.to_u64())
+    let names: Vec<(str, V)> = []
+    for i in 0..named { let k = g.stack[at + 1 + n + i * 2]; names.push((g.heap.text_of(k) ?? "", g.stack[at + 2 + n + i * 2])) }
+    if v.t == THING { g.ask_call(at, n, named, name); return false }
+    if v.t == LIST && name == "sort" {
+        // `l.sort(key=...)` calls the script again.
+        g.stack[at] = g.globals[g.helpers[1]]
+        g.stack.truncate(at + 1)
+        g.stack.push(v)
+        for x in names { let k = g.heap.text(x.0)?; g.stack.push(k); g.stack.push(x.1) }
+        g.call(at, 1, named)?
+        return true
+    }
+    let args = g.stack.view_of()[at + 1..at + 1 + n].to_vec()
+    g.stack.truncate(at)
+    let r = g.heap.method(v, name, args, names)?
+    // A function of a module, such as `collections.Counter(x)`.
+    if r.t == UNSET { let y = g.native(r.x, args, names)?; g.stack.push(y) } else { g.stack.push(r) }
+    true
+}
+
+fn Guest.index(mut g: Guest) fails { Fault } {
+    let k = g.pop()
+    let v = g.pop()
+    if v.t == DICT {
+        if g.heap.get(v, k)? is .Some(x) { g.stack.push(x); return }
+        let d = g.heap.objs[v.x].extra
+        if d.t == UNSET { let b = std.bytes.Bytes.new(); g.heap.show(k, true, mut b, 0)?; fail fault("KeyError", std.text.from_utf8_lossy(b)) }
+        if d.t == FUNC {
+            // The function makes the value; `O_RETURN` puts it in.
+            g.stack.push(v)
+            g.stack.push(k)
+            g.stack.push(d)
+            g.call(g.stack.len() - 1, 0, 0)?
+            g.now.hook = 1
+            return
+        }
+        let x = if d.t == NATIVE { g.native(d.x, [], [])? } else { d }
+        g.heap.put(v, k, x)?
+        g.stack.push(x)
+        return
+    }
+    let r = g.heap.at_index(v, k)?
+    g.stack.push(r)
+}
+
+/// `raise ValueError("text")`: calling a kind of error gives a tuple of its name and the text.
+fn Guest.raised(mut g: Guest, v: V, usual: str) -> Fault fails { Fault } {
+    if v.t == TUPLE && g.heap.items(v).len() >= 2 && g.heap.items(v)[0].t == STR { let a = g.heap.items(v)[0]; let b = g.heap.items(v)[1]; let t = std.bytes.Bytes.new(); g.heap.show(b, false, mut t, 0)?; let k = g.heap.text_of(a) ?? usual; return Fault { kind: if k == LIMIT { "Exception" } else { k }, why: std.text.from_utf8_lossy(t) } }
+    if v.t == NATIVE { return fault(NATIVES[v.x], "") }
+    let t = std.bytes.Bytes.new()
+    g.heap.show(v, false, mut t, 0)?
+    fault(usual, std.text.from_utf8_lossy(t))
+}
+fn Guest.is_kind(g: Guest, e: V, k: V, deep: u32) -> bool {
+    if k.t == TUPLE && deep > DEEP { return false }
+    if k.t == TUPLE { for i in 0..g.heap.items(k).len() { if g.is_kind(e, g.heap.items(k)[i], deep + 1) { return true } }; return false }
+    let want = g.heap.text_of(k) ?? ""
+    if want == "Exception" || want == "BaseException" { return true }
+    let is_ = g.heap.text_of(g.heap.items(e)[0]) ?? ""
+    want == is_ || want == "LookupError" && (is_ == "KeyError" || is_ == "IndexError") || want == "ArithmeticError" && (is_ == "ZeroDivisionError" || is_ == "OverflowError")
+}

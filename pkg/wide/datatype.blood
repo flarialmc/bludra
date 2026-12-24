@@ -1,0 +1,547 @@
+namespace wide
+
+// Copies, loads and stores of several fields or elements at once: split them by type. Ported from SplitDatatype in subflow.cc.
+
+/// One part: its type where it comes from and where it goes, and its place in the whole.
+@derive(Copy)
+struct Component { from: u32 = ir.NONE, to: u32 = ir.NONE, off: i32 = 0 }
+
+/// RootPointer: the pointer of a LOAD or STORE, followed back to one to the structure or array around the value.
+@derive(Copy)
+struct Root {
+    /// Type of `at`, which is `off` bytes before what `first`, the pointer that the op reads, points to.
+    ty: u32 = ir.NONE
+    first: u32 = ir.NONE
+    at: u32 = ir.NONE
+    off: i32 = 0
+}
+
+@derive(Default)
+struct Splitter {
+    parts: Vec<Component> = []
+    unions: expr.UnionCache
+    structs: bool = false
+    arrays: bool = false
+    /// A LOAD or STORE is being split.
+    memory: bool = false
+    ins: Vec<u32> = []
+    outs: Vec<u32> = []
+    ptrs: Vec<u32> = []
+}
+priv fn Splitter.start(mut s: Splitter, env: ir.Env, memory: bool) {
+    s.parts.clear()
+    s.unions.clear()
+    // Worked out structures are known in part: a copy of 16 bytes, one statement, would become one for each member and more for the holes.
+    // A variable on the stack is known whole, by what the function does with it.
+    s.structs = env.options.split_datatype_config & 1 != 0 && !(memory && env.options.better.whole_types)
+    s.arrays = env.options.split_datatype_config & 2 != 0
+    s.memory = memory
+    s.ins.clear()
+    s.outs.clear()
+    s.ptrs.clear()
+}
+
+// ---- Which parts
+
+/// `getComponent`: the innermost component that starts at an offset, or unknown bytes if nothing is there. `NONE` if the offset
+/// is inside of something. The second result tells of a hole.
+priv fn component(mut fd: ir.Traced, ty: u32, off: i32) -> (u32, bool) {
+    let at = types.Sub { ty, off: off.to_i64() }
+    loop {
+        at = fd.now.types.sub_type(at.ty, at.off)
+        if at.ty == types.NONE {
+            let hole = fd.now.types.hole(ty, off)
+            if hole <= 0 { return (ir.NONE, false) }
+            return (fd.now.types.base(if hole > 8 { 8 } else { hole }, types.TYPE_UNKNOWN), true)
+        }
+        if at.off == 0 && fd.now.types.at(at.ty).meta != types.TYPE_ARRAY { return (at.ty, false) }
+    }
+}
+/// `categorizeDatatype`: 0 for a structure to split, 1 for an array, 2 for a plain value that can be split anywhere, or -1.
+priv fn Splitter.category(s: Splitter, fd: ir.Traced, ty: u32) -> i32 {
+    let t = fd.now.types.at(ty)
+    if t.meta == types.TYPE_INT || t.meta == types.TYPE_UINT || t.meta == types.TYPE_UNKNOWN { return 2 }
+    if t.meta == types.TYPE_STRUCT { return if s.structs && fd.now.types.depend_count(ty) > 1 { 0 } else { -1 } }
+    let whole = if t.meta == types.TYPE_PARTIALSTRUCT { fd.now.types.at(t.parent) } else { t }
+    if whole.meta == types.TYPE_ARRAY {
+        if !s.arrays { return -1 }
+        // An array of unknown bytes is a plain value.
+        let e = fd.now.types.at(whole.elem)
+        return if e.meta != types.TYPE_UNKNOWN || e.size != 1 { 1 } else { 2 }
+    }
+    if whole.meta == types.TYPE_STRUCT && s.structs { 0 } else { -1 }
+}
+/// `testDatatypeCompatibility`: fill `parts`, if both types have the same boundaries.
+priv fn Splitter.match_types(mut s: Splitter, mut fd: ir.Traced, from: u32, to: u32, constant: bool) -> bool {
+    let a = s.category(fd, from)
+    if a < 0 { return false }
+    let b = s.category(fd, to)
+    if b < 0 || (a == 2 && b == 2) { return false }
+    // A whole structure is only split if it is set from a constant.
+    if !constant && from == to && fd.now.types.at(from).meta == types.TYPE_STRUCT { return false }
+    if s.memory && ((b == 2 && a == 1) || (a == 2 && !constant && b == 1) || (a == 1 && b == 1 && !constant)) { return false }
+    let off: i32 = 0
+    let left = fd.now.types.at(from).size
+    while left > 0 {
+        let x = ir.NONE
+        let y = ir.NONE
+        let hole = false
+        if a == 2 || b == 2 {
+            // Only one side has parts.
+            let (c, h) = component(mut fd, if a == 2 { to } else { from }, off)
+            if c == ir.NONE { return false }
+            hole = h
+            let plain = if a == 2 && constant { c } else { fd.now.types.base(fd.now.types.at(c).size, types.TYPE_UNKNOWN) }
+            x = if a == 2 { plain } else { c }
+            y = if a == 2 { c } else { plain }
+        } else {
+            let (c, h) = component(mut fd, from, off)
+            if c == ir.NONE { return false }
+            let (d, i) = component(mut fd, to, off)
+            if d == ir.NONE { return false }
+            while fd.now.types.at(c).size != fd.now.types.at(d).size {
+                if fd.now.types.at(c).size > fd.now.types.at(d).size {
+                    if h { c = fd.now.types.base(fd.now.types.at(d).size, types.TYPE_UNKNOWN) } else { let (e, j) = component(mut fd, c, 0); c = e; h = j }
+                    if c == ir.NONE { return false }
+                } else {
+                    if i { d = fd.now.types.base(fd.now.types.at(c).size, types.TYPE_UNKNOWN) } else { let (e, j) = component(mut fd, d, 0); d = e; i = j }
+                    if d == ir.NONE { return false }
+                }
+            }
+            x = c
+            y = d
+        }
+        s.parts.push(Component { from: x, to: y, off })
+        let size = fd.now.types.at(x).size
+        left -= size
+        off += size
+        // Not from a hole on, nor for one part and padding.
+        if hole && (s.parts.len() == 1 || (left == 0 && s.parts.len() == 2)) { return false }
+    }
+    s.parts.len() > 1
+}
+/// `getValueDatatype`: what the pointer of a LOAD or STORE says about `size` bytes there, if that can be split.
+priv fn value_type(mut fd: ir.Traced, op: u32, size: i32) -> u32 {
+    let p = fd.now.types.at(fd.read_type(fd.arg(op, 1), op))
+    if p.meta != types.TYPE_PTR { return ir.NONE }
+    let relative = p.has(types.T_PTRREL)
+    let ty = if relative { p.parent } else { p.elem }
+    let base = if relative { p.offset } else { 0 }
+    let t = fd.now.types.at(ty)
+    if t.align_size < size {
+        let m = t.meta
+        if (m == types.TYPE_INT || m == types.TYPE_UINT || m == types.TYPE_BOOL || m == types.TYPE_FLOAT || m == types.TYPE_PTR) && size % t.align_size == 0 { return fd.now.types.array(size / t.align_size, ty) ?? ir.NONE }
+        return ir.NONE
+    }
+    if t.meta == types.TYPE_STRUCT || t.meta == types.TYPE_ARRAY { fd.now.types.exact_piece(ty, base, size) } else { ir.NONE }
+}
+@inline
+priv fn is_group(fd: ir.Traced, ty: u32) -> bool {
+    let m = fd.now.types.at(ty).meta
+    // Not in the original: a place on the stack that pkg/parts gave fields, and a vector, is copied as a whole.
+    m == types.TYPE_ARRAY || m == types.TYPE_PARTIALSTRUCT || m == types.TYPE_STRUCT && !fd.now.types.at(ty).has(types.T_WHOLE)
+}
+
+// ---- The pointer
+
+/// `backUpPointer`: go back over one op that adds to a pointer. `element` is a type of which there may be an array.
+priv fn Root.back(mut r: Root, fd: ir.Traced, element: u32) -> bool {
+    let op = fd.v(r.at).def
+    if op == ir.NONE { return false }
+    let c = fd.o(op).code
+    let off: i32 = 0
+    if c == ir.opc.PTRSUB || c == ir.opc.INT_ADD || c == ir.opc.PTRADD {
+        let by = fd.v(fd.arg(op, 1))
+        if !by.is_constant() { return false }
+        off = by.off(fd.plain()).to_i32()
+    } else { if c != ir.opc.COPY { return false } }
+    let before = fd.arg(op, 0)
+    let ty = fd.read_type(before, op)
+    let t = fd.now.types.at(ty)
+    if t.meta != types.TYPE_PTR { return false }
+    let m = fd.now.types.at(t.elem).meta
+    if m != types.TYPE_STRUCT && m != types.TYPE_ARRAY && ((c != ir.opc.PTRADD && c != ir.opc.COPY) || t.elem != element) { return false }
+    r.ty = ty
+    if c == ir.opc.PTRADD { off = off.wrapping_mul(fd.v(fd.arg(op, 2)).off(fd.plain()).to_i32()) }
+    r.off = r.off.wrapping_add(off.wrapping_mul(t.word.to_i32()))
+    r.at = before
+    true
+}
+/// `RootPointer::find`: a pointer to the type of the value or, where that is a part, of what it is a part of; and from there up
+/// to three steps further out.
+priv fn Splitter.find_root(mut s: Splitter, fd: ir.Traced, op: u32, value: u32, mut r: Root) -> bool {
+    let ty = value
+    if fd.now.types.at(ty).meta == types.TYPE_PARTIALSTRUCT { ty = fd.now.types.at(ty).parent }
+    let element = ir.NONE
+    if fd.now.types.at(ty).meta == types.TYPE_ARRAY { ty = fd.now.types.at(ty).elem; element = ty }
+    let key: i32 = if fd.o(op).code == ir.opc.LOAD { 0 } else { 1 }
+    r.first = fd.arg(op, 1)
+    r.at = r.first
+    r.off = 0
+    r.ty = fd.read_type(r.at, op)
+    if fd.now.types.at(r.ty).meta != types.TYPE_PTR { return false }
+    s.unions.add(fd, key, fd.ty(r.at), op, 1)
+    if fd.now.types.at(r.ty).elem != ty && (element != ir.NONE || !r.back(fd, element) || fd.now.types.at(r.ty).elem != ty) { return false }
+    for i in 0..3 {
+        let _ = i
+        if fd.v(r.at).is_addr_tied() || fd.lone_descend(r.at) == ir.NONE { break }
+        let last = r.at
+        if !r.back(fd, element) { break }
+        s.unions.add(fd, key, fd.ty(r.at), fd.v(last).def, 0)
+    }
+    true
+}
+/// `freePointerChain`: remove the ops between the root and the pointer that was used, as far as nothing else reads them.
+priv fn Root.free(mut r: Root, mut fd: ir.Traced) {
+    // unrecorded: the rule applies
+    while r.first != r.at && !fd.now.vars[r.first].is_addr_tied() && fd.now.vars[r.first].has_no_descend() {
+        let op = fd.now.vars[r.first].def
+        r.first = fd.input(op, 0)
+        fd.op_destroy(op)
+    }
+}
+/// `buildPointers`: a pointer to each part, before `follow`.
+priv fn Splitter.make_pointers(mut s: Splitter, mut fd: ir.Traced, r: Root, follow: u32, load: bool) fails { ir.Lowlevel } {
+    let key: i32 = if load { 0 } else { 1 }
+    let word = fd.now.types.at(r.ty).word
+    let ptr_size = fd.now.types.at(r.ty).size
+    s.ptrs.clear()
+    for k in 0..s.parts.len() {
+        let want = if load { s.parts[k].from } else { s.parts[k].to }
+        let off = r.off.wrapping_add(s.parts[k].off).to_i64()
+        let ty = fd.now.types.at(r.ty).elem
+        let ptr = r.at
+        loop {
+            let size = fd.now.types.at(ty).size.to_i64()
+            let next = types.Sub { ty, off }
+            if size == 0 {
+                // unported: nothing is known of the type, and the original divides by 0 and ends.
+                next = types.Sub { ty: want, off: 0 }
+            } else if off < 0 || off >= size {
+                // Outside of the type: it is one of an array.
+                next.off = off % size
+                if next.off < 0 { next.off += size }
+            } else {
+                next = fd.now.types.sub_type(ty, off)
+                // Only a hole has none.
+                if next.ty == types.NONE { next = types.Sub { ty: want, off: 0 } }
+            }
+            let inner = if fd.now.types.at(next.ty).has(types.T_NEEDS_RESOLUTION) { s.unions.resolve(fd.now.types, key, next.ty) } else { next.ty }
+            // unrecorded: the rule applies
+            let width = fd.now.vars[ptr].size
+            let op = ir.NONE
+            if ty == inner || fd.now.types.at(ty).meta == types.TYPE_ARRAY {
+                let each = fd.now.types.at(inner).size
+                let index = (off - next.off) / each.to_i64()
+                op = fd.new_op(3, fd.op_addr(follow))
+                fd.op_set_opcode(op, ir.opc.PTRADD)
+                fd.op_set_input(op, ptr, 0)?
+                let vn = fd.new_constant(width, index.to_u64())
+                fd.op_set_input(op, vn, 1)?
+                fd.op_set_input(op, fd.new_constant(width, (each / word.to_i32()).to_i64().to_u64()), 2)?
+                let int = fd.now.types.base(width.to_i32(), types.TYPE_INT)
+                let _ = fd.update_type(vn, int)
+            } else {
+                op = fd.new_op(2, fd.op_addr(follow))
+                fd.op_set_opcode(op, ir.opc.PTRSUB)
+                fd.op_set_input(op, ptr, 0)?
+                fd.op_set_input(op, fd.new_constant(width, ((off - next.off) / word.to_i64()).to_u64()), 1)?
+            }
+            s.unions.inherit(mut fd.now, key, fd.ty(ptr), 0, ptr, op, 0)
+            ptr = fd.new_unique_out(width, op)?
+            let to = fd.now.types.pointer_strip_array(ptr_size, next.ty, word)
+            let _ = fd.update_type(ptr, to)
+            fd.op_insert_before(op, follow)
+            ty = inner
+            off = next.off
+            if fd.now.types.at(ty).size <= fd.now.types.at(want).size { break }
+        }
+        s.ptrs.push(ptr)
+    }
+}
+
+/// Whether `make_pointers` can do it: a type of size 0 on the way to a part ends the original with a division by zero.
+priv fn Splitter.can_point(mut s: Splitter, fd: ir.Traced, r: Root, load: bool) -> bool {
+    let key: i32 = if load { 0 } else { 1 }
+    for k in 0..s.parts.len() {
+        let want = if load { s.parts[k].from } else { s.parts[k].to }
+        let off = r.off.wrapping_add(s.parts[k].off).to_i64()
+        let ty = fd.now.types.at(r.ty).elem
+        loop {
+            let size = fd.now.types.at(ty).size.to_i64()
+            if size <= 0 { return false }
+            let next = types.Sub { ty, off }
+            if off < 0 || off >= size { next.off = off % size; if next.off < 0 { next.off += size } } else {
+                next = fd.now.types.sub_type(ty, off)
+                if next.ty == types.NONE { next = types.Sub { ty: want, off: 0 } }
+            }
+            let inner = if fd.now.types.at(next.ty).has(types.T_NEEDS_RESOLUTION) { s.unions.resolve(fd.now.types, key, next.ty) } else { next.ty }
+            if fd.now.types.at(inner).size <= 0 { return false }
+            ty = inner
+            off = next.off
+            if fd.now.types.at(ty).size <= fd.now.types.at(want).size { break }
+        }
+    }
+    true
+}
+
+// ---- The parts
+
+/// `generateConstants`: a constant wider than eight bytes, made of two. It goes.
+priv fn Splitter.take_constants(mut s: Splitter, mut fd: ir.Traced, whole: u32) -> bool {
+    // unrecorded: the rule applies
+    let v = fd.now.vars[whole]
+    if fd.lone_descend(whole) == ir.NONE || v.def == ir.NONE { return false }
+    let code = fd.now.ops[v.def].code
+    if code != ir.opc.INT_ZEXT && code != ir.opc.PIECE { return false }
+    let low = fd.now.vars[fd.input(v.def, if code == ir.opc.PIECE { 1 } else { 0 })]
+    let high = fd.now.vars[fd.input(v.def, 0)]
+    if !low.is_constant() || !high.is_constant() { return false }
+    let hi = if code == ir.opc.PIECE { high.off(fd.plain()) } else { 0 }
+    let losize = low.size.to_i32()
+    for p in s.parts {
+        let size = fd.now.types.at(p.from).size
+        if size > 8 { s.ins.clear(); return false }
+        let sa = if fd.is_big_endian(v.space) { v.size.to_i32() - (p.off + size) } else { p.off }
+        // The first shift is in bits, though the count is in bytes; the original has it so.
+        let val = if sa >= losize { right(hi, sa - losize) } else { right(low.off(fd.plain()), sa * 8) }
+        if sa < losize && sa + size > losize { val |= left(hi, (losize - sa) * 8) }
+        let vn = fd.new_constant(size.to_u32(), val & num.mask(size.to_u32()))
+        s.ins.push(vn)
+        let _ = fd.update_type(vn, p.from)
+    }
+    fd.op_destroy(v.def)
+    true
+}
+/// `buildInConstants`.
+priv fn Splitter.cut_constant(mut s: Splitter, mut fd: ir.Traced, whole: u32, big: bool) {
+    // unrecorded: the rule applies
+    let v = fd.now.vars[whole]
+    for p in s.parts {
+        let size = fd.now.types.at(p.from).size
+        let off = if big { v.size.to_i32() - p.off - size } else { p.off }
+        let vn = fd.new_constant(size.to_u32(), right(v.passed_on(), 8 * off) & num.mask(size.to_u32()))
+        fd.is_cut(vn, v, off)
+        s.ins.push(vn)
+        let _ = fd.update_type(vn, p.from)
+    }
+}
+/// `buildInSubpieces`: the parts of a varnode, before `follow`.
+priv fn Splitter.cut_varnode(mut s: Splitter, mut fd: ir.Traced, env: ir.Env, whole: u32, follow: u32) fails { ir.Lowlevel } {
+    if s.take_constants(mut fd, whole) { return }
+    // unrecorded: the rule applies
+    let v = fd.now.vars[whole]
+    for p in s.parts {
+        let size = fd.now.types.at(p.from).size
+        let addr = fd.renormalize(env, fd.addr_add(v.at(fd.plain()), p.off.to_i64()), size.to_u32())?
+        let off = if fd.is_big_endian(addr.space) { v.size.to_i32() - p.off - size } else { p.off }
+        let op = fd.new_op(2, fd.op_addr(follow))
+        fd.op_set_opcode(op, ir.opc.SUBPIECE)
+        fd.op_set_input(op, whole, 0)?
+        fd.op_set_input(op, fd.new_constant(4, off.to_i64().to_u64()), 1)?
+        let vn = fd.new_varnode_out(size.to_u32(), addr, op)?
+        s.ins.push(vn)
+        let _ = fd.update_type(vn, p.from)
+        fd.op_insert_before(op, follow)
+    }
+}
+/// `buildOutVarnodes`: varnodes for the parts of the result, where they belong.
+priv fn Splitter.make_outputs(mut s: Splitter, mut fd: ir.Traced, env: ir.Env, whole: u32) fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let base = fd.now.vars[whole].at(fd.plain())
+    for p in s.parts {
+        let size = fd.now.types.at(p.to).size.to_u32()
+        let addr = fd.renormalize(env, fd.addr_add(base, p.off.to_i64()), size)?
+        s.outs.push(fd.new_varnode_typed(size, addr, p.to)?)
+    }
+}
+/// `buildOutConcats`: join them to the whole again after `prev`, if anybody reads it.
+priv fn Splitter.join_outputs(mut s: Splitter, mut fd: ir.Traced, env: ir.Env, whole: u32, prev: u32) fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let v = fd.now.vars[whole]
+    if v.has_no_descend() { return }
+    let tied = v.is_addr_tied()
+    if !tied { for vn in s.outs { fd.set_proto_partial(vn) } }
+    let big = fd.is_big_endian(v.space)
+    let n = s.outs.len()
+    // From the most significant part down.
+    let sum = if big { s.outs[0] } else { s.outs[n - 1] }
+    let after = prev
+    for k in 1..n {
+        let part = s.outs[if big { k } else { n - 1 - k }]
+        let op = fd.new_op(2, fd.op_addr(prev))
+        fd.op_set_opcode(op, ir.opc.PIECE)
+        fd.op_set_input(op, sum, 0)?
+        fd.op_set_input(op, part, 1)?
+        fd.op_insert_after(op, after)
+        if k + 1 == n {
+            fd.op_set_partial_root(op)
+            fd.op_set_output(op, whole)?
+            // `registerProtoPartialRoot`.
+            if !tied { fd.now.merge.proto_partial.push(op) }
+            return
+        }
+        after = op
+        let size = fd.now.vars[sum].size + fd.now.vars[part].size
+        sum = fd.new_varnode_out(size, fd.renormalize(env, if big { v.at(fd.plain()) } else { fd.now.vars[part].at(fd.plain()) }, size)?, op)?
+        if !tied { fd.set_proto_partial(sum) }
+    }
+}
+/// `isArithmeticInput` and `isArithmeticOutput`: the value is a number after all.
+priv fn is_number_read(fd: ir.Traced, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        if ir.is_arithmetic_op(fd.o(fd.reader(it)).code) { return true }
+        it = fd.next_descend(it)
+    }
+    false
+}
+@inline
+priv fn is_number_made(fd: ir.Traced, vn: u32) -> bool { ir.is_arithmetic_op(fd.def_code(vn)) }
+
+/// In better mode an address of the program stays whole, whatever the place where it goes was taken for.
+priv fn is_address(env: ir.Env, v: ir.Var, fd: ir.Traced) -> bool { v.is_constant() && v.size == 8 && env.options.better.join_stores && env.facts.is_place(v.off(fd.plain())) }
+
+// ---- The rules
+
+/// A COPY of several fields to one for each. `splitCopy`.
+pub fn rule_splitcopy(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    let out = fd.o(op).out
+    let from = fd.read_type(vn, op)
+    let to = expr.def_type(fd, out)
+    if !is_group(fd, from) && !is_group(fd, to) { return 0 }
+    // `testCopyConstraints`.
+    let v = fd.v(vn)
+    if v.is_input() || is_address(env, v, fd) { return 0 }
+    if v.is_addr_tied() { if fd.v(out).is_addr_tied() && fd.v(out).is_same_place(fd.plain(), v) { return 0 } }
+    else { if fd.def_code(vn) == ir.opc.LOAD && fd.lone_descend(vn) == op { return 0 } }
+    w.split.start(env, false)
+    if !w.split.match_types(mut fd, from, to, v.is_constant()) || is_number_made(fd, vn) || is_number_read(fd, out) { return 0 }
+    let whole = fd.ty(out)
+    w.split.unions.add(fd, 0, whole, op, -1)
+    // unrecorded: the rule applies
+    if v.is_constant() { w.split.cut_constant(mut fd, vn, fd.is_big_endian(fd.now.vars[out].space)) } else { w.split.cut_varnode(mut fd, env, vn, op)? }
+    w.split.make_outputs(mut fd, env, out)?
+    w.split.join_outputs(mut fd, env, out, op)?
+    for k in 0..w.split.ins.len() {
+        let copy = fd.new_op(1, fd.op_addr(op))
+        fd.op_set_opcode(copy, ir.opc.COPY)
+        fd.op_set_input(copy, w.split.ins[k], 0)?
+        fd.op_set_output(copy, w.split.outs[k])?
+        fd.op_insert_before(copy, op)
+        w.split.unions.inherit(mut fd.now, 0, whole, w.split.parts[k].off, w.split.outs[k], copy, -1)
+    }
+    fd.op_destroy(op)
+    1
+}
+/// A LOAD of several fields, and a COPY that is all that reads it. `splitLoad`.
+pub fn rule_splitload(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let out = fd.o(op).out
+    let from = value_type(mut fd, op, fd.v(out).size.to_i32())
+    if from == ir.NONE || !is_group(fd, from) { return 0 }
+    let copy = ir.NONE
+    if !fd.v(out).is_addr_tied() {
+        copy = fd.lone_descend(out)
+        if copy != ir.NONE {
+            let c = fd.o(copy).code
+            if c == ir.opc.STORE || c == ir.opc.ZPULL || c == ir.opc.SPULL { return 0 }
+            if c != ir.opc.COPY { copy = ir.NONE }
+        }
+    }
+    if copy != ir.NONE { out = fd.o(copy).out }
+    w.split.start(env, true)
+    let to = expr.def_type(fd, out)
+    if !w.split.match_types(mut fd, from, to, false) || is_number_read(fd, out) { return 0 }
+    let r = Root {}
+    if !w.split.find_root(fd, op, from, mut r) || !w.split.can_point(fd, r, true) { return 0 }
+    let point = if copy == ir.NONE { op } else { copy }
+    w.split.make_pointers(mut fd, r, op, true)?
+    w.split.make_outputs(mut fd, env, out)?
+    w.split.join_outputs(mut fd, env, out, point)?
+    // unrecorded: the rule applies
+    let space = fd.now.vars[fd.input(op, 0)].off(fd.plain()).to_u32()
+    for k in 0..w.split.ptrs.len() {
+        let load = fd.new_op(2, fd.op_addr(point))
+        fd.op_set_opcode(load, ir.opc.LOAD)
+        fd.op_set_input(load, fd.new_varnode_space(space), 0)?
+        fd.op_set_input(load, w.split.ptrs[k], 1)?
+        fd.op_set_output(load, w.split.outs[k])?
+        fd.op_insert_before(load, point)
+    }
+    if copy != ir.NONE { fd.op_destroy(copy) }
+    fd.op_destroy(op)
+    r.free(mut fd)
+    1
+}
+/// A STORE of several fields, and a LOAD that gives nothing but its value. `splitStore`.
+pub fn rule_splitstore(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 2)
+    let v = fd.v(vn)
+    let to = value_type(mut fd, op, v.size.to_i32())
+    if to == ir.NONE || !is_group(fd, to) || is_address(env, v, fd) { return 0 }
+    let load = ir.NONE
+    let from = ir.NONE
+    if fd.def_code(vn) == ir.opc.LOAD && fd.lone_descend(vn) == op {
+        from = value_type(mut fd, v.def, v.size.to_i32())
+        if from != ir.NONE { load = v.def }
+    }
+    if from == ir.NONE { from = fd.read_type(vn, op) }
+    w.split.start(env, true)
+    if !w.split.match_types(mut fd, from, to, v.is_constant()) {
+        if load == ir.NONE { return 0 }
+        // Once more without the LOAD.
+        load = ir.NONE
+        from = fd.read_type(vn, op)
+        w.split.parts.clear()
+        if !w.split.match_types(mut fd, from, to, v.is_constant()) { return 0 }
+    }
+    if is_number_made(fd, vn) { return 0 }
+    let r = Root {}
+    if !w.split.find_root(fd, op, to, mut r) || !w.split.can_point(fd, r, false) { return 0 }
+    let q = Root {}
+    if load != ir.NONE && (!w.split.find_root(fd, load, from, mut q) || !w.split.can_point(fd, q, true)) { return 0 }
+    let space = fd.v(fd.arg(op, 0)).off(fd.plain()).to_u32()
+    if v.is_constant() { w.split.cut_constant(mut fd, vn, fd.is_big_endian(space)) }
+    else { if load != ir.NONE {
+        w.split.make_pointers(mut fd, q, load, true)?
+        // unrecorded: the rule applies
+        let source = fd.now.vars[fd.input(load, 0)].off(fd.plain()).to_u32()
+        for k in 0..w.split.ptrs.len() {
+            let now = fd.new_op(2, fd.op_addr(load))
+            fd.op_set_opcode(now, ir.opc.LOAD)
+            fd.op_set_input(now, fd.new_varnode_space(source), 0)?
+            fd.op_set_input(now, w.split.ptrs[k], 1)?
+            let ty = w.split.parts[k].from
+            let part = fd.new_unique_out(fd.now.types.at(ty).size.to_u32(), now)?
+            let _ = fd.update_type(part, ty)
+            w.split.ins.push(part)
+            fd.op_insert_before(now, load)
+        }
+    } else { w.split.cut_varnode(mut fd, env, vn, op)? } }
+    if fd.now.vars[r.at].is_addr_tied() {
+        // `duplicateToTemp`: the STOREs may change the pointer itself.
+        r.at = fd.build_copy_temp(r.at, op)?
+        let _ = fd.update_type(r.at, r.ty)
+    }
+    w.split.make_pointers(mut fd, r, op, false)?
+    // The first part stays in the old STORE, to which INDIRECTs refer.
+    fd.op_set_input(op, w.split.ptrs[0], 1)?
+    fd.op_set_input(op, w.split.ins[0], 2)?
+    let last = op
+    for k in 1..w.split.ptrs.len() {
+        let now = fd.new_op(3, fd.op_addr(op))
+        fd.op_set_opcode(now, ir.opc.STORE)
+        fd.op_set_input(now, fd.new_varnode_space(space), 0)?
+        fd.op_set_input(now, w.split.ptrs[k], 1)?
+        fd.op_set_input(now, w.split.ins[k], 2)?
+        fd.op_insert_after(now, last)
+        last = now
+    }
+    if load != ir.NONE {
+        fd.op_destroy(load)
+        q.free(mut fd)
+    }
+    r.free(mut fd)
+    1
+}

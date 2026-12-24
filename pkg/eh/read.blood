@@ -1,0 +1,543 @@
+namespace eh
+
+// What the exception data of one function says, read from the program when the function is decompiled: nothing is stored for the whole
+// program, and a function without a handler costs one search in the exception table. pkg/classes reads the same data for all functions at
+// once, from the file; tools/oracle/eh compares both.
+//
+// Everything read here can be damaged or made up to do harm. Every list has a limit, every state is tested, and data that does not hold
+// together counts as none.
+
+@derive(Copy, Eq)
+pub enum Kind { None, Frame3, Frame4, Scopes }
+
+/// Leaving a state: the state after it, or -1, and the code that runs, or 0.
+@derive(Copy)
+pub struct Unwind {
+    pub to: i32 = -1
+    pub action: u64 = 0
+    /// `How` of the newer format: what `action` is.
+    pub how: How = .Code
+    pub object: i64 = 0
+}
+/// `Code` is a piece of the function that gets its frame. `Object` is a destructor that gets the address of what is at `object` in the frame,
+/// `Pointer` one that gets the pointer stored there.
+@derive(Copy, Eq)
+pub enum How { Code, Object, Pointer }
+
+/// States `low` to `high` are inside the block, up to `catch_high` in its handlers.
+@derive(Copy)
+pub struct Try { pub low: i32 = 0, pub high: i32 = 0, pub catch_high: i32 = 0, pub first: u32 = 0, pub count: u32 = 0 }
+/// `type` is a type descriptor, or 0 for `catch (...)`; `object` is where in the frame the handler finds what was caught, or 0 if it does not
+/// want it. `on` is where the function goes on, for the format that says so.
+@derive(Copy)
+pub struct Catch { pub adjectives: u32 = 0, pub type: u64 = 0, pub object: i64 = 0, pub handler: u64 = 0, pub on: [u64; 2] = [0, 0] }
+pub const CONST: u32 = 1
+pub const VOLATILE: u32 = 2
+pub const REFERENCE: u32 = 8
+pub const EVERYTHING: u32 = 0x40
+
+/// From this address on the function is in this state.
+@derive(Copy)
+pub struct Place { pub at: u64 = 0, pub state: i32 = -1 }
+/// The `type` of the handler of a `__try`: `adjectives` is then the number of its entry in `scopes`.
+pub const FILTERED: u64 = 1
+/// `__try` from `first` up to `end`. Without a `target` the filter is the block behind `__finally`; a filter of 1 always takes the exception.
+@derive(Copy)
+pub struct Scope { pub first: u64 = 0, pub end: u64 = 0, pub filter: u64 = 0, pub target: u64 = 0 }
+
+/// The exception data of one function. Kept and used for the next one.
+@derive(Default)
+pub struct Data {
+    pub kind: Kind = .None
+    pub function: u64 = 0
+    pub flags: u32 = 0
+    /// Where the program is.
+    base: u64 = 0
+    /// How far the frame that handlers get lies below the stack pointer at the entry.
+    pub depth: u64 = 0
+    /// Where in the frame the handler keeps its state, or 0.
+    pub help: i64 = 0
+    pub unwinds: Vec<Unwind> = []
+    pub tries: Vec<Try> = []
+    pub catches: Vec<Catch> = []
+    /// In order of address.
+    pub places: Vec<Place> = []
+    pub scopes: Vec<Scope> = []
+}
+/// No program has more. What is longer is damaged.
+priv const MOST: u64 = 16000
+
+fn Data.clear(mut x: Data) {
+    x.kind = .None
+    x.function = 0
+    x.flags = 0
+    x.depth = 0
+    x.help = 0
+    x.unwinds.clear()
+    x.tries.clear()
+    x.catches.clear()
+    x.places.clear()
+    x.scopes.clear()
+}
+
+@inline
+fn read32(env: ir.Env, at: u64) -> Option<u64> { env.read_number(ir.Addr { space: env.arch.machine.code, offset: at }, 4) }
+/// The stretch of the program's memory that an address lies in; an empty one if in none. What reads much at one place looks for it once.
+fn stretch(env: ir.Env, at: u64) -> ir.Zone {
+    for z in env.memory.zones { if z.space == env.arch.machine.code && at.wrapping_sub(z.first) < z.len { return z } }
+    ir.Zone {}
+}
+/// Four bytes at an address of a stretch, the lowest first.
+@inline
+fn word_in(env: ir.Env, z: ir.Zone, at: u64) -> Option<u64> {
+    let i = at.wrapping_sub(z.first)
+    if i >= z.len || z.len - i < 4 { return .None }
+    let b = env.memory.data[z.at + i..z.at + i + 4]
+    .Some(b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24))
+}
+fn signed(v: u64) -> i64 { v.to_u32().to_i32().to_i64() }
+/// An address inside the program, from its distance to the base; `None` if the program has nothing there.
+fn placed(env: ir.Env, rva: u64) -> Option<u64> {
+    let at = env.facts.base + rva
+    if env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: at }, 1).len() == 1 { .Some(at) } else { .None }
+}
+
+/// The entry of the exception table for the function that starts at an address: where its unwind data is.
+pub fn unwind_of(env: ir.Env, at: u64) -> Option<u64> {
+    let f = env.facts
+    let rva = at.wrapping_sub(f.base)
+    let z = stretch(env, f.unwind)
+    let lo: u64 = 0
+    let hi = f.unwinds
+    while lo < hi { let mid = (lo + hi) / 2; if word_in(env, z, f.unwind + mid * 12)? < rva { lo = mid + 1 } else { hi = mid } }
+    if lo == f.unwinds || word_in(env, z, f.unwind + lo * 12)? != rva { return .None }
+    .Some(f.base + word_in(env, z, f.unwind + lo * 12 + 8)?)
+}
+/// Unwind data: how deep the frame is, and where what follows the list of codes is. With `register`, the frame is as deep as when the frame
+/// register was set.
+fn depth_and_tail(env: ir.Env, info: u64, register: bool) -> Option<(u64, u64)> {
+    let count = (read32(env, info)? >> 16) & 0xff
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let c = read32(env, info + 4 + 2 * i)?
+        let more = (c >> 12) & 15
+        let next = (c >> 16) & 0xffff
+        i += 1
+        match (c >> 8) & 15 {
+            0 => depth += 8,
+            1 => if more == 0 { depth += next * 8; i += 1 } else { depth += read32(env, info + 4 + 2 * i)?; i += 2 },
+            2 => depth += more * 8 + 8,
+            // What stands before this in the list is done later.
+            3 => if register { depth = 0 },
+            4 | 8 => i += 1,
+            5 | 9 => i += 2,
+            6 => {}
+            _ => return .None,
+        }
+    }
+    .Some((depth, info + 4 + 2 * ((count + 1) & ~1u64)))
+}
+/// A register that a function keeps for its caller: a vector register, at which distance from the stack pointer behind the prologue, or with `pushed` a general one.
+/// `end`: where the instruction ends that does it.
+@derive(Copy)
+pub struct Save { pub register: u32 = 0, pub at: u64 = 0, pub end: u64 = 0, pub pushed: bool = false }
+/// All of them for the function at an address, from its unwind data, and in `prologue` where the code behind the prologue begins.
+pub fn saves(env: ir.Env, at: u64, mut prologue: u64) -> Vec<Save> {
+    let list: Vec<Save> = []
+    let .Some(info) = unwind_of(env, at) else { return list }
+    let head = read32(env, info) ?? 0
+    prologue = at + ((head >> 8) & 0xff)
+    let count = (head >> 16) & 0xff
+    let i: u64 = 0
+    while i < count {
+        let c = read32(env, info + 4 + 2 * i) ?? 0
+        let s = Save { register: ((c >> 12) & 15).to_u32(), end: at + (c & 0xff) }
+        i += 1
+        match (c >> 8) & 15 {
+            0 => { s.pushed = true; list.push(s) }
+            2 | 3 | 6 => {}
+            1 => i += if s.register == 0 { 1 } else { 2 },
+            4 => i += 1,
+            5 => i += 2,
+            8 => { s.at = ((c >> 16) & 0xffff) * 16; list.push(s); i += 1 }
+            9 => { s.at = read32(env, info + 4 + 2 * i) ?? 0; list.push(s); i += 2 }
+            _ => { list.clear(); return list }
+        }
+    }
+    move list
+}
+/// How deep the frame is, and where the handler's address and its data are. `(0, 0)` for a function without a handler.
+fn frame_of(env: ir.Env, info: u64) -> Option<(u64, u64, u64)> {
+    let flags = (read32(env, info)? >> 3) & 31
+    if flags & 3 == 0 || flags & 4 != 0 { return .Some((0, 0, 0)) }
+    let (depth, tail) = depth_and_tail(env, info, true)?
+    .Some((depth, env.facts.base + read32(env, tail)?, tail + 4))
+}
+
+/// Whether the function at an address is only a jump to the import with this name.
+pub fn goes_to(env: ir.Env, at: u64, name: str) -> bool {
+    let space = env.arch.machine.code
+    let place = import_name(env, at)
+    if place == 0 { return false }
+    let have = env.memory.bytes(ir.Addr { space, offset: place }, name.len() + 1)
+    have.len() > 0 && have[name.len()] == 0 && std.bytes.eq(have[0..name.len()], name)
+}
+/// Where the name is of the import that the code at an address jumps to, or 0.
+fn import_name(env: ir.Env, at: u64) -> u64 {
+    let b = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: at }, 7)
+    if b.len() < 7 { return 0 }
+    let skip: u64 = if b[0] == 0x48 { 1 } else { 0 }
+    if b[skip] != 0xff || b[skip + 1] != 0x25 { return 0 }
+    let cell = at.wrapping_add(6 + skip).wrapping_add(signed(read32(env, at + skip + 2) ?? 0).to_u64())
+    // In the file the cell has the place of the name, behind two bytes.
+    let name = read32(env, cell) ?? 0
+    if name == 0 { 0 } else { env.facts.base + name + 2 }
+}
+/// What `_CxxThrowException` gets as its second argument: the type descriptor of what is thrown, how many bytes that has, and for a pointer whether what it
+/// points to is `CONST` or `VOLATILE`. `None` unless everything that it leads to
+/// holds together, down to the name of the type.
+pub fn thrown(env: ir.Env, info: u64) -> Option<(u64, u32, u32)> {
+    let base = env.facts.base
+    // const, volatile, unaligned, pure and the like; the destructor, and something for older compilers.
+    let how = read32(env, info)?
+    if how > 31 { return .None }
+    for i in 1..3u64 { let v = read32(env, info + 4 * i)?; if v != 0 { let _ = placed(env, v)? } }
+    let list = placed(env, read32(env, info + 12)?)?
+    // The types that a handler can name, the thrown one first.
+    let n = read32(env, list)?
+    if n == 0 || n > 1000 { return .None }
+    let first = placed(env, read32(env, list + 4)?)?
+    let type = placed(env, read32(env, first + 4)?)?
+    let size = read32(env, first + 20)?
+    let name = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: type + 16 }, 2)
+    if name.len() < 2 || name[0] != '.' || size == 0 || size > 0x1000_0000 || base == 0 { return .None }
+    .Some((type, size.to_u32(), how.to_u32() & (CONST | VOLATILE)))
+}
+/// Which routine handles the exceptions, by the name of the import that it jumps to; `None` if it has no name.
+fn routine(env: ir.Env, at: u64) -> Kind {
+    if goes_to(env, at, "__CxxFrameHandler3") { .Frame3 } else if goes_to(env, at, "__CxxFrameHandler4") { .Frame4 } else if goes_to(env, at, "__C_specific_handler") { .Scopes } else { .None }
+}
+
+/// Read the data of the function at `at`. False if it has none, or none that makes sense.
+pub fn Data.read(mut x: Data, env: ir.Env, at: u64) -> bool {
+    x.clear()
+    if env.facts.unwinds == 0 { return false }
+    let .Some(info) = unwind_of(env, at) else { return false }
+    let .Some((depth, handler, data)) = frame_of(env, info) else { return false }
+    if handler == 0 { return false }
+    x.function = at
+    x.depth = depth
+    x.base = env.facts.base
+    let named = routine(env, handler)
+    let good = if named is .Scopes { x.read_scopes(env, data) } else {
+        let to = env.facts.base + (read32(env, data) ?? 0)
+        let magic = (read32(env, to) ?? 0) & 0x1fff_ffff
+        if magic >= 0x1993_0520 && magic <= 0x1993_0522 { x.read3(env, to) }
+        else if named is .Frame4 { x.read4(env, to) }
+        else if named is .None {
+            // The routine is linked into the program and has no name. Its data says which it is, if it holds together.
+            if x.read4(env, to) && x.places.len() > 0 { true } else { x.forget(); x.read_scopes(env, data) }
+        } else { false }
+    }
+    if good && x.sane(env) { return true }
+    x.clear()
+    false
+}
+/// Everything but what the unwind data said.
+fn Data.forget(mut x: Data) { let (f, d) = (x.function, x.depth); x.clear(); x.function = f; x.depth = d }
+
+/// FuncInfo with one of the three magic numbers.
+fn Data.read3(mut x: Data, env: ir.Env, at: u64) -> bool {
+    x.kind = .Frame3
+    let v: [u64; 10] = [0; 10]
+    for i in 0..9u64 { let .Some(w) = read32(env, at + 4 * i) else { return false }; v[i] = w }
+    if v[0] & 0x1fff_ffff == 0x1993_0522 { x.flags = (read32(env, at + 36) ?? 0).to_u32() }
+    let base = env.facts.base
+    x.help = signed(v[7])
+    if v[1] > MOST || v[3] > MOST || v[5] > MOST * 4 { return false }
+    for i in 0..v[1] {
+        let o = base + v[2] + 8 * i
+        let .Some(to) = read32(env, o) else { return false }
+        let .Some(action) = read32(env, o + 4) else { return false }
+        x.unwinds.push(Unwind { to: signed(to).to_i32(), action: if action == 0 { 0 } else { base + action } })
+    }
+    for i in 0..v[3] {
+        let o = base + v[4] + 20 * i
+        let t: [u64; 5] = [0; 5]
+        for k in 0..5u64 { let .Some(w) = read32(env, o + 4 * k) else { return false }; t[k] = w }
+        if t[3] > MOST || x.catches.len() + t[3] > MOST { return false }
+        x.tries.push(Try { low: signed(t[0]).to_i32(), high: signed(t[1]).to_i32(), catch_high: signed(t[2]).to_i32(), first: x.catches.len().to_u32(), count: t[3].to_u32() })
+        for k in 0..t[3] {
+            let c: [u64; 5] = [0; 5]
+            for j in 0..5u64 { let .Some(w) = read32(env, base + t[4] + 20 * k + 4 * j) else { return false }; c[j] = w }
+            x.catches.push(Catch { adjectives: c[0].to_u32(), type: if c[1] == 0 { 0 } else { base + c[1] }, object: signed(c[2]), handler: base + c[3] })
+        }
+    }
+    for i in 0..v[5] {
+        let o = base + v[6] + 8 * i
+        let .Some(a) = read32(env, o) else { return false }
+        let .Some(s) = read32(env, o + 4) else { return false }
+        x.places.push(Place { at: base + a, state: signed(s).to_i32() })
+    }
+    true
+}
+
+/// Packed numbers of the newer format.
+@derive(Copy)
+struct Packed { at: u64 = 0, bad: bool = false, zone: ir.Zone = ir.Zone {} }
+fn packed(env: ir.Env, at: u64) -> Packed { Packed { at, zone: stretch(env, at) } }
+@inline
+fn Packed.byte(mut p: Packed, env: ir.Env) -> u64 {
+    let i = p.at.wrapping_sub(p.zone.first)
+    p.at = p.at.wrapping_add(1)
+    if i < p.zone.len { return env.memory.data[p.zone.at + i].to_u64() }
+    p.bad = true
+    0
+}
+fn Packed.word(mut p: Packed, env: ir.Env) -> u64 {
+    let v = word_in(env, p.zone, p.at)
+    if v is .None { p.bad = true }
+    p.at = p.at.wrapping_add(4)
+    v ?? 0
+}
+fn Packed.number(mut p: Packed, env: ir.Env) -> u64 {
+    let b = p.byte(env)
+    if b & 1 == 0 { return b >> 1 }
+    if b & 2 == 0 { return (b | (p.byte(env) << 8)) >> 2 }
+    if b & 4 == 0 { let c = p.byte(env); return (b | (c << 8) | (p.byte(env) << 16)) >> 3 }
+    if b & 8 == 0 { let c = p.byte(env); let e = p.byte(env); return (b | (c << 8) | (e << 16) | (p.byte(env) << 24)) >> 4 }
+    p.word(env)
+}
+
+/// The data of __CxxFrameHandler4.
+fn Data.read4(mut x: Data, env: ir.Env, at: u64) -> bool {
+    x.kind = .Frame4
+    let base = env.facts.base
+    let p = packed(env, at)
+    let head = p.byte(env)
+    if head & 0x80 != 0 { return false }
+    x.flags = head.to_u32()
+    if head & 4 != 0 { let _ = p.number(env) }
+    let unwinds = if head & 8 != 0 { p.word(env) } else { 0 }
+    let tries = if head & 16 != 0 { p.word(env) } else { 0 }
+    let places = p.word(env)
+    if head & 1 != 0 { x.help = signed(p.number(env)) }
+    if p.bad || places == 0 { return false }
+    if unwinds != 0 {
+        let q = packed(env, base + unwinds)
+        let n = q.number(env)
+        if q.bad || n > MOST { return false }
+        let first = q.at
+        let starts: Vec<u64> = []
+        for i in 0..n {
+            let here = q.at
+            starts.push(here)
+            let v = q.number(env)
+            let back = v >> 2
+            let u = Unwind {}
+            if v & 3 != 0 { u.action = base + q.word(env) }
+            if v & 3 == 1 { u.how = .Object; u.object = signed(q.number(env)) }
+            if v & 3 == 2 { u.how = .Pointer; u.object = signed(q.number(env)) }
+            if q.bad { return false }
+            // How far back the entry lies that comes after it. In front of the first is the end.
+            if back <= here && here - back >= first {
+                let lo: u64 = 0
+                let hi = i
+                while lo < hi { let mid = (lo + hi) / 2; if starts[mid] < here - back { lo = mid + 1 } else { hi = mid } }
+                if lo == i || starts[lo] != here - back { return false }
+                u.to = lo.to_i32()
+            }
+            x.unwinds.push(u)
+        }
+    }
+    if tries != 0 {
+        let q = packed(env, base + tries)
+        let n = q.number(env)
+        if q.bad || n > MOST { return false }
+        for i in 0..n {
+            let _ = i
+            let t = Try { low: signed(q.number(env)).to_i32(), high: signed(q.number(env)).to_i32(), catch_high: signed(q.number(env)).to_i32(), first: x.catches.len().to_u32() }
+            let c = packed(env, base + q.word(env))
+            let m = c.number(env)
+            if q.bad || c.bad || m > MOST || x.catches.len() + m > MOST { return false }
+            t.count = m.to_u32()
+            x.tries.push(t)
+            for k in 0..m {
+                let _ = k
+                let h = c.byte(env)
+                let y = Catch {}
+                if h & 1 != 0 { y.adjectives = c.number(env).to_u32() }
+                if h & 2 != 0 { let w = c.word(env); y.type = if w == 0 { 0 } else { base + w } }
+                if h & 4 != 0 { y.object = signed(c.number(env)) }
+                y.handler = base + c.word(env)
+                let ons = (h >> 4) & 3
+                if ons > 2 { return false }
+                for w in 0..ons { y.on[w] = if h & 8 != 0 { base + c.word(env) } else { x.function + c.number(env) } }
+                if c.bad { return false }
+                x.catches.push(y)
+            }
+        }
+    }
+    // A function in several pieces has a list of them first.
+    let q = packed(env, base + places)
+    let pieces: u64 = 1
+    if head & 2 != 0 { pieces = q.number(env); if q.bad || pieces > MOST { return false } }
+    for i in 0..pieces {
+        let _ = i
+        let from = x.function
+        let r = q
+        if head & 2 != 0 { from = base + q.word(env); r = packed(env, base + q.word(env)) }
+        let n = r.number(env)
+        if q.bad || r.bad || n > MOST * 4 || x.places.len() + n > MOST * 4 { return false }
+        for k in 0..n {
+            let _ = k
+            from = from.wrapping_add(r.number(env))
+            let s = r.number(env)
+            if r.bad { return false }
+            x.places.push(Place { at: from, state: s.to_i64().to_i32().wrapping_sub(1) })
+        }
+    }
+    true
+}
+
+/// The table of __C_specific_handler, right behind the unwind data.
+fn Data.read_scopes(mut x: Data, env: ir.Env, at: u64) -> bool {
+    x.kind = .Scopes
+    let base = env.facts.base
+    let n = read32(env, at) ?? 0
+    if n == 0 || n > MOST { return false }
+    for i in 0..n {
+        let v: [u64; 4] = [0; 4]
+        for k in 0..4u64 { let .Some(w) = read32(env, at + 4 + 16 * i + 4 * k) else { return false }; v[k] = w }
+        if v[0] >= v[1] { return false }
+        if v[3] == 0 && v[2] <= 1 { return false }
+        // One that goes on in the function itself is a block with one handler, as in the other formats.
+        if v[3] != 0 && x.scope_block(v[2], base + v[3]) == ir.NONE {
+            x.tries.push(Try { low: i.to_i32(), high: i.to_i32(), catch_high: i.to_i32(), first: x.catches.len().to_u32(), count: 1 })
+            x.catches.push(Catch { adjectives: i.to_u32(), type: FILTERED, handler: base + v[3] })
+        }
+        x.scopes.push(Scope { first: base + v[0], end: base + v[1], filter: if v[2] <= 1 { v[2] } else { base + v[2] }, target: if v[3] == 0 { 0 } else { base + v[3] } })
+    }
+    true
+}
+
+/// The block that a line of the table is about: a compiler writes several lines if the block has holes, or others in it.
+fn Data.scope_block(x: Data, filter: u64, target: u64) -> u32 {
+    for i in 0..x.tries.len() { let s = x.scopes[x.tries[i].low.to_u64()]; if s.target == target && (s.filter == filter || s.filter > 1 && s.filter == filter.wrapping_add(x.base)) { return i.to_u32() } }
+    ir.NONE
+}
+/// Whether states and addresses can be used without another test: unwinding always ends, a try lies in the states there are, code is in the
+/// program.
+fn Data.sane(mut x: Data, env: ir.Env) -> bool {
+    let base = env.facts.base
+    let n = x.unwinds.len().to_i64()
+    for i in 0..x.unwinds.len() {
+        let u = x.unwinds[i]
+        if u.to < -1 || u.to.to_i64() >= i.to_i64() || (u.action != 0 && placed(env, u.action - base) is .None) { return false }
+    }
+    for t in x.tries { if !(x.kind is .Scopes) && (t.low < 0 || t.high < t.low || t.catch_high < t.high || t.catch_high.to_i64() >= n) { return false } }
+    for c in x.catches { if placed(env, c.handler - base) is .None { return false } }
+    for p in x.places { if p.state < -1 || p.state.to_i64() >= n { return false } }
+    for s in x.scopes { if placed(env, s.first - base) is .None || (s.filter > 1 && placed(env, s.filter - base) is .None) || (s.target != 0 && placed(env, s.target - base) is .None) { return false } }
+    for i in 1..x.places.len() { if x.places[i].at < x.places[i - 1].at { x.places.sort_by { a, b => a.at.cmp(b.at) }; break } }
+    true
+}
+
+// ---- Questions
+
+/// Whether a function has a handler, for whatever happens when an exception passes it.
+pub fn has_handler(env: ir.Env, at: u64) -> bool {
+    if env.facts.unwinds == 0 { return false }
+    let .Some(info) = unwind_of(env, at) else { return false }
+    let flags = ((read32(env, info) ?? 0) >> 3) & 31
+    flags & 3 != 0 && flags & 4 == 0
+}
+/// How deep the frame of the function at `at` is, or `None` if it has no unwind data. A frame register does not matter here.
+pub fn depth_of(env: ir.Env, at: u64) -> Option<u64> {
+    let info = unwind_of(env, at)?
+    let all = depth_and_tail(env, info, false)?
+    .Some(all.0)
+}
+/// The frame register of a function, by its number in the instruction set, and how far it is above the frame; `None` if it has none.
+pub fn frame_register(env: ir.Env, at: u64) -> Option<(u32, u64)> {
+    let head = read32(env, unwind_of(env, at)?)?
+    let r = (head >> 24) & 15
+    if r == 0 { .None } else { .Some((r.to_u32(), (head >> 28) * 16)) }
+}
+/// The entry of `places` that says in which state a call is that comes back to `next`, or `NONE`.
+pub fn Data.place_at(x: Data, next: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = x.places.len()
+    while lo < hi { let mid = (lo + hi) / 2; if x.places[mid].at <= next { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { ir.NONE } else { (lo - 1).to_u32() }
+}
+/// The state while a call runs that comes back to `next`, or while the instruction at `next` runs: what the runtime finds.
+pub fn Data.state_at(x: Data, next: u64) -> i32 {
+    let lo: u64 = 0
+    let hi = x.places.len()
+    while lo < hi { let mid = (lo + hi) / 2; if x.places[mid].at <= next { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { -1 } else { x.places[lo - 1].state }
+}
+/// The innermost block whose body a state is in, or `NONE`: the one with the fewest states. In the handlers of a block the block itself no
+/// longer catches anything.
+pub fn Data.try_of(x: Data, state: i32) -> u32 {
+    let best = ir.NONE
+    let width: i32 = 0
+    for i in 0..x.tries.len() {
+        let t = x.tries[i]
+        if state < t.low || state > t.high { continue }
+        if best == ir.NONE || t.high - t.low < width { best = i.to_u32(); width = t.high - t.low }
+    }
+    best
+}
+/// The innermost block that a call is in that comes back to `next`, or `NONE`.
+pub fn Data.block_at(x: Data, next: u64) -> u32 {
+    if !(x.kind is .Scopes) { let i = x.place_at(next); return if i == ir.NONE { ir.NONE } else { x.try_of(x.places[i].state) } }
+    // The runtime takes the first in the table that has the address.
+    for s in x.scopes { if s.target != 0 && next >= s.first && next < s.end { return x.scope_block(s.filter, s.target) } }
+    ir.NONE
+}
+/// How much a block and its handlers cover: inner ones less than those around them.
+pub fn Data.extent(x: Data, one: u32) -> u64 { let t = x.tries[one]; if x.kind is .Scopes {
+        let a = x.scopes[t.low.to_u64()]
+        for s in x.scopes { if s.target == a.target && s.filter == a.filter { a.first = std.num.min(a.first, s.first); a.end = std.num.max(a.end, s.end) } }
+        a.end - a.first
+    } else { (t.catch_high - t.low).to_i64().to_u64() } }
+/// The next block out: the innermost whose body has all of this one, with its handlers. It is always bigger, so that going outwards ends, whatever the data says.
+pub fn Data.around(x: Data, one: u32) -> u32 {
+    let a = x.tries[one]
+    if x.kind is .Scopes {
+        let s = x.scopes[a.low.to_u64()]
+        for i in a.low.to_u64() + 1..x.scopes.len() {
+            let o = x.scopes[i]
+            if o.target != 0 && (o.target != s.target || o.filter != s.filter) && o.first <= s.first && o.end >= s.end { let k = x.scope_block(o.filter, o.target); if x.extent(k) > x.extent(one) { return k } }
+        }
+        return ir.NONE
+    }
+    let best = ir.NONE
+    let width: i32 = 0
+    for i in 0..x.tries.len() {
+        let t = x.tries[i]
+        if i.to_u32() == one || t.low > a.low || t.high < a.catch_high || t.low == a.low && t.high == a.high { continue }
+        if best == ir.NONE || t.high - t.low < width { best = i.to_u32(); width = t.high - t.low }
+    }
+    best
+}
+
+/// What a handler puts in its variable: how many bytes, or 0 for an object, whose size nobody tells.
+pub fn caught_size(env: ir.Env, c: Catch) -> u32 {
+    if c.adjectives & REFERENCE != 0 { return 8 }
+    if c.type == 0 || c.type == FILTERED { return 0 }
+    // The name stands behind two pointers.
+    let b = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: c.type + 16 }, 3)
+    if b.len() < 3 || b[0] != '.' { return 0 }
+    match b[1] {
+        'C' | 'D' | 'E' => 1,
+        'F' | 'G' => 2,
+        'H' | 'I' | 'J' | 'K' | 'M' => 4,
+        'N' | 'O' | 'P' | 'Q' | 'R' | 'S' => 8,
+        '_' => match b[2] { 'N' | 'D' | 'E' | 'Q' => 1, 'S' | 'W' | 'F' | 'G' => 2, 'J' | 'K' => 8, 'U' | 'H' | 'I' => 4, _ => 0 },
+        _ => 0,
+    }
+}

@@ -1,0 +1,236 @@
+namespace classes
+
+// Handing what is known to the decompiler. Nobody does this unless asked to: without it the decompiler's output is the original's.
+//
+//   let given = p.give(mut env, classes.Give {})?         // once, before `decomp.Decompiler.new(env)`
+//   dc.begin(env, at)?
+//   given.start(mut dc.fd.now, env)                           // for each function, instead of `dc.run`
+//   dc.analyze(env)?
+//   dc.printer.function(dc.fd.now, env)?
+//
+// Names are those of Ghidra's RecoverClassesFromRTTIScript where it has one: `Class::vfunction3` is the third slot. A class without type
+// information is `Class_` and the address of its table, which is a fact and no guess.
+
+@derive(Copy)
+pub struct Give {
+    /// Also name what is only a guess, `maybe_vftable_` and `maybe_vfunction3`. It never gets a type.
+    pub guesses: bool = false
+    pub types: bool = true
+}
+
+/// What each function needs when its analysis starts: the type of its `this`, by address.
+pub struct Given { this: Vec<(u64, u32)>, place: proto.Addr, pub functions: u32 = 0, pub tables: u32 = 0, pub types: u32 = 0 }
+
+/// The last part of a class's name.
+fn last_part(name: [u8]) -> [u8] { let p = split_path(name, 0); let x = p[p.len() - 1]; name[x.0..x.1] }
+
+/// The scope of a class, made with those around it.
+fn scope_of(mut t: symbols.Table, none: symbols.Table, name: [u8]) -> u32 fails { symbols.Bad } {
+    let s = t.global_scope()
+    for x in split_path(name, 0) {
+        let part = text(name[x.0..x.1])
+        if part.len() == 0 { continue }
+        let id = symbols.hash_scope_name(t.scope(none, s).id, part)
+        s = t.scope_or_new(none, id, part, s)?
+    }
+    s
+}
+fn text(t: [u8]) -> str { std.text.from_utf8_slice(t) catch { std.Malformed { .. } => "?" } }
+
+/// What tells the tables of one class apart: nothing for the first, else the base it is for, or where it is.
+priv fn Program.suffix(p: Program, table: u32) -> str {
+    let t = p.tables[table]
+    if t.class == NONE || p.classes[t.class].table == table { return "" }
+    if t.placed {
+        let c = p.classes[t.class]
+        for i in c.links..c.links + c.link_count {
+            let l = p.links[i]
+            if l.offset == t.offset && t.locator != NONE {
+                let n = std.bytes.Bytes.new()
+                p.put_class(l.base, mut n)
+                return "_for_${text(last_part(n))}"
+            }
+        }
+    }
+    let at = std.bytes.Bytes.new()
+    put_hex(mut at, t.offset.to_u64())
+    "_at_${at.to_str() ?? ""}"
+}
+
+/// `suffix` for every table, but no two tables of a class have the same: a class can have a base twice.
+priv fn Program.suffixes(p: Program) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..p.tables.len() {
+        let x = p.suffix(i.to_u32())
+        if !seen.insert("${p.tables[i].class}$x") {
+            let at = std.bytes.Bytes.new()
+            put_hex(mut at, p.image.base + p.tables[i].rva.to_u64())
+            x = "${x}_${at.to_str() ?? ""}"
+        }
+        out.push(move x)
+    }
+    move out
+}
+
+/// Put names and types into an Env whose program is loaded. What its symbol table said about memory stays; names it had do not, so give
+/// it the others afterwards.
+pub fn Program.give(p: Program, mut env: ir.Env, options: Give) -> Given fails { symbols.Bad, types.Bad } {
+    let none = symbols.Table.new(false)
+    let t = symbols.Table.new(true)
+    let top = t.add_scope(none, 0, "", NONE, .Nobody)?
+    let old = env.symbols.global_scope()
+    if old != NONE { let r = env.symbols.scope(none, old).ranges.clone(); t.set_ranges(none, top, r) }
+    for c in env.symbols.property_changes(none) { t.set_change(none, c.0, c.1) }
+    let code = env.arch.machine.code
+    let g = Given { this: [], place: proto.Addr {} }
+    for r in env.arch.machine.registers { if r.1 == "RCX" { g.place = proto.Addr { space: r.0.space, offset: r.0.offset } } }
+
+    let scopes: Vec<u32> = Vec.filled(p.classes.len(), NONE)
+    let suffixes = p.suffixes()
+    let names: Vec<std.bytes.Bytes> = []
+    for i in 0..p.classes.len() { let n = std.bytes.Bytes.new(); p.put_class(i.to_u32(), mut n); names.push(move n) }
+    // A structure for each class whose size is certain (an allocation may be for a larger structure that only starts with it), with its tables in it, and one for each table.
+    let pointers: Vec<u32> = Vec.filled(p.classes.len(), NONE)
+    let layouts: Vec<u32> = Vec.filled(p.tables.len(), NONE)
+    if options.types {
+        let function = env.types.code()
+        let call = env.types.pointer(8, function, 1)
+        let inside: Vec<(u32, u32)> = []
+        for i in 0..p.tables.len() {
+            let x = p.tables[i]
+            if !x.proof.is_sure() || x.class == NONE || x.count == 0 { continue }
+            let y = env.types.structure("${text(names[x.class])}_vftable${suffixes[i]}")?
+            let fields: Vec<types.Field> = []
+            for n in 0..x.count { fields.push(types.Field { ident: (8 * n).to_i32(), offset: (8 * n).to_i32(), name: "vfunction${n + 1}", ty: call }) }
+            env.types.set_fields(y, move fields, [], (8 * x.count).to_i32(), 8, 0)?
+            layouts[i] = y
+            if x.placed { inside.push((x.class, i.to_u32())) }
+        }
+        inside.sort()
+        let from: u64 = 0
+        while from < inside.len() {
+            let c = inside[from].0
+            let to = from
+            while to < inside.len() && inside[to].0 == c { to += 1 }
+            let k = p.classes[c]
+            if k.size_from is .Deleted | .Thrown {
+                let list: Vec<(u32, u32)> = []
+                for n in from..to { let i = inside[n].1; if p.tables[i].offset + 8 <= k.size { list.push((p.tables[i].offset, i)) } }
+                list.sort()
+                let fields: Vec<types.Field> = []
+                for n in 0..list.len() {
+                    if n > 0 && list[n].0 < list[n - 1].0 + 8 { continue }
+                    let at = list[n].0.to_i32()
+                    fields.push(types.Field { ident: at, offset: at, name: "vftablePtr${suffixes[list[n].1]}", ty: env.types.pointer(8, layouts[list[n].1], 1) })
+                }
+                let y = env.types.structure(text(names[c]))?
+                env.types.set_fields(y, move fields, [], k.size.to_i32(), 8, 0)?
+                pointers[c] = env.types.pointer(8, y, 1)
+                g.types += 1
+            }
+            from = to
+        }
+    }
+    let undefined = env.types.base(8, types.TYPE_UNKNOWN)
+    for i in 0..p.tables.len() {
+        let x = p.tables[i]
+        let sure = x.proof.is_sure()
+        if x.class == NONE || (!sure && !options.guesses) { continue }
+        let at = proto.Addr { space: code, offset: p.image.base + x.rva.to_u64() }
+        let s = top
+        let name = std.bytes.Bytes.new()
+        if sure {
+            if scopes[x.class] == NONE { scopes[x.class] = scope_of(mut t, none, names[x.class])? }
+            s = scopes[x.class]
+            name.push_str("vftable${suffixes[i]}")
+        } else { name.push_str("maybe_vftable_"); put_hex(mut name, at.offset) }
+        let e = t.add_symbol(none, env.arch, env.arch.joins, env.types, s, text(name), if layouts[i] == NONE { undefined } else { layouts[i] }, at, proto.Addr {})?
+        t.set_attribute(none, env.types, t.entry(none, e).symbol, symbols.flag.NAMELOCK | symbols.flag.TYPELOCK)
+        // An address leads to the symbols of a scope only if the scope owns it.
+        if s != top { t.add_range(none, s, at.space, at.offset, at.offset + 8 * std.num.max(x.count, 1).to_u64() - 1) }
+        g.tables += 1
+    }
+    p.give_functions(mut env, mut t, mut g, options, names, mut scopes, pointers, suffixes)?
+    t.seal()
+    env.symbols = move t
+    move g
+}
+
+priv fn Program.give_functions(p: Program, mut env: ir.Env, mut t: symbols.Table, mut g: Given, options: Give, names: Vec<std.bytes.Bytes>, mut scopes: Vec<u32>, pointers: Vec<u32>, suffixes: Vec<str>) fails { symbols.Bad } {
+    let none = symbols.Table.new(false)
+    let top = t.global_scope()
+    let done: Set<u32> = Set.new()
+    let made: Vec<(u64, u32)> = []
+    for x in p.thunks {
+        if !x.imported { continue }
+        let n = p.image.import_name(p.image.import_at(x.target))
+        if n.len() == 0 || !done.insert(x.function) { continue }
+        let at = p.address(env, x.function)
+        made.push((at.offset, t.add_function(none, env.arch, env.arch.joins, mut env.types, top, at, text(n))?))
+        g.functions += 1
+    }
+    let i: u64 = 0
+    while i < p.roles.len() {
+        let j = i
+        while j < p.roles.len() && p.roles[j].function == p.roles[i].function { j += 1 }
+        // What it does says more than that a table has it.
+        let best = NONE
+        for n in i..j {
+            let r = p.roles[n]
+            if r.shared || (!r.sure && !options.guesses) || r.kind is .Maker { continue }
+            if best == NONE || rank(r) < rank(p.roles[best]) { best = n.to_u32() }
+        }
+        i = j
+        if best == NONE { continue }
+        let r = p.roles[best]
+        if !done.insert(r.function) { continue }
+        let at = p.address(env, r.function)
+        let special = match r.kind { .New => "operator_new", .Delete => "operator_delete", .PureCall => "_purecall", _ => "" }
+        if special.len() > 0 { made.push((at.offset, t.add_function(none, env.arch, env.arch.joins, mut env.types, top, at, special)?)); g.functions += 1; continue }
+        if r.class == NONE { continue }
+        if scopes[r.class] == NONE { scopes[r.class] = scope_of(mut t, none, names[r.class])? }
+        let last = text(last_part(names[r.class]))
+        let where = if r.table == NONE { "" } else { suffixes[r.table].clone() }
+        let name = match r.kind {
+            .Constructor => last.clone(),
+            .Destructor => "~$last",
+            .DeletingDestructor => "scalar_deleting_destructor$where",
+            _ => "vfunction${r.slot + 1}$where",
+        }
+        if !r.sure { name = "maybe_$name" }
+        made.push((at.offset, t.add_function(none, env.arch, env.arch.joins, mut env.types, scopes[r.class], at, name)?))
+        t.add_range(none, scopes[r.class], at.space, at.offset, at.offset)
+        g.functions += 1
+        // `this` is an object of the class if the function belongs to the table at its start.
+        if r.sure && pointers[r.class] != NONE && r.shift == 0 && (r.table == NONE || (p.tables[r.table].offset == 0 && p.tables[r.table].placed)) { g.this.push((at.offset, pointers[r.class])) }
+    }
+    // Whoever calls a function that has a name asks for its prototype too: an open one, as for one without a name.
+    made.sort()
+    let plain = proto.Func.new(env.arch, mut env.types, env.arch.default_model)
+    env.functions.clear()
+    env.functions.reserve(made.len())
+    for x in made {
+        env.functions.push(ir.KnownFunction { entry: ir.Addr { space: env.arch.machine.code, offset: x.0 }, name: t.name(none, x.1).to_owned(), proto: plain.clone(), store: ir.Store { kind: .Symbols, scope: t.symbol(none, x.1).id } })
+    }
+}
+priv fn rank(r: Role) -> u32 { match r.kind { .New | .Delete | .PureCall => 0, .Constructor => 1, .DeletingDestructor => 2, .Destructor => 3, _ => 4 } }
+priv fn Program.address(p: Program, env: ir.Env, rva: u32) -> proto.Addr { proto.Addr { space: env.arch.machine.code, offset: p.image.base + rva.to_u64() } }
+
+/// The type of `this` in the function at an address, a pointer, or `NONE`.
+pub fn Given.this_of(g: Given, address: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = g.this.len()
+    while lo < hi { let mid = (lo + hi) / 2; if g.this[mid].0 < address { lo = mid + 1 } else { hi = mid } }
+    if lo < g.this.len() && g.this[lo].0 == address { g.this[lo].1 } else { NONE }
+}
+/// Tell a function that begins what its `this` is: as Ghidra does it, by a suggestion that gives way to anything better known.
+pub fn Given.start(g: Given, mut fd: ir.Fd, env: ir.Env) {
+    let ty = g.this_of(fd.addr.offset)
+    if ty == NONE || g.place.space == NONE { return }
+    fd.syms.local.types.push(symbols.TypeHint { at: g.place, ty })
+    let before = fd.addr_add(fd.addr, -1)
+    fd.syms.local.names.push(symbols.NameHint { at: g.place, using: before.to_proto(), size: 8, id: THIS_ID, name: "this" })
+}
+/// Symbols that come from outside have a number; this one is nobody else's.
+priv const THIS_ID: u64 = 0x5448_4953_0000_0001

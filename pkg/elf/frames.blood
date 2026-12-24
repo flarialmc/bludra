@@ -1,0 +1,211 @@
+namespace elf
+
+// `.eh_frame`: for every function with unwind data where it starts, how long it is, and where the table of its handlers lies. The DWARF
+// format that Linux, Android and the BSDs use on every processor but 32-bit ARM.
+
+/// Code from `address`, `size` bytes. `lsda` is the address of its table of handlers, 0 if it has none; `personality` that of the function
+/// that reads it, or of the cell that holds that address if `through`. `entry` is the address of the record.
+@derive(Copy)
+pub struct Frame { pub address: u64, pub size: u64, pub lsda: u64, pub personality: u64, pub through: bool, pub signal: bool, pub entry: u64 }
+
+/// How pointers are written.
+const OMIT: u8 = 0xff
+
+/// A place in the bytes of a section that starts at `address`. `bad` once something was read that is not there.
+pub struct Cursor { pub b: [u8], pub at: u64, pub address: u64, wide: bool, big: bool, pub bad: bool = false }
+
+pub fn File.cursor(f: File, b: [u8], address: u64) -> Cursor from { b } { Cursor { b, at: 0, address, wide: f.wide, big: f.big } }
+
+@inline
+pub fn Cursor.take(mut p: Cursor, n: u64) -> u64 {
+    if p.at > p.b.len() || n > p.b.len() - p.at { p.bad = true; return 0 }
+    let v = number(p.b, p.at, n, p.big)
+    p.at += n
+    v
+}
+pub fn Cursor.uleb(mut p: Cursor) -> u64 {
+    let v: u64 = 0
+    let sh: u32 = 0
+    loop {
+        if p.at >= p.b.len() { p.bad = true; return 0 }
+        let c = p.b[p.at]
+        p.at += 1
+        if sh < 64 { v = v | ((c & 127).to_u64() << sh) }
+        sh += 7
+        if c & 128 == 0 { return v }
+    }
+}
+pub fn Cursor.sleb(mut p: Cursor) -> u64 {
+    let v: u64 = 0
+    let sh: u32 = 0
+    loop {
+        if p.at >= p.b.len() { p.bad = true; return 0 }
+        let c = p.b[p.at]
+        p.at += 1
+        if sh < 64 { v = v | ((c & 127).to_u64() << sh) }
+        sh += 7
+        if c & 128 == 0 { return if c & 64 != 0 && sh < 64 { v | (~0u64 << sh) } else { v } }
+    }
+}
+/// A number in one of the forms of DW_EH_PE, without what it is relative to.
+fn Cursor.form(mut p: Cursor, form: u8) -> u64 {
+    match form & 15 {
+        0 => p.take(if p.wide { 8 } else { 4 }),
+        1 => p.uleb(),
+        2 => p.take(2),
+        3 => p.take(4),
+        4 => p.take(8),
+        9 => p.sleb(),
+        10 => p.take(2).to_u16().to_i16().to_i64().to_u64(),
+        11 => p.take(4).to_u32().to_i32().to_i64().to_u64(),
+        12 => p.take(8),
+        _ => { p.bad = true; 0 }
+    }
+}
+/// A pointer. `data` is what the ones relative to data are relative to. 0 stays 0: there is none.
+pub fn Cursor.pointer(mut p: Cursor, form: u8, data: u64) -> u64 {
+    if form == OMIT { return 0 }
+    let here = p.address.wrapping_add(p.at)
+    let v = p.form(form)
+    if v == 0 { return 0 }
+    v = v.wrapping_add(match (form >> 4) & 7 { 0 => 0, 1 => here, 3 => data, _ => { p.bad = true; 0 } })
+    if p.wide { v } else { v & 0xffff_ffff }
+}
+
+/// What the records of one kind have in common.
+@derive(Copy)
+struct Common { at: u64, pointers: u8, lsda: u8, personality: u64, through: bool, signal: bool, augmented: bool, ok: bool }
+
+fn File.common(f: File, b: [u8], address: u64, at: u64) -> Common {
+    let c = Common { at, pointers: 0, lsda: OMIT, personality: 0, through: false, signal: false, augmented: false, ok: false }
+    let p = f.cursor(b, address)
+    p.at = at
+    let size = p.take(4)
+    if size == 0xffff_ffff { size = p.take(8) }
+    let end = p.at.wrapping_add(size)
+    if p.bad || p.take(4) != 0 || end > b.len() || end < p.at { return c }
+    let version = p.take(1)
+    let letters = p.at
+    while p.at < end && b[p.at] != 0 { p.at += 1 }
+    let stop = p.at
+    p.at += 1
+    if version == 4 { p.at += 2 }
+    let _ = p.uleb()
+    let _ = p.sleb()
+    if version == 1 { p.at += 1 } else { let _ = p.uleb() }
+    if stop > letters && b[letters] == 'z' {
+        c.augmented = true
+        let _ = p.uleb()
+        for i in letters + 1..stop {
+            match b[i] {
+                'R' => c.pointers = p.take(1).to_u8(),
+                'L' => c.lsda = p.take(1).to_u8(),
+                'P' => { let form = p.take(1).to_u8(); c.personality = p.pointer(form, 0); c.through = form & 0x80 != 0 }
+                'S' => c.signal = true,
+                // Return addresses signed with the other key, and memory tags on the stack.
+                'B' | 'G' => {}
+                _ => return c,
+            }
+        }
+    } else if stop > letters { return c }
+    c.ok = !p.bad && p.at <= end
+    c
+}
+
+/// Reads the records of `.eh_frame`. Those of one file share very few common parts, so the last one is remembered.
+pub struct Frames { b: [u8], address: u64, last: Common }
+
+pub fn File.frames_of(f: File, b: [u8], address: u64) -> Frames from { b } { let _ = f.wide; Frames { b, address, last: Common { at: std.u64.MAX, pointers: 0, lsda: 0, personality: 0, through: false, signal: false, augmented: false, ok: false } } }
+
+/// The record at `at`, and where the next one is. `.None` if it is no function's: a common part, or damaged. No next one is 0.
+pub fn Frames.read(mut r: Frames, f: File, at: u64) -> (Option<Frame>, u64) {
+    let p = f.cursor(r.b, r.address)
+    p.at = at
+    let size = p.take(4)
+    if size == 0xffff_ffff { size = p.take(8) }
+    if p.bad || size == 0 || size > r.b.len() - p.at { return (.None, 0) }
+    let next = p.at + size
+    let here = p.at
+    let back = p.take(4)
+    if back == 0 || back > here { return (.None, next) }
+    let c = r.last
+    if c.at != here - back { c = f.common(r.b, r.address, here - back); r.last = c }
+    if !c.ok { return (.None, next) }
+    let first = p.pointer(c.pointers, 0)
+    let count = p.form(c.pointers & 15)
+    let lsda: u64 = 0
+    if c.augmented { let n = p.uleb(); if n > 0 && c.lsda != OMIT { lsda = p.pointer(c.lsda, 0) } }
+    if p.bad || first == 0 || count == 0 { return (.None, next) }
+    (.Some(Frame { address: first, size: count, lsda, personality: c.personality, through: c.through, signal: c.signal, entry: r.address.wrapping_add(at) }), next)
+}
+
+@inline
+priv fn File.beside(f: File, b: [u8], at: u64, address: u64) -> u64 { address.wrapping_add(f.u32(b, at).to_i32().to_i64().to_u64()) }
+/// The first address with unwind data and the one after the last, from the ends of the sorted table alone. `.None` without one.
+pub fn File.framed(f: File, d: [u8]) -> Option<(u64, u64)> {
+    for g in f.segments {
+        if g.kind != EH_FRAME { continue }
+        let b = f.bytes(d, g.address, g.size)
+        let p = f.cursor(b, g.address)
+        if p.take(1) != 1 { continue }
+        let (where_, counted, table) = (p.take(1).to_u8(), p.take(1).to_u8(), p.take(1).to_u8())
+        let start = p.pointer(where_, g.address)
+        if counted == OMIT || table != 0x3b { continue }
+        let n = p.pointer(counted, g.address)
+        if p.bad || start == 0 || n == 0 || n > (b.len() - p.at) / 8 { continue }
+        let first = f.beside(b, p.at, g.address)
+        let record = f.beside(b, p.at + 8 * (n - 1) + 4, g.address)
+        if record < start { continue }
+        let r = f.frames_of(f.bytes(d, start, std.u64.MAX), start)
+        if r.read(f, record - start).0 is .Some(x) { if x.address >= first { return .Some((first, x.address.wrapping_add(x.size))) } }
+    }
+    .None
+}
+
+/// Every function with unwind data, by address. With the sorted table of `.eh_frame_hdr` if there is one that covers all, otherwise by
+/// walking `.eh_frame` from its start.
+pub fn File.frames(f: File, d: [u8], mut out: Vec<Frame>) {
+    if f.apple.on { for x in f.apple.frames { out.push(x) }; return }
+    let had = out.len()
+    let start: u64 = 0
+    for g in f.segments {
+        if g.kind != EH_FRAME { continue }
+        let b = f.bytes(d, g.address, g.size)
+        let p = f.cursor(b, g.address)
+        if p.take(1) != 1 { continue }
+        let (where_, counted, table) = (p.take(1).to_u8(), p.take(1).to_u8(), p.take(1).to_u8())
+        start = p.pointer(where_, g.address)
+        if counted == OMIT || table != 0x3b { continue }
+        let n = p.pointer(counted, g.address)
+        if p.bad || start == 0 || n == 0 || n > (b.len() - p.at) / 8 { continue }
+        let all = f.bytes(d, start, std.u64.MAX)
+        let r = f.frames_of(all, start)
+        out.reserve(n)
+        let sorted = true
+        for i in 0..n {
+            let at = g.address.wrapping_add(f.u32(b, p.at + 8 * i + 4).to_i32().to_i64().to_u64())
+            if at < start || at - start >= all.len() { continue }
+            if r.read(f, at - start).0 is .Some(x) { if out.len() > had && out[out.len() - 1].address >= x.address { sorted = false }; out.push(x) }
+        }
+        if out.len() > had { if !sorted { tidy(mut out, had) }; return }
+    }
+    if start == 0 { if f.section(d, ".eh_frame") is .Some(i) { start = f.sections[i].address } }
+    if start == 0 { return }
+    let all = f.bytes(d, start, std.u64.MAX)
+    let r = f.frames_of(all, start)
+    let at: u64 = 0
+    loop {
+        let x = r.read(f, at)
+        if x.0 is .Some(y) { out.push(y) }
+        if x.1 == 0 { break }
+        at = x.1
+    }
+    tidy(mut out, had)
+}
+fn tidy(mut v: Vec<Frame>, from: u64) {
+    if from != 0 { return }
+    v.sort_by { a, b => if a.address != b.address { a.address.cmp(b.address) } else { b.size.cmp(a.size) } }
+    let n: u64 = 0
+    for i in 0..v.len() { if n > 0 && v[n - 1].address == v[i].address { continue }; let x = v[i]; v[n] = x; n += 1 }
+    v.truncate(n)
+}

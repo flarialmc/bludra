@@ -1,0 +1,195 @@
+namespace wide
+
+// A varnode that holds two values which were only joined for a while: split it along its whole way. Ported from SplitFlow in
+// subflow.cc.
+
+/// Ops that `split_backward` knows.
+@inline
+priv fn splits_back(c: u8) -> bool {
+    c == ir.opc.COPY || c == ir.opc.MULTIEQUAL || c == ir.opc.INT_AND || c == ir.opc.INT_OR || c == ir.opc.INT_XOR || c == ir.opc.INDIRECT || c == ir.opc.PIECE || c == ir.opc.INT_ZEXT || c == ir.opc.INT_LEFT
+}
+/// False if an op that reads the varnode ends the trace for sure. One that `splits_back` knows may still be left out, because the
+/// trace comes to its output first. A few readers say enough.
+priv fn split_can_go_on(fd: ir.Traced, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    for i in 0..6 {
+        let _ = i
+        if it == ir.NONE { return true }
+        let c = fd.o(fd.reader(it)).code
+        if !splits_back(c) && c != ir.opc.SUBPIECE && c != ir.opc.INT_RIGHT && c != ir.opc.INT_SRIGHT { return false }
+        it = fd.next_descend(it)
+    }
+    true
+}
+/// `setReplacement`: both pieces of a varnode, or `NONE` if it cannot be split.
+priv fn split_reach(mut p: Plan, mut fd: ir.Traced, mut work: Vec<u32>, d: Lanes, vn: u32) -> u32 {
+    let v = fd.v(vn)
+    if v.is_mark() { return p.get_split(mut fd, vn, d, 2, 0) }
+    if v.is_type_lock() && fd.now.types.at(fd.ty(vn)).meta != types.TYPE_PARTIALSTRUCT { return ir.NONE }
+    if v.is_input() || (v.is_free() && !v.is_constant()) { return ir.NONE }
+    // Found out now what the trace would find when it comes to this varnode: that is most of all failures.
+    if v.is_written() && !(splits_back(fd.o(v.def).code) && split_can_go_on(fd, vn)) { return ir.NONE }
+    let i = p.new_split(mut fd, vn, d, 2, 0)
+    fd.set_mark(vn)
+    if !v.is_constant() { work.push(i) }
+    i
+}
+/// `addOp`: do an op on each piece. `slot` is where `known` comes in, or -1 if that is the output.
+priv fn split_op(mut p: Plan, mut fd: ir.Traced, mut work: Vec<u32>, d: Lanes, op: u32, known: u32, slot: i64) -> bool {
+    let o = fd.o(op)
+    let out = if slot == -1 { known } else { split_reach(mut p, mut fd, mut work, d, o.out) }
+    if out == ir.NONE { return false }
+    if p.vars[out].def != ir.NONE { return true }
+    let n = o.num_input()
+    let lo = p.replace_op(n, o.code, op)
+    let hi = p.replace_op(n, o.code, op)
+    if o.code == ir.opc.INDIRECT {
+        p.set_input(lo, p.new_iop(fd, fd.arg(op, 1)), 1)
+        p.set_input(hi, p.new_iop(fd, fd.arg(op, 1)), 1)
+        p.inherit_indirect(fd, lo, op)
+        p.inherit_indirect(fd, hi, op)
+        n = 1
+    }
+    for i in 0..n {
+        let v = if i.to_i64() == slot { known } else { split_reach(mut p, mut fd, mut work, d, fd.arg(op, i)) }
+        if v == ir.NONE { return false }
+        p.set_input(lo, v, i)
+        p.set_input(hi, v + 1, i)
+    }
+    p.set_output(lo, out)
+    p.set_output(hi, out + 1)
+    true
+}
+/// Two COPYs in place of an op, that write both pieces of `out`.
+priv fn split_copies(mut p: Plan, op: u32, out: u32, lo: u32, hi: u32) {
+    let a = p.replace_op(1, ir.opc.COPY, op)
+    let b = p.replace_op(1, ir.opc.COPY, op)
+    p.set_input(a, lo, 0)
+    p.set_output(a, out)
+    p.set_input(b, hi, 0)
+    p.set_output(b, out + 1)
+}
+/// `traceForward`.
+priv fn split_forward(mut p: Plan, mut fd: ir.Traced, mut work: Vec<u32>, d: Lanes, v: u32) -> bool {
+    let vn = p.vars[v].vn
+    let low = d.bytes(0)
+    let high = d.bytes(1)
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.o(op)
+        if o.out != ir.NONE && fd.v(o.out).is_mark() { continue }
+        match o.code {
+            ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INDIRECT | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR => {
+                if !split_op(mut p, mut fd, mut work, d, op, v, fd.get_slot(op, vn).to_i64()) { return false }
+            }
+            ir.opc.SUBPIECE => {
+                let out = fd.v(o.out)
+                if out.is_precis_lo() || out.is_precis_hi() { return false }
+                let from = fd.v(fd.arg(op, 1)).off(fd.plain())
+                let piece = v
+                if from != 0 || out.size.to_i32() != low {
+                    if from != low.to_u64() || out.size.to_i32() != high { return false }
+                    piece = v + 1
+                }
+                p.set_input(p.change_op(1, ir.opc.COPY, op), piece, 0)
+            }
+            ir.opc.INT_LEFT => {
+                let c = fd.v(fd.arg(op, 1))
+                // The upper piece has to be shifted out.
+                if !c.is_constant() || c.off(fd.plain()) < (high * 8).to_u64() { return false }
+                split_shift(mut p, op, ir.opc.INT_ZEXT, v, d.whole, c.size.to_i32(), c.off(fd.plain()), o.code)
+            }
+            ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => {
+                let c = fd.v(fd.arg(op, 1))
+                if !c.is_constant() || c.off(fd.plain()) < (low * 8).to_u64() { return false }
+                let ext = if o.code == ir.opc.INT_RIGHT { ir.opc.INT_ZEXT } else { ir.opc.INT_SEXT }
+                let rest = c.off(fd.plain()) - (low * 8).to_u64()
+                if rest == 0 { p.set_input(p.change_op(1, ext, op), v + 1, 0) } else { split_shift(mut p, op, ext, v + 1, d.whole, c.size.to_i32(), rest, o.code) }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+/// A shift of one piece, extended to the whole size first.
+priv fn split_shift(mut p: Plan, op: u32, ext: u8, piece: u32, whole: i32, size: i32, by: u64, code: u8) {
+    let shift = p.change_op(2, code, op)
+    let wide = p.new_op(1, ext, shift)
+    p.set_input(wide, piece, 0)
+    let out = p.new_unique(whole)
+    p.set_output(wide, out)
+    p.set_input(shift, out, 0)
+    p.set_input(shift, p.new_constant(size, by), 1)
+}
+/// `traceBackward`.
+priv fn split_backward(mut p: Plan, mut fd: ir.Traced, mut work: Vec<u32>, d: Lanes, v: u32) -> bool {
+    let op = fd.v(p.vars[v].vn).def
+    if op == ir.NONE { return true }
+    let low = d.bytes(0)
+    let high = d.bytes(1)
+    match fd.o(op).code {
+        ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR | ir.opc.INDIRECT => split_op(mut p, mut fd, mut work, d, op, v, -1),
+        ir.opc.PIECE => {
+            if fd.v(fd.arg(op, 0)).size.to_i32() != high || fd.v(fd.arg(op, 1)).size.to_i32() != low { return false }
+            let lo = p.get_existing(mut fd, fd.arg(op, 1))
+            let hi = p.get_existing(mut fd, fd.arg(op, 0))
+            split_copies(mut p, op, v, lo, hi)
+            true
+        }
+        ir.opc.INT_ZEXT => {
+            if fd.v(fd.arg(op, 0)).size.to_i32() != low { return false }
+            let lo = p.get_existing(mut fd, fd.arg(op, 0))
+            let hi = p.new_constant(high, 0)
+            split_copies(mut p, op, v, lo, hi)
+            true
+        }
+        ir.opc.INT_LEFT => {
+            // `zext(V) << low`.
+            let zext = fd.v(fd.arg(op, 0)).def
+            if !fd.v(fd.arg(op, 1)).is_value(fd.plain(), (low * 8).to_u64()) || zext == ir.NONE || fd.o(zext).code != ir.opc.INT_ZEXT { return false }
+            let from = fd.arg(zext, 0)
+            if fd.v(from).size.to_i32() != high || fd.v(from).is_free() { return false }
+            let lo = p.new_constant(low, 0)
+            let hi = p.get_existing(mut fd, from)
+            split_copies(mut p, op, v, lo, hi)
+            true
+        }
+        _ => false,
+    }
+}
+/// A SUBPIECE of the upper part of something that was once a PIECE, before INDIRECTs or a MULTIEQUAL.
+pub fn rule_splitflow(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let low = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+    let vn = fd.arg(op, 0)
+    let v = fd.v(vn)
+    if low == 0 || !v.is_written() || v.is_precis_lo() || v.is_precis_hi() || fd.v(fd.o(op).out).size.to_i32().wrapping_add(low) != v.size.to_i32() { return 0 }
+    let from = v.def
+    while fd.o(from).code == ir.opc.INDIRECT {
+        from = fd.v(fd.arg(from, 0)).def
+        if from == ir.NONE { return 0 }
+    }
+    let piece = ir.NONE
+    if fd.o(from).code == ir.opc.PIECE { if from != v.def { piece = from } } else { if fd.o(from).code == ir.opc.MULTIEQUAL {
+        for i in 0..fd.o(from).num_input() {
+            let x = fd.v(fd.arg(from, i)).def
+            if x != ir.NONE && fd.o(x).code == ir.opc.PIECE { piece = x; break }
+        }
+    } }
+    if piece == ir.NONE || fd.v(fd.arg(piece, 1)).size.to_i32() != low { return 0 }
+    w.lanes.two(v.size.to_i32(), low, v.size.to_i32() - low)
+    w.plan.start(false)
+    w.a.clear()
+    let first = split_reach(mut w.plan, mut fd, mut w.a, w.lanes, vn)
+    let good = first != ir.NONE
+    while good && w.a.len() > 0 {
+        let x = w.a[w.a.len() - 1]
+        w.a.truncate(w.a.len() - 1)
+        good = split_backward(mut w.plan, mut fd, mut w.a, w.lanes, x) && split_forward(mut w.plan, mut fd, mut w.a, w.lanes, x)
+    }
+    w.plan.clear_marks(mut fd)
+    if !good { return 0 }
+    w.plan.apply(mut fd, env)?
+    1
+}

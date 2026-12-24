@@ -1,0 +1,1467 @@
+namespace print
+
+// The short way to print. Nearly every line fits, and then no token has to wait for another: the text is what the tokens would give,
+// one after the other. So a line is written here straight into a page, by a walk down the expression.
+//
+// If it turns out too long, the walk is done once more and notes down where groups begin and end and where the line can break
+// (`Printer.tell`). `Layout.break_line` then breaks the finished text; it knows all sizes, so nothing has to wait there either.
+//
+// The long way (tokens.blood, the queue of layout.blood) is still asked for every part that is not common enough to have its own code here:
+// it writes that part, with notes if they are wanted, and the text is copied. Comments and rare lines are all its own. `Printer.both`
+// prints every function in both ways and compares.
+//
+// Functions here take the place where they write and give the place after it. A place beyond `limit` says that the line is too long,
+// `LOST` that something came which only the long way can do or can fail with; then nothing more is written. So nothing here fails.
+//
+// Where an operator stands decides whether its operand needs parentheses. The long way asks its stack; here that is a number: the row of
+// `Printer.rows` with a bit for each operator that needs them there. It stands in the upper bits of `c`, the modifications in the lower.
+//
+// Between two functions other code has run, so most of this has to come from memory again, 300 pieces of code before all else. What is rare is
+// therefore marked @cold. What else to inline is left to the compiler and its profile, which does better than calls everywhere.
+
+const LOST: u64 = 0x1_0000_0000
+/// Bytes behind `limit` that a write may touch.
+const SPARE: u64 = 64
+/// Lines are finished in a page of this size before they go to the output. It is an array, because a list would be asked at every write
+/// whether it shares its memory with a copy.
+const PAGE: u64 = 16384
+/// The longest line there is room for when it is walked again, and the widest lines that are written here.
+const LONGEST: u64 = 6000
+const WIDEST: i32 = 2000
+/// Up to here a line can begin in the page.
+const FULL: u64 = PAGE - LONGEST - 2001 - SPARE
+
+/// Rows: operator * 3 + operands already printed; from `UNDER_HIDDEN` on, under a hidden operator, by the operator above that one; nothing
+/// above; and a hidden operator with nothing above.
+const UNDER_HIDDEN: u32 = 150
+const ALONE: u32 = 201
+const HIDDEN_ALONE: u32 = 202
+const ROWS: u32 = 203
+const ROW_SHIFT: u32 = 20
+const MODS: u32 = 0xf_ffff
+/// Among the modifications: the variable is written, not read.
+const WRITTEN: u32 = 0x1_0000
+
+@inline(always)
+priv fn row(oper: u8, done: u32) -> u32 { (oper.to_u32() * 3 + done) << ROW_SHIFT }
+@inline(always)
+priv fn mods_of(c: u32) -> u32 { c & MODS }
+const NOTHING_ABOVE: u32 = ALONE << ROW_SHIFT
+@inline
+priv fn under_hidden(c: u32) -> u32 {
+    let at = c >> ROW_SHIFT
+    (c & MODS) | ((if at < UNDER_HIDDEN { UNDER_HIDDEN + at / 3 } else if at == ALONE { HIDDEN_ALONE } else { UNDER_HIDDEN + HIDDEN.to_u32() }) << ROW_SHIFT)
+}
+@inline(always)
+priv fn Printer.needs_paren(p: Printer, c: u32, oper: u8) -> bool { (p.rows[c >> ROW_SHIFT] >> oper) & 1 != 0 }
+
+/// How a variable or type is written. Good if `key` is what was asked for: the printer's stamp, and the number of the thing.
+@derive(Copy)
+struct Shown {
+    key: u64 = 0
+    /// The text, if it has up to 16 characters, and else where it is in `Printer.words`.
+    a: u64 = 0
+    b: u64 = 0
+    /// `ODD` if it cannot be copied.
+    len: u32 = 0
+    /// Its mark in `Printer.name_marks`, or `NONE`.
+    mark: u32 = ir.NONE
+}
+const ODD: u32 = 0xffff_ffff
+const SLOTS: u32 = 128
+
+// ---- Writing
+
+/// Eight bytes, as one write.
+@inline(always)
+@overflow(wrap)
+fn store(mut page: [u8; 16384], n: u64, v: u64) {
+    if n > PAGE - 8 { return }
+    page[n] = v.to_u8()
+    page[n + 1] = (v >> 8).to_u8()
+    page[n + 2] = (v >> 16).to_u8()
+    page[n + 3] = (v >> 24).to_u8()
+    page[n + 4] = (v >> 32).to_u8()
+    page[n + 5] = (v >> 40).to_u8()
+    page[n + 6] = (v >> 48).to_u8()
+    page[n + 7] = (v >> 56).to_u8()
+}
+/// Up to eight characters, the first in the lowest byte.
+@overflow(wrap)
+priv fn Printer.word(mut p: Printer, n: u64, v: u64, len: u64) -> u64 {
+    if n > p.limit { return n }
+    store(mut p.page, n, v)
+    n + len
+}
+@inline(always)
+priv fn Printer.byte(mut p: Printer, n: u64, c: u8) -> u64 { p.word(n, c.to_u64(), 1) }
+@overflow(wrap)
+fn Printer.sixteen(mut p: Printer, n: u64, a: u64, b: u64, len: u64) -> u64 {
+    if n > p.limit { return n }
+    store(mut p.page, n, a)
+    store(mut p.page, n + 8, b)
+    n + len
+}
+/// A text of up to 16 characters as two words.
+@inline
+@overflow(wrap)
+priv fn two_words(s: [u8]) -> (u64, u64) {
+    let len = s.len()
+    if len >= 8 {
+        let last = std.bytes.load_u64_le(s, len - 8)
+        return (std.bytes.load_u64_le(s, 0), if len == 8 { 0 } else { last >> (8 * (16 - len)) })
+    }
+    if len >= 4 { return (std.bytes.load_u32_le(s, 0).to_u64() | (std.bytes.load_u32_le(s, len - 4).to_u64() << (8 * (len - 4))), 0) }
+    let v: u64 = 0
+    for i in 0..len { v = v | (s[i].to_u64() << (8 * i)) }
+    (v, 0)
+}
+/// Put a text into a buffer that is long enough.
+@overflow(wrap)
+fn put(mut page: [u8; 16384], limit: u64, n: u64, s: [u8]) -> u64 {
+    let len = s.len()
+    if n + len > limit { return if n >= LOST { LOST } else { limit + 1 } }
+    if len <= 16 {
+        let w = two_words(s)
+        store(mut page, n, w.0)
+        store(mut page, n + 8, w.1)
+        return n + len
+    }
+    let i: u64 = 0
+    while i + 8 < len { store(mut page, n + i, std.bytes.load_u64_le(s, i)); i += 8 }
+    store(mut page, n + len - 8, std.bytes.load_u64_le(s, len - 8))
+    n + len
+}
+@inline
+priv fn Printer.str(mut p: Printer, n: u64, s: [u8]) -> u64 { put(mut p.page, p.limit, n, s) }
+
+/// Eight hexadecimal digits, the highest in the lowest byte.
+@inline
+@overflow(wrap)
+priv fn digits8(v: u32) -> u64 {
+    // One digit into each byte.
+    let x = v.swap_bytes().to_u64()
+    x = (x | (x << 16)) & 0x0000_ffff_0000_ffff
+    x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff
+    x = ((x << 8) | (x >> 4)) & 0x0f0f_0f0f_0f0f_0f0f
+    // Digits from 10 up get a one in bit 4 when 6 is added.
+    let letter = ((x + 0x0606_0606_0606_0606) >> 4) & 0x0101_0101_0101_0101
+    x + 0x3030_3030_3030_3030 + letter * 39
+}
+/// Hexadecimal, with at least `width` digits, up to 16.
+@overflow(wrap)
+fn Printer.hex(mut p: Printer, n: u64, v: u64, width: u32) -> u64 {
+    let len: u32 = (67 - (v | 1).leading_zeros().to_u32()) / 4
+    if len < width { len = width }
+    if len <= 8 { return p.word(n, digits8(v.to_u32()) >> (8 * (8 - len)).to_u64(), len.to_u64()) }
+    let k = p.word(n, digits8((v >> 32).to_u32()) >> (8 * (16 - len)).to_u64(), (len - 8).to_u64())
+    p.word(k, digits8(v.to_u32()), 8)
+}
+@overflow(wrap)
+fn Printer.decimal(mut p: Printer, n: u64, v: u64) -> u64 {
+    if v < 10 { return p.byte(n, '0' + v.to_u8()) }
+    let word: u64 = 0
+    let left = v
+    let len: u64 = 0
+    while left > 0 && len < 8 { word = (word << 8) | (0x30 + left % 10); left = left / 10; len += 1 }
+    let k = if left > 0 { p.decimal(n, left) } else { n }
+    p.word(k, word, len)
+}
+/// What is written from `n` to `end` stands for `value`.
+priv fn Printer.note(mut p: Printer, n: u64, end: u64, kind: share.MarkKind, value: u64) {
+    if end <= p.limit { p.out.marks.push(share.Mark { at: (p.out.out.len() + n).to_u32(), len: (end - n).to_u32(), kind, value }) }
+}
+/// An address in an ordinary space of 64 bits, without the space.
+priv fn Printer.address(mut p: Printer, n: u64, a: u64) -> u64 {
+    let from = p.word(n, 0x7830, 2)
+    let end = p.hex(from, a, if a >> 32 == 0 { 8 } else if a >> 48 == 0 { 12 } else { 16 })
+    if p.out.marking { p.note(from, end, .Address, a) }
+    end
+}
+@inline
+priv fn is_plain_space(fd: ir.Fd, space: u32) -> bool { space != ir.NONE && fd.spaces[space].kind == ir.sk.PROCESSOR && fd.spaces[space].word_size == 1 && fd.spaces[space].addr_size == 8 && fd.spaces[space].flags & ir.sf.IS_OTHERSPACE == 0 }
+
+// ---- Notes for lines that are too long
+
+// Kinds of notes, in the lowest 4 bits; for a break the spaces are in the next 4 and the indentation in the 4 after those.
+/// Two pieces of text meet.
+const CUT: u32 = 0
+const BEGIN: u32 = 1
+const END: u32 = 2
+const BREAK: u32 = 3
+/// Lines from here on are indented by one more step.
+const INDENT: u32 = 4
+/// A space that can become a new line.
+const GAP: u32 = BREAK | 0x10
+
+@cold
+priv fn Printer.tell(mut p: Printer, n: u64, what: u32) { if n <= p.limit { p.out.told.push(((n - p.line_from).to_u32() << 12) | what) } }
+
+/// A group, in parentheses or not.
+priv fn Printer.start(mut p: Printer, n: u64, paren: bool) -> u64 {
+    if p.noting { p.tell(n, BEGIN) }
+    if paren { p.sign(n, '(') } else { n }
+}
+priv fn Printer.stop(mut p: Printer, n: u64, paren: bool) -> u64 {
+    let n = if paren { p.last(n, ')') } else { n }
+    if p.noting { p.tell(n, END) }
+    n
+}
+/// A character before other text, and one after it.
+priv fn Printer.sign(mut p: Printer, n: u64, c: u8) -> u64 {
+    let n = p.byte(n, c)
+    if p.noting { p.tell(n, CUT) }
+    n
+}
+priv fn Printer.last(mut p: Printer, n: u64, c: u8) -> u64 {
+    if p.noting { p.tell(n, CUT) }
+    p.byte(n, c)
+}
+/// What stands between two operands: see `BETWEEN`. The line can break on both sides.
+@overflow(wrap)
+priv fn Printer.between(mut p: Printer, n: u64, w: u64) -> u64 {
+    let end = p.word(n, w & 0xffff_ffff, (w >> 32) & 0xff)
+    if p.noting {
+        let k = (w >> 40).to_u32()
+        p.tell(n, k)
+        p.tell(end - ((k >> 4) & 15).to_u64(), k)
+    }
+    end
+}
+/// A bracket with a group for what is inside, after which the line can break too.
+priv fn Printer.bracket(mut p: Printer, n: u64, c: u8, k: u32) -> u64 {
+    if p.noting { p.tell(n, k); p.tell(n, BEGIN) }
+    let n = p.byte(n, c)
+    if p.noting { p.tell(n, k) }
+    n
+}
+/// Text that ends in a space, which can become a new line.
+@overflow(wrap)
+priv fn Printer.lead(mut p: Printer, n: u64, v: u64, len: u64) -> u64 {
+    let end = p.word(n, v, len)
+    if p.noting { p.tell(n, CUT); p.tell(end - 1, GAP) }
+    end
+}
+/// The brace at the end of a line.
+priv fn Printer.brace(mut p: Printer, n: u64, indents: bool) -> u64 {
+    let end = p.word(n, 0x7b20, 2)
+    if p.noting {
+        p.tell(n, GAP)
+        if indents { p.tell(n + 1, INDENT) }
+    }
+    end
+}
+
+// ---- Lines
+
+/// Prepare for a function.
+fn Printer.reset_quick(mut p: Printer, fd: ir.Fd) {
+    if p.rows[0] == 0 {
+        // Ask the long way about every pair. The highest bit says that it was asked.
+        for r in 0..ROWS {
+            p.stack.clear()
+            p.stand(r << ROW_SHIFT)
+            let bits: u64 = 0
+            if r != ALONE && r != 200 { for o in 0..50u32 { if p.parentheses(o.to_u8()) { bits = bits | (1u64 << o) } } }
+            p.rows[r] = bits | (1u64 << 63)
+        }
+        p.stack.clear()
+    }
+    p.quick = p.options.quick && !p.out.tagging && !p.options.nocasts && !p.options.inplace && !p.options.null && p.options.hide_exts && !p.options.force_hex && !p.options.force_dec && !p.options.flat && p.options.width <= WIDEST
+    p.stamp += 0x1_0000_0000
+    p.noting = false
+    // Without a choice made for a union, the field of one is never printed.
+    p.has_unions = !fd.unions.is_empty()
+    p.words.clear()
+    p.name_marks.clear()
+    p.used = 0
+    p.going = false
+}
+/// Put on the stack of the long way what stands above a place.
+priv fn Printer.stand(mut p: Printer, c: u32) {
+    let at = c >> ROW_SHIFT
+    if at < UNDER_HIDDEN { p.stack.push(standing((at / 3).to_u8(), at % 3)); return }
+    if at < 200 { p.stack.push(standing((at - UNDER_HIDDEN).to_u8(), 0)) }
+    if at != ALONE { p.stack.push(standing(HIDDEN, 0)) }
+}
+
+/// Before the long way writes anything: hand over the lines that are finished.
+@inline
+fn Printer.slow(mut p: Printer) {
+    if p.used > 0 && !p.out.trying { p.hand_over() }
+    p.going = false
+}
+fn Printer.hand_over(mut p: Printer) {
+    p.out.out.push_bytes(p.page[0..p.used])
+    p.used = 0
+}
+/// After the long way was used: can text be written here again? Not if tokens wait.
+priv fn Printer.go_on(mut p: Printer) -> bool {
+    p.going = p.quick && !p.out.queued && !p.out.trying && p.out.notes.is_empty() && !p.out.brace.is_some() && !p.out.rooms.is_empty()
+    p.going
+}
+@inline
+priv fn Printer.is_idle(mut p: Printer) -> bool { p.going || p.go_on() }
+
+const SPACES: u64 = 0x2020_2020_2020_2020
+/// Start a line after a line break and the present indentation, or `LOST`.
+@overflow(wrap)
+priv fn Printer.new_line(mut p: Printer) -> u64 {
+    if !p.is_idle() { p.limit = 0; return LOST }
+    let room = p.out.rooms[p.out.rooms.len() - 1]
+    if room <= 0 { p.limit = 0; return LOST }
+    p.marks_then = p.out.marks.len()
+    let n = p.used
+    if n > FULL { p.hand_over(); n = 0 }
+    store(mut p.page, n, 0x2020_2020_2020_200a)
+    let blanks = (p.out.width - room).to_i64().to_u64()
+    let k: u64 = 8
+    while k <= blanks { store(mut p.page, n + k, SPACES); k += 8 }
+    n += 1 + blanks
+    p.fresh = true
+    p.line_from = n
+    p.limit = n + room.to_u64()
+    n
+}
+/// Go on in the present line.
+@overflow(wrap)
+priv fn Printer.same_line(mut p: Printer) -> u64 {
+    if !p.is_idle() || p.out.room <= 0 { p.limit = 0; return LOST }
+    p.marks_then = p.out.marks.len()
+    let n = p.used
+    if n > FULL { p.hand_over(); n = 0 }
+    p.fresh = false
+    p.line_from = n
+    p.limit = n + p.out.room.to_u64()
+    n
+}
+/// The line is written up to `n`, and those after it are indented more if it `indents`. False if it has to be done again.
+@overflow(wrap)
+priv fn Printer.finish(mut p: Printer, n: u64, indents: bool) -> bool {
+    if n > p.limit { return false }
+    if p.noting { p.finish_long(n); return true }
+    p.out.room = (p.limit - n).to_i32()
+    p.out.after_text = true
+    p.used = n
+    if indents { p.out.write_indent() }
+    true
+}
+@cold
+priv fn Printer.finish_long(mut p: Printer, n: u64) {
+    p.noting = false
+    if p.fresh {
+        p.out.room = p.out.rooms[p.out.rooms.len() - 1]
+        p.out.after_text = false
+    }
+    p.out.break_line(p.page[0..n], p.line_from, p.marks_then)
+    if p.out.marking { for i in p.marks_then..p.out.marks.len() { p.out.marks[i].broken = true } }
+    p.used = 0
+}
+/// After `finish` said no: walk the line again with notes? False if only the long way can do it, and then it is as if nothing had been.
+@overflow(wrap)
+@cold
+priv fn Printer.once_more(mut p: Printer, n: u64) -> bool {
+    if p.limit > 0 { p.out.marks.truncate(p.marks_then) }
+    if p.noting || n >= LOST { p.noting = false; return false }
+    p.noting = true
+    p.out.told.clear()
+    p.limit = p.line_from + LONGEST
+    true
+}
+/// The same for lines that are not walked again.
+@cold
+priv fn Printer.give_line_back(mut p: Printer) -> bool { if p.limit > 0 { p.out.marks.truncate(p.marks_then) }; false }
+
+/// A new line at the present indentation.
+fn Printer.line(mut p: Printer) {
+    let n = p.new_line()
+    if !p.finish(n, false) { p.slow(); p.out.line(); return }
+    p.out.after_text = false
+}
+/// Several words, on a new line or in the present one. False if they do not fit, and then the long way knows where to break.
+fn Printer.quick_text(mut p: Printer, fresh: bool, s: [u8]) -> bool {
+    let n = if fresh { p.new_line() } else { p.same_line() }
+    let n = p.str(n, s)
+    p.finish(n, false)
+}
+/// One word on a line of its own.
+fn Printer.print_line(mut p: Printer, s: [u8]) {
+    let n = p.new_line()
+    let n = p.str(n, s)
+    if !p.finish(n, false) { p.slow(); p.out.line(); p.out.word(s) }
+}
+/// An opening brace after which lines are indented.
+fn Printer.open_brace(mut p: Printer, style: Brace) {
+    if style is .SkipLine {
+        // Usual for a function. Where one line can be written, there is room for a brace on the next.
+        let n = p.new_line()
+        if n <= p.limit {
+            p.used = n
+            let n = p.new_line()
+            let n = p.byte(n, '{')
+            assert p.finish(n, true)
+            return
+        }
+    }
+    if !(style is .SameLine) { p.line() }
+    if style is .SkipLine { p.line() }
+    let n = p.same_line()
+    let n = if style is .SameLine { p.word(n, 0x7b20, 2) } else { p.byte(n, '{') }
+    if p.finish(n, true) { return }
+    p.slow()
+    if style is .SameLine { p.out.spaces(1, 0) }
+    p.out.indent()
+    p.out.print(b"{")
+}
+/// The end of a function whose last lines were written here: one more line break. False if tokens wait.
+fn Printer.end_page(mut p: Printer) -> bool {
+    if !p.going || p.out.rooms.len() != 1 { return false }
+    let n = p.new_line()
+    if n > p.limit { return false }
+    p.used = n
+    p.hand_over()
+    p.going = false
+    p.out.rooms.clear()
+    p.out.after_text = false
+    p.tidy = !p.used_more
+    true
+}
+fn Printer.close_brace(mut p: Printer) {
+    if !p.is_idle() { p.slow(); p.out.close_brace_indent(); return }
+    p.out.rooms.truncate(p.out.rooms.len() - 1)
+    p.print_line(b"}")
+}
+@inline
+fn Printer.indent(mut p: Printer) { if p.is_idle() { p.out.write_indent() } else { p.slow(); p.out.indent() } }
+@inline
+fn Printer.unindent(mut p: Printer) { if p.is_idle() { p.out.rooms.truncate(p.out.rooms.len() - 1) } else { p.slow(); p.out.unindent() } }
+
+/// A statement with its semicolon, on a new line. False if nothing was printed, here and in the others.
+fn Printer.quick_statement(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32) -> bool {
+    let from = p.new_line()
+    loop {
+        let n = p.q_group(fd, env, op, p.mods, from)
+        let n = p.byte(n, ';')
+        if p.finish(n, false) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `if (...) {` or `if (...) goto ...;`, on a new line or after an `else`.
+fn Printer.quick_if(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32, after_else: bool) -> bool {
+    if !(p.options.brace_ifelse is .SameLine) { return false }
+    let jumps = fd.blocks[bl].kind is .IfGoto
+    let from = if after_else { p.same_line() } else { p.new_line() }
+    loop {
+        let n = if after_else { p.lead(from, 0x20, 1) } else { from }
+        let n = p.lead(n, 0x20_6669, 3)
+        let n = p.q_condition(fd, env, fd.blocks[bl].parts[0], p.mods | ONLY_BRANCH, n)
+        let n = if jumps { let k = p.lead(n, 0x20, 1); p.q_goto(fd, env, fd.blocks[bl].target, fd.blocks[bl].target_kind, k) } else { p.brace(n, true) }
+        if p.finish(n, !jumps) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `while (...) {`
+fn Printer.quick_while(mut p: Printer, fd: ir.Fd, env: ir.Env, cond: u32) -> bool {
+    if !(p.options.brace_loop is .SameLine) { return false }
+    let from = p.new_line()
+    loop {
+        // while, with a space
+        let n = p.lead(from, 0x20_656c_6968_77, 6)
+        let n = p.start(n, true)
+        let n = p.q_condition(fd, env, cond, p.mods | COMMA_SEPARATE, n)
+        let n = p.stop(n, true)
+        let n = p.brace(n, true)
+        if p.finish(n, true) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// ` while (...);` after the brace of a `do`.
+fn Printer.quick_until(mut p: Printer, fd: ir.Fd, env: ir.Env, body: u32) -> bool {
+    let from = p.same_line()
+    loop {
+        let n = p.lead(from, 0x20, 1)
+        let n = p.lead(n, 0x20_656c_6968_77, 6)
+        let n = p.q_condition(fd, env, body, p.mods | ONLY_BRANCH, n)
+        let n = p.last(n, ';')
+        if p.finish(n, false) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `for (...; ...; ...) {`
+fn Printer.quick_for(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) -> bool {
+    if !(p.options.brace_loop is .SameLine) { return false }
+    let m = p.mods | COMMA_SEPARATE
+    let from = p.new_line()
+    loop {
+        // for, with a space
+        let n = p.lead(from, 0x2072_6f66, 4)
+        let n = p.start(n, true)
+        let n = if fd.blocks[bl].extra[0] != ir.NONE { p.q_group(fd, env, fd.blocks[bl].extra[0], m, n) } else { n }
+        let n = p.lead(n, 0x203b, 2)
+        let n = p.q_condition(fd, env, fd.blocks[bl].parts[0], m, n)
+        let n = p.lead(n, 0x203b, 2)
+        let n = p.q_group(fd, env, fd.blocks[bl].extra[1], m, n)
+        let n = p.stop(n, true)
+        let n = p.brace(n, true)
+        if p.finish(n, true) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `switch(...) {`
+fn Printer.quick_switch(mut p: Printer, fd: ir.Fd, env: ir.Env, root: u32) -> bool {
+    if !(p.options.brace_switch is .SameLine) { return false }
+    let bl = root
+    while fd.blocks[bl].kind is .Copy { bl = fd.blocks[bl].copy_of }
+    if !(fd.blocks[bl].kind is .Basic) { return false }
+    let op = fd.last_op(bl)
+    if op == ir.NONE || fd.ops[op].code != ir.opc.BRANCHIND || fd.op_does_special_printing(op) { return false }
+    let from = p.new_line()
+    loop {
+        // switch
+        let n = p.word(from, 0x6863_7469_7773, 6)
+        let n = p.start(n, true)
+        let n = p.q_value(fd, env, fd.input(op, 0), op, p.mods | ONLY_BRANCH | COMMA_SEPARATE | NOTHING_ABOVE, n)
+        let n = p.stop(n, true)
+        let n = p.brace(n, false)
+        if p.finish(n, false) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `case ...:`, for a number.
+fn Printer.quick_case(mut p: Printer, fd: ir.Fd, ty: u32, value: u64) -> bool {
+    let n = p.new_line()
+    // case, with a space
+    let n = p.word(n, 0x20_6573_6163, 5)
+    let n = p.q_plain_constant(fd, ty, value, n)
+    let n = p.byte(n, ':')
+    p.finish(n, false) || p.give_line_back()
+}
+/// A jump, on a new line.
+fn Printer.quick_goto(mut p: Printer, fd: ir.Fd, env: ir.Env, to: u32, kind: u32) -> bool {
+    let n = p.new_line()
+    let n = p.q_goto(fd, env, to, kind, n)
+    p.finish(n, false) || p.give_line_back()
+}
+/// `emitGotoStatement`.
+priv fn Printer.q_goto(mut p: Printer, fd: ir.Fd, env: ir.Env, to: u32, kind: u32, n: u64) -> u64 {
+    let n = p.start(n, false)
+    // break
+    let n = if kind == ir.bf.BREAK_GOTO { p.word(n, 0x6b61_6572_62, 5) }
+        else if kind == ir.bf.CONTINUE_GOTO { p.str(n, b"continue") }
+        // goto, with a space
+        else if kind == ir.bf.GOTO_GOTO { let k = p.lead(n, 0x20_6f74_6f67, 5); p.q_label(fd, env, to, k) }
+        else { LOST }
+    let n = p.last(n, ';')
+    p.stop(n, false)
+}
+/// `emitLabel`.
+priv fn Printer.q_label(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32, n: u64) -> u64 {
+    let leaf = fd.get_front_leaf(bl)
+    if leaf == ir.NONE { return n }
+    let b = fd.blocks[leaf].copy_of
+    let a = fd.get_entry_addr(b)
+    let special = fd.blocks[b].has_special_label()
+    if fd.label_of(leaf).1 > 0 { return LOST }
+    if !special && fd.blocks[b].kind is .Basic {
+        p.ask(fd, symbols.ask.LABEL, local_scope(fd), a, 1)
+        let s = label_at(fd, local_scope(fd), a)
+        if s != ir.NONE { return p.str(n, shown_name(fd, s)) }
+    }
+    if special || !is_plain_space(fd, a.space) { return LOST }
+    let n = p.word(n, 0x5f65_646f_63, 5)
+    let n = p.byte(n, env.arch.machine.spaces[a.space].shortcut)
+    p.address(n, a.offset)
+}
+/// The label of a block, at the start of a line.
+fn Printer.quick_label(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) -> bool {
+    if !p.is_idle() { return false }
+    let top = p.out.rooms.len() - 1
+    let room = p.out.rooms[top]
+    p.out.rooms[top] = p.out.width
+    let n = p.new_line()
+    p.out.rooms[top] = room
+    let n = p.q_label(fd, env, bl, n)
+    let n = p.byte(n, ':')
+    p.finish(n, false) || p.give_line_back()
+}
+
+/// The function's own declaration, on a new line.
+fn Printer.quick_declaration(mut p: Printer, fd: ir.Fd, env: ir.Env) -> bool {
+    p.ask_function(fd.addr)
+    let f = function_symbol(fd, fd.addr)
+    let own = fd.store.kind is .Symbols
+    let count = if own { fd.num_param_symbols().to_u64() } else { fd.proto.ins.len() }
+    let from = p.new_line()
+    loop {
+        let n = p.start(from, false)
+        let n = p.start(n, false)
+        let n = p.q_type(fd, env, if fd.proto.out.ty == types.NONE { VOID } else { fd.proto.out.ty }, n)
+        let n = p.stop(n, false)
+        let n = p.lead(n, 0x20, 1)
+        if p.options.convention {
+            let model = printed_model(fd, env)
+            if model.len() > 0 {
+                n = p.str(n, model)
+                n = p.lead(n, 0x20, 1)
+            }
+        }
+        let n = p.start(n, false)
+        let n = if f == ir.NONE { p.str(n, fd.name) } else { p.q_symbol(fd, f, n) }
+        let n = p.bracket(n, '(', BREAK | 0xa00)
+        p.scope = local_scope(fd)
+        // void
+        if count == 0 { n = p.word(n, 0x6469_6f76, 4) }
+        for i in 0..count {
+            if i > 0 { n = p.byte(n, ',') }
+            n = if own { p.q_variable(fd, env, fd.param_symbol(i.to_u32()), n) } else { p.q_type(fd, env, fd.proto.ins[i].ty, n) }
+        }
+        if fd.proto.flags & types.FP_DOTDOTDOT != 0 {
+            if count != 0 { n = p.sign(n, ',') }
+            n = p.word(n, 0x2e_2e2e, 3)
+        }
+        let n = p.stop(n, true)
+        let n = p.stop(n, false)
+        let n = p.stop(n, false)
+        if p.finish(n, false) { return true }
+        p.scope = ir.NONE
+        if !p.once_more(n) { return false }
+    }
+}
+/// The declaration of a variable, with its semicolon, on a new line.
+fn Printer.quick_declared(mut p: Printer, fd: ir.Fd, env: ir.Env, s: u32) -> bool {
+    let from = p.new_line()
+    loop {
+        let n = p.q_variable(fd, env, s, from)
+        let n = p.byte(n, ';')
+        if p.finish(n, false) { return true }
+        if !p.once_more(n) { return false }
+    }
+}
+/// `emitVarDecl`.
+priv fn Printer.q_variable(mut p: Printer, fd: ir.Fd, env: ir.Env, s: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    if s == ir.NONE { return LOST }
+    let ty = symbol(fd, s).ty
+    let k = p.type_entry(fd, env, ty, n)
+    if k.mark != ir.NONE {
+        // A name and stars, after which no space is needed.
+        let end = p.q_shown(k, n)
+        let at = if k.mark == 0 { p.byte(end, ' ') } else { end }
+        if p.noting { p.tell(n, BEGIN); p.tell_type(k, n, end, GAP) }
+        let at = p.q_symbol(fd, s, at)
+        if p.noting { for i in 0..k.mark + 2 { let _ = i; p.tell(at, END) } }
+        return at
+    }
+    if p.noting { return LOST }
+    p.open_long(NOTHING_ABOVE, n)
+    let r = try p.known_type(fd, env, ty)
+    let marked = !p.out.waiting.is_empty()
+    p.drop_long()
+    if r is .Ok(k) && !marked {
+        let at = k.at.to_u64()
+        let middle = at + k.before.to_u64()
+        let n = put(mut p.page, p.limit, n, p.type_text.view_range(at, middle))
+        let n = p.q_symbol(fd, s, n)
+        return put(mut p.page, p.limit, n, p.type_text.view_range(middle, middle + k.after.to_u64()))
+    }
+    LOST
+}
+
+// ---- Asking the long way
+
+/// Only while nothing waits, so for a place within the limit. Everything until `close_long` is written by the long way, as if it stood at `c`, and at `n` in the line.
+@cold
+@overflow(wrap)
+priv fn Printer.open_long(mut p: Printer, c: u32, n: u64) {
+    p.stand(c)
+    p.going = false
+    p.out.noting = false
+    p.out.trying = true
+    p.out.long = false
+    p.room_then = p.out.room
+    p.out.room = if n > p.limit { 0 } else { (p.limit - n).to_i32() }
+}
+priv fn Printer.drop_long(mut p: Printer) {
+    p.out.text.clear()
+    p.out.waiting.clear()
+    p.out.trying = false
+    p.out.noting = false
+    p.going = true
+    p.out.room = p.room_then
+    p.stack.clear()
+    p.todo.clear()
+    p.claimed = 0
+}
+/// The same for a part of the line, with notes if they are wanted.
+@cold
+@overflow(wrap)
+priv fn Printer.open_part(mut p: Printer, c: u32, n: u64) {
+    p.open_long(c, n)
+    p.out.noting = p.noting
+    p.out.told_at = (n - p.line_from).to_u32()
+}
+/// Copy what it wrote.
+@cold
+@overflow(wrap)
+priv fn Printer.close_long(mut p: Printer, failed: bool, n: u64) -> u64 {
+    let end = if failed { LOST } else if p.out.long { if p.noting || n > p.limit { LOST } else { p.limit + 1 } } else { put(mut p.page, p.limit, n, p.out.text) }
+    if p.out.marking && end <= p.limit {
+        let base = (p.out.out.len() + n).to_u32()
+        for m in p.out.waiting { p.out.marks.push(share.Mark { at: m.at + base, ..m }) }
+    }
+    p.drop_long()
+    end
+}
+@cold
+priv fn Printer.long_value(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    p.open_part(c, n)
+    p.push_vn(vn, op, mods_of(c))
+    let r = try p.recurse(fd, env)
+    p.close_long(r is .Err(_), n)
+}
+@cold
+priv fn Printer.long_name(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    p.open_part(c, n)
+    let r = try p.push_symbol_detail(fd, env, vn, op, c & WRITTEN == 0)
+    p.close_long(r is .Err(_), n)
+}
+@cold
+priv fn Printer.long_def(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    p.open_part(c, n)
+    let saved = p.mods
+    p.mods = mods_of(c)
+    let r = try {
+        p.push_def(fd, env, op, reader)?
+        p.recurse(fd, env)?
+    }
+    p.mods = saved
+    p.close_long(r is .Err(_), n)
+}
+
+// ---- Expressions
+
+/// `emitExpression` as a group of its own.
+priv fn Printer.q_group(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, mods: u32, n: u64) -> u64 {
+    let n = p.start(n, false)
+    let n = p.q_expression(fd, env, op, mods, n)
+    p.stop(n, false)
+}
+/// `emitExpression`.
+priv fn Printer.q_expression(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, mods: u32, n: u64) -> u64 {
+    if fd.op_does_special_printing(op) {
+        if n > p.limit { return n }
+        p.open_part(NOTHING_ABOVE, n)
+        let saved = p.mods
+        p.mods = mods
+        let r = try p.emit_expression(fd, env, op)
+        p.mods = saved
+        return p.close_long(r is .Err(_), n)
+    }
+    let out = fd.ops[op].out
+    if out == ir.NONE { return if fd.ops[op].code == ir.opc.CBRANCH { p.q_cbranch(fd, env, op, mods, n) } else { p.q_def(fd, env, op, ir.NONE, mods | NOTHING_ABOVE, n) } }
+    let n = p.start(n, false)
+    let n = p.q_name(fd, env, out, op, WRITTEN | row(ASSIGNMENT, 0), n)
+    let n = p.between(n, IS)
+    let n = p.q_def(fd, env, op, ir.NONE, mods | row(ASSIGNMENT, 1), n)
+    p.stop(n, false)
+}
+
+/// The branch of a block, or all of it, as a condition.
+priv fn Printer.q_condition(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32, mods: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    let b = bl
+    let labels = false
+    loop {
+        if fd.blocks[b].kind is .Copy {
+            if mods & ONLY_BRANCH == 0 && fd.blocks[b].is_unstructured_target() { labels = true }
+            b = fd.blocks[b].copy_of
+        } else if fd.blocks[b].kind is .List && !fd.blocks[b].parts.is_empty() && (mods & ONLY_BRANCH != 0 || fd.blocks[b].parts.len() == 1) { b = fd.blocks[b].parts[fd.blocks[b].parts.len() - 1] }
+        else { break }
+    }
+    if labels {}
+    else if fd.blocks[b].kind is .Basic {
+        if mods & ONLY_BRANCH != 0 {
+            let op = fd.last_op(b)
+            if op != ir.NONE && fd.ops[op].code == ir.opc.CBRANCH { return p.q_cbranch(fd, env, op, mods, n) }
+        } else if mods & (COMMA_SEPARATE | NO_BRANCH) == COMMA_SEPARATE && !p.notes.inside { return p.q_list(fd, env, b, mods, n) }
+    } else if fd.blocks[b].kind is .Condition && mods & (ONLY_BRANCH | COMMA_SEPARATE) != 0 && mods & NO_BRANCH == 0 {
+        let n = p.start(n, true)
+        let n = p.q_condition(fd, env, fd.blocks[b].parts[0], mods, n)
+        let n = p.between(n, BETWEEN[if fd.blocks[b].extra[0] == ir.opc.BOOL_AND.to_u32() { BOOLEAN_AND } else { BOOLEAN_OR }])
+        let n = p.start(n, true)
+        let n = p.q_condition(fd, env, fd.blocks[b].parts[1], (mods & ~ONLY_BRANCH) | COMMA_SEPARATE, n)
+        let n = p.stop(n, true)
+        return p.stop(n, true)
+    }
+    p.open_part(NOTHING_ABOVE, n)
+    let r = try p.emit_with(fd, env, bl, mods)
+    p.close_long(r is .Err(_), n)
+}
+/// All statements of a block, with commas.
+priv fn Printer.q_list(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32, mods: u32, n: u64) -> u64 {
+    let first = true
+    let place = p.shown_ops.start(fd, bl)
+    let op = p.shown_ops.next(fd, mut place)
+    let at = n
+    while op != ir.NONE {
+        if fd.ops[op].code != ir.opc.BRANCH && !is_told(fd, op) {
+            if !first { at = p.lead(at, 0x202c, 2) }
+            at = p.q_group(fd, env, op, mods, at)
+            first = false
+        }
+        op = p.shown_ops.next(fd, mut place)
+    }
+    at
+}
+priv fn Printer.q_cbranch(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, mods: u32, n: u64) -> u64 {
+    let paren = mods & COMMA_SEPARATE == 0
+    let vn = fd.input(op, 1)
+    let n = p.start(n, paren)
+    let flip = fd.ops[op].flags & ir.of.BOOLEAN_FLIP != 0
+    let n = if flip && !can_negate(fd, vn) { p.q_prefix(fd, env, vn, op, BOOLEAN_NOT, '!', mods | NOTHING_ABOVE, n) } else { p.q_value(fd, env, vn, op, mods | NOTHING_ABOVE | (if flip { NEGATE } else { 0 }), n) }
+    p.stop(n, paren)
+}
+
+/// A value that `op` reads.
+priv fn Printer.q_value(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    let fl = fd.vars[vn].flags
+    if fl & ir.vf.IMPLIED != 0 { if p.has_unions && fd.has_implied_field(vn) { p.long_value(fd, env, vn, op, c, n) } else { p.q_def(fd, env, fd.vars[vn].def, op, c, n) } }
+    else if fl & (ir.vf.CONSTANT | ir.vf.ANNOTATION) == 0 { p.q_name(fd, env, vn, op, c, n) }
+    else { p.q_constant(fd, env, vn, op, c, n) }
+}
+
+/// The name of a variable, looked up once for each HighVariable.
+priv fn Printer.q_name(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    let h = fd.high(vn)
+    let slot = h & (SLOTS - 1)
+    if p.shown[slot].key != p.stamp | h.to_u64() { p.learn_name(fd, env, vn, op, h, n) }
+    let k = p.shown[slot]
+    let len = k.len
+    if len == ODD { return p.q_part(fd, env, vn, op, c, n) }
+    if k.mark != ir.NONE {
+        let m = p.name_marks[k.mark]
+        p.out.marks.push(share.Mark { at: m.at + (p.out.out.len() + n).to_u32(), ..m })
+    }
+    if len <= 16 { return p.sixteen(n, k.a, k.b, len.to_u64()) }
+    let from = k.a
+    put(mut p.page, p.limit, n, p.words.view_range(from, from + len.to_u64()))
+}
+/// `pushSymbolDetail` for a variable that is not all of its symbol.
+priv fn Printer.q_part(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    let r: (u32, i32) = high_symbol(fd, vn) catch { _ => (ir.NONE, 0) }
+    let s = r.0
+    if s == ir.NONE || p.scopes_before(fd, s) != 0 || symbol(fd, s).show & symbols.show.MERGE_PROBLEMS != 0 || !p.steps.is_empty() { return p.long_name(fd, env, vn, op, c, n) }
+    let off = if r.1 == -1 { 0 } else { r.1 }
+    let size = fd.vars[vn].size.to_i32()
+    if off + size > fd.types.at(symbol(fd, s).ty).size { return p.long_name(fd, env, vn, op, c, n) }
+    let reading = c & WRITTEN == 0
+    let cast = p.partial_steps(fd, s, off, size, vn, op, if reading { slot_of(fd, op, vn) } else { -1 }, reading) catch { _ => return LOST }
+    let end = p.steps.len()
+    // The outermost step comes last. `parens` has a bit for each that needs them.
+    let parens: u64 = 0
+    let around = c
+    let at = n
+    if cast != ir.NONE {
+        if p.needs_paren(c, TYPECAST) { parens = 1u64 << 63 }
+        at = p.start(at, parens != 0)
+        at = p.q_cast_to(fd, env, cast, at)
+        around = row(TYPECAST, 1)
+    }
+    if end > 60 { p.steps.clear(); return LOST }
+    let i = end
+    while i > 0 {
+        i -= 1
+        let paren = p.needs_paren(around, p.steps[i].oper)
+        if paren { parens = parens | (1u64 << i) }
+        at = p.start(at, paren)
+        around = row(p.steps[i].oper, 0)
+    }
+    at = p.q_symbol(fd, s, at)
+    for k in 0..end {
+        let x = p.steps[k]
+        if x.oper == MEMBER {
+            at = p.between(at, DOT)
+            if x.holder != ir.NONE { at = p.str(at, fd.types.at(x.holder).fields[x.field].name) }
+            else if x.size > 0 && x.offset >= 0 {
+                at = p.byte(at, '_')
+                at = p.decimal(at, x.offset.to_u64())
+                at = p.byte(at, '_')
+                at = p.decimal(at, x.size.to_u32().to_u64())
+                at = p.byte(at, '_')
+            } else { at = LOST }
+        } else {
+            at = p.bracket(at, '[', BREAK)
+            at = if x.offset >= 0 { p.q_number(x.offset.to_u64(), at) } else { LOST }
+            at = p.last(at, ']')
+            if p.noting { p.tell(at, END) }
+        }
+        at = p.stop(at, (parens >> k) & 1 != 0)
+    }
+    p.steps.clear()
+    if cast != ir.NONE { at = p.stop(at, parens >> 63 != 0) }
+    at
+}
+/// Keep a text for later.
+priv fn Printer.keep(mut p: Printer, mut k: Shown, s: [u8]) {
+    k.len = s.len().to_u32()
+    if s.len() <= 16 {
+        let w = two_words(s)
+        k.a = w.0
+        k.b = w.1
+    } else {
+        k.a = p.words.len()
+        for c in s { p.words.push(c) }
+    }
+}
+priv fn Printer.learn_name(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, h: u32, n: u64) {
+    let k = Shown { key: p.stamp | h.to_u64(), len: ODD }
+    let slot = h & (SLOTS - 1)
+    p.shown[slot] = k
+    let r = high_symbol(fd, vn) catch { _ => return }
+    let s = r.0
+    // The same for each use only if the variable is all of its symbol, and nothing has to be said before the name.
+    if s != ir.NONE && (r.1 != -1 || fd.types.at(symbol(fd, s).ty).has(types.T_NEEDS_RESOLUTION) || p.scopes_before(fd, s) != 0) { return }
+    if s != ir.NONE && symbol(fd, s).show & symbols.show.MERGE_PROBLEMS == 0 && !p.is_name_marked(fd, s) {
+        p.keep(mut k, shown_name(fd, s))
+        p.shown[slot] = k
+        return
+    }
+    let limit = p.limit
+    p.limit = n + 0xffff
+    p.open_long(NOTHING_ABOVE, n)
+    p.limit = limit
+    let e = try p.push_symbol_detail(fd, env, vn, op, true)
+    if e is .Ok(_) && p.out.waiting.len() <= 1 {
+        if p.out.waiting.len() == 1 {
+            k.mark = p.name_marks.len().to_u32()
+            p.name_marks.push(p.out.waiting[0])
+        }
+        let text = std.mem.take(mut p.out.text)
+        p.keep(mut k, text)
+        p.out.text = move text
+    }
+    p.drop_long()
+    p.shown[slot] = k
+}
+/// Does the name of a symbol stand for an address, and is that asked for?
+priv fn Printer.is_name_marked(p: Printer, fd: ir.Fd, s: u32) -> bool { p.out.marking && symbol(fd, s).first != ir.NONE && (is_global(fd, symbol(fd, s).scope) || has_long_number(shown_name(fd, s))) }
+/// Do eight hexadecimal digits end it?
+priv fn has_long_number(s: [u8]) -> bool {
+    if s.len() < 8 { return false }
+    for i in s.len() - 8..s.len() { if !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')) { return false } }
+    true
+}
+/// A symbol by itself, `pushSymbol` for no varnode or for one that shares its name with no other.
+priv fn Printer.q_symbol(mut p: Printer, fd: ir.Fd, s: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    if p.scopes_before(fd, s) != 0 { return LOST }
+    if !p.is_name_marked(fd, s) { return p.str(n, shown_name(fd, s)) }
+    p.open_long(NOTHING_ABOVE, n)
+    p.append_name(fd, s)
+    p.close_long(false, n)
+}
+
+/// How a type is written by itself, looked up once.
+@inline
+priv fn Printer.type_entry(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, n: u64) -> Shown {
+    let slot = ty & (SLOTS - 1)
+    if p.casts[slot].key != p.stamp | ty.to_u64() { p.learn_type(fd, env, ty, n) }
+    p.casts[slot]
+}
+/// The text of an entry.
+priv fn Printer.q_shown(mut p: Printer, k: Shown, n: u64) -> u64 { if k.len <= 16 { p.sixteen(n, k.a, k.b, k.len.to_u64()) } else { put(mut p.page, p.limit, n, p.words.view_range(k.a, k.a + k.len.to_u64())) } }
+/// A type by itself.
+priv fn Printer.q_type(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    let k = p.type_entry(fd, env, ty, n)
+    if k.len == ODD { return LOST }
+    if p.noting { return p.told_type(fd, env, ty, k, n) }
+    p.q_shown(k, n)
+}
+/// The same with notes.
+@cold
+priv fn Printer.told_type(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, k: Shown, n: u64) -> u64 {
+    if k.mark == ir.NONE {
+        p.open_part(NOTHING_ABOVE, n)
+        let r = try p.push_type(fd, env, ty)
+        return p.close_long(r is .Err(_), n)
+    }
+    let end = p.q_shown(k, n)
+    p.tell_type(k, n, end, BREAK)
+    for i in 0..k.mark + 1 { let _ = i; p.tell(end, END) }
+    end
+}
+/// A type from `n` to `end` that is a name and stars: a group for the name, `behind` after it if there are no stars, and in the group one for
+/// each star. They are left open.
+@cold
+@overflow(wrap)
+priv fn Printer.tell_type(mut p: Printer, k: Shown, n: u64, end: u64, behind: u32) {
+    if end > p.limit { return }
+    p.tell(n, BEGIN)
+    let at = end - k.mark.to_u64()
+    if k.mark == 0 { p.tell(end, behind) } else { p.tell(at - 1, GAP) }
+    for i in 0..k.mark.to_u64() { p.tell(at + i, BEGIN); p.tell(at + i + 1, BREAK) }
+}
+priv fn Printer.learn_type(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, n: u64) {
+    let k = Shown { key: p.stamp | ty.to_u64(), len: ODD }
+    let slot = ty & (SLOTS - 1)
+    let at = ty
+    let stars: u32 = 0
+    let plain = false
+    while at != VOID {
+        let t = fd.types.at(at)
+        plain = t.name.len() != 0
+        if plain || t.meta != types.TYPE_PTR { break }
+        at = t.elem
+        stars += 1
+    }
+    if at == VOID || plain {
+        let name: [u8] = if at == VOID { "void" } else { fd.types.at(at).display }
+        p.keep_type(mut k, name, stars)
+        p.casts[slot] = k
+        return
+    }
+    p.open_long(NOTHING_ABOVE, n)
+    let r = try p.known_type(fd, env, ty)
+    // The size of an array can be a number that has to be marked.
+    if r is .Ok(t) && p.out.waiting.is_empty() {
+        let from = (t.at + t.before + t.after).to_u64()
+        k.a = p.words.len()
+        k.len = t.alone
+        for i in from..from + t.alone.to_u64() { p.words.push(p.type_text.byte(i)) }
+        p.take_words(mut k)
+    }
+    p.drop_long()
+    p.casts[slot] = k
+}
+/// A type that is this name and so many stars.
+fn Printer.keep_type(mut p: Printer, mut k: Shown, name: [u8], stars: u32) {
+    let len = name.len() + (if stars > 0 { stars.to_u64() + 1 } else { 0 })
+    // For `told_type`.
+    k.mark = stars
+    if len <= 16 && stars < 8 {
+        let w = two_words(name)
+        k.a = w.0
+        k.b = w.1
+        k.len = len.to_u32()
+        if stars > 0 { join(mut k, name.len(), 0x2a2a_2a2a_2a2a_2a20u64 & (std.u64.MAX >> (8 * (7 - stars)).to_u64())) }
+    } else {
+        k.a = p.words.len()
+        k.len = len.to_u32()
+        for c in name { p.words.push(c) }
+        if stars > 0 { p.words.push(' ') }
+        for i in 0..stars { let _ = i; p.words.push('*') }
+        p.take_words(mut k)
+    }
+}
+/// A short text at the end of `words` goes into the entry itself.
+priv fn Printer.take_words(mut p: Printer, mut k: Shown) {
+    if k.len > 16 { return }
+    let from = k.a
+    let w = two_words(p.words.view_range(from, from + k.len.to_u64()))
+    k.a = w.0
+    k.b = w.1
+    p.words.truncate(from)
+}
+/// Put `v` behind the first `len` characters.
+@overflow(wrap)
+priv fn join(mut k: Shown, len: u64, v: u64) {
+    if len >= 8 { k.b = k.b | (if len == 16 { 0 } else { v << (8 * (len - 8)) }) } else {
+        k.a = k.a | (v << (8 * len))
+        if len > 0 { k.b = v >> (8 * (8 - len)) }
+    }
+}
+
+/// `pushConstant` for the common types.
+priv fn Printer.q_constant(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    let h = fd.high(vn)
+    if fd.vars[vn].flags & ir.vf.ANNOTATION != 0 || h == ir.NONE { return p.long_value(fd, env, vn, op, c, n) }
+    let named = if fd.highs[h].highflags & ir.hf.SYMBOLDIRTY == 0 { fd.highs[h].symbol } else { stale_symbol(fd, h).0 }
+    let ty = known_high_type(fd, vn)
+    let t = fd.types.at(ty)
+    if named != ir.NONE || t.flags & (types.T_NEEDS_RESOLUTION | types.T_FORMAT | types.T_ENUM) != 0 || fd.is_long_print(vn) { return p.long_value(fd, env, vn, op, c, n) }
+    let number = number_of(fd, vn)
+    if number != 0 && p.out.marking { return p.q_numbered(fd, env, vn, op, c, n, number) }
+    let v = fd.vars[vn].off(fd)
+    let unsigned = fd.is_unsigned_print(vn)
+    let end = p.q_plain_constant(fd, ty, v, n)
+    if end != LOST { return if unsigned && (t.meta == types.TYPE_UINT || t.meta == types.TYPE_UNKNOWN) { p.byte(end, 'U') } else { end } }
+    if unsigned { return p.long_value(fd, env, vn, op, c, n) }
+    if t.meta == types.TYPE_INT || t.meta == types.TYPE_UINT { return p.q_character(ty, t.size, v, fd, env, vn, op, c, n) }
+    if t.meta != types.TYPE_PTR { return p.long_value(fd, env, vn, op, c, n) }
+    let e = fd.types.at(t.elem)
+    if e.is_char_print() || e.meta == types.TYPE_CODE {
+        let end = p.q_target(fd, env, ty, v, n)
+        if end != 0 { return end }
+    }
+    let paren = p.needs_paren(c, TYPECAST)
+    let n = p.start(n, paren)
+    let n = p.q_cast_to(fd, env, ty, n)
+    let n = p.word(n, 0x7830, 2)
+    let n = p.q_hex(v, n)
+    p.stop(n, paren)
+}
+/// The same for a constant with a number in the function's trail: its whole spelling gets a mark. What is not spelled by value and type
+/// alone goes the long way, which pins it.
+@inline(never)
+priv fn Printer.q_numbered(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64, number: u32) -> u64 {
+    let ty = known_high_type(fd, vn)
+    let t = fd.types.at(ty)
+    let v = marked_value(fd, vn)
+    let unsigned = fd.is_unsigned_print(vn)
+    let special = t.flags & (types.T_CHAR | types.T_UTF16 | types.T_UTF32 | types.T_OPAQUE_STRING) != 0
+    let whole = t.meta == types.TYPE_INT || t.meta == types.TYPE_UINT || t.meta == types.TYPE_UNKNOWN
+    let marks = p.out.marks.len()
+    if whole && !special {
+        let end = p.q_plain_constant(fd, ty, v, n)
+        p.out.marks.truncate(marks)
+        p.note_number(n, end, v, number, num.Form { base: .Best, size: t.size.to_u8(), signed: t.meta == types.TYPE_INT })
+        return if unsigned && t.meta != types.TYPE_INT { p.byte(end, 'U') } else { end }
+    }
+    if unsigned || t.meta != types.TYPE_PTR || fd.types.at(t.elem).is_char_print() || fd.types.at(t.elem).meta == types.TYPE_CODE { return p.long_value(fd, env, vn, op, c, n) }
+    let paren = p.needs_paren(c, TYPECAST)
+    let n = p.start(n, paren)
+    let n = p.q_cast_to(fd, env, ty, n)
+    let from = n
+    marks = p.out.marks.len()
+    let n = p.word(n, 0x7830, 2)
+    let n = p.q_hex(v, n)
+    p.out.marks.truncate(marks)
+    p.note_number(from, n, v, number, num.Form { base: .Hex, size: t.size.to_u8() })
+    p.stop(n, paren)
+}
+priv fn Printer.note_number(mut p: Printer, n: u64, end: u64, value: u64, number: u32, form: num.Form) {
+    if end <= p.limit { p.out.marks.push(share.Mark { at: (p.out.out.len() + n).to_u32(), len: (end - n).to_u32(), kind: .Hex, value, number, form }) }
+}
+/// Something was decided by what is at the address that a constant is.
+@inline(never)
+fn Printer.pin_place(mut p: Printer, number: u32) {
+    if number != 0 && p.out.marking { p.out.marks.push(share.Mark { at: p.out.out.len().to_u32(), len: 0, kind: .Hex, value: 0, number, form: num.Form { base: .Place } }) }
+}
+/// Something was decided by the value of a constant: no other one may have its place.
+@inline(never)
+fn Printer.pin(mut p: Printer, number: u32) {
+    if number != 0 && p.out.marking { p.out.marks.push(share.Mark { at: p.out.out.len().to_u32(), len: 0, kind: .Hex, value: 0, number }) }
+}
+/// `pushCharConstant`, for a type without a format.
+priv fn Printer.q_character(mut p: Printer, ty: u32, size: i32, v: u64, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, c: u32, n: u64) -> u64 {
+    if !fd.types.at(ty).is_char_print() || (size == 1 && v >= 0x80) { return p.long_value(fd, env, vn, op, c, n) }
+    if size > 1 { p.wide.push_byte('L') }
+    p.wide.push_byte('\'')
+    num.push_character(mut p.wide, v.to_i32())
+    p.wide.push_byte('\'')
+    let n = put(mut p.page, p.limit, n, p.wide)
+    p.wide.clear()
+    n
+}
+/// A pointer to a string or a function of the program, as that. 0 if there is none.
+priv fn Printer.q_target(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, v: u64, n: u64) -> u64 {
+    let e = fd.types.at(ty).elem
+    p.open_long(NOTHING_ABOVE, n)
+    let r = if fd.types.at(e).is_char_print() { try p.push_string_pointer(fd, env, v, ty) } else { try p.push_function_pointer(fd, env, v) }
+    let there = match r { .Ok(there) => there, .Err(_) => true }
+    if !there { p.drop_long(); return 0 }
+    p.close_long(r is .Err(_), n)
+}
+/// A constant that is a number and nothing else, or `LOST`.
+@overflow(wrap)
+priv fn Printer.q_plain_constant(mut p: Printer, fd: ir.Fd, ty: u32, value: u64, n: u64) -> u64 {
+    let t = fd.types.at(ty)
+    if t.flags & (types.T_NEEDS_RESOLUTION | types.T_FORMAT | types.T_ENUM | types.T_CHAR | types.T_UTF16 | types.T_UTF32 | types.T_OPAQUE_STRING) != 0 { return LOST }
+    let meta = t.meta
+    if meta == types.TYPE_UINT || meta == types.TYPE_UNKNOWN { return p.q_number(value, n) }
+    if meta == types.TYPE_INT {
+        let flip = value ^ num.mask(t.size.to_u32())
+        if flip >= value { return p.q_number(value, n) }
+        let n = p.byte(n, '-')
+        return p.q_number(flip + 1, n)
+    }
+    if meta == types.TYPE_BOOL { return if value != 0 { p.word(n, 0x6575_7274, 4) } else { p.word(n, 0x65_736c_6166, 5) } }
+    LOST
+}
+@overflow(wrap)
+priv fn Printer.q_number(mut p: Printer, v: u64, n: u64) -> u64 {
+    if v <= 10 { return if v == 10 { p.word(n, 0x3031, 2) } else { p.byte(n, '0' + v.to_u8()) } }
+    if num.is_decimal(v) {
+        let end = p.decimal(n, v)
+        if v >= share.SMALL && p.out.marking { p.note(n, end, .Decimal, v) }
+        return end
+    }
+    let n = p.word(n, 0x7830, 2)
+    p.q_hex(v, n)
+}
+@inline
+priv fn Printer.q_hex(mut p: Printer, v: u64, n: u64) -> u64 {
+    let end = p.hex(n, v, 0)
+    if v >= share.SMALL && p.out.marking { p.note(n, end, .Hex, v) }
+    end
+}
+
+/// `TypeOp::push`.
+priv fn Printer.q_def(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    if n > p.limit { return n }
+    let code = fd.ops[op].code
+    let how = SHAPES[code]
+    if how.0 == 1 {
+        let oper = how.1
+        let m = c
+        if m & NEGATE != 0 {
+            m = m & ~NEGATE
+            oper = OPERS[oper].negate
+            if oper == NO_OPER { return LOST }
+        }
+        return p.q_binary(fd, env, op, oper, m, n)
+    }
+    if how.0 == 2 { return p.q_prefix(fd, env, fd.input(op, 0), op, how.1, OPERS[how.1].text[0], c, n) }
+    if how.0 == 3 { return p.q_function(fd, env, op, c, n) }
+    match code {
+        ir.opc.COPY => p.q_value(fd, env, fd.input(op, 0), op, c, n),
+        ir.opc.LOAD => p.q_pointed(fd, env, op, c, LOAD_VALUE, n),
+        ir.opc.STORE => {
+            let m = mods_of(c)
+            let n = p.start(n, false)
+            let n = p.q_pointed(fd, env, op, m | row(ASSIGNMENT, 0), STORE_VALUE, n)
+            let n = p.between(n, IS)
+            let n = p.q_value(fd, env, fd.input(op, 2), op, m | row(ASSIGNMENT, 1), n)
+            p.stop(n, false)
+        }
+        ir.opc.CALL => p.q_call(fd, env, op, reader, c, n),
+        ir.opc.CALLIND | ir.opc.CALLOTHER => p.q_other_call(fd, env, op, reader, c, n),
+        ir.opc.RETURN => {
+            if c >> ROW_SHIFT != ALONE || fd.ops[op].get_halt_type() != 0 { return p.long_def(fd, env, op, reader, c, n) }
+            // return, with a space
+            if fd.num_input(op) <= 1 { return p.word(n, 0x6e72_7574_6572, 6) }
+            let n = p.lead(n, 0x20_6e72_7574_6572, 7)
+            p.q_value(fd, env, fd.input(op, 1), op, c, n)
+        }
+        ir.opc.INT_ZEXT | ir.opc.INT_SEXT => p.q_extension(fd, env, op, reader, c, n),
+        ir.opc.BOOL_NEGATE => {
+            let vn = fd.input(op, 0)
+            if c & NEGATE != 0 { p.q_value(fd, env, vn, op, c & ~NEGATE, n) }
+            else if can_negate(fd, vn) { p.q_value(fd, env, vn, op, c | NEGATE, n) }
+            else { p.q_prefix(fd, env, vn, op, BOOLEAN_NOT, '!', c, n) }
+        }
+        ir.opc.FLOAT_INT2FLOAT => {
+            let vn = fd.input(op, 0)
+            if fd.vars[vn].flags & (ir.vf.WRITTEN | ir.vf.IMPLIED) == ir.vf.WRITTEN | ir.vf.IMPLIED && fd.ops[fd.vars[vn].def].code == ir.opc.INT_ZEXT { vn = fd.input(fd.vars[vn].def, 0) }
+            p.q_cast(fd, env, op, vn, type_out(fd, op), c, n)
+        }
+        ir.opc.FLOAT_FLOAT2FLOAT | ir.opc.FLOAT_TRUNC | ir.opc.CAST => p.q_plain_cast(fd, env, op, reader, c, n),
+        ir.opc.SUBPIECE => {
+            if fd.op_does_special_printing(op) { return p.long_def(fd, env, op, reader, c, n) }
+            let out = type_out(fd, op)
+            let have = type_in(fd, fd.input(op, 0), op)
+            if out == ir.NONE || have == ir.NONE { return LOST }
+            if fd.types.is_subpiece_cast(out, have, fd.vars[fd.input(op, 1)].off(fd).to_u32()) { p.q_plain_cast(fd, env, op, reader, c, n) } else { p.q_function(fd, env, op, c, n) }
+        }
+        ir.opc.PTRADD => {
+            let m = c & ~(LOAD_VALUE | STORE_VALUE)
+            if m == c { return p.q_binary(fd, env, op, PLUS, c, n) }
+            m = mods_of(m)
+            let paren = p.needs_paren(c, SUBSCRIPT)
+            let n = p.start(n, paren)
+            let n = p.q_value(fd, env, fd.input(op, 0), op, m | row(SUBSCRIPT, 0), n)
+            let n = p.bracket(n, '[', BREAK)
+            let n = p.q_value(fd, env, fd.input(op, 1), op, m | row(SUBSCRIPT, 1), n)
+            let n = p.last(n, ']')
+            if p.noting { p.tell(n, END) }
+            p.stop(n, paren)
+        }
+        ir.opc.PTRSUB => p.q_ptrsub(fd, env, op, reader, c, n),
+        _ => p.long_def(fd, env, op, reader, c, n)
+    }
+}
+/// What a LOAD or STORE goes to. `value` is the modification for a pointer that is written as an element or member.
+priv fn Printer.q_pointed(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, c: u32, value: u32, n: u64) -> u64 {
+    let vn = fd.input(op, 1)
+    if is_array_deref(fd, vn) { p.q_value(fd, env, vn, op, c | value, n) } else { p.q_prefix(fd, env, vn, op, DEREFERENCE, '*', c, n) }
+}
+
+priv fn Printer.q_binary(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, oper: u8, c: u32, n: u64) -> u64 {
+    let paren = p.needs_paren(c, oper)
+    let m = mods_of(c)
+    let n = p.start(n, paren)
+    let n = p.q_value(fd, env, fd.input(op, 0), op, m | row(oper, 0), n)
+    let n = p.between(n, BETWEEN[oper])
+    let n = p.q_value(fd, env, fd.input(op, 1), op, m | row(oper, 1), n)
+    p.stop(n, paren)
+}
+/// Operators from `MULTIPLY` to `BOOLEAN_OR` and the signed shift: the text with the spaces around it, from bit 32 the length, from bit 40 the
+/// note for a break on both sides.
+const BETWEEN: [u64; 50] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x1303_0020_2a20, 0x1303_0020_2f20, 0x1303_0020_2520, 0x1303_0020_2b20, 0x1303_0020_2d20, 0x1304_203c_3c20, 0x1304_203e_3e20,
+    0x1303_0020_3c20, 0x1304_203d_3c20, 0x1303_0020_3e20, 0x1304_203d_3e20, 0x1304_203d_3d20, 0x1304_203d_2120,
+    0x1303_0020_2620, 0x1303_0020_5e20, 0x1303_0020_7c20, 0x1304_2026_2620, 0x1304_205e_5e20, 0x1304_207c_7c20,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x1304_203e_3e20,
+]
+/// The assignment, after which a new line is indented by 5, and what stands before a member.
+const IS: u64 = 0x5_1303_0020_3d20
+const DOT: u64 = 0x301_0000_002e
+const ARROW: u64 = 0x302_0000_3e2d
+priv fn Printer.q_prefix(mut p: Printer, fd: ir.Fd, env: ir.Env, vn: u32, op: u32, oper: u8, sign: u8, c: u32, n: u64) -> u64 {
+    let paren = p.needs_paren(c, oper)
+    let n = p.start(n, paren)
+    let n = p.sign(n, sign)
+    let n = p.q_value(fd, env, vn, op, mods_of(c) | row(oper, 0), n)
+    p.stop(n, paren)
+}
+/// `(type)`.
+priv fn Printer.q_cast_to(mut p: Printer, fd: ir.Fd, env: ir.Env, ty: u32, n: u64) -> u64 {
+    let n = p.start(n, true)
+    let n = p.q_type(fd, env, ty, n)
+    let n = p.stop(n, true)
+    if p.noting { p.tell(n, BREAK) }
+    n
+}
+/// `(type)value`.
+priv fn Printer.q_cast(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, vn: u32, ty: u32, c: u32, n: u64) -> u64 {
+    if ty == ir.NONE { return LOST }
+    let paren = p.needs_paren(c, TYPECAST)
+    let n = p.start(n, paren)
+    let n = p.q_cast_to(fd, env, ty, n)
+    let n = p.q_value(fd, env, vn, op, mods_of(c) | row(TYPECAST, 1), n)
+    p.stop(n, paren)
+}
+/// `opTypeCast`.
+priv fn Printer.q_plain_cast(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    let ty = type_out(fd, op)
+    if ty == ir.NONE { return LOST }
+    if fd.types.at(ty).has(types.T_POINTER_TO_ARRAY) { p.long_def(fd, env, op, reader, c, n) } else { p.q_cast(fd, env, op, fd.input(op, 0), ty, c, n) }
+}
+/// Extensions: a function, a cast, or nothing where C does it by itself.
+priv fn Printer.q_extension(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    let vn = fd.input(op, 0)
+    let out = type_out(fd, op)
+    let have = type_in(fd, vn, op)
+    if out == ir.NONE || have == ir.NONE { return LOST }
+    let cast = if fd.ops[op].code == ir.opc.INT_ZEXT { fd.types.is_zext_cast(.C, out, have) } else { fd.types.is_sext_cast(out, have) }
+    if !cast { return p.q_function(fd, env, op, c, n) }
+    let implied = is_extension_implied(fd, env, op, reader) catch { _ => return LOST }
+    if !implied { return p.q_cast(fd, env, op, vn, out, c, n) }
+    let paren = p.needs_paren(c, HIDDEN)
+    let n = p.start(n, paren)
+    let n = p.q_value(fd, env, vn, op, under_hidden(c), n)
+    p.stop(n, paren)
+}
+/// Inputs from `first` on, in parentheses. In a list nothing needs more of them.
+priv fn Printer.q_arguments(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, first: u64, c: u32, n: u64) -> u64 {
+    let count = shown_inputs(fd, op)
+    let at = p.bracket(n, '(', BREAK | 0xa00)
+    let m = mods_of(c) | (if count > first + 1 { row(COMMA, 1) } else { row(FUNCTION_CALL, 1) })
+    if p.noting { for i in first + 1..count { let _ = i; p.tell(at, BEGIN) } }
+    for i in first..count {
+        if i > first { at = p.between(at, 0x301_0000_002c) }
+        at = p.q_value(fd, env, fd.input(op, i), op, m, at)
+        if i > first && p.noting { p.tell(at, END) }
+    }
+    p.stop(at, true)
+}
+/// `opFunc`.
+priv fn Printer.q_function(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, c: u32, n: u64) -> u64 {
+    let paren = p.needs_paren(c, FUNCTION_CALL)
+    let n = p.start(n, paren)
+    let code = fd.ops[op].code
+    let n = p.str(n, ir.opc.SYMBOLS[code])
+    let first = fd.vars[fd.input(op, 0)].size.to_u64()
+    if code == ir.opc.INT_ZEXT || code == ir.opc.INT_SEXT || code == ir.opc.SUBPIECE {
+        n = p.decimal(n, first)
+        n = p.decimal(n, fd.vars[fd.ops[op].out].size.to_u64())
+    } else if code == ir.opc.PIECE {
+        n = p.decimal(n, first)
+        n = p.decimal(n, fd.vars[fd.input(op, 1)].size.to_u64())
+    } else if code == ir.opc.INT_CARRY || code == ir.opc.INT_SCARRY || code == ir.opc.INT_SBORROW { n = p.decimal(n, first) }
+    let n = p.q_arguments(fd, env, op, 0, c, n)
+    p.stop(n, paren)
+}
+/// `opCall`.
+priv fn Printer.q_call(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    let to = fd.input(op, 0)
+    if fd.spaces[fd.vars[to].space].kind != ir.sk.FSPEC { return LOST }
+    let i = fd.vars[to].off(fd)
+    let named = fd.calls[i].name.len() != 0
+    let odd = if named { p.out.marking || (fd.calls[i].known && !p.is_free_function(fd, fd.calls[i].entry)) } else { !is_plain_space(fd, fd.calls[i].entry.space) }
+    if odd { return p.long_def(fd, env, op, reader, c, n) }
+    let paren = p.needs_paren(c, FUNCTION_CALL)
+    let n = p.start(n, paren)
+    // func_
+    let n = if named { p.str(n, fd.calls[i].name) } else { let k = p.word(n, 0x5f63_6e75_66, 5); p.address(k, fd.calls[i].entry.offset) }
+    let n = p.q_arguments(fd, env, op, 1, c, n)
+    p.stop(n, paren)
+}
+/// Can a function be named without its scopes?
+priv fn Printer.is_free_function(mut p: Printer, fd: ir.Fd, a: ir.Addr) -> bool {
+    p.ask_function(a)
+    let f = function_symbol(fd, a)
+    f == ir.NONE || p.scopes_before(fd, f) == 0
+}
+/// Calls through a pointer and user operations.
+priv fn Printer.q_other_call(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    let user = fd.ops[op].code == ir.opc.CALLOTHER
+    if user && !(display_of(env, fd.vars[fd.input(op, 0)].off(fd)) is .Call) { return p.long_def(fd, env, op, reader, c, n) }
+    let paren = p.needs_paren(c, FUNCTION_CALL)
+    let n = p.start(n, paren)
+    if user {
+        userop_name(fd, env, op, mut p.wide)
+        n = put(mut p.page, p.limit, n, p.wide)
+        p.wide.clear()
+    } else { n = p.q_prefix(fd, env, fd.input(op, 0), op, DEREFERENCE, '*', mods_of(c) | row(FUNCTION_CALL, 0), n) }
+    let n = p.q_arguments(fd, env, op, 1, c, n)
+    p.stop(n, paren)
+}
+
+/// `opPtrsub`: fields of plain structures and variables by their address. The rest goes the long way.
+@overflow(wrap)
+priv fn Printer.q_ptrsub(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: u32, c: u32, n: u64) -> u64 {
+    let base = fd.input(op, 0)
+    let ptr = type_in(fd, base, op)
+    if ptr == ir.NONE { return LOST }
+    let t = fd.types.at(ptr)
+    let m = mods_of(c) & ~(LOAD_VALUE | STORE_VALUE)
+    let value = m != mods_of(c)
+    if t.meta != types.TYPE_PTR || t.flags & types.T_PTRREL != 0 { return p.long_def(fd, env, op, reader, c, n) }
+    let e = fd.types.at(t.elem)
+    if e.meta == types.TYPE_STRUCT && t.word == 1 {
+        if find_truncation(fd, t.elem, fd.vars[fd.input(op, 1)].off(fd).to_i32().to_i64(), 0, op, 0) is .Some(r) {
+            let f = fd.types.at(r.holder).fields[r.field]
+            let array = fd.types.at(f.ty).meta == types.TYPE_ARRAY
+            if !(array && value) {
+                let flex = is_flexible(fd, base)
+                let oper = if flex { MEMBER } else { POINTER_MEMBER }
+                let outer = c
+                let amp = !value && !array
+                let p1 = amp && p.needs_paren(c, ADDRESSOF)
+                let n = if amp { let k = p.start(n, p1); p.sign(k, '&') } else { n }
+                if amp { outer = row(ADDRESSOF, 0) }
+                let p2 = p.needs_paren(outer, oper)
+                let n = p.start(n, p2)
+                let n = p.q_value(fd, env, base, op, (if flex { m | LOAD_VALUE } else { m }) | row(oper, 0), n)
+                let n = p.between(n, if flex { DOT } else { ARROW })
+                let n = p.str(n, f.name)
+                let n = p.stop(n, p2)
+                return if amp { p.stop(n, p1) } else { n }
+            }
+        }
+    } else if e.meta == types.TYPE_SPACEBASE {
+        let r: (u32, i32) = high_symbol(fd, fd.input(op, 1)) catch { _ => (ir.NONE, 0) }
+        if r.0 != ir.NONE && r.1 == 0 && p.scopes_before(fd, r.0) == 0 {
+            let k = fd.types.at(symbol(fd, r.0).ty).meta
+            if !(k == types.TYPE_ARRAY && value) {
+                let amp = !value && k != types.TYPE_ARRAY && k != types.TYPE_CODE
+                let paren = amp && p.needs_paren(c, ADDRESSOF)
+                if !amp { return p.q_symbol(fd, r.0, n) }
+                let n = p.start(n, paren)
+                let n = p.sign(n, '&')
+                let n = p.q_symbol(fd, r.0, n)
+                return p.stop(n, paren)
+            }
+        }
+    }
+    p.long_def(fd, env, op, reader, c, n)
+}

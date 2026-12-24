@@ -1,0 +1,343 @@
+namespace flow
+
+// Paths of data flow into a switch, and running them on numbers. Ported from PathMeld and EmulateFunction in jumptable.cc,
+// and from emulate.cc and emulateutil.cc.
+
+/// Scratch for tables.
+@derive(Default)
+pub struct JumpWork {
+    found: Vec<u32> = []
+    path: Vec<(u32, u32)> = []
+    parents: Vec<i32> = []
+    common: Vec<u32> = []
+    ops: Vec<(u32, i32)> = []
+    vars: Vec<u32> = []
+    /// Values of varnodes while emulating: `varnodeMap`.
+    known: Vec<(u32, u64)> = []
+    /// How many loads there were after each address.
+    counts: Vec<u32> = []
+    old: Vec<ir.Addr> = []
+    /// For tables.blood.
+    probe: Vec<ir.TableLoad> = []
+    plain: Vec<ir.Jump> = []
+    pointers: Vec<u32> = []
+    seen: Vec<ir.Addr> = []
+    meld: ir.Meld = ir.Meld {}
+    hash: expr.DynamicHash = expr.DynamicHash {}
+    /// From an op of the function to that op in the partial one, if they differ.
+    to: Vec<u32> = []
+}
+
+fn set_path(mut m: ir.Meld, fd: ir.Fd, path: Vec<(u32, u32)>) {
+    for i in 0..path.len() {
+        m.ops.push((path[i].0, i.to_i32()))
+        m.common.push(fd.input(path[i].0, path[i].1.to_u64()))
+    }
+}
+/// The op `slot` of a path reads from.
+@inline
+priv fn read_by(fd: ir.Fd, p: (u32, u32)) -> u32 { fd.input(p.0, p.1.to_u64()) }
+/// `internalIntersect`: keep the common varnodes that are marked, and note where each old one went.
+priv fn intersect(mut m: ir.Meld, mut fd: ir.Fd, mut w: JumpWork) {
+    w.parents.clear()
+    w.common.clear()
+    for vn in m.common {
+        if fd.vars[vn].is_mark() {
+            w.parents.push(w.common.len().to_i32())
+            w.common.push(vn)
+            fd.clear_mark(vn)
+        } else { w.parents.push(-1) }
+    }
+    std.mem.swap(mut m.common, mut w.common)
+    let last: i32 = -1
+    let i = w.parents.len()
+    while i > 0 { i -= 1; if w.parents[i] == -1 { w.parents[i] = last } else { last = w.parents[i] } }
+}
+/// `meldOps`: add the first `count` ops of the path in order of execution. The result is where paths have to be cut, or -1.
+priv fn meld_ops(mut m: ir.Meld, fd: ir.Fd, count: u64, mut w: JumpWork) -> i32 {
+    for i in 0..m.ops.len() {
+        let at = w.parents[m.ops[i].1.to_u64()]
+        if at == -1 { m.ops[i].0 = ir.NONE } else { m.ops[i].1 = at }
+    }
+    w.ops.clear()
+    let root: i32 = -1
+    let from: u64 = 0
+    let last = ir.NONE
+    let cut: i32 = -1
+    for i in 0..count {
+        let op = w.path[i].0
+        let bl = fd.ops[op].block
+        let here = ir.NONE
+        while from < m.ops.len() {
+            let other = m.ops[from].0
+            if other == ir.NONE { from += 1; continue }
+            let its = fd.ops[other].block
+            if its != bl {
+                if bl == last { break }
+                if its != last { cut = m.ops[from].1; break }
+            } else { if fd.ops[other].order <= fd.ops[op].order { here = other; break } }
+            last = its
+            w.ops.push(m.ops[from])
+            root = m.ops[from].1
+            from += 1
+        }
+        if cut >= 0 { break }
+        if here == op {
+            w.ops.push(m.ops[from])
+            root = m.ops[from].1
+            from += 1
+        } else { w.ops.push((op, root)) }
+        last = bl
+    }
+    std.mem.swap(mut m.ops, mut w.ops)
+    cut
+}
+/// Add `w.path` to the paths, and shorten it to the part that is not common. `PathMeld::meld`.
+fn meld(mut m: ir.Meld, mut fd: ir.Fd, mut w: JumpWork) {
+    for p in w.path { fd.set_mark(read_by(fd, p)) }
+    intersect(mut m, mut fd, mut w)
+    let count: u64 = 0
+    for i in 0..w.path.len() { let vn = read_by(fd, w.path[i]); if fd.vars[vn].is_mark() { fd.clear_mark(vn) } else { count = i + 1 } }
+    let cut = meld_ops(mut m, fd, count, mut w)
+    if cut >= 0 {
+        while m.ops.len() > 1 && m.ops[m.ops.len() - 1].1 >= cut { m.ops.truncate(m.ops.len() - 1) }
+        m.common.truncate(cut.to_u64())
+    }
+    w.path.truncate(count)
+}
+/// Mark the ops from the last one that reads common varnode `start` to the end of the paths. `markPaths`.
+fn mark_paths(m: ir.Meld, mut fd: ir.Fd, on: bool, start: i32) {
+    let i = m.ops.len()
+    while i > 0 && m.ops[i - 1].1 != start { i -= 1 }
+    for k in 0..i { if on { fd.op_set_mark(m.ops[k].0) } else { fd.op_clear_mark(m.ops[k].0) } }
+}
+fn earliest_op(m: ir.Meld, at: i32) -> u32 {
+    let i = m.ops.len()
+    while i > 0 { i -= 1; if m.ops[i].1 == at { return m.ops[i].0 } }
+    ir.NONE
+}
+fn load_in_path(m: ir.Meld, fd: ir.Fd, from: i32) -> bool {
+    let i = from.to_u64()
+    while i > 0 { i -= 1; let v = fd.vars[m.common[i]]; if v.is_written() && fd.ops[v.def].code == ir.opc.LOAD { return true } }
+    false
+}
+/// The common varnode that an op of the paths reads from: `getOpParent`.
+@inline
+fn op_parent(m: ir.Meld, i: u64) -> u32 { m.common[m.ops[i].1.to_u64()] }
+
+// ---- Numbers
+
+/// `getLoadImageValue`: 8 bytes are read whatever the size. `None` if they are not there. Only `size` of them count, so only those are
+/// noted: what follows the last entry of a table says nothing about it.
+fn Tools.value(mut w: Tools, env: ir.Env, a: ir.Addr, size: u32) -> Option<u64> {
+    let v = w.eight(env, a, size)?
+    let big = env.arch.machine.spaces[a.space].big()
+    .Some(if big { let x = v.swap_bytes(); if size < 8 { x >> ((8 - size) * 8).to_u64() } else { x } } else { v & num.mask(size) })
+}
+/// Eight bytes, the first one lowest.
+priv fn Tools.eight(mut w: Tools, env: ir.Env, a: ir.Addr, size: u32) -> Option<u64> {
+    let big = env.arch.machine.spaces[a.space].big()
+    let b = env.memory.bytes(a, 8)
+    if w.record && b.len() > 0 { w.reads.push((a, if big || b.len() < 8 { 8 } else { std.num.min(size, 8) })) }
+    if b.len() == 8 { return .Some(std.bytes.load_u64_le(b, 0)) }
+    if !env.memory.padded || env.memory.bytes(a, 1).len() == 0 { return .None }
+    let v: u64 = 0
+    for i in 0..8u64 { let x = env.memory.bytes(ir.Addr { space: a.space, offset: a.offset.wrapping_add(i) }, 1); if x.len() > 0 { v = v | (x[0].to_u64() << (8 * i)) } }
+    if w.record { w.reads.push((a, 8)) }
+    .Some(v)
+}
+/// `MemoryImage::getValue` with words of 4 bytes: missing words are 0, and only two words are looked at.
+@overflow(wrap)
+fn Tools.word_value(mut w: Tools, env: ir.Env, a: ir.Addr, size: u32) -> u64 {
+    let big = env.arch.machine.spaces[a.space].big()
+    let skip = (a.offset & 3).to_u32()
+    let at = a.offset & ~3u64
+    let first = w.word(env, ir.Addr { space: a.space, offset: at }, big)
+    let own = 4 - skip
+    if size <= own {
+        if size == 4 { return first }
+        return (if big { first >> (8 * (own - size)).to_u64() } else { first >> (8 * skip).to_u64() }) & num.mask(size)
+    }
+    let more = size - own
+    let second = w.word(env, ir.Addr { space: a.space, offset: at + 4 }, big)
+    let v = if big { (first << (8 * more).to_u64()) | (second >> ((8 * (4 - more)).to_u64() & 63)) } else { (first >> (8 * skip).to_u64()) | (second << (8 * own).to_u64()) }
+    v & num.mask(size)
+}
+priv fn Tools.word(mut w: Tools, env: ir.Env, a: ir.Addr, big: bool) -> u64 {
+    let b = w.bytes(env, a, 4)
+    if b.len() < 4 { return 0 }
+    let v: u64 = 0
+    for i in 0..4u64 { v = v | (b[i].to_u64() << (8 * (if big { 3 - i } else { i }))) }
+    v
+}
+
+/// Why emulation stopped: the original's LowlevelError, with its text.
+priv fn unavailable(fd: ir.Fd, op: u32) -> ir.Lowlevel { low("Could not emulate address calculation at ${fd.show_addr(fd.op_addr(op))}") }
+
+/// The value of a varnode: a constant, one that was computed, or what the program has at that address. `getVarnodeValue`.
+priv fn value_of(fd: ir.Fd, env: ir.Env, mut t: Tools, known: Vec<(u32, u64)>, vn: u32) -> Option<u64> {
+    let v = fd.vars[vn]
+    if v.is_constant() { return .Some(v.off(fd)) }
+    for k in known { if k.0 == vn { return .Some(k.1) } }
+    t.value(env, v.at(fd), v.size)
+}
+priv fn set_value(mut known: Vec<(u32, u64)>, vn: u32, v: u64) {
+    for i in 0..known.len() { if known[i].0 == vn { known[i].1 = v; return } }
+    known.push((vn, v))
+}
+/// One op: `executeCurrentOp`. `last` is the op before.
+priv fn run_op(fd: ir.Fd, env: ir.Env, mut t: Tools, mut known: Vec<(u32, u64)>, op: u32, last: u32, mut loads: Vec<ir.TableLoad>, collect: bool) fails { ir.Lowlevel } {
+    let o = fd.ops[op]
+    match o.code {
+        ir.opc.LOAD => {
+            let .Some(p) = value_of(fd, env, mut t, known, fd.input(op, 1)) else { fail unavailable(fd, op) }
+            let space = fd.vars[fd.input(op, 0)].off(fd).to_u32()
+            let at = ir.Addr { space, offset: p.wrapping_mul(fd.spaces[space].word_size.to_u64()) }
+            let size = fd.vars[o.out].size
+            if collect { loads.push(ir.TableLoad { at, size: size.to_i32(), count: 1 }) }
+            // EmulatePcodeOp works the address out again, with the same result.
+            let .Some(v) = t.value(env, at, size) else { fail unavailable(fd, op) }
+            set_value(mut known, o.out, v)
+        }
+        ir.opc.STORE | ir.opc.CALL | ir.opc.CALLIND | ir.opc.CALLOTHER | ir.opc.CPOOLREF | ir.opc.NEW => {}
+        ir.opc.BRANCH => fail low("Branch encountered emulating jumptable calculation"),
+        ir.opc.CBRANCH => {
+            let .Some(v) = value_of(fd, env, mut t, known, fd.input(op, 1)) else { fail unavailable(fd, op) }
+            if (v != 0) != o.is_boolean_flip() { fail low("Branch encountered emulating jumptable calculation") }
+        }
+        ir.opc.BRANCHIND | ir.opc.RETURN => fail low("Indirect branch encountered emulating jumptable calculation"),
+        ir.opc.MULTIEQUAL => {
+            if last == ir.NONE { fail low("the original crashes: a MULTIEQUAL without an op before it") }
+            let bl = o.block
+            let from = fd.ops[last].block
+            let i: u64 = 0
+            while i < fd.blocks[bl].size_in() && fd.blocks[bl].get_in(i) != from { i += 1 }
+            if i == fd.blocks[bl].size_in() { fail low("Could not execute MULTIEQUAL") }
+            let .Some(v) = value_of(fd, env, mut t, known, fd.input(op, i)) else { fail unavailable(fd, op) }
+            set_value(mut known, o.out, v)
+        }
+        ir.opc.INDIRECT => {
+            let .Some(v) = value_of(fd, env, mut t, known, fd.input(op, 0)) else { fail unavailable(fd, op) }
+            set_value(mut known, o.out, v)
+        }
+        ir.opc.SEGMENTOP => {
+            let u = env.arch.segment_op(fd.vars[fd.input(op, 0)].off(fd).to_u32())
+            if u == ir.NONE { fail low("Segment operand missing definition") }
+            let .Some(a) = value_of(fd, env, mut t, known, fd.input(op, 1)) else { fail unavailable(fd, op) }
+            let .Some(b) = value_of(fd, env, mut t, known, fd.input(op, 2)) else { fail unavailable(fd, op) }
+            let v = t.evaluate(env, env.arch.userops[u].inject, [a, b])?
+            set_value(mut known, o.out, v)
+        }
+        _ => {
+            let x = fd.input(op, 0)
+            let .Some(a) = value_of(fd, env, mut t, known, x) else { fail unavailable(fd, op) }
+            let size = fd.vars[x].size
+            let out = fd.vars[o.out].size
+            let r = if num.is_unary(o.code) { try num.eval1(o.code, out, size, a) } else {
+                let .Some(b) = value_of(fd, env, mut t, known, fd.input(op, 1)) else { fail unavailable(fd, op) }
+                try num.eval2(o.code, out, size, a, b)
+            }
+            match r { .Ok(v) => set_value(mut known, o.out, v), .Err(e) => fail low(e.text(o.code)) }
+        }
+    }
+}
+/// Run one value of the varnode `from`, first read by `start`, through the paths to where they end. `emulatePath`.
+fn emulate_path(fd: ir.Fd, env: ir.Env, mut t: Tools, mut known: Vec<(u32, u64)>, m: ir.Meld, val: u64, start: u32, from: u32, mut loads: Vec<ir.TableLoad>, collect: bool) -> u64 fails { ir.Lowlevel } {
+    let i: u64 = 0
+    while i < m.ops.len() && m.ops[i].0 != start { i += 1 }
+    let vn = from
+    if fd.ops[start].code == ir.opc.MULTIEQUAL {
+        if fd.get_slot(start, vn) == fd.num_input(start) || i == 0 { fail low("Cannot start jumptable emulation with unresolved MULTIEQUAL") }
+        // As if it came from the branch with this varnode.
+        vn = fd.ops[start].out
+        i -= 1
+    }
+    if i == m.ops.len() { fail low("Bad jumptable emulation") }
+    if !fd.vars[vn].is_constant() { set_value(mut known, vn, val) }
+    let last = ir.NONE
+    while i > 0 {
+        let op = m.ops[i].0
+        i -= 1
+        run_op(fd, env, mut t, mut known, op, last, mut loads, collect)?
+        last = op
+    }
+    let op = m.ops[0].0
+    let end = fd.vars[fd.input(op, 0)]
+    value_of(fd, env, mut t, known, fd.input(op, 0)) ?? fail no_bytes(env, fd.show_addr(end.at(fd)), end.space)
+}
+/// What a loader says when it has no 8 bytes at an address.
+priv fn no_bytes(env: ir.Env, at: str, space: u32) -> ir.Lowlevel { low("Unable to load 8 bytes at ${shortcut(env, space)}$at") }
+
+// ---- Scripts: snippets that compute a number
+
+/// Run a snippet on numbers and give its output. `ExecutablePcode::evaluate`, with EmulateSnippet.
+fn Tools.evaluate(mut t: Tools, env: ir.Env, id: i32, input: [u64]) -> u64 fails { ir.Lowlevel } {
+    let x = env.arch.injects[id.to_u64()]
+    let m = env.arch.machine
+    t.site.clear()
+    t.site.at = proto.Addr { space: m.code, offset: 0x1000 }
+    let at: u64 = 0x10
+    for p in x.ins { t.site.ins.push(proto.Loc { space: m.unique, offset: at, size: p.size }); at += 0x20 }
+    let out = at
+    for p in x.outs { t.site.outs.push(proto.Loc { space: m.unique, offset: at, size: p.size }); at += 0x20 }
+    let code = sleigh.Pcode.new()
+    t.expand(env, id, mut code)?
+    // `checkForLegalCode`.
+    for o in code.ops {
+        let bad = match o.code { num.BRANCHIND | num.CALL | num.CALLIND | num.CALLOTHER | num.STORE | num.SEGMENTOP | num.CPOOLREF | num.NEW | num.MULTIEQUAL | num.INDIRECT => true, _ => false }
+        let from = o.first.to_u64() + o.outs.to_u64()
+        if o.code == num.BRANCH && !(m.spaces[code.vars[from].space].kind is .Constant) { bad = true }
+        if o.outs != 0 && !(m.spaces[code.vars[o.first].space].kind is .Internal) { bad = true }
+        for i in 0..o.ins.to_u64() { if m.spaces[code.vars[from + i].space].kind is .Processor { bad = true } }
+        if bad { fail low("Illegal p-code in executable snippet") }
+    }
+    if input.len() != x.ins.len() { fail low("Wrong number of input parameters to executable snippet") }
+    if x.outs.is_empty() { fail low("No registered outputs to executable snippet") }
+    let temps: Vec<(u64, u64)> = []
+    for i in 0..input.len() { temps.push((0x10 + 0x20 * i, input[i])) }
+    let pos: i64 = 0
+    let steps: u64 = 0
+    while pos != code.ops.len().to_i64() {
+        // The original has no limit and would not come back.
+        steps += 1
+        if steps > 1_000_000 { fail low("a snippet that does not end") }
+        let o = code.ops[pos.to_u64()]
+        let from = o.first.to_u64() + o.outs.to_u64()
+        let a: [u64; 3] = [0; 3]
+        for i in 0..o.ins.to_u64() {
+            if i > 2 || (o.code == num.BRANCH || o.code == num.CBRANCH || o.code == num.LOAD) && i == 0 { continue }
+            a[i] = t.snippet_value(env, temps, code.vars[from + i])?
+        }
+        let jump = o.code == num.BRANCH || (o.code == num.CBRANCH && a[1] != 0)
+        if jump {
+            let to = code.vars[from]
+            if !(m.spaces[to.space].kind is .Constant) { fail low("Tried to emulate absolute branch in snippet code") }
+            pos += to.offset.to_u32().to_i32().to_i64()
+            if pos < 0 || pos > code.ops.len().to_i64() { fail low("Relative branch out of bounds in snippet code") }
+            continue
+        }
+        pos += 1
+        if o.code == num.CBRANCH { continue }
+        if o.code == num.RETURN { let n = num.op_name(o.code); fail low("Illegal p-code operation in snippet: $n") }
+        let dst = code.vars[o.first]
+        let r = if o.code == num.LOAD {
+            let space = code.vars[from].offset.to_u32()
+            t.value(env, ir.Addr { space, offset: a[1].wrapping_mul(m.spaces[space].word_size.to_u64()) }, dst.size) ?? fail low("Unable to load 8 bytes")
+        } else {
+            let size = code.vars[from].size
+            let e = if num.is_unary(o.code) { try num.eval1(o.code, dst.size, size, a[0]) } else { try num.eval2(o.code, dst.size, size, a[0], a[1]) }
+            match e { .Ok(v) => v, .Err(e) => fail low(e.text(o.code)) }
+        }
+        let k: u64 = 0
+        while k < temps.len() && temps[k].0 != dst.offset { k += 1 }
+        if k == temps.len() { temps.push((dst.offset, r)) } else { temps[k].1 = r }
+    }
+    for x in temps { if x.0 == out { return x.1 } }
+    0
+}
+priv fn Tools.snippet_value(mut t: Tools, env: ir.Env, temps: Vec<(u64, u64)>, v: sleigh.Var) -> u64 fails { ir.Lowlevel } {
+    let kind = env.arch.machine.spaces[v.space].kind
+    if kind is .Constant { return v.offset }
+    if kind is .Internal { for x in temps { if x.0 == v.offset { return x.1 } }; fail low("Read before write in snippet emulation") }
+    t.value(env, ir.Addr { space: v.space, offset: v.offset }, v.size) ?? fail low("Unable to load 8 bytes")
+}

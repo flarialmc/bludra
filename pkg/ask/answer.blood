@@ -1,0 +1,251 @@
+namespace ask
+
+// The questions `find` and `like`, as `pkg/query` has its own: arguments in, rows out.
+
+pub fn commands() -> Vec<query.Command> {
+    [
+        query.Command { name: "find", words: "0-1", options: "has= not= name= string= const= refs= calls= called-by= class= slot= size= callers= changed-since= new-since= show= explain exact funclets", about: "PATTERN|JSON [--has P] [--not P] [--string T] [--calls F] [--called-by F] [--class C] [--slot N] [--size A..B] [--changed-since PROGRAM] [--show FIELDS] [--exact] [--explain]: functions by what they do" }
+        query.Command { name: "like", words: "1", options: "show=", about: "FUNCTION: functions that are most like this one" }
+        query.Command { name: "moved", words: "1", options: "from= by= class= but=", about: "OFFSET|TYPE::MEMBER|FUNCTION --from PROGRAM [--class CLASS|TABLE] [--by FUNCTION] [--but FUNCTION]: where an offset, a member or the slot of a virtual function of another version is now, and how many functions say so" }
+        query.Command { name: "virtual", words: "1", options: "exact", about: "FUNCTION [--exact]: calls through the slot that a virtual function has; callers lists the others" }
+        query.Command { name: "brief", words: "1", options: "", about: "FUNCTION: what it is, in about 600 characters: its head, texts, calls, members, slot, and where it is in other versions" }
+    ]
+}
+
+const FIELDS: [str; 9] = ["address", "line", "text", "name", "size", "callers", "score", "old", "change"]
+
+/// Answer a question about program `here` of `all`.
+pub fn answer(a: query.Args, here: u64, all: [Source], pairs: [Pair], mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    if a.command == "find" && !a.words.is_empty() && a.words[0].trim() == "help" { for l in FIND_HELP.lines() { if l.trim().is_empty() { continue }; o.row(); o.line("help", std.bytes.of_str(l)); o.end()? }; return }
+    let g = Ground.of(all, here, pairs, if o.bounds.deadline == 0 { std.u64.MAX } else { o.bounds.deadline })?
+    match a.command { "like" => alike(g, a, mut o)?, "moved" => moved(all, here, pairs, a, g.until, mut o)?, "virtual" => virtual_calls(mut g, a, mut o)?, "brief" => in_brief(g, a, mut o)?, _ => find(mut g, a, mut o)? }
+}
+
+fn wrong(e: BadPattern) -> query.Stop { query.Stop { code: query.USAGE, why: e.why.clone() } }
+
+/// The options of a command line and the question itself as one filter.
+fn wanted(a: query.Args) -> Wanted fails { query.Stop } {
+    let w = Wanted { filter: .All([]), patterns: [] }
+    let l: Vec<Filter> = []
+    if !a.words.is_empty() { w = Wanted.parse(a.words[0]) catch { BadPattern { why } => { fail stop(query.USAGE, why) } }; l.push(std.mem.replace(mut w.filter, .All([]))) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    let add = ""
+    let _ = add
+    for (option, key) in [("name", "name"), ("string", "string"), ("const", "const"), ("refs", "refs"), ("calls", "calls"), ("called-by", "called_by"), ("class", "class"), ("slot", "slot"), ("size", "size"), ("callers", "callers"), ("changed-since", "changed_since"), ("new-since", "new_since"), ("has", "has"), ("not", "not")] {
+        let .Some(v) = a.get(option) else { continue }
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_byte('"')
+        b.push_str(key)
+        b.push_str("\":")
+        if v.trim().starts_with("{\"") && key != "has" { b.push_str(v) } else { query.quote(mut b, std.bytes.of_str(v), true) }
+    }
+    b.push_byte('}')
+    if !first {
+        let v = std.json.Value.parse(b.to_str() ?? "") catch { std.json.Bad { .. } => { fail stop(query.USAGE, "one of the options begins like JSON and is none") } }
+        let f = w.read(v, 0) catch { BadPattern { why } => { fail stop(query.USAGE, why) } }
+        l.push(move f)
+    }
+    if l.is_empty() { fail stop(query.USAGE, "find wants a question, such as: loop { $$f($$x, 5); }   or {\"calls\": {\"string\": \"Failed\"}, \"has\": \"return -1;\"}") }
+    w.filter = .All(move l)
+    move w
+}
+
+/// The first pattern that holds for the function itself: its place is what a row shows.
+fn shown_pattern(f: Filter) -> u32 { match f { .Has(i) => i, .All(l) => { for x in l { let i = shown_pattern(x); if i != NONE { return i } }; NONE }, .Any(l) => { for x in l { let i = shown_pattern(x); if i != NONE { return i } }; NONE }, _ => NONE } }
+/// The program that `changed_since` names.
+fn changed_since(f: Filter) -> str { match f { .Changed(s, _) => s.clone(), .All(l) | .Any(l) => { for x in l { let s = changed_since(x); if !s.is_empty() { return s } }; "" }, .Not(b) => changed_since(b.view()), _ => "" } }
+fn all_patterns(f: Filter, mut v: Vec<u32>) { match f { .Has(i) => v.push(i), .All(l) | .Any(l) => for x in l { all_patterns(x, mut v) }, _ => {} } }
+
+/// `const` becomes a pattern later.
+fn has_const(f: Filter) -> bool { match f { .Const(_) => true, .All(l) | .Any(l) => { for x in l { if has_const(x) { return true } }; false }, .Not(b) | .Calls(b, _) | .CalledBy(b, _) => has_const(b.view()), _ => false } }
+
+fn find(mut g: Ground, a: query.Args, mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    let w = wanted(a)?
+    if !w.patterns.is_empty() || has_const(w.filter) { g.learn() }
+    let page = query.Page.of(a, 20)?
+    let which: Vec<u32> = []
+    all_patterns(w.filter, mut which)
+    let fields: Vec<str> = if a.get("show") is .Some(s) { s.split(",") } else if which.is_empty() { ["address", "size", "name"] } else { ["address", "line", "text"] }
+    for i in 0..fields.len() { let f = fields[i].trim(); let ok = false; for x in FIELDS { if x == f { ok = true } }; if !ok || f == "score" { fail stop(query.USAGE, "--show takes address, line, text, name, size, callers, old and change, not `$f`") }; fields[i] = f.clone() }
+    let n = g.db.functions()
+    let among = Set.none(n)
+    let all = a.has("funclets")
+    for i in 0..n { if all || g.db.function(i).kind < program.UNWIND { among.add(i) } }
+    // Something common is counted only as far as time allows, unless all of it is wanted.
+    let log = Log { want: if a.has("exact") { .All } else if page.count { .Some(0) } else { .Some(page.skip.saturating_add(page.limit)) }, wide: !page.count }
+    let r = try g.eval(w.filter, w.patterns, among, mut log)
+    if a.has("explain") { for x in log.notes { o.note("${x.what}: ${x.found} functions${if x.looked != x.found { " of ${x.looked}" } else { "" }}, ${x.us / 1000}.${x.us / 100 % 10} ms", "found", x.found)? } }
+    let found = r?
+    if page.count && log.about is .None { page.total = found.len(); page.close(mut o, "")?; return }
+    if page.count { if log.about is .Some(e) { counted(e, mut o)? }; return }
+    if log.more > 0 && found.next(0) == n && log.about is .None { fail stop(query.NOTHING, "no function does this with just these arguments, but ${log.more} do with more of them: write `...` at the end, as in f($$a, 5, ...)") }
+    page.head(mut o, std.text.join(fields, " "))
+    let x = Func.knowing(g.lay.sorted())
+    let m = Fit.new()
+    // Where a pattern was found is shown for each that it stands for.
+    let ks: Vec<Known> = []
+    let shown: Vec<Pattern> = []
+    for i in which { let l = Look { ps: [], ks: [], plan: .Any([]), lay: [] }; let _ = g.fits(w.patterns[i], mut l)?; for p in l.ps { shown.push(p.clone()) }; for k in l.ks { ks.push(k.clone()) } }
+    // Beside which program `old` and `change` are.
+    let beside = changed_since(w.filter)
+    if beside.is_empty() { for p in g.pairs { if p.a == g.here || p.b == g.here { beside = std.text.from_utf8_lossy(g.all[if p.a == g.here { p.b } else { p.a }].id); break } } }
+    let other: Option<u64> = if beside.is_empty() { .None } else { .Some(g.program_named(beside)?) }
+    let i = found.next(0)
+    while i < n {
+        if page.next(o) { g.row(i, fields, shown, ks, other, mut x, mut m, mut o)? }
+        i = found.next(i + 1)
+    }
+    for t in log.tell { o.note(t.0, t.1, t.2)? }
+    if log.more > 0 { o.note("${log.more} more functions do this with further arguments: f($$a, 5, ...)", "with_more_arguments", log.more)? }
+    if log.hard > 0 { o.note("${log.hard} functions could not be compared in the steps that one may take, and are missing here", "not_compared", log.hard)? }
+    let .Some(e) = log.about else { page.close(mut o, "no function does this")?; return }
+    rest_of(e, page, mut o)?
+}
+
+/// Below a list that ended before all were looked at: how many there are, and what goes on.
+fn rest_of(e: Estimate, page: query.Page, mut o: query.Out) fails { query.Stop } {
+    if e.count == e.from && page.skip + page.shown >= e.count && e.to == e.count { return }
+    let next = page.skip + page.shown
+    if o.form is .Text {
+        let more = if page.shown == page.limit { "; --skip $next goes on" } else { "" }
+        o.note("${page.shown} of ${guessed(e)}$more${if e.looked >= e.all { "" } else { "; --exact looks at all" }}", "", 0)?
+    } else {
+        o.row()
+        o.flag("more")
+        o.number("shown", page.shown)
+        if e.looked >= e.all { o.number("total", e.count) } else { o.number("total", rounded(e.count)); in_doubt(e, mut o) }
+        o.word("next", if page.shown == page.limit { "--skip $next" } else { "--exact" })
+        o.end()?
+    }
+}
+
+/// `about 41,000 (39,000 to 43,000), from 12,345 of 120,000 that could`
+fn guessed(e: Estimate) -> str { if e.looked >= e.all { return with_commas(e.count) }; "about ${with_commas(rounded(e.count))} (${with_commas(rounded_down(e.from))} to ${with_commas(rounded_up(e.to))}), from ${with_commas(e.looked)} of ${with_commas(e.all)} functions that could" }
+fn in_doubt(e: Estimate, mut o: query.Out) { o.flag("estimated"); o.number("from", rounded_down(e.from)); o.number("to", rounded_up(e.to)); o.number("looked_at", e.looked); o.number("could", e.all) }
+
+/// Only the number.
+fn counted(e: Estimate, mut o: query.Out) fails { query.Stop } {
+    o.row()
+    // Those that were looked at for the estimate were all there are.
+    if e.looked >= e.all { o.number("count", e.count); return o.end()? }
+    if o.form is .Text { o.line("count", std.bytes.of_str("${guessed(e)}; --exact counts all")) } else { o.number("count", rounded(e.count)); in_doubt(e, mut o) }
+    o.end()?
+}
+
+fn Ground.row(g: Ground, i: u64, fields: [str], ps: [Pattern], ks: [Known], beside: Option<u64>, mut x: Func, mut m: Fit, mut o: query.Out) fails { query.Stop } {
+    let s = g.all[g.here]
+    let f = g.db.function(i)
+    let base = g.db.image.base
+    // Where the pattern was found, and that line.
+    let line: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    let c = s.find(f.rva)
+    let d = if c < s.functions() { s.c(c) } else { s.text[0..0] }
+    let wants = false
+    for k in fields { if k == "line" || k == "text" { wants = true } }
+    if wants && !ps.is_empty() && !d.is_empty() {
+            x.read_as(d, g.names(), f.rva)
+        for k in 0..ps.len() {
+            if !(m.run(ps[k], ks[k], x, d) is .Yes) || m.last == NONE { continue }
+            let at = std.num.min(x.t.nodes[m.last].at.to_u64(), d.len() - 1)
+            line = 1
+            for j in 0..at { if d[j] == '\n' { line += 1; from = j + 1 } }
+            to = d.find_byte(at, d.len(), '\n')
+            while from < to && d[from] == ' ' { from += 1 }
+            break
+        }
+    }
+    o.row()
+    for k in fields {
+        match k {
+            "address" => o.address("address", base + f.rva.to_u64())
+            "line" => if line == 0 { o.none("line") } else { o.number("line", line) }
+            "text" => { let t = d[from..to]; if t.is_empty() { o.none("text") } else { o.line("text", t[0..if t.len() > 200 && o.form is .Text { std.bytes.utf8_safe_prefix_len(t, 200) } else { t.len() }]) } }
+            "name" => { let t = query.name_of(g.db, f.rva); if t.is_empty() { o.none("name") } else { o.word("name", t) } }
+            "size" => o.number("size", f.size.to_u64())
+            "callers" => o.number("callers", query.count_calls(g.db, f.rva))
+            _ => {
+                let t = ""
+                let j = NONE
+                if beside is .Some(q) {
+                    let y = g.beside(q)?
+                    if k == "change" { t = y.told(i) } else if i < y.m.functions(y.side) { let e = y.m.of(y.side, i); if e.fate is .Same && e.of != twin.NONE && e.of.to_u64() < y.b.functions() { j = e.of; o.address("old", y.b.image.base + y.b.function(j.to_u64()).rva.to_u64()) } }
+                }
+                if k == "old" { if j == NONE { o.none("old") } } else if t.is_empty() { o.none("change") } else { o.line("change", std.bytes.of_str(t)) }
+            }
+        }
+    }
+    o.end()?
+}
+
+/// How much a mark says, in half bits: the fewer functions have it, the more. `bytes` is how long its list is, which is about how many have it.
+fn weight_of(n: u64, bytes: u64) -> u32 { let x = n / std.num.max(bytes, 1); if x <= 1 { 1 } else { 2 * (63 - x.leading_zeros().to_u32()) + 1 } }
+fn Marks.weight(m: Marks, b: u32) -> u32 { let .Some(n) = m.length(b) else { return 0 }; weight_of(m.n, n) }
+fn Marks.weighs(m: Marks, i: u64) -> u32 { at32(m.d, m.weights + i * 4) }
+
+/// The functions most like function `i`: how much, and their address. The score is what both do of what at least one does, each mark by how much it says. The same form
+/// counts as 1, and the same but for numbers as nearly that.
+fn Ground.most_alike(g: Ground, i: u64, most: u64) -> Vec<(f64, u32)> needs { std.tasks.Tasks } fails { query.Stop } {
+    let s = g.all[g.here]
+    let m = Marks.open(s.marks) catch { BadMarks { .. } => { fail stop(query.NOTHING, "${g.id()} has no index for questions by structure yet") } }
+    let rva = g.db.function(i).rva
+    let me = m.find(rva)
+    let c = s.find(rva)
+    if me == m.n || c >= s.functions() { fail stop(query.NOTHING, "this function has no C") }
+    let x = Func.new()
+    let k = Marker.new()
+    x.read_as(s.c(c), m.names(g.db.image.base), rva)
+    k.run(x, s.c(c))
+    let order: Vec<(u32, u32)> = []
+    for b in k.v { let w = m.weight(b); if w > 0 { order.push((w, b)) } }
+    order.sort_by { p, q => if p.0 != q.0 { q.0.cmp(p.0) } else { p.1.cmp(q.1) } }
+    let points: Vec<u32> = Vec.filled(m.n, 0)
+    let read: u64 = 0
+    let own: u32 = 0
+    let l: Vec<u32> = []
+    for e in order { let n = m.length(e.1) ?? 0; if read + n > 8 << 20 { continue }; read += n; own += e.0; l.clear(); m.list(e.1, mut l); for f in l { points[f] += e.0 } }
+    let form = m.shape(me)
+    let bones = m.bones(me)
+    let code = m.code(me)
+    let rows: Vec<(f64, u32)> = []
+    for f in 0..m.n {
+        if f == me { continue }
+        let both = points[f]
+        let same = m.shape(f) == form
+        if both == 0 && !same { continue }
+        let v = if same { 1.0 } else { both.to_f64() / std.num.max(own + std.num.max(m.weighs(f), both) - both, 1).to_f64() }
+        if v < 0.2 { continue }
+        if !same && (m.bones(f) == bones || code.form != 0 && m.code(f).bones == code.bones) { v = 0.9 + 0.1 * v }
+        rows.push((v, f.to_u32()))
+    }
+    rows.sort_unstable_by { p, q => if p.0 > q.0 { .Less } else if p.0 < q.0 { .Greater } else { p.1.cmp(q.1) } }
+    rows.truncate(most)
+    for r in mut rows { r.1 = m.address(r.1.to_u64()) }
+    rows
+}
+
+fn alike(g: Ground, a: query.Args, mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    let page = query.Page.of(a, 10)?
+    let i = g.at(a.words[0])?
+    let rows = g.most_alike(i, page.skip.saturating_add(page.limit))?
+    page.head(mut o, "address score form size name")
+    for y in rows {
+        if !page.next(o) { continue }
+        let f = y.1
+        o.row()
+        o.address("address", g.db.image.base + f.to_u64())
+        let n = std.num.min((y.0 * 1000.0).to_u64(), 1000)
+        o.word("score", if n == 1000 { "1.000" } else { "0.${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n" })
+        o.word("form", if y.0 == 1.0 { "same" } else { "other" })
+        let q = g.db.at(f)
+        o.number("size", if q == program.NONE { 0 } else { g.db.function(q.to_u64()).size.to_u64() })
+        let name = query.name_of(g.db, f)
+        if name.is_empty() { o.none("name") } else { o.word("name", name) }
+        o.end()?
+    }
+    page.close(mut o, "nothing else is like it")?
+}

@@ -1,0 +1,225 @@
+namespace structure
+
+// Early exits first: `ir.Better.early_exits`. Not Ghidra's.
+//
+//   if (p) { many lines }  return 0;                if (!p) return 0;   many lines   return 0;
+//   if (p) { x = 1; } else { many lines }  return;  if (p) { x = 1; return; }  many lines   return;
+//
+// What a reader has to keep in mind is how deep a statement stands. So this counts, over all statements, the depth of each (`weight`), and gives a side of a
+// condition its own copy of the return behind it if that makes the sum clearly less. The return and what stands before it have to be short. The copies are
+// those of copies.blood: the structured graph has a block twice, and data flow is not touched. Where the return only hands on a value, the pass then splits the
+// block for good, as `return_split` does, so that the C has `return 0` and not a variable.
+
+/// The return, with what goes before it, is no longer than this.
+priv const SHORT: u32 = 2
+/// What moves to the left has to have so many statements for each one that is added.
+priv const GAIN: u32 = 4
+/// No more copies in one function.
+priv const MOST: u64 = 24
+
+/// The sum of the depths of all statements, `else if` counted as one with its `if`. `deep` is the depth of `bl`. `known`: see `Work.counts`; it may be empty.
+fn weigh(fd: ir.Fd, known: [u32], bl: u32, deep: u32) -> u32 {
+    let b = fd.blocks[bl]
+    let n = b.parts.len()
+    match b.kind {
+        .Plain | .Basic => 0,
+        .Copy => (if b.copy_of.to_u64() < known.len() { known[b.copy_of] } else { statements(fd, b.copy_of) }) * deep,
+        .Condition | .Graph | .List | .Goto | .IfGoto | .MultiGoto => { let sum: u32 = 0; for p in b.parts { sum += weigh(fd, known, p, deep) }; sum }
+        .If | .IfElse | .IfNoExit => {
+            let sum = weigh(fd, known, b.parts[0], deep)
+            for i in 1..n {
+                let same = b.kind is .IfNoExit && i == 2 || b.kind is .IfElse && fd.blocks[b.parts[i]].kind is .If | .IfElse
+                sum += weigh(fd, known, b.parts[i], if same { deep } else { deep + 1 })
+            }
+            sum
+        }
+        .WhileDo | .DoWhile | .InfLoop => { let sum: u32 = 0; for p in b.parts { sum += weigh(fd, known, p, deep + 1) }; sum }
+        .Switch => { let sum = weigh(fd, known, b.parts[0], deep); for c in b.cases { if c.goto_type == 0 { sum += weigh(fd, known, c.block, deep + 1) } }; sum }
+    }
+}
+/// Statements in a part of the structured graph.
+priv fn Work.count_all(w: Work, fd: ir.Fd, bl: u32) -> u32 {
+    let b = fd.blocks[bl]
+    if b.kind is .Copy { return w.shown(fd, b.copy_of) }
+    let n: u32 = 0
+    for p in b.parts { n += w.count_all(fd, p) }
+    n
+}
+
+/// Whether a condition compares the size of floats. `!(a < b)` is not `b <= a` if one of them is not a number, but that is how it would be written.
+priv fn compares_floats(fd: ir.Fd, bl: u32) -> bool {
+    let b = fd.blocks[bl]
+    if !(b.kind is .Copy) { for p in b.parts { if compares_floats(fd, p) { return true } }; return false }
+    let last = fd.last_op(b.copy_of)
+    last != NO && fd.ops[last].code == ir.opc.CBRANCH && float_below(fd, fd.input(last, 1), 0)
+}
+priv fn float_below(fd: ir.Fd, vn: u32, depth: u32) -> bool {
+    if !fd.vars[vn].is_written() { return false }
+    let op = fd.vars[vn].def
+    let code = fd.ops[op].code
+    if code == ir.opc.FLOAT_LESS || code == ir.opc.FLOAT_LESSEQUAL { return true }
+    if depth > 4 || code != ir.opc.BOOL_AND && code != ir.opc.BOOL_OR && code != ir.opc.BOOL_NEGATE { return false }
+    for i in 0..fd.num_input(op) { if float_below(fd, fd.input(op, i), depth + 1) { return true } }
+    false
+}
+
+/// Go through conditions in front of a return, the outer ones first, and note which side could have its own.
+priv fn Work.find_exits(mut w: Work, fd: ir.Fd, bl: u32, next: u32) {
+    let b = fd.blocks[bl]
+    let n = b.parts.len()
+    match b.kind {
+        .Graph | .List => for i in 0..n { w.find_exits(fd, b.parts[i], if i + 1 == n { next } else { fd.get_front_leaf(b.parts[i + 1]) }) },
+        .If => {
+            // The condition is turned round.
+            if next != NO && !compares_floats(fd, b.parts[0]) && w.count_all(fd, b.parts[1]) >= GAIN { w.note_exit(fd, b.parts[0], next) }
+            w.find_exits(fd, b.parts[1], next)
+        }
+        .IfElse => {
+            if next != NO {
+                let x = w.count_all(fd, b.parts[1])
+                let y = w.count_all(fd, b.parts[2])
+                // The shorter side leaves. An `else if` stays where it is.
+                // The other side can only leave first with the condition turned round.
+                let (small, large, much) = if x <= y || compares_floats(fd, b.parts[0]) { (b.parts[1], b.parts[2], y) } else { (b.parts[2], b.parts[1], x) }
+                if much >= GAIN && !(fd.blocks[b.parts[2]].kind is .If | .IfElse) && fd.blocks[large].kind is .List | .Copy | .WhileDo | .DoWhile | .InfLoop | .Switch | .If | .IfElse { w.note_exit(fd, small, next) }
+            }
+            w.find_exits(fd, b.parts[1], next)
+            w.find_exits(fd, b.parts[2], next)
+        }
+        .IfNoExit => { w.find_exits(fd, b.parts[1], fd.get_front_leaf(b.parts[2])); w.find_exits(fd, b.parts[2], next) }
+        _ => {}
+    }
+}
+/// All ways from inside of `from` to the leaf `next` get a copy of the return that begins there.
+priv fn Work.note_exit(mut w: Work, fd: ir.Fd, from: u32, next: u32) {
+    if w.copies_wanted.len() >= MOST { return }
+    let to = fd.blocks[next].copy_of
+    let x = w.chain(fd, to)
+    if x.len == 0 || x.cost > SHORT || !ends(fd, x) { return }
+    w.note_ways(fd, from, to, x)
+}
+/// Whether a chain comes to a return.
+priv fn ends(fd: ir.Fd, x: Split) -> bool { let at = x.first; for i in 1..x.len { let _ = i; at = fd.blocks[at].outs[0].block }; fd.blocks[at].outs.len() == 0 }
+
+/// Give conditions their own return where that takes much text out of them. True if the flow graph was changed: then it has to be structured again.
+fn Work.exit_early(mut w: Work, mut fd: ir.Fd, max_ref: u32, way: u64, may_split: bool) -> bool fails { ir.Lowlevel } {
+    let had = w.copies_wanted.len()
+    let had_ways = w.ways.len()
+    w.find_exits(fd, fd.structure, NO)
+    if w.copies_wanted.len() == had { return false }
+    let held = true
+    w.count_once(fd)
+    let before = w.looks(fd)
+    let weight = before.weight
+    if w.fresh && w.kinds_of == fd.flow_version() { w.hold() } else { held = false }
+    let now = w.with_copies(mut fd, max_ref, way)?
+    let cost: u32 = 0
+    for i in had..w.copies_wanted.len() { cost += w.copies_wanted[i].cost }
+    if now.gotos > before.gotos || now.weight + GAIN * cost > weight {
+        w.copies_wanted.truncate(had)
+        w.ways.truncate(had_ways)
+        if held { w.put_back(mut fd) } else { let _ = w.with_copies(mut fd, max_ref, way)? }
+        return false
+    }
+    may_split && w.split_for_good(mut fd)?
+}
+/// Whether two ways into a block bring the same values.
+priv fn same_ways(fd: ir.Fd, bl: u32, a: u32, b: u32) -> bool {
+    let op = fd.begin_op(bl)
+    while op != NO && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        let x = fd.input(op, a.to_u64())
+        let y = fd.input(op, b.to_u64())
+        if x != y && !(fd.vars[x].is_constant() && fd.vars[y].is_constant() && fd.vars[x].is_same_place(fd, fd.vars[y])) { return false }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Copies of a block that only hands on a value and returns become blocks of their own. The others stay copies of the structured graph.
+priv fn Work.split_for_good(mut w: Work, mut fd: ir.Fd) -> bool fails { ir.Lowlevel } {
+    let any = false
+    for i in 0..w.copies_wanted.len() {
+        let x = w.copies_wanted[i]
+        if x.last_copy == NO || x.len != 1 || fd.blocks[x.first].outs.len() != 0 || !is_splittable(fd, x.first) { continue }
+        // Ways that bring the same values share one block.
+        for k in x.from..x.end {
+            let from = w.ways[k]
+            let slot = fd.blocks[x.first].get_in_index(from)
+            if slot == NO || fd.blocks[x.first].size_in() < 2 { continue }
+            if !any { w.turn_back(mut fd, 0) }
+            any = true
+            let others: Vec<u32> = []
+            for j in k + 1..x.end { let y = fd.blocks[x.first].get_in_index(w.ways[j]); if y != NO && same_ways(fd, x.first, slot, y) { others.push(w.ways[j]) } }
+            fd.node_split(x.first, slot.to_u64())?
+            let now = NO
+            for e in fd.blocks[from].outs { if fd.blocks[e.block].is_duplicated() { now = e.block } }
+            if now == NO { continue }
+            for y in others { if fd.blocks[x.first].size_in() >= 2 { fd.join_way(y, x.first, now)? } }
+        }
+    }
+    any
+}
+
+// ---- Conditions that are one
+//
+//   if (a) { if (b) X }                   if (a && b) X
+//   if (a) goto L; if (b) goto L;         if (a || b) goto L;
+//   if (a) return 0; if (b) return 0;     if (a || b) return 0;       where both are one block that stands twice
+//
+// The rule for `&&` and `||` works before variables are known, and leaves a block alone that may have statements. At the end it is known which it has. Only
+// a block without any is joined to the condition in front of it, and only if that is the only way there.
+
+/// Whether the condition `bl` is only entered from the condition in front of it, and shows nothing but itself, or a call besides whose result only it reads:
+/// `if (a) { c = f(b); if (c != 0) X }` is `if (a && (c = f(b), c != 0)) X`, and with a shorter spelling `if (a && f(b)) X`.
+priv fn only_asks(fd: ir.Fd, bl: u32) -> bool {
+    let at = bl
+    while fd.blocks[at].kind is .Condition { at = fd.blocks[at].parts[0] }
+    if !(fd.blocks[at].kind is .Copy) { return false }
+    let x = fd.blocks[at].copy_of
+    if fd.blocks[x].ins.len() != 1 { return false }
+    let calls: u32 = 0
+    let op = fd.begin_op(x)
+    while op != NO {
+        if fd.is_shown(op) && !fd.ops[op].is_marker() && !fd.ops[op].is_branch() {
+            calls += 1
+            if calls > 1 || !is_asked_here(fd, op, x) { return false }
+        }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Whether `op` is a call whose result is read, and nowhere but in the block `bl`.
+priv fn is_asked_here(fd: ir.Fd, op: u32, bl: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code != ir.opc.CALL && o.code != ir.opc.CALLIND || o.out == NO || fd.vars[o.out].is_addr_tied() || fd.no_descend(o.out) { return false }
+    let r = fd.begin_descend(o.out)
+    while r != NO { let u = fd.ops[fd.reader(r)]; if u.is_marker() || u.block != bl { return false }; r = fd.next_descend(r) }
+    true
+}
+/// The block that ends the function and is all that stands under this `if`, or `NO`.
+priv fn lone_end(fd: ir.Fd, bl: u32) -> u32 {
+    let c = fd.blocks[bl].parts[1]
+    if fd.blocks[c].kind is .Copy && fd.blocks[fd.blocks[c].copy_of].outs.is_empty() { c } else { NO }
+}
+/// Join conditions below `bl`, from the inside.
+fn join_tests(mut fd: ir.Fd, bl: u32) {
+    for i in 0..fd.blocks[bl].parts.len() { join_tests(mut fd, fd.blocks[bl].parts[i]) }
+    if fd.blocks[bl].kind is .If {
+        let x = fd.blocks[bl].parts[1]
+        if (fd.blocks[x].kind is .If | .IfGoto) && only_asks(fd, fd.blocks[x].parts[0]) { fd.join_inner_if(bl) }
+        return
+    }
+    if !(fd.blocks[bl].kind is .List | .Graph) { return }
+    let i: u64 = 0
+    while i + 1 < fd.blocks[bl].parts.len() {
+        let a = fd.blocks[bl].parts[i]
+        let b = fd.blocks[bl].parts[i + 1]
+        let same = false
+        if fd.blocks[a].kind is .IfGoto && fd.blocks[b].kind is .IfGoto { same = fd.get_front_leaf(fd.blocks[a].target) == fd.get_front_leaf(fd.blocks[b].target) }
+        if fd.blocks[a].kind is .If && fd.blocks[b].kind is .If {
+            let x = lone_end(fd, a)
+            let y = lone_end(fd, b)
+            same = x != NO && y != NO && fd.blocks[x].copy_of == fd.blocks[y].copy_of
+        }
+        if same && only_asks(fd, fd.blocks[b].parts[0]) { fd.join_next_if(bl, i) } else { i += 1 }
+    }
+}

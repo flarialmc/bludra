@@ -1,0 +1,228 @@
+namespace query
+
+// Classes and their tables of virtual functions, from what the compiler left for `dynamic_cast`:
+//
+//   type       a pointer, a zero, and the name, `.?AVLevel@@`
+//   locator    1, where the table's part is in the object, ..., the type, ..., its own address
+//   table      in front of it the address of its locator, then one function after another
+//
+// Programs of Linux and Android have other information for the same: pkg/rtti.
+
+/// A table: where it starts, which part of an object it is for, and where the name of the class is.
+@derive(Copy)
+struct Vtable { rva: u32, offset: u32, name: u32 }
+
+fn raw_name(db: program.Db, rva: u32) -> [u8] from { db } { let d = db.image.bytes(db.exe, rva); d[0..d.find_byte(0, std.num.min(d.len(), 4096), 0)] }
+
+/// All tables whose class has `part` in its raw name, by address.
+fn tables(db: program.Db, part: str) -> Vec<Vtable> needs { std.tasks.Tasks } {
+    let spans: Vec<(u32, u32)> = []
+    for s in db.image.sections { if s.flags & (program.EXECUTE | program.WRITE) == 0 { let at: u32 = 0; while at < s.stored { let n = std.num.min(s.stored - at, 1 << 20); spans.push((s.rva + at, n)); at += n } } }
+    let small_part = std.bytes.of_str(std.text.ascii_lower_str(part))
+    let found = std.tasks.par_map_dynamic(spans, 1) { p =>
+        let out: Vec<Vtable> = []
+        let d = db.image.bytes(db.exe, p.0)
+        let at: u64 = 0
+        while at < p.1 && at + 24 <= d.len() {
+            let here = p.0 + at.to_u32()
+            // Its last word is its own address.
+            if std.bytes.load_u32_le(d, at + 20) != here || std.bytes.load_u32_le(d, at) != 1 { at += 4; continue }
+            let name = std.bytes.load_u32_le(d, at + 12).wrapping_add(16)
+            let raw = raw_name(db, name)
+            if raw.len() > 4 && raw[0] == '.' && raw[1] == '?' && has_small(raw, small_part) {
+                let r = db.refs_to(here, here + 1)
+                for k in r.0..r.1 { let x = db.reference(k); if x.1 == program.POINTER { out.push(Vtable { rva: x.0 + 8, offset: std.bytes.load_u32_le(d, at + 4), name }) } }
+            }
+            at += 4
+        }
+        move out
+    }
+    let all: Vec<Vtable> = []
+    for f in found { all.append_copy(f) }
+    all.sort_by { a, b => a.rva.cmp(b.rva) }
+    all
+}
+
+fn has_small(d: [u8], t: [u8]) -> bool {
+    if t.is_empty() { return true }
+    let k: u64 = 0
+    while k + t.len() <= d.len() { if (for i in 0..t.len() { let c = d[k + i]; if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != t[i] { break true } } else { false }) { k += 1; continue }; return true }
+    false
+}
+
+/// The name of a class of an ELF program, without what a compiler puts in front of names that are only good in one file.
+fn elf_name(mut r: itanium.Demangler, db: program.Db, c: rtti.Class) -> str {
+    let raw = raw_name(db, c.name)
+    let t = if !raw.is_empty() && raw[0] == '*' { raw[1..] } else { raw }
+    std.text.from_utf8_lossy(r.of_type(t) ?? t)
+}
+/// What an ELF program has instead of `tables`: one row for each table, and for each class without one.
+fn list_elf(a: Args, db: program.Db, mut o: Out) fails { Stop } {
+    let page = Page.of(a, 50)?
+    let text = a.words[0].clone()
+    let small = std.bytes.of_str(std.text.ascii_lower_str(text))
+    let all = rtti.classes(db.image, db.exe)
+    let r = itanium.Demangler.new()
+    let rows: Vec<(u8, u32, str)> = []
+    for i in 0..all.list.len() {
+        let n = elf_name(mut r, db, all.list[i])
+        if !has_small(std.bytes.of_str(n), small) { continue }
+        rows.push((if std.text.eq_ignore_ascii_case(n, text) { 0 } else if std.text.eq_ignore_ascii_case(last_part(n), text) { 1 } else { 2 }, i.to_u32(), n))
+    }
+    rows.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    page.head(mut o, "table offset slots class")
+    for x in rows {
+        let c = all.list[x.1]
+        for k in 0..std.num.max(c.table_count, 1) {
+            if !page.next(o) { continue }
+            o.row()
+            if c.table_count == 0 { o.none("table"); o.none("offset"); o.none("slots") } else {
+                let t = all.tables[c.tables + k]
+                o.address("table", db.image.base + t.at.to_u64())
+                o.number("offset", (0 - t.top).to_u64())
+                o.number("slots", t.count.to_u64())
+            }
+            o.word("class", x.2)
+            if !o.plain() {
+                o.address("type", db.image.base + c.info.to_u64())
+                let bases: Vec<str> = []
+                for b in all.bases[c.bases..c.bases + c.base_count] { for y in all.list { if y.info == b.info { bases.push("${elf_name(mut r, db, y)}${if b.virtual_ { " (virtual)" } else { " +0x${hex(b.offset.to_u64())}" }}") } } }
+                if !bases.is_empty() { o.list("bases", bases) }
+            }
+            o.end()?
+        }
+    }
+    page.close(mut o, "no class has this in its name. A program built with -fno-rtti names no classes; the symbols of its functions may: gb fn --name")?
+}
+
+/// `.?AVBar@Foo@@` as `Foo::Bar`. What cannot be read stays as it is.
+fn class_name(mut s: dmang.Symbol, raw: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    let ok = try { s.parse_type(raw)?; s.print(dmang.Style { anonymous_ids: true, tags: false }, mut b)?; true } catch { _ => false }
+    let t = b.to_str() ?? ""
+    if !ok || t.is_empty() { return std.text.from_utf8_lossy(raw) }
+    for w in ["class ", "struct "] { if t.starts_with(w) { return t[w.len()..].clone() } }
+    t
+}
+
+/// The functions of a table. It ends where something else begins: no address of code, or a place that code uses.
+fn slots(db: program.Db, g: sig.Ground, rva: u32, most: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let uses: Vec<u32> = []
+    while v.len() < most {
+        let at = rva + v.len().to_u32() * 8
+        let .Some(f) = g.pointer(at) else { break }
+        if !db.image.is_code(f) { break }
+        if !v.is_empty() { uses.clear(); g.uses(at, mut uses); if !uses.is_empty() { break } }
+        v.push(f)
+    }
+    v
+}
+
+const MOST_SLOTS: u64 = 4096
+const NONE: u32 = program.NONE
+/// As many as the information about the class has.
+fn elf_slots(db: program.Db, rva: u32, n: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..n { let x = std.bytes.load_u64_le(db.image.bytes(db.exe, rva + 8 * i.to_u32()), 0).wrapping_sub(db.image.base); v.push(x.to_u32()) }
+    v
+}
+
+/// `strays` as for `sig.Ground.of`.
+pub fn list_classes(a: Args, db: program.Db, strays: [(u32, u32)], mut o: Out) needs { std.tasks.Tasks } fails { Stop } {
+    if db.image.format is .Elf { list_elf(a, db, mut o)?; return }
+    let page = Page.of(a, 50)?
+    let text = a.words[0].clone()
+    let last = last_part(text)
+    let s = dmang.Symbol.new(dmang.Options {})
+    let rows: Vec<(u8, Vtable, str)> = []
+    let small_text = std.bytes.of_str(std.text.ascii_lower_str(text))
+    for t in tables(db, last) {
+        let n = class_name(mut s, raw_name(db, t.name))
+        if !has_small(std.bytes.of_str(n), small_text) { continue }
+        // The class itself before those that only have its name in theirs.
+        let own: u8 = if std.text.eq_ignore_ascii_case(n, text) { 0 } else if std.text.eq_ignore_ascii_case(last_part(n), text) { 1 } else { 2 }
+        rows.push((own, t, n))
+    }
+    rows.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.rva.cmp(y.1.rva) } }
+    let g = sig.Ground.of(db, strays)
+    page.head(mut o, "table offset slots class")
+    for r in rows {
+        if !page.next(o) { continue }
+        o.row()
+        o.address("table", db.image.base + r.1.rva.to_u64())
+        o.number("offset", r.1.offset.to_u64())
+        o.number("slots", slots(db, g, r.1.rva, MOST_SLOTS).len())
+        o.word("class", r.2)
+        o.end()?
+    }
+    page.close(mut o, "no class with a table has this in its name. A program built without type information, such as Bedrock, has only the classes of some libraries; try a text or the name of a method")?
+}
+
+/// What stands behind the last `::` that is in no bracket.
+fn last_part(s: str) -> str {
+    let deep: i32 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() { let c = s.byte(i); if c == '<' { deep += 1 } else if c == '>' { deep -= 1 } else if deep == 0 && c == ':' && i + 1 < s.len() && s.byte(i + 1) == ':' { from = i + 2; i += 1 }; i += 1 }
+    // In a raw name brackets are written in another way.
+    let to = from
+    while to < s.len() && s.byte(to) != '<' { to += 1 }
+    s[from..to].clone()
+}
+
+pub fn show_table(a: Args, db: program.Db, strays: [(u32, u32)], mut o: Out) needs { std.tasks.Tasks } fails { Stop } {
+    let page = Page.of(a, 100)?
+    let g = sig.Ground.of(db, strays)
+    let rva: u32 = 0
+    let found = try resolve(db, a.words[0])
+    if found is .Err(e) && e.code == MANY { fail e.clone() }
+    let known: Option<u32> = found.ok()
+    // Which class a table is of.
+    let own_name = ""
+    let end: u64 = 0
+    if db.image.format is .Elf {
+        let all = rtti.classes(db.image, db.exe)
+        let r = itanium.Demangler.new()
+        for c in all.list {
+            if known is .None && elf_name(mut r, db, c) != a.words[0] { continue }
+            for k in 0..c.table_count {
+                let t = all.tables[c.tables + k]
+                if if known is .Some(x) { t.at == x } else { t.top == 0 } { rva = t.at; end = t.count.to_u64(); own_name = "${elf_name(mut r, db, c)}${if t.top != 0 { ", the part at 0x${hex((0 - t.top).to_u64())} of it" } else { "" }}"; break }
+            }
+            if end != 0 { break }
+        }
+    }
+    if known is .Some(x) { rva = x } else if end == 0 {
+        let s = dmang.Symbol.new(dmang.Options {})
+        let own: Vec<u32> = []
+        for t in tables(db, last_part(a.words[0])) { if t.offset == 0 && class_name(mut s, raw_name(db, t.name)) == a.words[0] { own.push(t.rva) } }
+        if own.is_empty() { fail Stop { code: NOTHING, why: "`${a.words[0]}` is no address and no class with a table. class TEXT finds classes" } }
+        rva = own[0]
+    }
+    let v = if end != 0 { elf_slots(db, rva, end) } else { slots(db, g, rva, MOST_SLOTS) }
+    if v.is_empty() { fail Stop { code: NOTHING, why: "no table of functions is at 0x${hex(db.image.base + rva.to_u64())}" } }
+    let only = if a.has("slot") { a.number("slot", 0)? } else { sig.NONE.to_u64() }
+    if only != sig.NONE.to_u64() && only >= v.len() { fail Stop { code: NOTHING, why: "the table at 0x${hex(db.image.base + rva.to_u64())} has ${v.len()} slots, from 0" } }
+    if !own_name.is_empty() { o.note("table 0x${hex(db.image.base + rva.to_u64())} of ${plain.quoted(own_name)}, ${v.len()} slots", "slots", v.len())? }
+    let raw = g.class_at(rva)
+    if raw is .Some(r) { let s = dmang.Symbol.new(dmang.Options {}); o.note("table 0x${hex(db.image.base + rva.to_u64())} of ${plain.quoted(class_name(mut s, std.bytes.of_str(r)))}, ${v.len()} slots", "slots", v.len())? }
+    page.head(mut o, "slot function size callers name")
+    for i in 0..v.len() {
+        if only != sig.NONE.to_u64() && i != only { continue }
+        if !page.next(o) { continue }
+        o.row()
+        o.number("slot", i)
+        o.address("function", db.image.base + v[i].to_u64())
+        let f = db.at(v[i])
+        if f == program.NONE { o.none("size") } else { o.number("size", whole_size(db, f.to_u64()).to_u64()) }
+        o.number("callers", count_calls(db, v[i]))
+        let n = name_of(db, v[i])
+        // In another library.
+        let far = db.image.outside_at(v[i])
+        if n.is_empty() && far != NONE { let t = db.image.outside_name(db.exe, far.to_u64()); o.name("name", std.bytes.of_str(t)) }
+        if !n.is_empty() { o.name("name", n) }
+        o.end()?
+    }
+    page.close(mut o, "it has no such slot")?
+}

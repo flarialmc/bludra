@@ -1,0 +1,291 @@
+namespace live
+
+// Constants that are addresses of something the program knows. Ported from `ActionConstantPtr` in coreaction.cc and
+// `Funcdata::spacebaseConstant` in funcdata.cc.
+
+/// The space a LOAD or STORE goes to.
+@inline
+priv fn space_of(fd: ir.Fd, op: u32) -> u32 { fd.vars[fd.input(op, 0)].off(fd).to_u32() }
+/// The space of a pointer type that says so and that is as big as the varnode, else `NONE`.
+priv fn typed_space(fd: ir.Fd, vn: u32) -> u32 {
+    let ty = fd.ty(vn)
+    if ty == ir.NONE || fd.types.at(ty).meta != types.TYPE_PTR { return ir.NONE }
+    let s = fd.types.at(ty).space
+    if s != types.NONE && fd.spaces[s].addr_size == fd.vars[vn].size { s } else { ir.NONE }
+}
+/// Look a few ops ahead for a LOAD, a STORE or a type that says which space a constant points into. `searchForSpaceAttribute`.
+priv fn search_space(fd: ir.Fd, from: u32, reader: u32) -> u32 {
+    let vn = from
+    let op = reader
+    for i in 0..3u64 {
+        let _ = i
+        let s = typed_space(fd, vn)
+        if s != ir.NONE { return s }
+        let c = fd.ops[op].code
+        if c == ir.opc.LOAD { return space_of(fd, op) }
+        if c == ir.opc.STORE { return if fd.input(op, 1) == vn { space_of(fd, op) } else { ir.NONE } }
+        if c != ir.opc.INT_ADD && c != ir.opc.COPY && c != ir.opc.INDIRECT && c != ir.opc.MULTIEQUAL { return ir.NONE }
+        vn = fd.ops[op].out
+        op = fd.lone_descend(vn)
+        if op == ir.NONE { break }
+    }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].code == ir.opc.LOAD || (fd.ops[r].code == ir.opc.STORE && fd.input(r, 1) == vn) { return space_of(fd, r) }
+    }
+    ir.NONE
+}
+/// The space a constant points into if it is a pointer. `selectInferSpace`.
+priv fn choose_space(fd: ir.Fd, env: ir.Env, vn: u32, op: u32) -> u32 {
+    let s = typed_space(fd, vn)
+    if s != ir.NONE { return s }
+    let size = fd.vars[vn].size
+    let found = ir.NONE
+    for s in env.arch.pointer_spaces {
+        let m = env.arch.machine.spaces[s]
+        if m.min_pointer == 0 { if size != m.addr_size { continue } } else { if size < m.min_pointer { continue } }
+        if found != ir.NONE {
+            let better = search_space(fd, vn, op)
+            return if better != ir.NONE { better } else { found }
+        }
+        found = s
+    }
+    found
+}
+@inline
+priv fn may_point(meta: u8) -> bool { meta == types.TYPE_PTR || meta == types.TYPE_UNKNOWN }
+
+/// Whether a constant that `op` reads may be a pointer, and if so whether it has to hit a symbol exactly.
+priv fn may_be_pointer(fd: ir.Fd, env: ir.Env, vn: u32, op: u32, slot: u64) -> Option<bool> {
+    let guess = env.options.infer_pointers
+    let c = fd.ops[op].code
+    if c == ir.opc.CALL || c == ir.opc.CALLIND {
+        if slot == 0 { return .None }
+        let q = fd.get_call_specs(op)
+        if q != ir.NONE && fd.calls[q].proto.input_locked() && fd.calls[q].proto.ins.len() > slot - 1 { return if may_point(fd.calls[q].proto.ins[slot - 1].meta) { .Some(true) } else { .None } }
+        return if guess { .Some(true) } else { .None }
+    }
+    if c == ir.opc.COPY {
+        // `checkCopy`: a value that is returned is a pointer if and only if the function returns one.
+        let ret = fd.lone_descend(fd.ops[op].out)
+        if ret != ir.NONE && fd.ops[ret].code == ir.opc.RETURN && fd.proto.output_locked() { return if may_point(fd.proto.out.meta) { .Some(true) } else { .None } }
+        return if guess { .Some(true) } else { .None }
+    }
+    if c == ir.opc.PIECE || c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL || c == ir.opc.INT_LESS || c == ir.opc.INT_LESSEQUAL { return if guess { .Some(true) } else { .None } }
+    if c == ir.opc.INT_ADD {
+        let out = fd.ops[op].out
+        let ty = fd.ty(out)
+        if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { ty = fd.find_resolve(ty, op, -1) }
+        if fd.types.at(ty).meta != types.TYPE_PTR { return if guess { .Some(true) } else { .None } }
+        // Then the other side must not be the pointer.
+        return if fd.types.at(fd.read_type(fd.input(op, 1 - slot), op)).meta == types.TYPE_PTR { .None } else { .Some(false) }
+    }
+    if c == ir.opc.STORE && slot == 2 { .Some(true) } else { .None }
+}
+
+/// What a constant points to: a map entry, the address, and the whole pointer.
+@derive(Copy)
+priv struct Target { entry: u32 = ir.NONE, at: ir.Addr = ir.Addr {}, whole: u64 = 0 }
+/// `isPointer`. Notes in the varnode that it has been looked at.
+priv fn target_of(mut fd: ir.Fd, env: ir.Env, space: u32, vn: u32, op: u32, slot: u64) -> Target fails { ir.Lowlevel } {
+    fd.set_symbol_check(vn, ir.va.SYMCHECK_COMPLETE)
+    let v = fd.vars[vn]
+    let exact = false
+    if fd.types.at(fd.read_type(vn, op)).meta != types.TYPE_PTR {
+        if v.is_type_lock() { return Target {} }
+        let .Some(must_hit) = may_be_pointer(fd, env, vn, op, slot) else { return Target {} }
+        exact = must_hit
+        let m = env.arch.machine.spaces[space]
+        // Too close to either end, or a single bit or mask.
+        if !v.looks_like_address(fd, env, m.pointer_low, m.pointer_high) { return Target {} }
+    }
+    let (at, whole) = fd.resolve_constant(env, space, v.as_address(fd, env), v.size.to_i32(), fd.op_addr(op))?
+    if at.is_invalid() || !fd.high_ptr_possible(env, at, 1) { return Target {} }
+    let scope = fd.syms.scope(fd.base, fd.syms.local_scope()).parent
+    fd.ask(symbols.ask.SYMBOL, scope, at.to_proto(), 1)
+    let e = fd.syms.query_container(fd.base, scope, at.to_proto(), 1, proto.Addr {})
+    if e == ir.NONE { return Target {} }
+    let entry = fd.syms.entry(fd.base, e)
+    if exact && (entry.offset != at.offset || entry.space != at.space) {
+        let ty = fd.syms.symbol(fd.base, entry.symbol).ty
+        // A string may be used from the middle.
+        if fd.types.at(ty).meta != types.TYPE_ARRAY || !fd.types.at(fd.types.at(ty).elem).is_char_print() {
+            fd.set_symbol_check(vn, ir.va.SYMCHECK_INCOMPLETE)
+            return Target {}
+        }
+    }
+    Target { entry: e, at, whole }
+}
+
+/// Set input 1 of an op, which has none if it was a COPY.
+priv fn second_input(mut fd: ir.Fd, op: u32, vn: u32) fails { ir.Lowlevel } { if fd.num_input(op) < 2 { fd.op_insert_input(op, vn, 1)? } else { fd.op_set_input(op, vn, 1)? } }
+/// Replace a constant input by `&symbol + offset`, as PTRSUB, INT_ADD and an extension or truncation, as needed. A COPY becomes the
+/// last of them. `spacebaseConstant`.
+priv fn refer(mut fd: ir.Fd, op: u32, slot: u64, t: Target, size: u32) fails { ir.Lowlevel } {
+    let space = t.at.space
+    let word = fd.spaces[space].word_size
+    let n = fd.spaces[space].addr_size
+    let entry = fd.syms.entry(fd.base, t.entry)
+    let from = entry.offset
+    let y = fd.syms.symbol(fd.base, entry.symbol)
+    let sym_type = y.ty
+    let locked = (y.flags & ir.vf.TYPELOCK) != 0
+    let scope = fd.syms.scope(fd.base, y.scope).id
+    let whole = fd.types.spacebase(space, scope)
+    let base_type = fd.types.pointer(n.to_i32(), whole, word)
+    let extra = t.at.offset.wrapping_sub(from) / word.to_u64()
+    let addr = fd.op_addr(op)
+    let is_copy = fd.ops[op].code == ir.opc.COPY
+    // Which of the ops the COPY turns into.
+    let last: u32 = if n < size { 3 } else { if size < n { 2 } else { if extra != 0 { 1 } else { 0 } } }
+    let base = fd.new_constant(n, 0)
+    let _ = fd.update_type_lock(base, base_type, true, true)
+    fd.set_flags(base, ir.vf.SPACEBASE)
+    let add = op
+    if is_copy && last == 0 { fd.op_set_opcode(op, ir.opc.PTRSUB) } else {
+        add = fd.new_op(2, addr)
+        fd.op_set_opcode(add, ir.opc.PTRSUB)
+        let _ = fd.new_unique_out(n, add)?
+        fd.op_insert_before(add, op)
+    }
+    let out = fd.ops[add].out
+    let low = fd.shifted_constant(n, fd.vars[fd.input(op, slot)], t.whole, extra)
+    fd.set_symbol_check(low, ir.va.SYMCHECK_COMPLETE)
+    if (fd.spaces[space].flags & ir.sf.TRUNCATED) != 0 { fd.op_set_ptr_flow(add) }
+    fd.op_set_input(add, base, 0)?
+    second_input(mut fd, add, low)?
+    let to = fd.types.pointer_strip_array(n.to_i32(), sym_type, word)
+    let _ = fd.update_type_lock(out, to, locked && fd.types.at(sym_type).meta != types.TYPE_UNKNOWN && fd.types.at(to).meta != types.TYPE_UNKNOWN, false)
+    if extra != 0 {
+        let more = op
+        if is_copy && last == 1 { fd.op_set_opcode(op, ir.opc.INT_ADD) } else {
+            more = fd.new_op(2, addr)
+            fd.op_set_opcode(more, ir.opc.INT_ADD)
+            let _ = fd.new_unique_out(n, more)?
+            fd.op_insert_before(more, op)
+        }
+        let c = fd.new_constant(n, extra)
+        fd.set_symbol_check(c, ir.va.SYMCHECK_COMPLETE)
+        fd.op_set_input(more, out, 0)?
+        second_input(mut fd, more, c)?
+        out = fd.ops[more].out
+    }
+    if n != size {
+        let fit = op
+        let code = if n < size { ir.opc.INT_ZEXT } else { ir.opc.SUBPIECE }
+        if is_copy { fd.op_set_opcode(op, code) } else {
+            fit = fd.new_op(if n < size { 1 } else { 2 }, addr)
+            fd.op_set_opcode(fit, code)
+            let _ = fd.new_unique_out(size, fit)?
+            fd.op_insert_before(fit, op)
+        }
+        fd.op_set_input(fit, out, 0)?
+        if n > size { let zero = fd.new_constant(4, 0); second_input(mut fd, fit, zero)? }
+        out = fd.ops[fit].out
+    }
+    if !is_copy { fd.op_set_input(op, out, slot)? }
+}
+
+/// Whether a constant can be something to look at, now or when its reader or type has changed.
+@inline
+priv fn is_open(fd: ir.Fd, vn: u32) -> bool { let v = fd.vars[vn]; v.is_constant() && v.is_live() && v.below(fd, 1) != 0 && fd.get_symbol_check(vn) != ir.va.SYMCHECK_COMPLETE }
+/// Whether what comes of a constant is clear from itself and its reader: that it is not a pointer. All others have to be looked at in
+/// the original's order, because the ops that one gets can matter to the next.
+priv fn is_plain_number(mut fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.has_no_descend() || v.is_spacebase() || v.is_type_lock() || fd.types.at(fd.ty(vn)).meta == types.TYPE_PTR { return false }
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE { return true }
+    if env.arch.pointer_spaces.len() != 1 { return false }
+    let space = env.arch.pointer_spaces[0]
+    let m = env.arch.machine.spaces[space]
+    if m.min_pointer == 0 { if v.size != m.addr_size { return true } } else { if v.size < m.min_pointer { return true } }
+    if v.looks_like_address(fd, env, m.pointer_low, m.pointer_high) { return false }
+    let c = fd.ops[op].code
+    if c == ir.opc.INT_ADD { if fd.vars[fd.input(op, 1 - fd.get_slot(op, vn))].is_spacebase() { return true } } else { if c == ir.opc.PTRSUB || c == ir.opc.PTRADD { return true } }
+    fd.set_symbol_check(vn, ir.va.SYMCHECK_COMPLETE)
+    true
+}
+/// Look at one constant. 1 if it was replaced.
+priv fn constant_ptr_of(mut fd: ir.Fd, env: ir.Env, vn: u32) -> i32 fails { ir.Lowlevel } {
+    if !is_open(fd, vn) { return 0 }
+    if fd.get_symbol_check(vn) == ir.va.SYMCHECK_INCOMPLETE && fd.types.at(fd.ty(vn)).meta != types.TYPE_PTR { return 0 }
+    let v = fd.vars[vn]
+    if v.has_no_descend() || v.is_spacebase() { return 0 }
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE { return 0 }
+    let space = choose_space(fd, env, vn, op)
+    if space == ir.NONE { return 0 }
+    let slot = fd.get_slot(op, vn)
+    let c = fd.ops[op].code
+    if c == ir.opc.INT_ADD { if fd.vars[fd.input(op, 1 - slot)].is_spacebase() { return 0 } } else { if c == ir.opc.PTRSUB || c == ir.opc.PTRADD { return 0 } }
+    let t = target_of(mut fd, env, space, vn, op, slot)?
+    if t.entry == ir.NONE { return 0 }
+    refer(mut fd, op, slot, t, v.size)?
+    if c == ir.opc.INT_ADD && slot == 1 { fd.op_swap_input(op, 0, 1) }
+    1
+}
+/// `localcount` is how often the pass has run since types are inferred. It stops after four times.
+@inline
+priv fn is_over(fd: ir.Fd, mut localcount: i32) -> bool {
+    if (fd.flags & ir.ff.TYPERECOVERY_START) == 0 || localcount >= 4 { return true }
+    localcount += 1
+    false
+}
+/// `ActionConstantPtr` just as the original does it.
+pub fn constant_ptr_plain(mut fd: ir.Fd, env: ir.Env, mut localcount: i32) -> i32 fails { ir.Lowlevel } {
+    if is_over(fd, mut localcount) { return 0 }
+    let count: i32 = 0
+    let it = fd.begin_loc_space(0)
+    while it != ir.NONE {
+        let vn = it
+        it = fd.next_loc(it)
+        if !fd.vars[vn].is_constant() { break }
+        count += constant_ptr_of(mut fd, env, vn)?
+    }
+    count
+}
+/// `ActionConstantPtr`, looking only at constants that are new or were left open the last time. The ones it makes itself are never
+/// open, so all are known before the first is replaced.
+pub fn constant_ptr(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut localcount: i32) -> i32 fails { ir.Lowlevel } {
+    if is_over(fd, mut localcount) { return 0 }
+    if w.always_full { w.constants.clear(); w.constants_seen = 0 }
+    let list = std.mem.take(mut w.constants)
+    let kept: u64 = 0
+    w.found.clear()
+    for i in 0..list.len() { let vn = list[i]; if is_open(fd, vn) { if !is_plain_number(mut fd, env, vn) { w.found.push(vn) } else { if is_open(fd, vn) { list[kept] = vn; kept += 1 } } } }
+    list.truncate(kept)
+    // Most of what was made since the last time is gone by now or no constant.
+    w.some.clear()
+    let vars: [ir.Var] = fd.vars
+    for i in w.constants_seen.to_u64()..vars.len() { if (vars[i].get_flags() & ir.vf.CONSTANT) != 0 && !vars[i].equals(fd, 0) { w.some.push(i.to_u32()) } }
+    for vn in w.some { if is_open(fd, vn) { if !is_plain_number(mut fd, env, vn) { w.found.push(vn) } else { if is_open(fd, vn) { list.push(vn) } } } }
+    w.constants_seen = fd.num_vars()
+    let count: i32 = 0
+    if w.found.len() != 0 {
+        let some = std.mem.take(mut w.found)
+        if fd.is_recorded() {
+            // Nothing comes of one that lies outside of the program, so the order of those is of no interest.
+            let k: u64 = 0
+            for i in 0..some.len() {
+                let vn = some[i]
+                if fd.vars[vn].is_in_program(fd, env) { some[k] = vn; k += 1; continue }
+                count += constant_ptr_of(mut fd, env, vn)?
+                if is_open(fd, vn) { list.push(vn) }
+            }
+            some.truncate(k)
+        }
+        if some.len() > 1 { some.sort_unstable_by { a, b => by_place(fd, a, b) } }
+        for vn in some { count += constant_ptr_of(mut fd, env, vn)?; if is_open(fd, vn) { list.push(vn) } }
+        some.clear()
+        w.found = move some
+    }
+    w.constants = move list
+    if w.checking {
+        let again = localcount - 1
+        if constant_ptr_plain(mut fd, env, mut again)? != 0 { fail ir.Lowlevel { why: "check: constants that are pointers were missed" } }
+    }
+    count
+}

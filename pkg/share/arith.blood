@@ -1,0 +1,356 @@
+namespace share
+
+// Finds functions that calculate with the addresses they refer to: hash them, subtract them, take single bits. Their C depends on
+// the addresses in ways no key can say. Moving an address, adding to it, comparing it and reading through it are fine.
+//
+// It follows addresses through registers, the stack and globals, over all paths. When in doubt it says yes, which only costs sharing.
+
+/// What a value may be. An address, or something calculated from one.
+const ADDR: u8 = 1
+const MIX: u8 = 2
+
+@derive(Copy)
+struct Regs {
+    // Bit per general register, and per 8 bytes of the vector registers (the last covers the rest).
+    addr: u32 = 0
+    /// An address of which a part was overwritten.
+    part: u32 = 0
+    vec: u64 = 0
+    /// Registers that hold a stack address, and those that hold one at an unknown distance.
+    stack: u32 = 0
+    lost: u32 = 0
+    off: [i32; 32] = [0; 32]
+}
+
+@derive(Copy)
+struct Entry { rva: u32, regs: Regs }
+
+/// A value inside one instruction.
+@derive(Copy)
+struct Temp { offset: u64 = 0, kind: u8 = 0, stack: bool = false, lost: bool = false, off: i32 = 0 }
+
+const VOLATILE: u32 = 0x0f07                             // rax rcx rdx r8 to r11
+const RSP: u64 = 4
+const ARGUMENTS: u32 = 0x0306                            // rcx rdx r8 r9
+const RESULT: u32 = 1                                    // rax
+/// ARM64: x0 to x17 and x30, x0 to x7, x0. The stack pointer has number 31.
+const WORD_VOLATILE: u32 = 0x4003_ffff
+const WORD_ARGUMENTS: u32 = 0xff
+const WORD_SP: u64 = 31
+/// v0 to v7 and v16 to v31, two bits each.
+const WORD_VECTORS: u64 = 0xffff_ffff_0000_ffff
+
+/// Reusable working memory for one thread.
+pub struct Tracer {
+    /// The instruction that made the last `calculates` say yes.
+    pub found: u32 = 0
+    lifter: sleigh.Lifter
+    code: sleigh.Pcode
+    entries: Vec<Entry>
+    index: Map<u32, u32>
+    temps: Vec<Temp>
+    /// Stack slots that ever hold an address, and stores to the stack of less than 8 bytes: place and size.
+    slots: Vec<i32>
+    small: Vec<(i32, i32)>
+    any_slot: bool = false
+    globals: Vec<u32>
+    changed: bool = false
+    /// The last instruction jumps to a calculated address.
+    jumps: bool = false
+    lo: u64 = 0
+    hi: u64 = 0
+    reg: u32 = 0
+    uniq: u32 = 0
+    /// The address of the next instruction.
+    after: u64 = 0
+    ram: u32 = 0
+    /// ARM64, and whether the present instruction takes an address: other numbers of it are none.
+    words: bool = false
+    takes: bool = false
+}
+
+pub fn Tracer.new(sla: sleigh.Sla) -> Tracer {
+    let l = sleigh.Lifter.new(sla)
+    let _ = l.set_default(sla, "addrsize", 2)
+    let _ = l.set_default(sla, "opsize", 1)
+    let _ = l.set_default(sla, "longMode", 1)
+    let t = Tracer { lifter: move l, code: sleigh.Pcode.new(), entries: [], index: Map.new(), temps: [], slots: [], small: [], globals: [] }
+    t.uniq = sla.unique
+    t.ram = sla.code
+    t.words = sla.register_named("x30") is .Some(_) && sla.register_named("RSP") is .None
+    for i in 0..sla.spaces.len() { if sla.spaces[i].name == "register" { t.reg = i.to_u32() } }
+    move t
+}
+
+/// The general register at an offset, 32 for something else. Ghidra has rax rcx rdx rbx rsp rbp rsi rdi at 0 and r8 to r15 at 0x80.
+@inline
+fn Tracer.general(t: Tracer, o: u64) -> u64 { if t.words { return if o >= 0x4000 && o < 0x40f8 { (o - 0x4000) >> 3 } else if o >= 8 && o < 16 { WORD_SP } else { 32 } }; if o < 0x40 { o >> 3 } else if o >= 0x80 && o < 0xc0 { ((o - 0x80) >> 3) + 8 } else { 32 } }
+
+fn Tracer.vec_bits(t: Tracer, o: u64, size: u32) -> u64 {
+    if t.words {
+        // z0 to z31, of which the lowest 16 bytes are v0 to v31.
+        if o < 0x5000 || o >= 0x5400 { return 0 }
+        let r: u64 = 0
+        let i = o - 0x5000
+        while i < o - 0x5000 + size.to_u64() { r = r | (1u64 << ((i >> 5) * 2 + std.num.min((i >> 3) & 3, 1))); i += 8 }
+        return r
+    }
+    if o < 0x1200 || o >= 0x1600 { return 0 }
+    let r: u64 = 0
+    let i = o - 0x1200
+    let end = i + size.to_u64()
+    while i < end { r = r | (1u64 << (((i >> 6) & 15) * 4 + std.num.min((i >> 3) & 7, 3))); i += 8 }
+    r
+}
+
+fn Tracer.read(t: Tracer, g: Regs, v: sleigh.Var) -> Temp {
+    if v.space == 0 { return Temp { kind: if v.size == 8 && v.offset >= t.lo && v.offset < t.hi && (!t.words || t.takes) { ADDR } else { 0 } } }
+    if v.space == t.uniq {
+        let i = t.temps.len()
+        while i > 0 { i -= 1; if t.temps[i].offset == v.offset { return t.temps[i] } }
+        // A piece of a larger value.
+        i = t.temps.len()
+        while i > 0 { i -= 1; if v.offset > t.temps[i].offset && v.offset - t.temps[i].offset < 64 && t.temps[i].kind != 0 { return Temp { kind: t.temps[i].kind } } }
+        return Temp {}
+    }
+    if v.space == t.reg {
+        let r = t.general(v.offset)
+        if r < 32 {
+            let b = 1u32 << r.to_u32()
+            let k: u8 = if g.part & b != 0 && v.size >= 4 { MIX } else if g.addr & b != 0 { if v.offset & 7 == 0 { ADDR } else { MIX } } else { 0 }
+            return Temp { kind: k, stack: g.stack & b != 0 && v.size == 8, lost: g.lost & b != 0, off: g.off[r] }
+        }
+        return Temp { kind: if g.vec & t.vec_bits(v.offset, v.size) != 0 { ADDR } else { 0 } }
+    }
+    if v.space == t.ram { return Temp { kind: if t.globals.contains(v.offset.to_u32()) { ADDR } else { 0 } } }
+    Temp {}
+}
+
+/// Whether the write is of something calculated from an address to a place that lasts.
+fn Tracer.write(mut t: Tracer, mut g: Regs, v: sleigh.Var, x: Temp, weak: bool) -> bool {
+    if v.space == t.uniq { t.temps.push(Temp { offset: v.offset, ..x }); return false }
+    if v.space == t.ram {
+        let o = v.offset.to_u32()
+        if v.size < 8 { for q in t.globals { if q < o + v.size && o < q + 8 { return true } } }
+        if x.kind & ADDR != 0 && !t.globals.contains(o) { t.globals.push(o); t.changed = true }
+        return x.kind & MIX != 0
+    }
+    if v.space != t.reg { return false }
+    let r = t.general(v.offset)
+    if r == 32 {
+        let bits = t.vec_bits(v.offset, v.size)
+        if x.kind & ADDR != 0 { g.vec = g.vec | bits } else if !weak { g.vec = g.vec & ~bits }
+        return bits != 0 && x.kind & MIX != 0
+    }
+    let b = 1u32 << r.to_u32()
+    let was = g.addr & b != 0
+    if v.size < 4 { if was { g.addr = g.addr & ~b; g.part = g.part | b }; return x.kind != 0 }
+    if weak {
+        // The old value may stay.
+        if x.kind & ADDR != 0 { g.addr = g.addr | b }
+        if g.stack & b != 0 && !(x.stack && x.off == g.off[r]) { g.stack = g.stack & ~b; g.lost = g.lost | b }
+        else if x.stack || x.lost { if g.stack & b == 0 { g.lost = g.lost | b } }
+    } else {
+        g.part = g.part & ~b
+        g.addr = if x.kind & ADDR != 0 { g.addr | b } else { g.addr & ~b }
+        g.stack = if x.stack { g.stack | b } else { g.stack & ~b }
+        g.lost = if x.lost { g.lost | b } else { g.lost & ~b }
+        g.off[r] = x.off
+    }
+    x.kind & MIX != 0
+}
+
+@overflow(wrap)
+fn Tracer.op(mut t: Tracer, mut g: Regs, k: u64, weak: bool) -> bool {
+    let op = t.code.ops[k]
+    let c = op.code
+    let ins = op.first + op.outs.to_u32()
+    // Branches, calls and unknown operations take addresses as they are.
+    if c >= 4 && c <= 8 || c == 10 { return false }
+    if c == 9 { return op.outs != 0 && t.write(mut g, t.code.vars[op.first], Temp {}, weak) }
+    let a = t.read(g, t.code.vars[ins])
+    let x = Temp {}
+    if c == 1 || c == 17 || c == 18 || c == 64 { x = Temp { stack: a.stack && c == 1, ..a } }
+    else if c == 2 || c == 3 {
+        let to = t.read(g, t.code.vars[ins + 1])
+        if to.kind & MIX != 0 { return true }
+        if c == 3 {
+            let v = t.read(g, t.code.vars[ins + 2])
+            if v.kind & MIX != 0 { return true }
+            // A call leaving its return address on the stack does not count: nothing reads it there.
+            let w = t.code.vars[ins + 2]
+            if v.kind & ADDR != 0 && !(w.space == 0 && w.offset == t.after) {
+                if to.lost && !t.any_slot { t.any_slot = true; t.changed = true }
+                if to.stack && !t.slots.contains(to.off) { t.slots.push(to.off); t.changed = true }
+            }
+            if to.stack && w.size < 8 {
+                let q = (to.off, w.size.to_i32())
+                if !t.small.contains(q) { t.small.push(q); t.changed = true }
+            }
+            return false
+        }
+        let hit = t.any_slot && (to.stack || to.lost) || to.lost && !t.slots.is_empty()
+        if to.stack && !hit {
+            let size = t.code.vars[op.first].size.to_i32()
+            for s in t.slots { if s < to.off + size && to.off < s + 8 { hit = true } }
+        }
+        x.kind = if hit { ADDR } else { 0 }
+        // A part of the address may have been replaced.
+        if hit && to.stack {
+            let size = t.code.vars[op.first].size.to_i32()
+            for q in t.small { if q.1 < size && q.0 < to.off + size && to.off < q.0 + q.1 { x.kind = MIX } }
+        }
+    } else {
+        let b = if op.ins > 1 { t.read(g, t.code.vars[ins + 1]) } else { Temp {} }
+        let any = a.kind | b.kind
+        if (c == 19 || c == 20) && (a.stack || a.lost) {
+            // Moves within the stack frame by a constant are followed.
+            let v = t.code.vars[ins + 1]
+            if v.space == 0 && a.stack { x.stack = true; x.off = if c == 19 { a.off + v.offset.to_i32() } else { a.off - v.offset.to_i32() } } else { x.lost = true }
+        } else if c == 19 && (b.stack || b.lost) {
+            let v = t.code.vars[ins]
+            if v.space == 0 && b.stack { x.stack = true; x.off = b.off + v.offset.to_i32() } else { x.lost = true }
+        }
+        if any != 0 {
+            let same = op.ins == 2 && t.code.vars[ins] == t.code.vars[ins + 1]
+            let last = t.code.vars[ins + op.ins.to_u32() - 1]
+            // Comparisons, carries and logic on their results.
+            if c >= 11 && c <= 16 || c >= 21 && c <= 23 || c >= 37 && c <= 40 { x.kind = 0 }
+            // Nothing is left of a register that is cleared, whatever it held.
+            else if (c == 20 || c == 26) && same { x.kind = 0 }
+            else if any & MIX != 0 { x.kind = MIX }
+            else if c == 19 { x.kind = if a.kind & b.kind != 0 { MIX } else { ADDR } }
+            else if c == 20 { x.kind = if b.kind != 0 { MIX } else { ADDR } }
+            else if (c == 27 || c == 28) && same { x.kind = ADDR }
+            // The low bits are part of the key.
+            else if c == 27 && last.space == 0 && last.offset <= 15 { x.kind = 0 }
+            else if c == 62 { x.kind = ADDR }
+            else if c == 63 { x.kind = if last.offset == 0 { ADDR } else { MIX } }
+            else { x.kind = MIX }
+        }
+    }
+    if op.outs == 0 { return false }
+    t.write(mut g, t.code.vars[op.first], x, weak)
+}
+
+fn Regs.merge(mut g: Regs, o: Regs) -> bool {
+    let was = g
+    g.addr = g.addr | o.addr
+    g.part = g.part | o.part
+    g.vec = g.vec | o.vec
+    g.lost = g.lost | o.lost | (g.stack ^ o.stack)
+    g.stack = g.stack & o.stack
+    for r in 0..32 { let b = 1u32 << r.to_u32(); if g.stack & b != 0 && g.off[r] != o.off[r] { g.stack = g.stack & ~b; g.lost = g.lost | b } }
+    g.stack = g.stack & ~g.lost
+    g.addr != was.addr || g.part != was.part || g.vec != was.vec || g.lost != was.lost || g.stack != was.stack
+}
+
+fn Tracer.reach(mut t: Tracer, rva: u32, g: Regs) {
+    if t.index.get_cloned(rva) is .Some(i) {
+        if t.entries[i].regs.merge(g) { t.changed = true }
+        return
+    }
+    t.index.insert(rva, t.entries.len().to_u32())
+    t.entries.push(Entry { rva, regs: g })
+    t.changed = true
+}
+
+/// Whether the function `s` last walked calculates with addresses.
+pub fn Tracer.calculates(mut t: Tracer, sla: sleigh.Sla, s: Scan, p: Program, d: [u8]) -> bool {
+    t.entries.clear()
+    t.index.clear()
+    t.slots.clear()
+    t.small.clear()
+    t.globals.clear()
+    t.any_slot = false
+    t.lo = p.base + 0x1000
+    t.hi = p.base + p.end().to_u64()
+    let start = Regs { stack: 1u32 << (if p.words { WORD_SP } else { RSP }).to_u32() }
+    t.reach(s.blocks[0].rva, start)
+    // Where an indirect jump goes is not known here: to any place that nothing else reaches, once that is known.
+    let indirect: Option<Regs> = .None
+    let settled = false
+    for round in 0..16 {
+        t.changed = false
+        for b in s.blocks {
+            let zi = p.zone(b.rva)
+            let z = p.zones[zi]
+            let at = b.rva
+            let g = Regs {}
+            let live = false
+            while at < b.rva + b.size {
+                if t.index.get_cloned(at) is .Some(i) {
+                    if live { if t.entries[i].regs.merge(g) { t.changed = true } }
+                    g = t.entries[i].regs
+                    live = true
+                }
+                let f = z.at + (at - z.first).to_u64()
+                let i = if p.words { let x = way(std.bytes.load_u32_le(d, f), at); Insn { len: 4, flow: x.flow, table: x.table } } else { insn(d, f) }
+                if !live && settled { if indirect is .Some(o) { g = o; live = true } }
+                let next = at + i.len
+                if live {
+                    if t.insn(sla, p, d, f, at, next, mut g) { t.found = at; return true }
+                    if p.words { let x = way(std.bytes.load_u32_le(d, f), at); if x.flow is .Jump | .Branch { t.reach(x.to, g) } }
+                    else if i.rel != 0 && !(i.flow is .Call) {
+                        let to = if i.rel_size == 1 { next.wrapping_add(d[f + i.rel.to_u64()].to_i8().to_i32().to_u32()) } else { next.wrapping_add(std.bytes.load_u32_le(d, f + i.rel.to_u64())) }
+                        t.reach(to, g)
+                    }
+                    if t.jumps {
+                        if indirect is .Some(o) { let m = o; if m.merge(g) { t.changed = true }; indirect = .Some(m) } else { indirect = .Some(g); t.changed = true }
+                    }
+                }
+                if i.flow is .End || i.flow is .Jump { live = false }
+                at = next
+            }
+            if live { t.reach(at, g) }
+        }
+        if !t.changed { if settled || indirect is .None { return false }; settled = true }
+        let _ = round
+    }
+    true
+}
+
+/// One instruction. True if it calculates with an address, or if Ghidra cannot read it.
+fn Tracer.insn(mut t: Tracer, sla: sleigh.Sla, p: Program, d: [u8], f: u64, at: u32, next: u32, mut g: Regs) -> bool {
+    t.temps.clear()
+    t.code.clear()
+    t.jumps = false
+    if p.words { t.takes = std.bytes.load_u32_le(d, f) & 0x1f00_0000 == 0x1000_0000 }
+    t.after = p.base + next.to_u64()
+    let r = try t.lifter.lift(sla, p.base + at.to_u64(), std.bytes.load_u64_le(d, f), std.bytes.load_u64_le(d, f + 8), mut t.code)
+    match r {
+        .Ok(n) => { if n != next - at { return true } }
+        .Err(.NoPcode) => { return false }
+        .Err(_) => { return true }
+    }
+    let weak = false
+    let call = false
+    let given = if p.words { WORD_ARGUMENTS } else { ARGUMENTS }
+    for k in 0..t.code.ops.len() {
+        let c = t.code.ops[k].code
+        if c == 5 { weak = true }
+        if c == 6 { t.jumps = true }
+        if c == 7 || c == 8 { call = true }
+        // An address with another low byte goes out as it is: to a function, or back to the caller. Where its low byte was 0 before,
+        // that looks like an addition.
+        if (c == 6 || c == 7 || c == 8) && g.part & given != 0 { return true }
+        if c == 10 && g.part & RESULT != 0 { return true }
+        if t.op(mut g, k, weak) { return true }
+    }
+    if call && p.words {
+        g.addr = g.addr & ~WORD_VOLATILE
+        g.part = g.part & ~WORD_VOLATILE
+        g.stack = g.stack & ~WORD_VOLATILE
+        g.lost = g.lost & ~WORD_VOLATILE
+        g.vec = g.vec & ~WORD_VECTORS
+    } else if call {
+        g.addr = g.addr & ~VOLATILE
+        g.part = g.part & ~VOLATILE
+        g.stack = g.stack & ~VOLATILE
+        g.lost = g.lost & ~VOLATILE
+        g.vec = g.vec & ~0xffffffu64
+        // The return address is taken off again.
+        g.off[RSP] += 8
+    }
+    false
+}

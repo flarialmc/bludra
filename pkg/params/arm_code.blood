@@ -1,0 +1,387 @@
+namespace params
+
+// ARM64: one instruction as a few moves between registers and memory, read from its bits. The same idea as moves.blood, for another processor: 0 to 30 are
+// X0 to X30, 31 the stack pointer, 32 to 63 V0 to V31. The register that is always 0 is `NO` where it is written and a constant where it is read.
+
+const A_SP: u8 = 31
+const A_V: u8 = 32
+/// The registers for arguments: positions 0 to 7 are X0 to X7, 8 to 15 V0 to V7. The two kinds are counted apart.
+@inline
+fn arm_register(a: u32) -> u8 { if a < 8 { a.to_u8() } else { (a + 24).to_u8() } }
+/// The position of a register among the arguments, or 16.
+@inline
+fn arm_argument(r: u64) -> u32 { if r < 8 { r.to_u32() } else if r >= 32 && r < 40 { (r - 24).to_u32() } else { 16 } }
+/// Registers that a call may change: X0 to X17 and X30, V0 to V7, V16 to V31. Of V8 to V15 the lower halves stay.
+const A_LOST: u64 = 0xffff_00ff_4003_ffff
+
+/// `wide`: how many bytes the value has that is there then; `size` is what is read of memory or of `from`.
+@derive(Copy)
+struct ArmMove { does: Does, to: u8 = NO, from: u8 = NO, size: u8 = 8, wide: u8 = 8, by: i64 = 0 }
+
+@derive(Copy)
+struct ArmInsn {
+    at: u32 = 0
+    flags: u8 = 0
+    /// Registers read, but for what a call hands on; registers written, always whole; and those of the written ones whose value nobody reads.
+    uses: u64 = 0
+    writes: u64 = 0
+    idle: u64 = 0
+    /// Registers that it reads for nothing but their next value, as a counter: whether that is a use, whatever comes later says.
+    turns: u64 = 0
+    /// Of the registers written those that a return may find so. A branch if this register is 0, or if it is not.
+    early: u64 = 0
+    zero: u8 = NO
+    not: bool = false
+    first: u32 = 0
+    end: u32 = 0
+    call: u32 = NONE
+}
+
+@inline
+fn field(w: u32, at: u32, n: u32) -> u32 { (w >> at) & ((1u32 << n) - 1) }
+/// Bytes that hold so many bits: 1, 2, 4 or 8.
+@inline
+fn bytes_for(n: u32) -> u8 { if n <= 8 { 1 } else if n <= 16 { 2 } else if n <= 32 { 4 } else { 8 } }
+
+/// What decoding fills.
+struct ArmCode { moves: Vec<ArmMove> = [], uses: u64 = 0, writes: u64 = 0, loose: bool = false }
+@inline
+fn ArmCode.push(mut c: ArmCode, m: ArmMove) {
+    if m.from != NO { c.uses = c.uses | (1u64 << m.from.to_u64()) }
+    if m.does is .Store { if m.to != NO { c.uses = c.uses | (1u64 << m.to.to_u64()) } } else if m.to != NO { c.writes = c.writes | (1u64 << m.to.to_u64()) }
+    c.moves.push(m)
+}
+/// See `ArmInsn.turns`. What writes to memory, moves an address on or sets the flags uses what it reads.
+fn ArmCode.turns(c: ArmCode, w: u32) -> u64 {
+    let both = c.uses & c.writes
+    if both == 0 || c.loose { return 0 }
+    let group = field(w, 25, 4)
+    if group & 5 == 4 { let .Some(a) = program.arm64_access(w) else { return 0 }; return if a.writes || a.back != 0 { 0 } else { both } }
+    if group & 14 == 8 { let kind = field(w, 23, 6); if kind == 0x22 && w & 0x2000_0000 != 0 || kind == 0x24 && field(w, 29, 2) == 3 { return 0 }; return both }
+    if group & 7 == 5 { let top = field(w, 24, 5); if top == 0x0b && w & 0x2000_0000 != 0 || top == 0x0a && field(w, 29, 2) == 3 || top == 0x1a && field(w, 21, 3) == 0 && w & 0x2000_0000 != 0 { return 0 }; return both }
+    if group & 7 == 7 { both } else { 0 }
+}
+/// A register where 31 is always 0.
+@inline
+fn plain(r: u32) -> u8 { if r == 31 { NO } else { r.to_u8() } }
+@inline
+fn ArmCode.look(mut c: ArmCode, r: u8, size: u8) { if r != NO { c.push(ArmMove { does: .Use, from: r, size }) } }
+@inline
+fn ArmCode.make(mut c: ArmCode, r: u8, wide: u8) { if r != NO { c.push(ArmMove { does: .Make, to: r, wide }) } }
+@inline
+fn ArmCode.set(mut c: ArmCode, r: u8, v: i64, wide: u8) { if r != NO { c.push(ArmMove { does: .Set, to: r, by: v, wide }) } }
+
+/// What a word reads and writes, for the check against Ghidra's description: bits as `ArmInsn.uses`, and of each V register how many bytes it looks at.
+pub fn arm_word(w: u32, at: u64, mut bytes: [u8; 32]) -> (u64, u64) {
+    let c = ArmCode {}
+    c.read(w, at)
+    for m in c.moves { if m.from != NO && m.from >= A_V && !(m.does is .Store && m.to >= A_V) { let k = (m.from - A_V).to_u64(); bytes[k] = std.num.max(bytes[k], m.size) } }
+    (c.uses, c.writes)
+}
+
+/// The moves of a word at an address. Calls, jumps and returns are for `ArmWalk.route`: of these only what they look at is here.
+fn ArmCode.read(mut c: ArmCode, w: u32, at: u64) {
+    c.uses = 0
+    c.writes = 0
+    c.loose = false
+    let (rd, rn, rm) = (w & 31, field(w, 5, 5), field(w, 16, 5))
+    let whole: u8 = if w >> 31 != 0 { 8 } else { 4 }
+    let group = field(w, 25, 4)
+    if group & 5 == 4 { c.memory(w); return }
+    if group & 14 == 8 {
+        let kind = field(w, 23, 6)
+        if kind & 0x3e == 0x20 {
+            let n = (field(w, 5, 19) << 2) | field(w, 29, 2)
+            let v = (n << 11).to_i32().to_i64() >> 11
+            c.set(plain(rd), if w >> 31 != 0 { (at & ~4095u64).to_i64() + v * 4096 } else { at.to_i64() + v }, 8)
+            return
+        }
+        if kind == 0x22 {
+            let flags = w & 0x2000_0000 != 0
+            if flags && rd == 31 { c.look(rn.to_u8(), whole); return }
+            let n = (field(w, 10, 12) << (if w & 0x40_0000 != 0 { 12u32 } else { 0 })).to_i64()
+            if whole == 8 { c.push(ArmMove { does: .Add, to: rd.to_u8(), from: rn.to_u8(), by: if w & 0x4000_0000 != 0 { 0 - n } else { n } }) } else { c.look(rn.to_u8(), 4); c.make(rd.to_u8(), 4) }
+            return
+        }
+        if kind == 0x24 {
+            let op = field(w, 29, 2)
+            let v = program.arm64_mask(w)
+            if rn == 31 { if op == 1 || op == 2 { c.set(rd.to_u8(), v.to_i64(), whole) } else if rd != 31 { c.set(rd.to_u8(), 0, whole) }; return }
+            // AND: the bits that the mask leaves out do not count.
+            c.look(rn.to_u8(), if op == 0 || op == 3 { std.num.min(bytes_for(64 - v.leading_zeros().to_u32()), whole) } else { whole })
+            let left = if op == 0 || op == 3 { std.num.min(bytes_for(64 - v.leading_zeros().to_u32()), whole) } else { whole }
+            if op == 3 { c.make(plain(rd), left) } else if rd == 31 { c.push(ArmMove { does: .Align, to: A_SP }) } else { c.make(rd.to_u8(), left) }
+            return
+        }
+        if kind == 0x25 {
+            let shift = (16 * field(w, 21, 2)).to_u64()
+            let v = field(w, 5, 16).to_u64() << shift
+            let op = field(w, 29, 2)
+            if op == 3 { if rd != 31 { c.push(ArmMove { does: .Set, to: rd.to_u8(), from: rd.to_u8(), by: v.to_i64(), size: shift.to_u8(), wide: whole }) } }
+            else { c.set(plain(rd), (if op == 0 { if whole == 8 { ~v } else { ~v & 0xffff_ffff } } else { v }).to_i64(), whole) }
+            return
+        }
+        if kind == 0x26 {
+            c.look(plain(rn), bytes_for(field(w, 10, 6) + 1))
+            let opc = field(w, 29, 2)
+            if opc == 1 { c.look(plain(rd), whole) }
+            // Bits taken out, without a sign: no more bytes than these have. UXTB, a flag out of several.
+            c.make(plain(rd), if opc == 2 && field(w, 10, 6) >= field(w, 16, 6) { std.num.min(bytes_for(field(w, 10, 6) - field(w, 16, 6) + 1), whole) } else { whole })
+            return
+        }
+        c.look(plain(rn), whole)
+        if kind == 0x27 { c.look(plain(rm), whole) }
+        c.make(plain(rd), whole)
+        return
+    }
+    if group & 7 == 5 {
+        let top = field(w, 24, 5)
+        if top == 0x0a {
+            let op = field(w, 29, 2)
+            // MOV.
+            if op == 1 && rn == 31 && w & 0x00e0_fc00 == 0 { if rm == 31 { c.set(plain(rd), 0, whole) } else if rd != 31 { c.push(ArmMove { does: .Copy, to: rd.to_u8(), from: rm.to_u8(), size: whole, wide: whole }) }; return }
+            c.look(plain(rn), whole)
+            c.look(plain(rm), whole)
+            c.make(plain(rd), whole)
+            return
+        }
+        if top == 0x0b {
+            let longer = w & 0x20_0000 != 0
+            let flags = w & 0x2000_0000 != 0
+            let n = if longer { rn.to_u8() } else { plain(rn) }
+            let d = if longer && !flags { rd.to_u8() } else { plain(rd) }
+            let size = if longer { std.num.min(1u8 << field(w, 13, 2).to_u8(), whole) } else { whole }
+            if d == A_SP && n == A_SP && w & 0x4000_0000 != 0 { c.push(ArmMove { does: .Take, to: A_SP, from: plain(rm) }); return }
+            c.look(n, whole)
+            c.look(plain(rm), size)
+            c.make(d, whole)
+            return
+        }
+        if top == 0x1b {
+            let half: u8 = if field(w, 21, 3) & 3 == 1 { 4 } else { whole }
+            c.look(plain(rn), half)
+            c.look(plain(rm), half)
+            c.look(plain(field(w, 10, 5)), whole)
+            c.make(plain(rd), whole)
+            return
+        }
+        c.look(plain(rn), whole)
+        let kind = field(w, 21, 3)
+        // CCMP and CCMN can have a number in place of the other register; what works on one register has what it does there.
+        if kind == 2 { if w & 0x800 == 0 { c.look(plain(rm), whole) }; return }
+        if !(kind == 6 && w & 0x4000_0000 != 0) { c.look(plain(rm), whole) }
+        // CSET is 0 or 1.
+        c.make(plain(rd), if w & 0x7fff_0fe0 == 0x1a9f_07e0 { 1 } else { whole })
+        return
+    }
+    if group & 7 == 7 { c.vector(w); return }
+    // Branches and what is for the system.
+    if w & 0x7e00_0000 == 0x3400_0000 { c.look(plain(rd), whole) }
+    else if w & 0x7e00_0000 == 0x3600_0000 { c.look(plain(rd), bytes_for((((w >> 31) << 5) | field(w, 19, 5)) + 1)) }
+    else if w >> 20 == 0xd53 { c.make(plain(rd), 8) }
+    else if w >> 20 == 0xd51 { c.look(plain(rd), 8) }
+    // SVC: the number of the call is in X8, the result in X0.
+    else if w & 0xffe0_001f == 0xd400_0001 { c.look(8, 8); c.make(0, 8) }
+}
+
+/// Loads and stores.
+fn ArmCode.memory(mut c: ArmCode, w: u32) {
+    let .Some(a) = program.arm64_access(w) else { return }
+    let base = a.base.to_u8()
+    let v: u8 = if a.wide { A_V } else { 0 }
+    let size = a.size.to_u8()
+    let first = if a.wide { a.rt.to_u8() + A_V } else { plain(a.rt) }
+    let second = if a.parts < 2 { NO } else if a.wide { a.rt2.to_u8() + A_V } else { plain(a.rt2) }
+    // LDRSW and its like fill 8 bytes, LDRSB with a W register 4.
+    let wide = if a.signed { if a.parts == 2 || a.form == 2 || field(w, 22, 2) == 2 { 8u8 } else { 4 } } else { size }
+    if a.form == 2 { c.make(first, wide); return }
+    if w & 0xbe00_0000 == 0x0c00_0000 {
+        // One to four vectors, or one lane of each.
+        let lanes = w & 0x0100_0000 != 0
+        let op = field(w, 12, 4)
+        let n: u32 = if lanes { ((field(w, 13, 1) << 1) | field(w, 21, 1)) + 1 } else { match op { 0 | 2 => 4, 4 | 6 => 3, 7 => 1, _ => 2 } }
+        c.look(base, 8)
+        // Of one that is stored the lane and what lies below it; one that is loaded keeps the others.
+        let full: u32 = if w & 0x4000_0000 != 0 { 16 } else { 8 }
+        let scale = field(w, 14, 2)
+        let place = if w & 0x4000_0000 != 0 { 8u32 } else { 0 }
+        let below = if !lanes { full } else if scale == 0 { place + field(w, 10, 3) + 1 } else if scale == 1 { place + (field(w, 11, 2) + 1) * 2 } else if w & 0x400 != 0 { place + 8 } else { place + (field(w, 12, 1) + 1) * 4 }
+        for k in 0..n { let r = ((a.rt + k) & 31).to_u8() + A_V; if !a.reads { c.look(r, below.to_u8()) } else if lanes && scale != 3 { c.look(r, 16) }; if a.reads { c.make(r, 16) } }
+        if a.back != 0 { if field(w, 16, 5) != 31 { c.look(plain(field(w, 16, 5)), 8) }; c.make(base, 8); c.loose = true }
+        return
+    }
+    if a.reads && a.writes {
+        c.look(base, 8)
+        c.look(plain(field(w, 16, 5)), size)
+        // Compare and swap has the new value in the last field, and what was there goes to the other one.
+        if w & 0x3f00_0000 == 0x0800_0000 { c.look(plain(w & 31), size) }
+        c.make(first, size)
+        c.make(second, size)
+        return
+    }
+    let by = if a.back == 1 { 0 } else if a.back >= 2 { 0 } else { a.add }
+    if a.back == 1 { c.push(ArmMove { does: .Add, to: base, from: base, by: a.add }) }
+    if a.form == 1 {
+        c.look(base, 8)
+        c.look(plain(a.index), if a.option & 3 == 2 { 4 } else { 8 })
+        if a.writes { c.look(first, size) } else { c.make(first, wide) }
+        return
+    }
+    if a.writes {
+        c.push(ArmMove { does: .Store, to: base, from: first, size, by })
+        if a.parts == 2 { c.push(ArmMove { does: .Store, to: base, from: second, size, by: by + a.size.to_i64() }) }
+        c.make(if a.status == 31 { NO } else { a.status.to_u8() }, 4)
+    } else {
+        c.push(ArmMove { does: .Peek, from: base, size, by })
+        if a.parts == 2 { c.push(ArmMove { does: .Peek, from: base, size, by: by + a.size.to_i64() }) }
+        // The one that has the address goes last.
+        if second != NO && first == base { c.push(ArmMove { does: .Load, to: second, from: base, size, wide, by: by + a.size.to_i64() }) }
+        if first != NO { c.push(ArmMove { does: .Load, to: first, from: base, size, wide, by }) }
+        if second != NO && first != base { c.push(ArmMove { does: .Load, to: second, from: base, size, wide, by: by + a.size.to_i64() }) }
+    }
+    if a.back == 2 { c.push(ArmMove { does: .Add, to: base, from: base, by: a.add }) }
+    // Nobody has to want the new address.
+    if a.back != 0 && base != A_SP { c.loose = true }
+    let _ = v
+}
+
+/// Floating point and vectors.
+fn ArmCode.vector(mut c: ArmCode, w: u32) {
+    let d = (w & 31).to_u8() + A_V
+    let n = field(w, 5, 5).to_u8() + A_V
+    let m = field(w, 16, 5).to_u8() + A_V
+    let whole: u8 = if w >> 31 != 0 { 8 } else { 4 }
+    if w >> 24 == 0xce {
+        // SHA-3, SHA-512, SM3 and SM4: three registers and another one, two and the destination, or one and that.
+        let row = field(w, 21, 3)
+        let hash = w & 0x8000 != 0
+        c.look(n, 16)
+        if row != 6 { c.look(m, 16) }
+        if !hash && row < 3 { c.look(field(w, 10, 5).to_u8() + A_V, 16) }
+        // RAX1 and SM4EKEY only write it.
+        if hash && row != 4 && !(row == 3 && (field(w, 10, 6) == 0x23 || field(w, 10, 6) == 0x32)) { c.look(d, 16) }
+        c.make(d, 16)
+        return
+    }
+    if w & 0x5f00_0000 == 0x1e00_0000 {
+        let size: u8 = match field(w, 22, 2) { 0 => 4, 1 => 8, 3 => 2, _ => 16 }
+        let numbers = w & 0x20_0000 == 0 || field(w, 10, 6) == 0
+        if numbers {
+            let op = field(w, 16, 3)
+            // FMOV from the register that is always 0.
+            if op == 7 && w & 0x20_0000 != 0 && field(w, 5, 5) == 31 { c.push(ArmMove { does: .Set, to: d, wide: size }); return }
+            if op == 2 || op == 3 || op == 7 && w & 0x20_0000 != 0 { c.look(plain(field(w, 5, 5)), whole); if op == 7 && size == 16 { c.look(d, 8) }; c.make(d, size) } else { c.look(n, size); c.make(plain(w & 31), whole) }
+            return
+        }
+        if field(w, 10, 5) == 0x10 {
+            let op = field(w, 15, 6)
+            if op == 0 { c.push(ArmMove { does: .Copy, to: d, from: n, size, wide: size }); return }
+            c.look(n, size)
+            c.make(d, match op { 4 => 4, 5 => 8, 7 => 2, _ => size })
+            return
+        }
+        if field(w, 10, 4) == 8 { c.look(n, size); if w & 8 == 0 { c.look(m, size) }; return }
+        if field(w, 10, 3) == 4 { c.make(d, size); return }
+        c.look(n, size)
+        c.look(m, size)
+        if field(w, 10, 2) != 1 { c.make(d, size) }
+        return
+    }
+    if w & 0x5f00_0000 == 0x1f00_0000 {
+        let size: u8 = match field(w, 22, 2) { 0 => 4, 1 => 8, _ => 2 }
+        c.look(n, size)
+        c.look(m, size)
+        c.look(field(w, 10, 5).to_u8() + A_V, size)
+        c.make(d, size)
+        return
+    }
+    let one = w & 0x1000_0000 != 0
+    let by_lane = w & 0x0f00_0000 == 0x0f00_0000
+    let pairs = one && !by_lane && w & 0x3e_0c00 == 0x30_0800
+    // One lane alone has its size in the word, numbers with a point another way than whole ones.
+    let real = if by_lane { field(w, 12, 4) & 3 == 1 } else if w & 0xc00 == 0x800 { pairs || field(w, 12, 5) >= 0x16 || field(w, 12, 5) >= 12 && field(w, 12, 5) < 16 && w & 0x80_0000 != 0 } else { field(w, 11, 5) >= 0x18 }
+    let lane: u8 = if real && !(by_lane && w & 0x80_0000 == 0) { if w & 0x40_0000 != 0 { 8 } else { 4 } } else { 1u8 << field(w, 22, 2).to_u8() }
+    let size: u8 = if one { if by_lane && w & 0x400 != 0 { let h = field(w, 19, 4); if h >= 8 { 8 } else if h >= 4 { 4 } else if h >= 2 { 2 } else { 1 } } else { lane } } else if w & 0x4000_0000 != 0 { 16 } else { 8 }
+    // MOVI and its like; ORR and BIC with a number keep the rest.
+    if w & 0x9ff8_0400 == 0x0f00_0400 && w & 0x7_03e0 == 0 && w & 0x7000 != 0x7000 { c.push(ArmMove { does: .Set, to: d, wide: size }); return }
+    if w & 0x9ff8_0400 == 0x0f00_0400 { let mode = field(w, 12, 4); if mode & 1 != 0 && mode < 12 { c.look(d, size) }; c.make(d, size); return }
+    // Between lanes and registers.
+    if w & 0x9fe0_8400 == 0x0e00_0400 {
+        let part: u8 = 1u8 << std.num.min(field(w, 16, 5).trailing_zeros(), 3).to_u8()
+        let which = field(w, 16, 5) >> (part.trailing_zeros().to_u32() + 1)
+        let up_to = std.num.min(part.to_u32() * (which + 1), 16).to_u8()
+        // One lane of many is written: what lies below it is there for sure.
+        let below = if which == 0 { 16u8 } else { (part.to_u32() * which).to_u8() }
+        if w & 0x2000_0000 != 0 { c.look(n, std.num.min(part.to_u32() * ((field(w, 11, 4) >> part.trailing_zeros().to_u32()) + 1), 16).to_u8()); c.look(d, below); c.make(d, 16); return }
+        match field(w, 11, 4) {
+            1 => { c.look(plain(field(w, 5, 5)), part); c.make(d, size) }
+            0 => { c.look(n, up_to); c.make(d, size) }
+            3 => { c.look(plain(field(w, 5, 5)), part); c.look(d, below); c.make(d, 16) }
+            5 | 7 => { c.look(n, up_to); c.make(plain(w & 31), if field(w, 11, 4) == 7 { part } else if size == 16 { 8 } else { 4 }) }
+            _ => { c.look(n, 16); c.make(d, size) }
+        }
+        return
+    }
+    if w & 0xbfe0_fc00 == 0x0ea0_1c00 && n == m { c.push(ArmMove { does: .Copy, to: d, from: n, size, wide: size }); return }
+    if w & 0xbfe0_fc00 == 0x2e20_1c00 && n == m { c.push(ArmMove { does: .Set, to: d, wide: size }); return }
+    // DUP of one lane into a register alone.
+    if w & 0xffe0_fc00 == 0x5e00_0400 { let part = 1u32 << std.num.min(field(w, 16, 5).trailing_zeros(), 3); c.look(n, std.num.min(part * ((field(w, 16, 5) >> (part.trailing_zeros() + 1)) + 1), 16).to_u8()); c.make(d, part.to_u8()); return }
+    // Cryptography has rows of its own: one that looks at its destination too, whichever it is, is right for all but SHA1H and the like.
+    if w & 0xff3e_0c00 == 0x4e28_0800 || w & 0xff20_8c00 == 0x5e00_0000 || w & 0xff3e_0c00 == 0x5e28_0800 { c.look(n, 16); if w & 0xff20_8c00 == 0x5e00_0000 { c.look(m, 16) }; if w & 0x3e_f000 != 0x28_6000 && w & 0x3e_f000 != 0x28_7000 { c.look(d, 16) }; c.make(d, 16); return }
+    let op = field(w, 11, 5)
+    let upper = size == 16 && !one
+    if by_lane && w & 0x0080_0400 == 0x400 {
+        // Shifts by a number. The narrow ones look at 16 bytes and fill 8; the others of a pair fill the upper 8 and keep the lower ones.
+        let narrows = op >= 16 && op < 20
+        c.look(n, if narrows && !one { 16 } else if narrows { std.num.min(2 * size, 8) } else { size })
+        // SSRA, SRSRA; SRI, SLI.
+        if op == 2 || op == 6 || w & 0x2000_0000 != 0 && (op == 8 || op == 10) { c.look(d, size) } else if narrows && upper { c.look(d, 8) }
+        c.make(d, if op == 20 { if one { 8 } else { 16 } } else { size })
+        return
+    }
+    if by_lane {
+        // By one lane of the other register: up to that lane. V0 to V15 only for lanes of 2 bytes.
+        let high = field(w, 11, 1)
+        let k = if lane == 8 { high } else if lane == 4 { (high << 1) | field(w, 21, 1) } else { (high << 2) | field(w, 20, 2) }
+        let kind = field(w, 12, 4)
+        c.look(n, size)
+        c.look(if lane < 4 { (field(w, 16, 4)).to_u8() + A_V } else { m }, std.num.min(lane.to_u32() * (k + 1), 16).to_u8())
+        // Multiply and add or subtract, of all kinds; SDOT; SQRDMLAH and SQRDMLSH.
+        let longer = kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 10 || kind == 11
+        if kind < 8 || kind == 14 && lane != 2 || kind == 15 || kind == 13 && w & 0x2000_0000 != 0 { c.look(d, if longer && !one { 16 } else { size }) }
+        c.make(d, if longer { if one { 8 } else { 16 } } else { size })
+        return
+    }
+    if w & 0x20_0000 == 0 && w & 0x400 == 0 {
+        // EXT, TBL and TBX, ZIP and its like.
+        if w & 0x2000_0000 == 0 && w & 0x8c00 == 0 { for k in 0..field(w, 13, 2) + 1 { c.look(((field(w, 5, 5) + k) & 31).to_u8() + A_V, 16) }; if w & 0x1000 != 0 { c.look(d, size) } } else { c.look(n, size) }
+        c.look(m, size)
+        c.make(d, size)
+        return
+    }
+    if w & 0xc00 == 0 {
+        // Two of one width to one of another: 0, 2 longer; 1, 3 the first is long already; 4, 6 to the upper half of the sum; the rest multiply.
+        let kind = field(w, 12, 4)
+        let narrows = kind == 4 || kind == 6
+        c.look(n, if narrows || kind == 1 || kind == 3 { 16 } else { size })
+        c.look(m, if narrows { 16 } else { size })
+        if kind == 5 || kind >= 8 && kind < 12 { c.look(d, if one { 8 } else { 16 }) } else if narrows && upper { c.look(d, 8) }
+        c.make(d, if narrows { size } else if one { 8 } else { 16 })
+        return
+    }
+    if w & 0x400 == 0 {
+        // One vector alone. 0x12, 0x14 and 0x16 are narrower than what they look at; 3 and 6 add to the register; 0x13 and 0x17 are longer.
+        let kind = field(w, 12, 5)
+        let narrows = field(w, 17, 4) == 0 && (kind == 0x12 && (w & 0x2000_0000 != 0 || !one) || kind == 0x14 || kind == 0x16 && w & 0x80_0000 == 0)
+        c.look(n, if narrows && !one { 16 } else if narrows { std.num.min(2 * size, 8) } else if pairs { 2 * size } else { size })
+        if field(w, 17, 4) == 0 && (kind == 3 || kind == 6) { c.look(d, size) } else if narrows && upper { c.look(d, 8) }
+        c.make(d, if !one && field(w, 17, 4) == 0 && (kind == 0x17 && w & 0x80_0000 == 0 || kind == 0x13 && w & 0x2000_0000 != 0) { 16 } else { size })
+        return
+    }
+    c.look(n, size)
+    c.look(m, size)
+    // MLA, MLS; FMLA, FMLS; BSL, BIT, BIF; SABA, UABA. Of the later ones (bit 21 is 0) SDOT and its like, SQRDMLAH; FMLA for 2 bytes.
+    let keeps = if w & 0x20_0000 != 0 { op == 0x12 || op == 0x19 && w & 0x2000_0000 == 0 || op == 3 && w & 0x2000_0000 != 0 && field(w, 22, 2) != 0 || op == 0x0f } else { w & 0x8000 != 0 || op == 1 }
+    if keeps { c.look(d, size) }
+    c.make(d, size)
+}

@@ -1,0 +1,132 @@
+namespace idioms
+
+// The check of the stack as clang and GCC write it for Linux and Android, for `better.frame_checks`. The number to compare with is 0x28 bytes into the
+// storage of the thread, and nothing is mixed into it:
+//
+//   long s28 = *(long *)(tpidr_el0 + 0x28);  ...  if (*(long *)(tpidr_el0 + 0x28) != s28) __stack_chk_fail();      x86-64: fs:0x28
+
+/// Collect the blocks that end with a comparison of that number: from the register to the address, what is read there, and who compares it. Ghidra takes the
+/// register for one that changes by itself, so each instruction that reads it is an operation of its own.
+fn Work.find_canaries(mut w: Work, fd: ir.Fd, env: ir.Env) {
+    if w.thread == ir.NONE { return }
+    w.walk.clear()
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE { if !fd.ops[op].is_dead() && w.reads_thread(fd, env, op) && fd.ops[op].out != ir.NONE { w.walk.push(fd.ops[op].out) }; op = fd.next_op_code(op) }
+    let r = env.arch.machine.registers[w.thread].0
+    let start = fd.find_input(8, ir.Addr { space: r.space, offset: r.offset })
+    if start != ir.NONE { w.walk.push(start) }
+    // And what it was copied to.
+    let i: u64 = 0
+    while i < w.walk.len() { let now = w.walk[i]; i += 1; w.canaries_from(fd, now) }
+}
+priv const VOLATILE_READ: u64 = 0x1000_0001
+priv fn Work.reads_thread(w: Work, fd: ir.Fd, env: ir.Env, op: u32) -> bool {
+    if fd.ops[op].code != ir.opc.CALLOTHER || fd.num_input(op) != 2 || fd.vars[fd.input(op, 0)].off(fd) != VOLATILE_READ { return false }
+    let r = env.arch.machine.registers[w.thread].0
+    let v = fd.vars[fd.input(op, 1)]
+    v.space == r.space && v.equals(fd, r.offset)
+}
+priv fn Work.canaries_from(mut w: Work, fd: ir.Fd, start: u32) {
+    let it = fd.begin_descend(start)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].code == ir.opc.COPY && w.walk.len() < 64 { w.walk.push(fd.ops[op].out); continue }
+        if !is_canary_place(fd, op, start) { continue }
+        let l = fd.begin_descend(fd.ops[op].out)
+        while l != ir.NONE {
+            let load = fd.reader(l)
+            l = fd.next_descend(l)
+            if fd.ops[load].code != ir.opc.LOAD || fd.vars[fd.ops[load].out].size != 8 { continue }
+            let c = fd.begin_descend(fd.ops[load].out)
+            while c != ir.NONE {
+                let k = fd.ops[fd.reader(c)]
+                c = fd.next_descend(c)
+                if k.code == ir.opc.INT_EQUAL || k.code == ir.opc.INT_NOTEQUAL { note_branches(fd, k.out, mut w.canaries) }
+            }
+        }
+    }
+}
+@inline
+priv fn is_canary_place(fd: ir.Fd, op: u32, thread: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code == ir.opc.PTRADD { return fd.input(op, 0) == thread && fd.vars[fd.input(op, 1)].is_constant() && fd.vars[fd.input(op, 1)].off(fd).wrapping_mul(fd.vars[fd.input(op, 2)].off(fd)) == 0x28 }
+    (o.code == ir.opc.INT_ADD || o.code == ir.opc.PTRSUB) && fd.input(op, 0) == thread && fd.vars[fd.input(op, 1)].is_value(fd, 0x28)
+}
+/// Whether a varnode is what was read there.
+priv fn Work.is_canary(w: Work, fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    if !fd.vars[vn].is_written() || fd.vars[vn].size != 8 { return false }
+    let load = fd.vars[vn].def
+    if fd.ops[load].code != ir.opc.LOAD { return false }
+    let p = fd.input(load, 1)
+    if !fd.vars[p].is_written() || !w.is_thread(fd, env, fd.input(fd.vars[p].def, 0)) { return false }
+    is_canary_place(fd, fd.vars[p].def, fd.input(fd.vars[p].def, 0))
+}
+priv fn Work.is_thread(w: Work, fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_written() { return w.reads_thread(fd, env, v.def) || fd.ops[v.def].code == ir.opc.COPY && w.is_thread(fd, env, fd.input(v.def, 0)) }
+    let r = env.arch.machine.registers[w.thread].0
+    v.is_input() && v.space == r.space && v.size == 8 && v.equals(fd, r.offset)
+}
+
+/// `a` ends with the comparison. The slot still has what was read at the beginning, so that the two are the same unless somebody wrote over the frame.
+fn Work.canary(mut w: Work, mut fd: ir.Fd, env: ir.Env, a: u32) -> bool fails { ir.Lowlevel } {
+    let last = fd.block_last(a)
+    if fd.blocks[a].size_out() != 2 || last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH { return false }
+    let cond = fd.input(last, 1)
+    if !fd.vars[cond].is_written() { return false }
+    let asks = fd.vars[cond].def
+    let c = fd.ops[asks].code
+    if c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL { return false }
+    w.miss = 1
+    let store = ir.NONE
+    let slot = ir.NONE
+    for i in 0..2u64 {
+        if store != ir.NONE || !w.is_canary(fd, env, fd.input(asks, i)) { continue }
+        slot = fd.input(asks, 1 - i)
+        if w.is_canary(fd, env, slot) { store = fd.vars[slot].def; continue }
+        if fd.vars[slot].space != env.arch.machine.stack || fd.vars[slot].size != 8 { continue }
+        let put = w.written(fd, slot)
+        if put != ir.NONE && w.is_canary(fd, env, if fd.ops[put].code == ir.opc.COPY { fd.input(put, 0) } else { fd.ops[put].out }) { store = put }
+    }
+    if store == ir.NONE { return false }
+    w.miss = 2
+    let equal = (c == ir.opc.INT_EQUAL) != fd.ops[last].is_boolean_flip()
+    let z = if equal { fd.blocks[a].get_false_out() } else { fd.blocks[a].get_true_out() }
+    if !only_reports(fd, z) { return false }
+    w.miss = 0
+    let on_stack = fd.vars[slot].space == env.arch.machine.stack
+    let at = if on_stack { fd.vars[slot].off(fd) } else { 0 }
+    fd.remove_branch_quietly(a, fd.blocks[a].get_out_index(z).to_u64())?
+    drop_value(mut fd, cond)
+    if fd.blocks[z].size_in() == 0 { w.remove_from(mut fd, z)? }
+    let _ = w.join(mut fd, fd.blocks[a].get_out(0))?
+    let known = false
+    for x in w.slots { if x.0 == store { known = true } }
+    if on_stack && !known { w.slots.push((store, at)) }
+    w.done(fd, ir.idiom.COOKIE)
+    true
+}
+/// The register itself is not read any more, if it was only for this.
+fn Work.unread_thread(w: Work, mut fd: ir.Fd, env: ir.Env) {
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE {
+        let now = op
+        op = fd.next_op_code(op)
+        if !fd.ops[now].is_dead() && w.reads_thread(fd, env, now) && fd.ops[now].out != ir.NONE && fd.vars[fd.ops[now].out].has_no_descend() { fd.op_destroy(now) }
+    }
+}
+/// One call that gets nothing and never comes back.
+priv fn only_reports(fd: ir.Fd, z: u32) -> bool {
+    if fd.blocks[z].is_entry_point() { return false }
+    let calls: i32 = 0
+    let op = fd.begin_op(z)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if o.code == ir.opc.CALL { calls += 1 }
+        else if o.code == ir.opc.RETURN { return calls == 1 && o.get_halt_type() != 0 }
+        else if o.code == ir.opc.STORE || o.is_call() || o.is_branch() { return false }
+        op = fd.next_in_block(op)
+    }
+    false
+}

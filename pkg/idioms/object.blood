@@ -1,0 +1,337 @@
+namespace idioms
+
+// Strings on the stack: once a pattern says that one lies there, its 32 bytes are one variable, and what lies at 16 and 24 has a name.
+// Without this the called functions seem to set variables that nobody sets, because they get only the address of the first part.
+
+/// Note a string at a place on the stack.
+fn Work.has_string(mut w: Work, env: ir.Env, x: Where, wide: bool) {
+    if x.space != env.arch.machine.stack { return }
+    for o in w.objects { if o.0 == x.offset { return } }
+    w.objects.push((x.offset, wide))
+}
+/// Tell the local scope of all strings that were found on the stack. Gives how many it took.
+///
+/// A compiler may use the same bytes for something else in another part of the function. So all varnodes there have to lie in one part of a
+/// string each, and nothing else may point into the middle; otherwise the place is left as it was.
+fn Work.name_objects(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    w.objects.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..w.objects.len() {
+        let (off, wide) = w.objects[i]
+        if (i > 0 && off - w.objects[i - 1].0 < 32) || (i + 1 < w.objects.len() && w.objects[i + 1].0 - off < 32) { continue }
+        if !is_whole(mut fd, env, off, wide) { continue }
+        let ok: Option<bool> = try {
+            let ty = string_type(mut fd, wide)?
+            let s = fd.syms.local_scope()
+            let at = proto.Addr { space: env.arch.machine.stack, offset: off }
+            // What the last layout put there goes; a name that somebody gave stays.
+            let free = true
+            loop {
+                let e = fd.syms.find_overlap(fd.base, s, at, 32)
+                if e == ir.NONE { break }
+                let y = fd.syms.entry(fd.base, e).symbol
+                let x = fd.syms.symbol(fd.base, y)
+                if x.is_type_locked() || x.is_name_locked() || x.category >= 0 { free = false; break }
+                fd.syms.remove_symbol(fd.base, y)
+            }
+            if free {
+                own_addresses(mut fd, env, off)?
+                let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, s, "", ty, at, proto.Addr {})?
+                let y = fd.syms.entry(fd.base, e).symbol
+                fd.syms.set_attribute(fd.base, fd.types, y, ir.vf.TYPELOCK)
+                w.made_symbols.push(y)
+                w.held.push(off)
+            }
+            free
+        }
+        if ok is .Some(yes) { if yes { n += 1 } }
+    }
+    n
+}
+/// What is reached from the address of a string but does not lie in it, like the next one of an array, gets an address of its own.
+priv fn own_addresses(mut fd: ir.Fd, env: ir.Env, off: u64) fails { ir.Lowlevel } {
+    let base = fd.find_spacebase_input(env.arch.machine.stack)
+    if base == ir.NONE { return }
+    let found: Vec<(u32, u64)> = []
+    let r = fd.begin_descend(base)
+    while r != ir.NONE {
+        let at = fd.reader(r)
+        r = fd.next_descend(r)
+        if fd.ops[at].code != ir.opc.PTRSUB || !fd.vars[fd.input(at, 1)].is_value(fd, off) { continue }
+        let q = fd.begin_descend(fd.ops[at].out)
+        while q != ir.NONE {
+            let op = fd.reader(q)
+            q = fd.next_descend(q)
+            let c = fd.ops[op].code
+            if (c != ir.opc.INT_ADD && c != ir.opc.PTRADD) || fd.input(op, 0) != fd.ops[at].out || !fd.vars[fd.input(op, 1)].is_constant() { continue }
+            let far = fd.vars[fd.input(op, 1)].off(fd)
+            if c == ir.opc.PTRADD { far = far.wrapping_mul(fd.vars[fd.input(op, 2)].off(fd)) }
+            if far >= 32 { found.push((op, far)) }
+        }
+    }
+    for x in found {
+        let (op, far) = x
+        if fd.ops[op].code == ir.opc.PTRADD { fd.op_remove_input(op, 2) }
+        fd.op_set_opcode(op, ir.opc.PTRSUB)
+        fd.op_set_input(op, base, 0)?
+        fd.op_set_input(op, fd.new_constant(8, off.wrapping_add(far)), 1)?
+    }
+}
+/// Whether everything on the stack at 32 bytes from `off` fits a string: the parts, the numbers written to them, and that size and capacity
+/// are never pointers.
+priv fn is_whole(mut fd: ir.Fd, env: ir.Env, off: u64, wide: bool) -> bool {
+    let space = env.arch.machine.stack
+    let base = fd.find_spacebase_input(space)
+    let it = near_stack(mut fd, space, off)
+    while it != ir.NONE {
+        let vn = it
+        let v = fd.vars[it]
+        if is_behind(v.off(fd), off, 32) { break }
+        it = fd.next_loc(it)
+        let far = v.off(fd).wrapping_sub(off).to_i64()
+        if far >= 32 || far <= -v.size.to_i64() { continue }
+        if far < 0 || far + v.size.to_i64() > 32 { return false }
+        // Within the characters, the size or the capacity, or whole halves.
+        let end = far + v.size.to_i64()
+        if !(end <= 16 || (far >= 16 && end <= 24) || far >= 24 || (far == 16 && end == 32)) { return false }
+        if far >= 16 && v.size <= 8 && !is_number_of(fd, vn, far, wide) { return false }
+        // Only the first 8 bytes are ever an address.
+        if far >= 8 && v.size == 8 && is_address(fd, vn, 0) { return false }
+        if v.size == 8 {
+            if far == 0 && has_marks(fd, vn, 0) { return false }
+            // The capacity is never 0, so nobody asks.
+            if far == 24 && is_asked_for_zero(fd, vn) { return false }
+            for i in 0..(if v.is_written() && fd.ops[v.def].code == ir.opc.MULTIEQUAL { fd.num_input(v.def) } else { 1 }) {
+                if put_here(fd, vn, i) is .Some(x) { if (far == 0 && is_no_text(fd, x, base)) || (far >= 8 && is_address(fd, x, 0)) { return false } }
+            }
+        }
+        // Characters are never a number with a fraction; and one that is taken out of a member would be written like a conversion.
+        if is_fraction(fd, vn) { return false }
+        // A single number that is worked out, in the place of characters: something else lives here at another time.
+        if far < 16 && v.size < 8 && v.is_written() && is_worked_out(fd, v.def) { return false }
+    }
+    if base == ir.NONE { return true }
+    let r = fd.begin_descend(base)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let c = fd.ops[op].code
+        if (c != ir.opc.PTRSUB && c != ir.opc.INT_ADD) || !fd.vars[fd.input(op, 1)].is_constant() { continue }
+        let far = fd.vars[fd.input(op, 1)].off(fd).wrapping_sub(off)
+        if far > 0 && far < 32 && far != SIZE && far != FITS { return false }
+    }
+    true
+}
+/// Just before merging: say at calls that they may change the strings which got a name, where somebody goes on with what was read before.
+///
+/// The compiler may have kept a size in a register over a call that gets the string. Before it was one object nothing said that the call reaches the size,
+/// and it would be read again behind the call. An INDIRECT there, kept by force, makes merging put the value into a variable of its own.
+pub fn Work.hold_strings(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    for i in 0..w.held.len() { n += w.hold(mut fd, env, w.held[i])? }
+    w.held.clear()
+    n
+}
+priv fn Work.hold(mut w: Work, mut fd: ir.Fd, env: ir.Env, off: u64) -> i32 fails { ir.Lowlevel } {
+    let space = env.arch.machine.stack
+    w.gone.clear()
+    let it = near_stack(mut fd, space, off)
+    while it != ir.NONE {
+        let v = fd.vars[it]
+        if is_behind(v.off(fd), off, 32) { break }
+        if v.off(fd).wrapping_sub(off) < 32 && v.is_written() { w.gone.push(it) }
+        it = fd.next_loc(it)
+    }
+    let n: i32 = 0
+    for i in 0..w.gone.len() {
+        let vn = w.gone[i]
+        let v = fd.vars[vn]
+        let x = Where { space, offset: v.off(fd), size: v.size, parts: [vn, ir.NONE, ir.NONE, ir.NONE] }
+        // For each reader the last call before it that counts.
+        w.changers.clear()
+        w.find_changers(mut fd, env, x, vn, 0)
+        for k in 0..w.changers.len() {
+            let by = w.changers[k]
+            if by == ir.NONE || (fd.ops[by].code != ir.opc.CALL && fd.ops[by].code != ir.opc.CALLIND) || is_said(fd, x, by) { continue }
+            let op = fd.new_op(2, fd.op_addr(by))
+            let out = fd.new_varnode_out(v.size, ir.Addr { space, offset: v.off(fd) }, op)?
+            fd.op_set_opcode(op, ir.opc.INDIRECT)
+            fd.op_set_input(op, vn, 0)?
+            fd.op_set_input(op, fd.new_varnode_iop(by), 1)?
+            fd.op_insert_before(op, by)
+            fd.set_addr_force(out)
+            n += 1
+        }
+    }
+    w.gone.clear()
+    n
+}
+/// Calls that may change `x`, whose value is `vn`, before somebody reads it. What is computed from it counts too, `deep` steps on: `size * 2` in front of a call that is
+/// used again behind it would be written out there, and read the size then.
+priv fn Work.find_changers(mut w: Work, mut fd: ir.Fd, env: ir.Env, x: Where, vn: u32, deep: u32) {
+    let from = fd.vars[x.parts[0]].def
+    let r = fd.begin_descend(vn)
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let o = fd.ops[op]
+        // What a call may change, and holds of our own operations, which have been looked at. Where ways join to the same place nothing is kept in a register.
+        if o.code == ir.opc.INDIRECT || o.code == ir.opc.CALLOTHER || (o.code == ir.opc.MULTIEQUAL && fd.vars[o.out].is_same_place(fd, fd.vars[x.parts[0]])) { continue }
+        if o.code == ir.opc.MULTIEQUAL {
+            for k in 0..fd.num_input(op) {
+                if fd.input(op, k) != vn { continue }
+                let bl = fd.blocks[o.block].get_in(k)
+                if !w.quiet_before(mut fd, env, x, from, bl, fd.block_last(bl)) && !w.changers.contains(w.changer) { w.changers.push(w.changer) }
+            }
+            continue
+        }
+        if !w.quiet_since(mut fd, env, x, from, op) { if !w.changers.contains(w.changer) { w.changers.push(w.changer) }; continue }
+        if deep < 4 && o.out != ir.NONE && !o.is_call() && o.code != ir.opc.LOAD && !fd.vars[o.out].is_addr_tied() { w.find_changers(mut fd, env, x, o.out, deep + 1) }
+    }
+}
+/// Whether an INDIRECT says already that `op` may change a place.
+priv fn is_said(fd: ir.Fd, x: Where, op: u32) -> bool {
+    let ind = fd.prev_in_block(op)
+    while ind != ir.NONE && is_effect_of(fd, ind, op) { let v = fd.vars[fd.ops[ind].out]; if v.space == x.space && touches(v.off(fd), v.size, x.offset, x.size) { return true }; ind = fd.prev_in_block(ind) }
+    false
+}
+/// Whether a value, or one a fixed distance from it, is where something is read, written, freed or called.
+priv fn is_address(fd: ir.Fd, vn: u32, depth: i32) -> bool {
+    if depth > 6 { return false }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        let first = fd.input(op, 0) == vn
+        match o.code {
+            ir.opc.LOAD | ir.opc.STORE => if fd.input(op, 1) == vn { return true },
+            ir.opc.CALLIND => if first { return true },
+            ir.opc.CALLOTHER => if fd.input(op, 1) == vn && is_freed(fd, op) { return true },
+            // Around a loop it comes back to itself; what it is there was seen on the way in.
+            ir.opc.COPY | ir.opc.CAST | ir.opc.MULTIEQUAL => if is_address(fd, o.out, depth + 1) { return true },
+            ir.opc.PTRSUB | ir.opc.PTRADD => if first { return true },
+            ir.opc.INT_ADD => if fd.vars[fd.input(op, 1)].is_constant() && is_address(fd, o.out, depth + 1) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+/// Whether the first 8 bytes are neither characters nor where they are, because single bits are taken out. The address of a text has no marks in it.
+priv fn has_marks(fd: ir.Fd, vn: u32, depth: i32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.num_input(op) == 0 { continue }
+        let k = fd.vars[fd.input(op, fd.num_input(op) - 1)]
+        match fd.ops[op].code {
+            ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT | ir.opc.INT_LEFT => if k.is_constant() && fd.input(op, 0) == vn { return true },
+            // Setting the first characters keeps the others.
+            ir.opc.INT_AND => if k.is_constant() { let low = ~k.off(fd); if low & low.wrapping_add(1) != 0 { return true } },
+            ir.opc.COPY | ir.opc.CAST => if depth < 3 && has_marks(fd, fd.ops[op].out, depth + 1) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+/// Whether a varnode, or a part that is taken out of it, is a floating-point number.
+priv fn is_fraction(fd: ir.Fd, vn: u32) -> bool {
+    if fd.types.at(fd.ty(vn)).meta == types.TYPE_FLOAT { return true }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].code == ir.opc.SUBPIECE && fd.types.at(fd.ty(fd.ops[op].out)).meta == types.TYPE_FLOAT { return true }
+    }
+    false
+}
+/// What was put into a variable on the stack here: a value from elsewhere, also if the write itself is gone and only what a call leaves shows it.
+priv fn put_here(fd: ir.Fd, vn: u32, slot: u64) -> Option<u32> {
+    let x = vn
+    for turn in 0..5 {
+        let v = fd.vars[x]
+        if !v.is_addr_tied() && (turn > 0 || !v.is_written()) && !v.is_constant() { if !v.is_written() || fd.ops[v.def].code != ir.opc.COPY && fd.ops[v.def].code != ir.opc.CAST { return .Some(x) } }
+        if turn > 0 && v.is_addr_tied() || !v.is_written() { return .None }
+        let c = fd.ops[v.def].code
+        if c == ir.opc.COPY || c == ir.opc.CAST || c == ir.opc.INDIRECT { x = fd.input(v.def, 0) } else { if turn == 0 && c == ir.opc.MULTIEQUAL && slot < fd.num_input(v.def) { x = fd.input(v.def, slot) } else { return if turn == 0 && c != ir.opc.MULTIEQUAL { .Some(x) } else { .None } } }
+    }
+    .None
+}
+/// Whether a value was calculated or is the address of a variable; the address of a text comes from an allocation or from another text.
+priv fn is_no_text(fd: ir.Fd, x: u32, base: u32) -> bool {
+    if has_marks(fd, x, 0) { return true }
+    if !fd.vars[x].is_written() { return false }
+    let d = fd.vars[x].def
+    match fd.ops[d].code {
+        ir.opc.PTRSUB => fd.input(d, 0) == base,
+        ir.opc.INT_ADD => !fd.vars[fd.input(d, 1)].is_constant() || fd.input(d, 0) == base,
+        ir.opc.INT_SUB | ir.opc.INT_MULT | ir.opc.INT_DIV | ir.opc.INT_SDIV | ir.opc.INT_ZEXT | ir.opc.INT_SEXT | ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => true,
+        _ => false
+    }
+}
+priv fn is_asked_for_zero(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.ops[op].code
+        if (c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL) && (fd.vars[fd.input(op, 1)].is_value(fd, 0) || fd.vars[fd.input(op, 0)].is_value(fd, 0)) { return true }
+    }
+    false
+}
+priv fn is_freed(fd: ir.Fd, op: u32) -> bool { fd.vars[fd.input(op, 0)].off(fd) == ir.idiom.DELETE }
+/// Whether an operation makes a new number, and not a text that was known before, or what a call or two ways leave.
+priv fn is_worked_out(fd: ir.Fd, op: u32) -> bool {
+    match fd.ops[op].code {
+        ir.opc.INDIRECT | ir.opc.MULTIEQUAL | ir.opc.SUBPIECE => false,
+        ir.opc.COPY => { let v = fd.vars[fd.input(op, 0)]; !v.is_constant() && !v.is_addr_tied() }
+        _ => true
+    }
+}
+/// Whether a varnode can be the size or the capacity of a string, or a part of one, `far` bytes into it.
+priv fn is_number_of(fd: ir.Fd, vn: u32, far: i64, wide: bool) -> bool {
+    let v = fd.vars[vn]
+    let meta = fd.types.at(fd.ty(vn)).meta
+    if meta == types.TYPE_PTR || meta == types.TYPE_FLOAT || meta == types.TYPE_CODE || meta == types.TYPE_BOOL { return false }
+    if !v.is_written() { return true }
+    let from = fd.input(fd.vars[vn].def, 0)
+    if fd.ops[v.def].code == ir.opc.INDIRECT || fd.ops[v.def].code == ir.opc.COPY {
+        let k = fd.vars[from]
+        if !k.is_constant() || k.is_indirect_zero() { return fd.ops[v.def].code == ir.opc.INDIRECT || fd.types.at(fd.ty(from)).meta != types.TYPE_PTR }
+        if k.equals(fd, 0) { return true }
+        // A size, and a capacity: one less than a multiple of 16 bytes.
+        let low: u64 = if wide { 7 } else { 15 }
+        if far == 16 { return k.off(fd) < 0x8000_0000 }
+        return far == 24 && k.off(fd) & low == low && k.off(fd) < 0x8000_0000
+    }
+    true
+}
+/// `string`: 16 bytes of characters, or a pointer in the first 8; size; capacity.
+priv fn string_type(mut fd: ir.Fd, wide: bool) -> u32 fails { types.Bad } {
+    let name = if wide { "wstring" } else { "string" }
+    let known = fd.types.find(name, 0)
+    if known != types.NONE { return known }
+    let ty = fd.types.structure(name)?
+    let number = fd.types.base(8, types.TYPE_UINT)
+    let half = fd.types.base(8, types.TYPE_UINT)
+    fd.types.set_fields(ty, [
+        // Numbers, although the first is an address if the text is long: a field of unknown type is printed as a pointer without saying so.
+        types.Field { ident: 0, offset: 0, name: "text", ty: half },
+        types.Field { ident: 8, offset: 8, name: "text_8", ty: half },
+        types.Field { ident: 16, offset: 16, name: "size", ty: number },
+        types.Field { ident: 24, offset: 24, name: "capacity", ty: number },
+    ], [], 32, 8, 0)?
+    ty
+}
+/// Where they are, for the pass that lays out the stack.
+pub fn Work.strings_on_stack(w: Work, mut out: Vec<u64>) { out.clear(); if !w.closed { for o in w.objects { out.push(o.0) } } }
+/// Take back what was said to the local scope, before the function is started over. What is locked there stays when everything else is forgotten; the
+/// second time it would hold from the first pass on, and all that lies behind a string and is reached through its address would be taken for dead.
+pub fn Work.forget(mut w: Work, mut fd: ir.Fd) {
+    if w.forgetful { return }
+    for y in w.made_symbols { fd.syms.remove_symbol(fd.base, y) }
+    w.made_symbols.clear()
+}
+/// Before a function, and before it is started over: what belongs to the one before is no business of this one.
+pub fn Work.reset(mut w: Work) { w.made_symbols.clear(); w.objects.clear(); w.held.clear() }

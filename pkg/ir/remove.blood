@@ -1,0 +1,247 @@
+namespace ir
+
+// Removing many ops at once: what the dead code pass finds after heritage is half of the function.
+
+/// `op_destroy` for ops in blocks whose outputs only they read, and then forget them, with every varnode that nothing reads or writes
+/// any more. The state is that after the original's one by one and `clear_unread`; nothing in it tells the order. `scratch` is used
+/// and left empty.
+pub fn Fd.op_destroy_all(mut fd: Fd, list: [u32], mut scratch: Vec<u32>) {
+    scratch.clear()
+    if list.len() == 0 { return }
+    if fd.tries.weak.on { fd.note_all_going(list) }
+    if fd.is_high_on() { fd.destroy_with_highs(list, mut scratch); return }
+    for op in list { fd.ops[op].flags |= of.MARK }
+    // Whether anybody wants to know. The dead code pass itself does not: what these ops consumed was nothing.
+    let noting = fd.track.news.vars.len() != 0 || fd.lists_want(TO_LOCALS | TO_TYPES | TO_PHIS)
+    if noting {
+        for op in list {
+            let l = fd.in_block[op]
+            if l.prev != NONE && !fd.ops[l.prev].is_mark() { fd.note_op(l.prev, ch.BESIDE) }
+            if l.next != NONE && !fd.ops[l.next].is_mark() { fd.note_op(l.next, ch.BESIDE) }
+            fd.note_block(fd.ops[op].block, ch.PLACE)
+            fd.note_op(op, ch.GONE)
+        }
+    }
+    let t = Sweep { free_read: fd.free_read, alive: fd.alive, seq: fd.seq, by_code: fd.by_code, hint: fd.seq_hint, noting }
+    std.mem.swap(mut t.gone, mut fd.work.a)
+    std.mem.swap(mut t.left, mut fd.work.pairs)
+    t.gone.clear()
+    t.left.clear()
+    let vars = std.mem.take(mut fd.vars)
+    let more = std.mem.take(mut fd.var_more)
+    let ops = std.mem.take(mut fd.ops)
+    let op_more = std.mem.take(mut fd.op_more)
+    let in_block = std.mem.take(mut fd.in_block)
+    let in_state = std.mem.take(mut fd.in_state)
+    let by_seq = std.mem.take(mut fd.by_seq)
+    let in_code = std.mem.take(mut fd.in_code)
+    let reads = std.mem.take(mut fd.reads)
+    let loc = std.mem.take(mut fd.loc)
+    let pc_last = std.mem.take(mut fd.pc_last)
+    let blocks = std.mem.take(mut fd.blocks)
+    sweep_out(list, mut t, fd.slots.view_of(), fd.pc_of.view_of(), mut vars.items.slice_mut(0, vars.len()), mut more.items.slice_mut(0, more.len()), mut ops.items.slice_mut(0, ops.len()), mut op_more.items.slice_mut(0, op_more.len()), mut in_block.items.slice_mut(0, in_block.len()), mut in_state.items.slice_mut(0, in_state.len()), mut by_seq.items.slice_mut(0, by_seq.len()), mut in_code, mut reads.items.slice_mut(0, reads.len()), mut loc.items.slice_mut(0, loc.len()), mut pc_last.items.slice_mut(0, pc_last.len()), mut blocks.items.slice_mut(0, blocks.len()), mut scratch)
+    fd.vars = move vars
+    fd.var_more = move more
+    fd.ops = move ops
+    fd.op_more = move op_more
+    fd.in_block = move in_block
+    fd.in_state = move in_state
+    fd.by_seq = move by_seq
+    fd.in_code = move in_code
+    fd.reads = move reads
+    fd.loc = move loc
+    fd.pc_last = move pc_last
+    fd.blocks = move blocks
+    fd.free_read = t.free_read
+    fd.alive = t.alive
+    fd.seq = t.seq
+    fd.by_code = t.by_code
+    fd.seq_hint = t.hint
+    fd.var_count -= t.count
+    fd.cover_waste += t.waste
+    // A reader that stays is left without this input, as after `op_destroy`.
+    for x in t.left { fd.put_input(x.0, fd.get_slot(x.0, x.1), NONE) }
+    for vn in scratch {
+        fd.vars[vn].flags &= ~vf.MARK
+        let empty = fd.vars[vn].readers.first == NONE
+        if empty && !fd.vars[vn].is_written() && !fd.is_locked_input(vn) { fd.drop_varnode(vn, noting); continue }
+        if noting { if empty { fd.note_var(vn, ch.READERS | ch.UNREAD) } else { fd.note_var(vn, ch.READERS) } }
+    }
+    scratch.clear()
+    if noting { for vn in t.gone { fd.note_var(vn, ch.GONE) } }
+    std.mem.swap(mut t.gone, mut fd.work.a)
+    std.mem.swap(mut t.left, mut fd.work.pairs)
+}
+/// Forget those of these varnodes that nobody writes and nothing reads, as `clearDeadVarnodes` does. Locked inputs stay.
+pub fn Fd.forget_unread(mut fd: Fd, list: [u32]) fails { Lowlevel } {
+    if fd.is_high_on() { for vn in list { if fd.vars[vn].is_live() { fd.remove_unread(vn)? } }; return }
+    let noting = fd.track.news.vars.len() != 0 || fd.lists_want(TO_LOCALS | TO_TYPES)
+    for vn in list {
+        let v = fd.vars[vn]
+        if v.space == SPACE_GONE || (v.flags & vf.WRITTEN) != 0 || v.readers.first != NONE { continue }
+        if (v.flags & vf.INPUT) != 0 && fd.is_locked_input(vn) { continue }
+        fd.drop_varnode(vn, false)
+        if noting { fd.note_var(vn, ch.GONE) }
+    }
+}
+/// Heads of lists and sums while `sweep_out` has the lists themselves.
+priv struct Sweep {
+    free_read: u32
+    alive: Ends
+    seq: Ends
+    by_code: [Ends; 4]
+    hint: u32
+    noting: bool
+    count: u32 = 0
+    waste: u32 = 0
+    /// Varnodes that are gone, if somebody wants to know, and ops that stay with what they still read of them.
+    gone: Vec<u32> = []
+    left: Vec<(u32, u32)> = []
+}
+@inline(always)
+priv fn Sweep.drop(mut t: Sweep, vn: u32, v: Var, mut vars: [Var], mut more: [VarMore], mut reads: [Read], mut loc: [Chunks]) {
+    if v.readers.first != NONE { reads[v.readers.last].next = t.free_read; t.free_read = v.readers.first }
+    let m = more[vn].home
+    t.waste += more[vn].cover_len
+    if m < PENDING { loc[v.space].leave(m) }
+    vars[vn] = Var {}
+    more[vn] = VarMore {}
+    t.count += 1
+    // Constants too: type inference knows an op by what it reads, and hears in no other way that it is gone.
+    if t.noting { t.gone.push(vn) }
+}
+/// Take marked ops out of every list, with their outputs and what only they read. In slices, because each write to a list of `fd`
+/// would load it again. Varnodes that stay and have lost readers are in `kept`, marked.
+@inline(never)
+priv fn sweep_out(list: [u32], mut t: Sweep, slots: [u32], pc_of: [u32], mut vars: [Var], mut more: [VarMore], mut ops: [Op], mut op_more: [OpMore], mut in_block: [Link], mut in_state: [Link], mut by_seq: [Link], mut in_code: Vec<Link>, mut reads: [Read], mut loc: [Chunks], mut pc_last: [u32], mut blocks: [Block], mut kept: Vec<u32>) {
+    for op in list {
+        let o = ops[op]
+        let n = o.count.to_u64()
+        let first = o.near[0].to_u64()
+        for i in 0..n {
+            let vn = if n <= 3 { o.near[i] } else { slots[first + i] }
+            if vn == NONE { continue }
+            let v = vars[vn]
+            if v.space == SPACE_GONE || (v.flags & vf.MARK) != 0 { continue }
+            if (v.flags & (vf.WRITTEN | vf.INPUT)) == 0 && v.readers.first == v.readers.last {
+                // Most often a constant, and this was its only reader.
+                t.drop(vn, v, mut vars, mut more, mut reads, mut loc)
+                continue
+            }
+            // What another of these ops writes goes with that.
+            if (v.flags & vf.WRITTEN) != 0 && ops[v.def].is_mark() { continue }
+            // Take all of these ops off the readers in one walk, however many read it.
+            let ends = v.readers
+            let it = ends.first
+            while it != NONE {
+                let x = reads[it]
+                if ops[x.op].is_mark() {
+                    if x.prev == NONE { ends.first = x.next } else { reads[x.prev].next = x.next }
+                    if x.next == NONE { ends.last = x.prev } else { reads[x.next].prev = x.prev }
+                    reads[it] = Read { next: t.free_read }
+                    t.free_read = it
+                }
+                it = x.next
+            }
+            vars[vn].readers = ends
+            vars[vn].flags = v.flags | vf.MARK | vf.COVERDIRTY
+            kept.push(vn)
+        }
+        if o.out != NONE {
+            let v = vars[o.out]
+            let it = v.readers.first
+            while it != NONE { let r = reads[it]; if !ops[r.op].is_mark() && op_more[r.op].space != SPACE_GONE { t.left.push((r.op, o.out)) }; it = r.next }
+            t.drop(o.out, v, mut vars, mut more, mut reads, mut loc)
+        }
+        let b = in_block[op]
+        if b.prev == NONE { blocks[o.block].ops.first = b.next } else { in_block[b.prev].next = b.next }
+        if b.next == NONE { blocks[o.block].ops.last = b.prev } else { in_block[b.next].prev = b.prev }
+        let a = in_state[op]
+        if a.prev == NONE { t.alive.first = a.next } else { in_state[a.prev].next = a.next }
+        if a.next == NONE { t.alive.last = a.prev } else { in_state[a.next].prev = a.prev }
+        let q = by_seq[op]
+        if q.prev == NONE { t.seq.first = q.next } else { by_seq[q.prev].next = q.next }
+        if q.next == NONE { t.seq.last = q.prev } else { by_seq[q.next].prev = q.prev }
+        let g = pc_of[op]
+        if pc_last[g] == op { pc_last[g] = if q.prev != NONE && pc_of[q.prev] == g { q.prev } else { NONE } }
+        if t.hint == op { t.hint = NONE }
+        let c = code_slot(o.code)
+        if c != 4 { t.by_code[c] = list_remove(mut in_code, t.by_code[c], op) }
+        in_block[op] = Link {}
+        in_state[op] = Link {}
+        by_seq[op] = Link {}
+        op_more[op].space = SPACE_GONE
+        ops[op] = Op { flags: (o.flags & ~of.MARK) | of.DEAD, code: o.code }
+    }
+}
+/// The same one by one, where variables have to hear of it.
+priv fn Fd.destroy_with_highs(mut fd: Fd, list: [u32], mut scratch: Vec<u32>) {
+    // Before the first rule has run, nobody waits for news of these.
+    let news = fd.is_watched() || fd.is_high_on()
+    for op in list { fd.ops[op].flags |= of.MARK }
+    for op in list {
+        let o = fd.ops[op]
+        // Take all of these ops off the readers of an input in one walk, however many read it.
+        for i in 0..o.count.to_u64() {
+            let vn = if o.count <= 3 { o.near[i] } else { fd.slots[o.near[0].to_u64() + i] }
+            if vn == NONE { continue }
+            let f = fd.vars[vn].flags
+            let r = fd.vars[vn].readers
+            if (f & (vf.WRITTEN | vf.INPUT)) == 0 && r.first == r.last {
+                // Most often a constant, and this was its only reader.
+                fd.drop_varnode(vn, news)
+                continue
+            }
+            if (f & vf.MARK) != 0 || (f & vf.WRITTEN) != 0 && fd.ops[fd.vars[vn].def].is_mark() { continue }
+            fd.vars[vn].flags |= vf.MARK
+            scratch.push(vn)
+            let it = r.first
+            while it != NONE {
+                let x = fd.reads[it]
+                if fd.ops[x.op].is_mark() { fd.drop_read(vn, it) }
+                it = x.next
+            }
+            fd.set_flags(vn, vf.COVERDIRTY)
+        }
+    }
+    for vn in scratch {
+        fd.vars[vn].flags &= ~vf.MARK
+        if fd.vars[vn].readers.first == NONE && !fd.vars[vn].is_written() && !fd.is_locked_input(vn) { fd.drop_varnode(vn, news) }
+    }
+    scratch.clear()
+    for op in list {
+        let out = fd.ops[op].out
+        if out != NONE {
+            // A reader that stays is left without this input, as after `op_destroy`.
+            let it = fd.vars[out].readers.first
+            while it != NONE { let r = fd.reads[it]; if !fd.ops[r.op].is_mark() && fd.op_is_live(r.op) { fd.put_input(r.op, fd.get_slot(r.op, out), NONE) }; it = r.next }
+            fd.drop_varnode(out, news)
+        }
+        let bl = fd.ops[op].block
+        if news || op < fd.track.on.ops.len().to_u32() {
+            let l = fd.in_block[op]
+            if l.prev != NONE && !fd.ops[l.prev].is_mark() { fd.note_op(l.prev, ch.BESIDE) }
+            if l.next != NONE && !fd.ops[l.next].is_mark() { fd.note_op(l.next, ch.BESIDE) }
+            fd.note_block(bl, ch.PLACE)
+            fd.note_op(op, ch.GONE)
+        }
+        fd.blocks[bl].ops = list_remove(mut fd.in_block, fd.blocks[bl].ops, op)
+        fd.alive = list_remove(mut fd.in_state, fd.alive, op)
+        fd.seq_remove(op)
+        fd.leave_code_list(op)
+        fd.op_more[op].space = SPACE_GONE
+        fd.ops[op] = Op { flags: (fd.ops[op].flags & ~of.MARK) | of.DEAD, code: fd.ops[op].code }
+    }
+}
+/// Forget a varnode, whatever reads or writes it.
+@inline(always)
+priv fn Fd.drop_varnode(mut fd: Fd, vn: u32, news: bool) {
+    let r = fd.vars[vn].readers
+    if r.first != NONE { fd.reads[r.last].next = fd.free_read; fd.free_read = r.first; fd.vars[vn].readers = Ends {} }
+    fd.erase_varnode(vn)
+    if news || fd.var_more[vn].high != NONE { fd.delete_varnode(vn); return }
+    fd.cover_waste += fd.var_more[vn].cover_len
+    fd.vars[vn] = Var {}
+    fd.var_more[vn] = VarMore {}
+    fd.var_count -= 1
+}

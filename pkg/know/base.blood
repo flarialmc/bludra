@@ -1,0 +1,532 @@
+namespace know
+
+// Everything that is known, in memory: the records, what holds of them for each thing, and indexes by address and by name.
+//
+// What holds is a function of the set of records alone. Records may come in any order, also an undo before what it takes back.
+
+pub const NO: u32 = 0xffff_ffff
+
+/// A record and its place among the others.
+struct Entry {
+    r: Record
+    /// Its line in `Base.text`.
+    at: u64
+    key: u32 = NO
+    /// The next record about the same thing.
+    next: u32 = NO
+    /// The next one of the same batch.
+    mate: u32 = NO
+    /// How many undos of it are in force. 0: it counts.
+    undone: u32 = 0
+    /// Nobody may be given it to read as a name or a type, see `bad_in`: it stays in the log and counts for nothing, whoever wants it back.
+    void: bool = false
+    /// How much its word counts: that of its source, or of the record that it only adds something to. See `Base.weigh`.
+    trust: u8 = 0
+}
+/// A thing that something is said about.
+pub struct Thing {
+    pub kind: Kind
+    pub program: u64
+    pub at: u64
+    /// Of the part, and for a comment of its author too.
+    hash: u64
+    first: u32 = NO
+    /// The record that holds, or `NO`.
+    pub best: u32 = NO
+    /// Its place in `Known.words`, for a name.
+    word: u32 = NO
+}
+/// All undos of a batch, and its records.
+struct Batch { first: u32 = NO, undos: Vec<u32> = [] }
+
+/// What is known about one program, or about all.
+pub struct Known {
+    pub id: u64
+    /// Things by address.
+    places: Sorted = Sorted {}
+    /// Globals with a type, by address.
+    globals: Sorted = Sorted {}
+    /// Things by the hash of their name. Some have another name by now.
+    names: Sorted = Sorted {}
+    /// Things by the first eight letters of their name, for those that begin with something.
+    heads: Sorted = Sorted {}
+    /// Names and types by what they look like, once somebody has asked. See `Base.alike`.
+    looks: Sorted = Sorted {}
+    /// Names in small letters, each after a line feed, where they start, and whose they are.
+    letters: std.bytes.Bytes = std.bytes.Bytes.new()
+    starts: Vec<u32> = []
+    owners: Vec<u32> = []
+    stale: u64 = 0
+    /// Types and what is said about their members.
+    pub others: Vec<u32> = []
+    /// What is said about the members of each type here.
+    tweaks: Map<str, Vec<u32>> = Map.new()
+}
+
+/// What a new record has changed: a thing and the records that held before and hold now.
+@derive(Copy)
+pub struct Moved { pub thing: u32, pub old: u32, pub new: u32 }
+
+pub struct Base {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    entries: Vec<Entry> = []
+    pub things: Vec<Thing> = []
+    slots: Slots = Slots {}
+    ids: Slots = Slots {}
+    pub programs: Vec<Known> = []
+    batches: Vec<Batch> = []
+    batch_names: Map<str, u32> = Map.new()
+    /// Things by the words of their declarations.
+    word_ids: Map<str, u32> = Map.new()
+    words: Vec<Vec<u32>> = []
+    /// Undos in force of records that have not come yet.
+    waiting: Map<u64, u32> = Map.new()
+    /// The latest time in it.
+    pub latest: u64 = 0
+    /// Goes up with every record.
+    pub version: u64 = 0
+    /// Since `take_moved`.
+    moved: Vec<Moved> = []
+    watching: bool = false
+    looking: bool = false
+    /// Types that need no declaration: windows.blood. And the programs for which it says nothing.
+    windows: Option<Windows> = .None
+    foreign: Vec<u64> = []
+}
+pub fn Base.new() -> Base { Base {} }
+pub fn Base.records(b: Base) -> u64 { b.entries.len() }
+pub fn Base.bytes(b: Base) -> u64 { b.text.len() }
+
+// ---- Reading single records
+
+/// A record's line, for the functions of `Record`.
+@inline
+pub fn Base.line(b: Base, i: u32) -> [u8] { let e = b.entries[i]; b.text.view_of()[e.at..e.at + e.r.ends[F_MORE].to_u64()] }
+@inline
+pub fn Base.record(b: Base, i: u32) -> Record { b.entries[i].r }
+pub fn Base.is_undone(b: Base, i: u32) -> bool { b.entries[i].undone > 0 }
+/// It never counted, because of a character that nobody sees or that acts.
+pub fn Base.is_void(b: Base, i: u32) -> bool { b.entries[i].void }
+pub fn Base.value(b: Base, i: u32) -> str { if i == NO { "" } else { b.entries[i].r.value(b.line(i)) } }
+/// The value as it stands in the line, still escaped. Names never have anything to escape.
+@inline
+pub fn Base.raw_value(b: Base, i: u32) -> [u8] { b.entries[i].r.field(b.line(i), F_VALUE) }
+/// The record with this id, or `NO`.
+pub fn Base.by_id(b: Base, id: u64) -> u32 {
+    if b.ids.cells.len() == 0 { return NO }
+    let m = b.ids.cells.len() - 1
+    let i = mix(id, 1) & m
+    while b.ids.cells[i] != 0 { let k = b.ids.cells[i] - 1; if b.entries[k].r.id == id { return k }; i = (i + 1) & m }
+    NO
+}
+
+// ---- Things
+
+priv fn part_hash(k: Kind, part: [u8], author: [u8]) -> u64 { let h = std.hash.wyhash(part, 7); if k is .Comment { mix(h, std.hash.wyhash(author, 9)) } else { h } }
+@inline
+priv fn thing_hash(k: Kind, p: u64, at: u64, part: u64) -> u64 { mix(mix(p, at) ^ k.to_u8_code(), part) }
+@inline
+fn Kind.to_u8_code(k: Kind) -> u64 { match k { .Program => 0, .Name => 1, .Proto => 2, .Data => 3, .Comment => 4, .Local => 5, .Flag => 6, .Type => 7, .Member => 8, .Shift => 9, .Undo => 10, .Other => 11 } }
+@inline
+priv fn Base.seek(b: Base, k: Kind, p: u64, at: u64, part: u64) -> u32 {
+    if b.slots.cells.len() == 0 { return NO }
+    let m = b.slots.cells.len() - 1
+    let i = thing_hash(k, p, at, part) & m
+    while b.slots.cells[i] != 0 {
+        let x = b.things[b.slots.cells[i] - 1]
+        if x.at == at && x.hash == part && x.kind == k && x.program == p { return b.slots.cells[i] - 1 }
+        i = (i + 1) & m
+    }
+    NO
+}
+/// The thing itself, or `NO` if nobody has said anything about it. `part` as in the record, `author` only for a comment.
+pub fn Base.thing(b: Base, p: u64, k: Kind, at: u64, part: str, author: str) -> u32 {
+    let w = std.bytes.Bytes.new()
+    put_field(mut w, part)
+    let a = std.bytes.Bytes.new()
+    put_field(mut a, author)
+    b.seek(k, p, at, part_hash(k, w, a))
+}
+/// The record that holds, or `NO`.
+pub fn Base.best(b: Base, p: u64, k: Kind, at: u64, part: str) -> u32 { let t = b.thing(p, k, at, part, ""); if t == NO { NO } else { b.things[t].best } }
+priv const NO_PART: u64 = 0
+
+/// The record that names this address, or `NO`. The fastest question, and it allocates nothing.
+@inline
+pub fn Base.name_of(b: Base, p: u64, at: u64) -> u32 { let t = b.seek(.Name, p, at, part_hash(.Name, b"", b"")); if t == NO { NO } else { b.things[t].best } }
+/// The name of an address, or nothing.
+pub fn Base.name_at(b: Base, p: u64, at: u64) -> [u8] { let i = b.name_of(p, at); if i == NO { b"" } else { b.raw_value(i) } }
+pub fn Base.proto_at(b: Base, p: u64, at: u64) -> str { let t = b.seek(.Proto, p, at, part_hash(.Proto, b"", b"")); if t == NO { "" } else { b.value(b.things[t].best) } }
+pub fn Base.data_at(b: Base, p: u64, at: u64) -> str { let t = b.seek(.Data, p, at, part_hash(.Data, b"", b"")); if t == NO { "" } else { b.value(b.things[t].best) } }
+
+/// All opinions on a thing that count, the one that holds first: of each author with each source the latest.
+pub fn Base.claims(b: Base, t: u32, mut out: Vec<u32>) {
+    out.clear()
+    if t == NO { return }
+    let i = b.things[t].first
+    while i != NO { if b.entries[i].undone == 0 { out.push(i) }; i = b.entries[i].next }
+    out.sort_by { x, y => if b.beats(x, y) { .Less } else { if b.beats(y, x) { .Greater } else { .Equal } } }
+    let n: u64 = 0
+    for k in 0..out.len() {
+        let x = out[k]
+        let again = false
+        for j in 0..n { let y = out[j]; if b.entries[x].r.source == b.entries[y].r.source && same(b.entries[x].r.field(b.line(x), F_AUTHOR), b.entries[y].r.field(b.line(y), F_AUTHOR)) { again = true } }
+        if !again { out[n] = x; n += 1 }
+    }
+    out.truncate(n)
+}
+/// Every record about an address, also what was undone, and the undos; the oldest first.
+pub fn Base.history(b: Base, p: u64, at: u64, mut out: Vec<u32>) {
+    out.clear()
+    let k = b.program(p)
+    if k == NO { return }
+    b.programs[k].places.each(at, at) { _, t => b.add_history(t, mut out); true }
+    b.finish_history(mut out)
+}
+/// The same for one thing.
+pub fn Base.history_of(b: Base, t: u32, mut out: Vec<u32>) { out.clear(); b.add_history(t, mut out); b.finish_history(mut out) }
+priv fn Base.add_history(b: Base, t: u32, mut out: Vec<u32>) { let i = b.things[t].first; while i != NO { out.push(i); i = b.entries[i].next } }
+priv fn Base.finish_history(b: Base, mut out: Vec<u32>) {
+    // Undos, and undos of those. Each is a thing of its own, whose part is what it takes back.
+    let k: u64 = 0
+    while k < out.len() {
+        let hex = std.bytes.Bytes.new()
+        put_hex16(mut hex, b.entries[out[k]].r.id)
+        let t = b.seek(.Undo, ALL, 0, part_hash(.Undo, hex, b""))
+        if t != NO { b.add_history(t, mut out) }
+        k += 1
+    }
+    out.sort_by { x, y => let (r, s) = (b.entries[x].r, b.entries[y].r); if r.time != s.time { r.time.cmp(s.time) } else { r.id.cmp(s.id) } }
+}
+/// Does record `x` go before `y`?
+@inline
+priv fn Base.beats(b: Base, x: u32, y: u32) -> bool {
+    let r = b.entries[x].r
+    let s = b.entries[y].r
+    let (a, c) = (b.entries[x].trust, b.entries[y].trust)
+    if a != c { return a > c }
+    if r.time != s.time { r.time > s.time } else { r.id > s.id }
+}
+
+/// Things at the addresses from `from` to `to`, in order, until `f` says false.
+pub fn Base.each_at(b: Base, p: u64, from: u64, to: u64, f: |u32| -> bool) {
+    let k = b.program(p)
+    if k != NO { b.programs[k].places.each(from, to) { _, t => f(t) } }
+}
+
+/// The last global with a type that begins before an address, if it is near enough to reach it, or `NO`.
+pub fn Base.around(b: Base, p: u64, at: u64) -> u32 {
+    let k = b.program(p)
+    if k == NO || at == 0 { return NO }
+    let t = b.programs[k].globals.last_before(at)
+    if t == NO || at - b.things[t].at > REACH || b.things[t].best == NO || b.raw_value(b.things[t].best).len() == 0 { NO } else { t }
+}
+/// The biggest global that is found from inside.
+priv const REACH: u64 = 1 << 24
+
+// ---- Programs
+
+/// The position of a program in `programs`, or `NO`.
+@inline
+pub fn Base.program(b: Base, id: u64) -> u32 { for i in 0..b.programs.len() { if b.programs[i].id == id { return i.to_u32() } }; NO }
+/// The program with a short id such as `26.70`, or 0.
+pub fn Base.program_named(b: Base, short: str) -> u64 {
+    for x in b.programs { for t in x.others { let y = b.things[t]; if y.kind is .Program && y.best != NO && b.record(y.best).part(b.line(y.best)) == short { return x.id } } }
+    ALL
+}
+/// The short id of a program, or its hash.
+pub fn Base.short(b: Base, id: u64) -> str {
+    let k = b.program(id)
+    if k != NO { for t in b.programs[k].others { let y = b.things[t]; if y.kind is .Program && y.best != NO { return b.record(y.best).part(b.line(y.best)) } } }
+    let s = std.bytes.Bytes.new()
+    put_hex16(mut s, id)
+    s.to_str() ?? ""
+}
+
+// ---- Adding
+
+/// Take a line, without its line feed. False if the record is there already.
+pub fn Base.add(mut b: Base, line: [u8]) -> bool fails { BadRecord } {
+    let r = read_record(line)?
+    let had = b.by_id(r.id)
+    if had != NO {
+        if !same(b.line(had), line) { fail BadRecord { why: "two records have the same id" } }
+        return false
+    }
+    let i = b.entries.len().to_u32()
+    let at = b.text.len()
+    b.text.push_bytes(line)
+    b.text.push_byte('\n')
+    b.entries.push(Entry { r, at, trust: r.source.trust() })
+    if b.ids.is_full() {
+        b.ids = Slots { cells: Vec.filled(std.num.max(1024, b.ids.cells.len() * 2), 0) }
+        for k in 0..b.entries.len() - 1 { b.ids.put(mix(b.entries[k].r.id, 1), k.to_u32()) }
+    }
+    b.ids.put(mix(r.id, 1), i)
+    b.latest = std.num.max(b.latest, r.time)
+    b.version += 1
+    let part = part_hash(r.kind, if r.kind is .Undo { r.field(line, F_VALUE) } else { r.field(line, F_PART) }, r.field(line, F_AUTHOR))
+    // Undos are found by what they take back alone.
+    let program = if r.kind is .Undo { ALL } else { r.program }
+    let t = b.seek(r.kind, program, r.at, part)
+    if t == NO { t = b.new_thing(Thing { kind: r.kind, program, at: r.at, hash: part }, r.part(line)) }
+    b.entries[i].key = t
+    b.entries[i].next = b.things[t].first
+    b.things[t].first = i
+
+    let undone = b.waiting.get_view(r.id)
+    let n: u32 = if undone is .Some(k) { k.to_owned() } else { 0 }
+    // As if there were an undo of it that nobody can take back.
+    if is_bad_line(r, line) { n += 1; b.entries[i].void = true }
+    let batch = text_of(r.word(line, "batch"))
+    if batch.len() > 0 {
+        let k = b.batch(batch)
+        b.entries[i].mate = b.batches[k].first
+        for u in b.batches[k].undos { if b.entries[u].undone == 0 && b.entries[u].r.time > r.time { n += 1 } }
+        b.batches[k].first = i
+    }
+    b.entries[i].undone = n
+    if r.kind is .Undo {
+        let v = r.value(line)
+        if v.starts_with("batch:") {
+            let k = b.batch(v[6..].clone())
+            b.batches[k].undos.push(i)
+        }
+        if n == 0 { b.enforce(i, true) }
+    }
+    if n == 0 { b.settle_thing(t) }
+    true
+}
+/// The position of a batch, made if there is none yet.
+priv fn Base.batch(mut b: Base, name: str) -> u32 {
+    if b.batch_names.get_view(name) is .Some(k) { return k.to_owned() }
+    let k = b.batches.len().to_u32()
+    b.batches.push(Batch {})
+    b.batch_names.insert(name.clone(), k)
+    k
+}
+priv fn Base.new_thing(mut b: Base, move x: Thing, part_of: str) -> u32 {
+    if b.slots.is_full() {
+        b.slots = Slots { cells: Vec.filled(std.num.max(1024, b.slots.cells.len() * 2), 0) }
+        for k in 0..b.things.len() { let y = b.things[k]; b.slots.put(thing_hash(y.kind, y.program, y.at, y.hash), k.to_u32()) }
+    }
+    let t = b.things.len().to_u32()
+    b.slots.put(thing_hash(x.kind, x.program, x.at, x.hash), t)
+    let p = b.program(x.program)
+    if p == NO { p = b.programs.len().to_u32(); b.programs.push(Known { id: x.program }) }
+    if x.kind is .Name | .Proto | .Data | .Comment | .Local | .Flag { b.programs[p].places.add(x.at, t); if x.kind is .Data { b.programs[p].globals.add(x.at, t) } } else { if !(x.kind is .Undo) { b.programs[p].others.push(t) } }
+    let tweak = x.kind is .Member | .Shift
+    b.things.push(move x)
+    if tweak {
+        let part = if b.things[t].kind is .Member { type_of_member(part_of) } else { part_of.clone() }
+        let list = b.programs[p].tweaks.lookup(part) ?? []
+        list.push(t)
+        b.programs[p].tweaks.insert(move part, move list)
+    }
+    t
+}
+/// Undo `u` begins to count, or no longer does. What it takes back may be an undo itself, and so on.
+priv fn Base.enforce(mut b: Base, u: u32, on: bool) {
+    let work: Vec<(u32, bool)> = [(u, on)]
+    while (try work.pop()).ok() is .Some(x) {
+        let (i, now) = x
+        let v = b.value(i)
+        if v.starts_with("batch:") {
+            let batch = b.batch(v[6..].clone())
+            let k = b.batches[batch].first
+            while k != NO { if b.entries[k].r.time < b.entries[i].r.time { b.count_undo(k, now, mut work) }; k = b.entries[k].mate }
+            continue
+        }
+        let .Some(id) = read_hex(std.bytes.of_str(v)) else { continue }
+        let k = b.by_id(id)
+        if k != NO && k != i { b.count_undo(k, now, mut work); continue }
+        let n: u32 = if b.waiting.get_view(id) is .Some(y) { y.to_owned() } else { 0 }
+        b.waiting.insert(id, if now { n + 1 } else { n - 1 })
+    }
+}
+priv fn Base.count_undo(mut b: Base, k: u32, now: bool, mut work: Vec<(u32, bool)>) {
+    let was = b.entries[k].undone == 0
+    if now { b.entries[k].undone += 1 } else { b.entries[k].undone -= 1 }
+    let is = b.entries[k].undone == 0
+    if was == is { return }
+    if b.entries[k].r.kind is .Undo { work.push((k, is)) }
+    b.settle_thing(b.entries[k].key)
+}
+/// Whoever adds a member to a structure says nothing against those who wrote it. Such a record has a word `on:ID`, and counts as much
+/// as the one it adds to, as long as that one counts.
+priv fn Base.weigh(mut b: Base, t: u32) {
+    let list: Vec<u32> = []
+    let some = false
+    let i = b.things[t].first
+    while i != NO { list.push(i); if b.entries[i].r.word(b.line(i), "on").len() > 0 { some = true }; i = b.entries[i].next }
+    if !some { return }
+    list.sort_by { x, y => let (r, s) = (b.entries[x].r, b.entries[y].r); if r.time != s.time { r.time.cmp(s.time) } else { r.id.cmp(s.id) } }
+    for i in list {
+        let r = b.entries[i].r
+        let own = r.source.trust()
+        if read_hex(r.word(b.line(i), "on")) is .Some(id) {
+            let k = b.by_id(id)
+            if k != NO && b.entries[k].key == t && b.entries[k].undone == 0 && b.entries[k].r.time < r.time { own = std.num.max(own, b.entries[k].trust) }
+        }
+        b.entries[i].trust = own
+    }
+}
+/// How much a record's word counts among those about the same thing.
+pub fn Base.trust(b: Base, i: u32) -> u8 { b.entries[i].trust }
+/// Find out again what holds for a thing.
+priv fn Base.settle_thing(mut b: Base, t: u32) {
+    if b.things[t].kind is .Type { b.weigh(t) }
+    let best = NO
+    let i = b.things[t].first
+    while i != NO { if b.entries[i].undone == 0 && (best == NO || b.beats(i, best)) { best = i }; i = b.entries[i].next }
+    let old = b.things[t].best
+    if old == best { return }
+    b.things[t].best = best
+    if b.watching { b.moved.push(Moved { thing: t, old, new: best }) }
+    if b.things[t].kind is .Name { b.index_name(t) }
+    b.index_look(t)
+    if is_declaration(b.things[t].kind) && best != NO { b.note_mentions(t, best) }
+}
+/// Remember which types a declaration has in it. Words that are no types do no harm.
+priv fn Base.note_mentions(mut b: Base, t: u32, i: u32) {
+    if b.things[t].kind is .Member | .Shift { return }
+    let words: Vec<str> = []
+    each_word(b.value(i), mut words)
+    for w in words {
+        let k = b.words.len().to_u32()
+        if b.word_ids.get_view(w) is .Some(x) { k = x.to_owned() } else { b.word_ids.insert(w.clone(), k); b.words.push([]) }
+        if !b.words[k].contains(t) { b.words[k].push(t) }
+    }
+}
+/// Things whose declaration has this type in it, as far as its own words go.
+pub fn Base.mentions_of(b: Base, name: str, mut out: Vec<u32>) {
+    out.clear()
+    let .Some(k) = b.word_ids.get_view(name) else { return }
+    for t in b.words[k.to_owned()] {
+        if b.things[t].best == NO { continue }
+        let words: Vec<str> = []
+        each_word(b.value(b.things[t].best), mut words)
+        if words.contains(name) { out.push(t) }
+    }
+}
+priv fn Base.index_name(mut b: Base, t: u32) {
+    let k = b.program(b.things[t].program)
+    if b.things[t].word != NO { b.programs[k].stale += 1; b.things[t].word = NO }
+    let i = b.things[t].best
+    if i == NO { return }
+    let name: Vec<u8> = b.raw_value(i).to_vec()
+    if name.len() == 0 { return }
+    b.programs[k].names.add(std.hash.wyhash(name, 3), t)
+    b.programs[k].heads.add(head_of(name, 0), t)
+    b.things[t].word = b.programs[k].starts.len().to_u32()
+    b.programs[k].put_word(name, t)
+}
+priv fn Known.put_word(mut k: Known, name: [u8], t: u32) {
+    k.letters.push_byte('\n')
+    k.starts.push(k.letters.len().to_u32())
+    k.owners.push(t)
+    for c in name { k.letters.push_byte(if c >= 'A' && c <= 'Z' { c | 32 } else { c }) }
+}
+/// To be called after `add`, before anybody asks.
+pub fn Base.settle(mut b: Base) {
+    for k in 0..b.programs.len() {
+        b.programs[k].places.settle()
+        b.programs[k].names.settle()
+        b.programs[k].globals.settle()
+        b.programs[k].heads.settle()
+        b.programs[k].looks.settle()
+        if b.programs[k].stale > 1000 && b.programs[k].stale * 2 > b.programs[k].starts.len() {
+            let old = std.mem.take(mut b.programs[k].owners)
+            let starts = std.mem.take(mut b.programs[k].starts)
+            b.programs[k].letters.clear()
+            b.programs[k].stale = 0
+            for i in 0..old.len() {
+                let t = old[i]
+                if b.things[t].word != i.to_u32() { continue }
+                let name: Vec<u8> = b.raw_value(b.things[t].best).to_vec()
+                b.things[t].word = b.programs[k].starts.len().to_u32()
+                b.programs[k].put_word(name, t)
+            }
+            let _ = starts
+        }
+    }
+}
+/// Note from now on what records change.
+pub fn Base.watch(mut b: Base) { b.watching = true }
+pub fn Base.take_moved(mut b: Base) -> Vec<Moved> { std.mem.take(mut b.moved) }
+
+/// Read all records of a log or of an exported file. Gives how many are new, and the lines that are none.
+pub fn Base.read(mut b: Base, d: [u8]) -> (u64, Vec<str>) {
+    let n: u64 = 0
+    let bad: Vec<str> = []
+    let at: u64 = 0
+    b.text.reserve(d.len())
+    while line_at(d, at) is .Some(e) {
+        if is_record_line(d[at..e]) {
+            let r = try b.add(d[at..e])
+            match r { .Ok(new) => { if new { n += 1 } }, .Err(x) => { if bad.len() < 1000 { bad.push("byte $at: ${x.why}") } } }
+        }
+        at = e + 1
+    }
+    b.settle()
+    (n, move bad)
+}
+
+// ---- Names
+
+/// Things that have exactly this name, in order of address.
+pub fn Base.named(b: Base, p: u64, name: str, mut out: Vec<u32>) {
+    out.clear()
+    let k = b.program(p)
+    if k == NO || name.len() == 0 { return }
+    let w: [u8] = name
+    let h = std.hash.wyhash(w, 3)
+    b.programs[k].names.each(h, h) { _, t =>
+        let i = b.things[t].best
+        if i != NO && same(b.raw_value(i), w) && !out.contains(t) { out.push(t) }
+        true
+    }
+    out.sort_by { x, y => b.things[x].at.cmp(b.things[y].at) }
+}
+/// The first eight bytes of a name as a number that orders as the names do, filled up with `fill`.
+priv fn head_of(name: [u8], fill: u8) -> u64 { let v: u64 = 0; for i in 0..8u64 { v = (v << 8) | (if i < name.len() { name[i] } else { fill }).to_u64() }; v }
+/// Things whose name begins with `start`, in exactly this case.
+pub fn Base.starting(b: Base, p: u64, start: str, mut out: Vec<u32>) {
+    out.clear()
+    let k = b.program(p)
+    if k == NO { return }
+    let w: [u8] = start
+    b.programs[k].heads.each(head_of(w, 0), head_of(w, 255)) { _, t =>
+        let i = b.things[t].best
+        if i != NO { let n = b.raw_value(i); if n.len() >= w.len() && same(n[0..w.len()], w) && !out.contains(t) { out.push(t) } }
+        true
+    }
+}
+/// Names with `text` in them, in any case, at most `most`, in the order in which they were given. Gives how many there are, or 
+/// `most` + 1 if there are more.
+pub fn Base.find(b: Base, p: u64, text: str, most: u64, mut out: Vec<u32>) -> u64 {
+    out.clear()
+    let k = b.program(p)
+    if k == NO { return 0 }
+    let x = b.programs[k]
+    let w: Vec<u8> = []
+    for c in std.bytes.of_str(text) { if c == '\n' { return 0 }; w.push(if c >= 'A' && c <= 'Z' { c | 32 } else { c }) }
+    let d = x.letters.view_of()
+    let at: u64 = 0
+    let i: u64 = 0
+    let n: u64 = 0
+    while at < d.len() {
+        if w.len() > 0 { at = std.bytes.find(d, at, d.len(), w) } else { at += 1 }
+        if at >= d.len() { break }
+        // The entry that holds it, not far from the last one or found by halving.
+        let hi = x.starts.len()
+        let step: u64 = 1
+        while i + step < hi && x.starts[i + step].to_u64() <= at { i += step; step *= 2 }
+        while step > 0 { if i + step < hi && x.starts[i + step].to_u64() <= at { i += step } else { step /= 2 } }
+        let t = x.owners[i]
+        if b.things[t].word == i.to_u32() { n += 1; if n > most { return n }; out.push(t) }
+        if i + 1 >= hi { break }
+        at = x.starts[i + 1].to_u64() - 1
+    }
+    n
+}

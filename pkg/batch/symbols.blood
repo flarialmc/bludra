@@ -1,0 +1,282 @@
+namespace batch
+
+// Decompiling with the PDB of a program: names, types, prototypes and variables of what the C shows. pkg/pdb finds them; here is what
+// a run over a whole program needs besides, above all when two functions with the same code may share their C.
+//
+// A PDB says what was in the source, so it goes before everything that was worked out: names of libraries, what Windows declares, numbers of
+// parameters, structures. Only the slots of imports stay as they are, because the program itself says what they are.
+
+/// Of one program: one PDB, or none.
+pub struct Symbols { list: Vec<Loaded> = [], source: bool = false }
+struct Loaded { file: image.File, pdb: pdb.Pdb, apart: Vec<u32>, identity: u64 }
+fn Loaded.bytes(x: Loaded) -> [u8] from { x } { x.file.data.view_of()[x.file.at..x.file.at + x.file.len] }
+@inline
+pub fn Symbols.is_none(s: Symbols) -> bool { s.list.is_empty() }
+
+/// A number for a PDB, for `store.Owner`: the linker gives each file another identity.
+pub fn identity_of(k: pdb.Key) -> u64 { std.hash.xxh64(k.guid.text(), k.age.to_u64()) | 1 }
+
+/// Read the PDB in file `path`, before the workers are made, so that all have it once. It must belong to the program.
+pub fn World.read_pdb(mut w: World, db: program.Db, path: str) needs { std.sys.Fs, image.Pages, std.tasks.Tasks } fails { query.Stop } {
+    let file = image.File.open(path, 0) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "$path: ${kind.message()}" } } }
+    let r = try {
+        let d = file.data.view_of()[file.at..file.at + file.len]
+        let p = pdb.Pdb.open(d)?
+        if !p.fits(db.exe)? { fail pdb.Bad { why: "it belongs to another program" } }
+        p.index(d)?
+        p.index_places(d)?
+        p.read_tables(d, db.exe)?
+        (move p, identity_of(pdb.pdb_key(db.exe)?))
+    }
+    match r {
+        .Err(e) => { fail query.Stop { code: query.FILE, why: "$path: ${e.why}" } }
+        .Ok((p, identity)) => {
+            let x = Loaded { file: move file, pdb: move p, apart: [], identity }
+            for i in 0..db.names() { let n = db.name(i); if n.1.is_import() && db.at(n.0) == program.NONE { x.apart.push(n.0) } }
+            x.apart.sort_unstable()
+            w.config = std.hash.mix64(w.config ^ identity)
+            w.symbols.list.push(move x)
+        }
+    }
+}
+/// What `World.config` is with this PDB.
+pub fn config_with(config: u64, identity: u64) -> u64 { if identity == 0 { config } else { std.hash.mix64(config ^ identity) } }
+
+/// Finds what the PDB says about places. One for each thread, made when the first function needs it.
+pub struct Speaker { finder: pdb.Finder, types: pdb.Types, said: Vec<pdb.Said>, at: Map<u32, u32> }
+/// Places it remembers before it begins anew.
+const REMEMBERED: u64 = 1 << 18
+fn Speaker.new() -> Speaker { Speaker { finder: pdb.Finder.new(true), types: pdb.Types.new(pdb.Options { bases: true, varargs: true }), said: [], at: Map.new() } }
+/// Position in `said`. What cannot be read says nothing, for `Layer` too.
+fn Speaker.about(mut k: Speaker, x: Loaded, rva: u32) -> u32 {
+    if k.at.lookup(rva) is .Some(i) { return i }
+    if k.said.len() >= REMEMBERED { k.said.clear(); k.at.clear() }
+    let s = if (try x.apart.binary_search(rva)).is_ok() { pdb.Said {} } else { (try k.finder.at(x.pdb, x.bytes(), mut k.types, rva)).ok() ?? pdb.Said {} }
+    let i = k.said.len().to_u32()
+    k.said.push(move s)
+    k.at.insert(rva, i)
+    i
+}
+/// The name of a function at `rva`, also of the one that a jump there leads to, or "".
+fn Speaker.function(mut k: Speaker, db: program.Db, x: Loaded, rva: u32) -> str {
+    let at = rva
+    for _ in 0..8 {
+        let i = k.about(x, at)
+        if k.said[i].kind != pdb.NOTHING { return k.said[i].name.clone() }
+        at = thunk_of(db, at)
+        if at == program.NONE { return "" }
+    }
+    ""
+}
+
+/// Put the names of the PDB in place of those that `look` found, and what it says into the key: functions share C only if it says the same of
+/// the same places, and of both of them.
+fn Around.look_symbols(mut a: Around, db: program.Db, w: World, rva: u32) {
+    if w.symbols.is_none() { return }
+    if a.speaker.is_empty() { a.speaker.push(Speaker.new()) }
+    let x = w.symbols.list[0]
+    a.also.clear()
+    for i in 0..a.places.len() {
+        let r = a.places[i]
+        if a.kinds[i] == IMPORT { a.env.push(0); continue }
+        let k = a.speaker[0].about(x, r)
+        a.env.push(a.speaker[0].said[k].number(r))
+        // The names of a PDB are among what is known, so that name holds in any case.
+        let held = w.known.name(db, r)
+        if a.speaker[0].said[k].kind != pdb.NOTHING {
+            // `pdb.Layer` lays it over the function.
+            a.names[i] = if held.is_empty() { a.speaker[0].said[k].name.clone() } else { move held }
+            a.kinds[i] = NOTHING
+            a.told.push(r)
+        } else if a.kinds[i] == FUNCTION && held.is_empty() {
+            let n = a.speaker[0].function(db, x, r)
+            if !n.is_empty() { a.env.push(std.hash.xxh64(n, 1)); a.names[i] = move n }
+        }
+        // What a pointer that never changes leads to, the decompiler asks about too.
+        let to = constant(db, r)
+        if to != 0 { a.also.push(to) }
+    }
+    for i in 0..a.cells.len() {
+        let c = a.cells[i].0
+        let k = a.speaker[0].about(x, c)
+        a.env.push(a.speaker[0].said[k].number(c))
+        a.also.push(c)
+        let n = a.speaker[0].function(db, x, c)
+        if !n.is_empty() && w.known.name(db, c).is_empty() { a.env.push(std.hash.xxh64(n, 2)); a.cells[i].1 = move n }
+    }
+    // Targets that are no functions of the index, or lie inside of a variable.
+    for i in 0..a.also.len() { let c = a.also[i]; let k = a.speaker[0].about(x, c); a.env.push(a.speaker[0].said[k].number(c)) }
+    let own = (try a.speaker[0].finder.own_number(x.pdb, x.bytes(), rva)).ok() ?? 0
+    a.env.push(own)
+    let n = a.speaker[0].function(db, x, rva)
+    if !n.is_empty() && w.known.name(db, rva).is_empty() { let last = a.names.len() - 1; a.env.push(std.hash.xxh64(n, 3)); a.names[last] = move n }
+}
+
+/// Begin with a function: what may lie around it. A function that broke the decompiler or took too much is tried again with less: `Effort`.
+fn Decompiler.start_symbols(mut e: Decompiler, db: program.Db, w: World, rva: u32, n: Around) -> Vec<u32> {
+    if e.pdb.is_empty() {
+        let l = pdb.Layer.new(w.symbols.list[0].pdb, w.env, db.image.base, pdb.LayerOptions {})
+        l.apart = w.symbols.list[0].apart.clone()
+        e.pdb.push(move l)
+        e.d.note_questions(true)
+    }
+    let places: Vec<u32> = []
+    for i in 0..n.places.len() { if n.kinds[i] != IMPORT { places.push(n.places[i]) } }
+    for x in n.also { places.push(x) }
+    places.sort_unstable()
+    places.dedup()
+    e.pdb[0].names_only = w.effort != .Full && w.effort != .Strict
+    e.pdb[0].no_fixups = w.effort == .Plain
+    e.pdb[0].no_steps = false
+    e.pdb[0].leave.clear()
+    e.pdb[0].silent.clear()
+    e.pdb[0].names.clear()
+    // What people say, if there is a log: it lies between what the PDB says of the function itself and of what is around it.
+    if !w.known.is_none() {
+        n.asks(w.known, db.image.base, mut e.asks)
+        e.giver[0].start(mut e.d, e.asks)
+        e.pdb[0].leave = w.known.base[0].stack_places(w.known.program, db.image.base + rva.to_u64(), OF_PEOPLE)
+    }
+    places
+}
+/// Begin a run over it, and lay down everything that is known. `own`: where its code is, if somebody has said something.
+fn Decompiler.lay_symbols(mut e: Decompiler, db: program.Db, mut w: World, rva: u32, s: share.Scan, known: bool, mut n: Around, places: Vec<u32>, own: Vec<(u64, u64)>) fails { ir.Lowlevel } {
+    let why = try {
+        e.pdb[0].prepare(w.symbols.list[0].pdb, w.symbols.list[0].bytes(), w.env, mut e.d.fd.now.types, rva, places)?
+        ""
+    } catch { pdb.Bad { why } => why.clone(), types.Bad { why } => why.clone(), proto.Bad { why } => why.clone() }
+    if why.len() > 0 { fail ir.Lowlevel { why: "PDB: $why" } }
+    e.d.printer.out.out.clear()
+    e.d.begin(w.env, db.image.base + rva.to_u64())?
+    why = try {
+        if !w.known.is_none() {
+            e.share_out(db, w)
+            e.pdb[0].lay_own(w.env, mut e.d.fd.now)?
+            e.giver[0].lay_next(w.known.base[0], mut w.env, mut e.d.fd.now, own)?
+            e.pdb[0].lay_around(mut w.env, mut e.d.fd.now)?
+        } else { e.pdb[0].lay(mut w.env, mut e.d.fd.now)? }
+        ""
+    } catch { symbols.Bad { why } => why.clone(), proto.Bad { why } => why.clone(), ir.Lowlevel { why } => why.clone() }
+    if why.len() > 0 { fail ir.Lowlevel { why: "PDB: $why" } }
+    n.lay(mut w, mut e.d.fd.now, db.exe, s, known)?
+}
+
+/// Decompile and print the function at `rva` with what its PDB says, again until nothing is missing. What the program says by itself lies around
+/// it.
+fn Decompiler.with_symbols(mut e: Decompiler, db: program.Db, mut w: World, rva: u32, s: share.Scan, known: bool, mut n: Around, mut a: Answer) fails { ir.Lowlevel } {
+    let places = e.start_symbols(db, w, rva, n)
+    let round: u32 = 0
+    // Why it does not work with types, if it does not.
+    let without = ""
+    let said = !w.known.is_none()
+    let at = db.image.base + rva.to_u64()
+    let own: Vec<(u64, u64)> = if said { w.known.own_code(db, rva) } else { [] }
+    loop {
+        round += 1
+        e.lay_symbols(db, mut w, rva, s, known, mut n, places, own)?
+        e.lay_types(db, mut w, rva)?
+        if !without.is_empty() { e.d.fd.now.warning_header("The types of the PDB were left out, because with them: $without") }
+        if w.symbols.source { e.lay_source(db, w, rva) }
+        let why = try { e.d.analyze(w.env)?; if said { e.giver[0].print(w.known.base[0], w.env, mut e.d)? } else { e.d.printer.function(e.d.fd.now, w.env)? }; "" } catch { ir.Lowlevel { why } => why.clone() }
+        let more = try { e.pdb[0].learn(w.symbols.list[0].pdb, w.symbols.list[0].bytes(), w.env, mut e.d.fd.now)? } catch { pdb.Bad { .. } => false, types.Bad { .. } => false }
+        if more && round < MOST_LEARNED { continue }
+        if said && !e.giver[0].is_done(w.known.base[0], w.env, mut e.d, at, why)? { continue }
+        if why.len() > 0 {
+            // It may well work without them, as it would without a PDB.
+            if !without.is_empty() { fail ir.Lowlevel { why: move without } }
+            without = move why
+            e.pdb[0].names_only = true
+            continue
+        }
+        break
+    }
+    if said {
+        a.rest.set(db.image.base, db.image.end.to_u64(), own, w.env.arch.machine.code, e.giver[0].places, e.giver[0].names, { to =>
+            let yes = false
+            for o in own { if db.refers(to, (o.0 - db.image.base).to_u32(), (o.1 - db.image.base).to_u32() - 1) { yes = true } }
+            yes
+        })
+    }
+    a.alone = w.symbols.source || said && !e.giver[0].late.is_empty() || e.pdb[0].asked_more() || cuts_address(e.d.fd.now, db.image.base, n.taken)
+}
+/// Who lays down what: of a type that somebody of staff has given, `know.Giver` does; of the others the PDB, with the name that holds, which is that of
+/// a person if there is one. What lower claims say about types is left out where the PDB has the thing.
+fn Decompiler.share_out(mut e: Decompiler, db: program.Db, w: World) {
+    e.giver[0].covered.clear()
+    e.pdb[0].silent.clear()
+    e.pdb[0].names.clear()
+    let list = e.pdb[0].around()
+    list.sort_unstable()
+    for r in list {
+        let at = db.image.base + r.to_u64()
+        if w.known.base[0].type_trust(w.known.program, at) >= OF_PEOPLE { e.pdb[0].silent.push(r); continue }
+        e.giver[0].covered.push(at)
+        let name = w.known.name(db, r)
+        if !name.is_empty() { e.pdb[0].names.push((r, name)) }
+    }
+    let typed = e.pdb[0].is_typed() && !e.pdb[0].names_only
+    e.giver[0].own_trust = if typed { OF_PEOPLE } else { 0 }
+    e.giver[0].local_trust = if typed { OF_PEOPLE } else { 0 }
+}
+/// The only claims that count more than a PDB: docs/KNOWLEDGE.md.
+const OF_PEOPLE: u8 = 9
+
+/// Each round makes something that was missing.
+const MOST_LEARNED: u32 = 200
+
+// ---- Lines of the source
+
+/// Comments with file and line, one where each stretch of code begins that was written in one line.
+fn Decompiler.lay_source(mut e: Decompiler, db: program.Db, w: World, rva: u32) {
+    let k = db.at(rva)
+    if k == program.NONE { return }
+    if e.source.is_empty() { e.source.push(pdb.Source.new()) }
+    let list: Option<Vec<pdb.Written>> = try e.source[0].written(w.symbols.list[0].pdb, w.symbols.list[0].bytes(), rva, db.function(k.to_u64()).size)
+    for x in list ?? [] {
+        if x.at.line == 0 { continue }
+        let at = ir.Addr { space: w.env.arch.machine.code, offset: db.image.base + x.rva.to_u64() }
+        let _ = e.d.fd.now.add_comment(ir.cm.USER2, at, "@ ${file_name(x.at.file)}:${x.at.line}${if x.at.name.is_empty() { "" } else { " in ${short_name(x.at.name)}" }}")
+    }
+}
+fn file_name(s: str) -> str { let i = s.len(); while i > 0 && s.byte(i - 1) != '/' && s.byte(i - 1) != 92 { i -= 1 }; s[i..].clone() }
+/// A name without what stands between `<` and `>`: `std::vector::push_back`.
+fn short_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let depth: u32 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        let sign = i >= 8 && d[i - 8..i] == b"operator" || i >= 9 && d[i - 9..i - 1] == b"operator" && (c == d[i - 1] || c == '>' && d[i - 1] == '-')
+        if !sign && c == '<' { depth += 1 } else if !sign && c == '>' && depth > 0 { depth -= 1 } else if depth == 0 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Much code leaves nothing in the C, so many of these comments follow each other: of those the last says where the next statement comes from. One
+/// that says the same as the one before goes too.
+fn thin_source(mut a: Answer) {
+    let out = std.bytes.Bytes.new()
+    {
+        let d: [u8] = a.text
+        let at: u64 = 0
+        let last: (u64, u64) = (0, 0)
+        let held: (u64, u64) = (0, 0)
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let next = std.num.min(end + 1, d.len())
+            let i = at
+            while i < end && d[i] == ' ' { i += 1 }
+            if d[i..end].starts_with(b"/* @ ") && d[i..end].ends_with(b"*/") { held = (i, end) } else {
+                if held.1 > held.0 && d[held.0..held.1] != d[last.0..last.1] {
+                    for _ in at..i { out.push_byte(' ') }
+                    out.push_bytes(d[held.0..held.1])
+                    out.push_byte('\n')
+                    last = held
+                }
+                held = (0, 0)
+                out.push_bytes(d[at..next])
+            }
+            at = next
+        }
+    }
+    a.text = move out
+}

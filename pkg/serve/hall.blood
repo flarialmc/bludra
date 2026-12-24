@@ -1,0 +1,425 @@
+namespace serve
+
+// Between the sockets and the questions: who may ask how much at once, which lane a question takes, and what is counted.
+
+/// All limits. Times are in seconds, sizes in bytes.
+@derive(Copy)
+pub struct Limits {
+    /// How many processors one search may use. Said by whoever starts the server and never taken from the machine: it may belong to others.
+    pub cores: u64 = 1
+    /// Processes for lookups, for questions that search, and for those that take long on one processor. With none of the last, searches
+    /// and they take turns, so that with one of the first two no more than two processes ever work.
+    pub quick: u64 = 1
+    pub slow: u64 = 1
+    pub long: u64 = 0
+    /// Whether scripts are run, one at a time, by a process for each. Only for those who have the right to.
+    pub scripts: u64 = 1
+    /// Searches that may wait for a thread.
+    pub waiting: u64 = 256
+    pub seconds: u64 = 10
+    pub long_seconds: u64 = 30
+    pub script_seconds: u64 = 20
+    /// Of one person at once, and how many of these may be searches.
+    pub at_once: u64 = 16
+    pub slow_at_once: u64 = 4
+    pub connections: u64 = 1024
+    /// Characters of an answer over MCP that does not say how long it may be.
+    pub mcp: u64 = 15_000
+    /// Whether lookups are answered without a worker.
+    pub near: bool = false
+    /// Whether the threads that lookups wait for go before everything else on the machine.
+    pub first: bool = false
+}
+
+/// Somebody's questions. `reads` and `writes` are since the start.
+@derive(Copy)
+struct Tally { now: u64 = 0, slow: u64 = 0, reads: u64 = 0, writes: u64 = 0, refused: u64 = 0, script_now: bool = false, scripts: u64 = 0, script_ms: u64 = 0 }
+
+/// How long answers took: how many, their sum in microseconds, and how many took less than 2^i of them.
+@derive(Copy)
+struct Times { sum: u64 = 0, of: [u64; 32] = [0; 32] }
+pub struct Clock { t: std.sync.Mutex<Times> }
+
+fn Clock.new() -> Clock { Clock { t: std.sync.Mutex.new<Times>(Times {}) } }
+fn Clock.add(c: Clock, us: u64) { let k: u64 = 0; while k < 31 && (us >> k) > 0 { k += 1 }; c.t.with { mut t => { t.of[k] += 1; t.sum += us } } }
+fn Clock.drop(move c: Clock) { let Clock { t } = move c; let _ = std.sync.Mutex.into_inner(move t) }
+
+/// What all threads share.
+pub struct Hall {
+    pub limits: Limits
+    /// The environment of the processes that answer.
+    env: Vec<str>
+    /// The socket behind which another user runs scripts. Empty: they are run by processes of this one.
+    cage: str
+    now: std.sync.Mutex<std.sync.Shared<Generation>>
+    access: std.sync.Mutex<Access>
+    ours: Vec<str>
+    /// Where the names and comments of each program are now, and a number that goes up with every change.
+    known: std.sync.Mutex<(Map<u64, str>, u64)>
+    /// That number, and the one of the present generation, for whoever only wants to know whether something has changed.
+    epoch: std.sync.Atomic<u64>
+    number: std.sync.Atomic<u64>
+    /// Whether the front answers lookups itself, and what is laid out for it: see near.blood.
+    near: bool
+    tray: std.sync.Mutex<Tray>
+    news: std.sync.Mutex<Board>
+    laid_out: std.sync.Atomic<u64>
+    laid: std.sync.WaitFlag
+    people: std.sync.Mutex<Map<str, Tally>>
+    pub quick: Clock
+    pub slow: Clock
+    answers: std.sync.Mutex<[u64; 6]>
+    searching: std.sync.Atomic<u64>
+    pub connections: std.sync.Atomic<u64>
+    pub strangers: std.sync.Atomic<u64>
+    broken: std.sync.Atomic<u64>
+    failed: std.sync.Mutex<str>
+    /// The size of know.log, and what is free on its disk.
+    log_bytes: std.sync.Atomic<u64>
+    disk_free: std.sync.Atomic<u64>
+    /// How the second copy of the log went, as whoever makes it wrote it down.
+    copies: std.sync.Mutex<str>
+    started: u64
+}
+
+pub fn Hall.new(limits: Limits, move env: Vec<str>, cage: str, move access: Access, move ours: Vec<str>) -> Hall {
+    Hall {
+        limits, env: move env, cage: cage.clone(), now: std.sync.Mutex.new(std.sync.Shared.new<Generation>(Generation.none())), access: std.sync.Mutex.new<Access>(move access), ours: move ours, known: std.sync.Mutex.new<(Map<u64, str>, u64)>((Map.new(), 1)), epoch: std.sync.Atomic.new<u64>(1), number: std.sync.Atomic.new<u64>(0), near: limits.near, tray: std.sync.Mutex.new<Tray>(Tray.new()), news: std.sync.Mutex.new<Board>(Board.new()), laid_out: std.sync.Atomic.new<u64>(0), laid: std.sync.WaitFlag.new(), people: std.sync.Mutex.new<Map<str, Tally>>(Map.new())
+        quick: Clock.new(), slow: Clock.new(), answers: std.sync.Mutex.new<[u64; 6]>([0; 6]), searching: std.sync.Atomic.new<u64>(0), connections: std.sync.Atomic.new<u64>(0), strangers: std.sync.Atomic.new<u64>(0), broken: std.sync.Atomic.new<u64>(0), failed: std.sync.Mutex.new<str>(""), log_bytes: std.sync.Atomic.new<u64>(0), disk_free: std.sync.Atomic.new<u64>(0), copies: std.sync.Mutex.new<str>(""), started: std.perf.now_ns()
+    }
+}
+
+pub fn Hall.close(move h: Hall) {
+    let Hall { now, access, people, failed, quick, slow, answers, known, laid, tray, news, copies, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move copies)
+    let _ = std.sync.Mutex.into_inner(move news)
+    let _ = std.sync.Mutex.into_inner(move tray)
+    laid.close()
+    let _ = std.sync.Mutex.into_inner(move known)
+    quick.drop()
+    slow.drop()
+    let _ = std.sync.Mutex.into_inner(move answers)
+    leave(std.sync.Mutex.into_inner(move now))
+    let _ = std.sync.Mutex.into_inner(move access)
+    let _ = std.sync.Mutex.into_inner(move people)
+    let _ = std.sync.Mutex.into_inner(move failed)
+}
+
+/// The present generation, to be given back with `leave`.
+fn Hall.enter(h: Hall) -> std.sync.Shared<Generation> { h.now.with { mut g => g.share() } }
+fn leave(move g: std.sync.Shared<Generation>) { g.release() }
+
+/// The environment for processes that this one starts.
+pub fn Hall.environment(h: Hall) -> Vec<str> { h.env.clone() }
+
+/// Put a new generation in the place of the present one. Questions under way keep the old one until they are done.
+pub fn Hall.renew(h: Hall, move g: Generation) {
+    let number = g.number
+    let next = std.sync.Shared.new<Generation>(move g)
+    // Afterwards `next` is the old one.
+    h.now.with { mut x => { std.mem.swap(mut x, mut next); h.number.store(number, .Release) } }
+    leave(move next)
+}
+
+pub fn Hall.admit(h: Hall, move a: Access) { h.access.with { mut x => { x = move a } } }
+fn Hall.now_known(h: Hall) -> (Map<u64, str>, u64) { h.known.with { mut k => (k.0.clone(), k.1) } }
+fn Hall.hear_news(h: Hall, d: [u8]) {
+    if d.is_empty() { return }
+    let t = Taker { d: d.to_vec(), at: 0, bad: false }
+    let names = h.known.with { mut k =>
+        let any = false
+        while t.at < t.d.len() && !t.bad { let hash = t.number(); let at = t.text(); if !t.bad && hash != CHANGED { k.0.insert(hash, at); any = true } }
+        // Only for names: whoever waits for them after a start must not be sent on by a line that says that nothing is there yet.
+        if any { k.1 += 1; h.epoch.store(k.1, .Release) }
+        any
+    }
+    if names { h.laid.notify_all() }
+    h.hear_changes(d)
+}
+/// The lines about something written.
+fn Hall.hear_changes(h: Hall, d: [u8]) { let t = Taker { d: d.to_vec(), at: 0, bad: false }; while t.at < t.d.len() && !t.bad { let key = t.number(); let s = t.text(); if t.bad || key != CHANGED { continue }; let cut = (try s.find("\t")).ok() ?? { continue }; let n = std.num.parse_u64(s[..cut].clone()) ?? { continue }; let what = s[cut + 1..].clone(); h.news.with { mut x => if what.is_empty() { x.begin(n) } else { x.add(n, what) } } } }
+fn Hall.is_left_to_judge(h: Hall) -> bool { h.known.with { mut k => (k.0.lookup(LEFT_TO_JUDGE) ?? "") == "yes" } }
+/// There will be none for now. Nobody has to wait for them.
+fn Hall.no_names(h: Hall) { h.known.with { mut k => { k.1 += 1; h.epoch.store(k.1, .Release) } }; h.laid.notify_all() }
+/// Right after the start, names are not there for a moment. Rather wait than answer without them; not for ever, if the desk does not open.
+fn Hall.wait_for_names(h: Hall) { while h.now_known().1 == 1 && std.perf.now_ns() - h.started < 10_000_000_000 { let _ = h.laid.wait_timeout(5_000_000) } }
+fn Hall.break_one(h: Hall) { let _ = h.broken.fetch_add(1, .Relaxed) }
+pub fn Hall.note_disk(h: Hall, log: u64, free: u64) { h.log_bytes.store(log, .Relaxed); h.disk_free.store(free, .Relaxed) }
+/// `ok TIME LAST_GOOD` or `failed TIME LAST_GOOD`, in seconds.
+pub fn Hall.note_copies(h: Hall, said: str, now: u64) { let t = copies_say(said, now); h.copies.with { mut s => { s = t.clone() } } }
+fn copies_say(said: str, now: u64) -> str {
+    let w = said.trim().split(" ")
+    if w.is_empty() || w[0].is_empty() { return "" }
+    let last: u64 = if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 }
+    "gbd_second_copy_failed ${if w[0] == "ok" { "0" } else { "1" }}\n${if last == 0 { "" } else { "gbd_second_copy_age_seconds ${now - std.num.min(last, now)}\n" }}"
+}
+pub fn Hall.note_failure(h: Hall, why: str) { h.failed.with { mut s => { s = why.clone() } } }
+
+/// The programs that are loaded, with the signs of their files.
+pub fn Hall.signs(h: Hall) -> Vec<(str, u64)> { let g = h.enter(); let v = std.sync.Shared.with(g, { x => x.signs() }); leave(move g); v }
+
+/// Make the next generation from what is in the folder. Slow: for a thread of its own.
+pub fn Hall.refresh(h: Hall, folder: str, found: [(str, u64)], matches: [(str, u64)], hold: bool, bad: [(str, str)]) -> Vec<str> needs { std.sys.Fs, Sys } fails { BadProgram } {
+    let old = h.enter()
+    let r: Result<Generation, BadProgram> = std.sync.Shared.with(old, { g => try g.next(folder, found, matches, hold, bad) })
+    leave(move old)
+    match move r {
+        .Ok(g) => { let notes = g.notes.clone(); for n in g.mixed() { notes.push(n.clone()) }; h.renew(move g); h.note_failure(""); notes }
+        .Err(e) => { h.note_failure(e.why); fail e }
+    }
+}
+
+/// Count somebody in. `None` if they have too many questions already.
+fn Hall.arrive(h: Hall, login: str, slow: bool) -> bool {
+    h.people.with { mut m =>
+        let t = m.lookup(login) ?? Tally {}
+        let ok = if slow { t.slow < h.limits.slow_at_once } else { t.now < h.limits.at_once }
+        if !ok { t.refused += 1 } else if slow { t.slow += 1 } else { t.now += 1; t.reads += 1 }
+        m.insert(login.clone(), t)
+        ok
+    }
+}
+fn Hall.has_room(h: Hall, login: str) -> bool { h.people.with { mut m => (m.lookup(login) ?? Tally {}).now < h.limits.at_once } }
+/// A question that somebody else answers now, and counts.
+fn Hall.not_asked(h: Hall, login: str) { h.people.with { mut m => if m.lookup(login) is .Some(x) { let t = x; t.reads -= 1; m.insert(login.clone(), t) } } }
+fn Hall.depart(h: Hall, login: str, slow: bool) { h.people.with { mut m => if m.lookup(login) is .Some(x) { let t = x; if slow { t.slow -= 1 } else { t.now -= 1 }; m.insert(login.clone(), t) } } }
+
+/// What a request became: an answer, or a question that has to wait for a search.
+pub enum Step { Done(Reply), Search(Dear) }
+
+/// A search, and for whom. `id` is that of the message it came in, or empty.
+pub struct Dear { q: Question, id: str, login: str, began: u64, lane: Lane, who: str, agent: bool, own: u64 = 0, others: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Lane { Search, Long, Desk, Script }
+
+/// Everything but searches is answered here at once.
+pub fn Hall.take(h: Hall, r: Request, front: bool, now: i64, mut w: Worker) -> Step needs { std.sys.Process, std.sys.Stdio } {
+    let began = std.perf.now_ns()
+    let s = h.first(r, front, now, mut w, began)
+    if s is .Done(x) { h.count(x.status); h.quick.add((std.perf.now_ns() - began) / 1000) }
+    s
+}
+
+fn Hall.count(h: Hall, status: u16) { h.answers.with { mut a => { a[(status / 100).to_u64()] += 1 } } }
+
+fn Hall.first(h: Hall, r: Request, front: bool, now: i64, mut w: Worker, began: u64) -> Step needs { std.sys.Process, std.sys.Stdio } {
+    if r.path == "/health" { return .Done(Reply.of(200, TEXT, "ok\n")) }
+    // Says no more than that: for whoever puts another build in place.
+    if r.path == "/ready" { let g = h.enter(); let n = std.sync.Shared.with(g, { x => x.number }); leave(move g); return .Done(if n > 0 && h.now_known().1 != 1 { Reply.of(200, TEXT, "ready\n") } else { Reply.wrong(503, "still opening the programs") }) }
+    let known: Result<Who, Refusal> = h.access.with { mut a => try a.who(r, front, h.ours, now) }
+    let .Ok(who) = known else { let _ = h.strangers.fetch_add(1, .Relaxed); if known is .Err(e) { return .Done(Reply.wrong(e.status, e.why)) }; return .Done(Reply.wrong(401, "who is asking?")) }
+    match h.asked_by(r, who, mut w, began) { .Done(x) => { let y = move x; y.known = true; .Done(move y) }, .Search(d) => .Search(move d) }
+}
+
+/// What somebody asks whom we know.
+fn Hall.asked_by(h: Hall, r: Request, who: Who, mut w: Worker, began: u64) -> Step needs { std.sys.Process, std.sys.Stdio } {
+    if r.method is .Other { return .Done(Reply.wrong(405, "questions are asked with GET or POST")) }
+    let made = try h.question(r, who.rights)
+    let asked: Asked = match move made { .Ok(x) => x, .Err(e) => return .Done(Reply.wrong(status_of(e.code), e.why)) }
+    match move asked {
+        .Ready(x) => .Done(move x)
+        .Question(q, id) => {
+            if !h.arrive(who.login, false) { return .Done(wrap(id, Reply.wrong(429, "${who.login} has ${h.limits.at_once} questions here already. Wait for one of them"))) }
+            let desk = q.argv.len() > 0 && is_for_desk(q.argv[0])
+            if desk && is_writing(q.argv) && !who.rights.write { h.depart(who.login, false); return .Done(wrap(id, Reply.wrong(403, "${if who.token.is_empty() { who.login.clone() } else { "this token of ${who.login}" }} may read here, not write. The file access and gbd token say who may"))) }
+            if !q.script.is_empty() {
+                let why = if !who.rights.run { "${if who.token.is_empty() { who.login.clone() } else { "this token of ${who.login}" }} may not run scripts. That is a right of its own: `run` in the file access, and --run for a token" } else if h.limits.scripts == 0 { "scripts are turned off here" } else if !h.begin_script(who.login) { "${who.login} has a script here already. Wait for it" } else { "" }
+                if !why.is_empty() { h.depart(who.login, false); return .Done(wrap(id, Reply.wrong(if who.rights.run && h.limits.scripts > 0 { 429 } else { 403 }, why))) }
+                return .Search(Dear { q: move q, id, login: who.login.clone(), began, lane: .Script, who: "", agent: false })
+            }
+            let long = q.is_long()
+            if desk || q.is_dear() {
+                if h.arrive(who.login, true) { return .Search(Dear { q: move q, id, login: who.login.clone(), began, lane: if desk { .Desk } else if long && h.limits.long > 0 { .Long } else { .Search }, who: if who.label.is_empty() { who.login.clone() } else { "${who.login}/${who.label}" }, agent: !who.token.is_empty() }) }
+                h.depart(who.login, false)
+                return .Done(wrap(id, Reply.wrong(429, "${who.login} has ${h.limits.slow_at_once} searches here already. Wait for one of them")))
+            }
+            let x = w.ask(h, q, h.limits.seconds, 1)
+            h.depart(who.login, false)
+            .Done(wrap(id, move x))
+        }
+    }
+}
+
+fn wrap(id: str, move r: Reply) -> Reply { if id.is_empty() { r } else { tool_result(id, r) } }
+
+/// One script of a person at a time.
+fn Hall.begin_script(h: Hall, login: str) -> bool { h.people.with { mut m => let t = m.lookup(login) ?? Tally {}; if t.script_now { t.refused += 1; m.insert(login.clone(), t); false } else { t.script_now = true; m.insert(login.clone(), t); true } } }
+
+/// The id of the program that a script begins with; nothing if it names none.
+fn script_program(g: Generation, s: str, now: Map<u64, str>) -> str fails { query.Stop } {
+    let v = chosen(g, s)?
+    if v.len() != 1 { fail no("a script begins with one program; program(\"ID\") gives it others") }
+    let l = g.programs[v[0]]
+    let why = against(now.lookup(l.hash) ?? "", l.id)
+    if !why.is_empty() { fail query.Stop { code: REFUSED, why: "nobody is answered about ${l.id}: $why" } }
+    if s.trim().is_empty() { "" } else { l.id.clone() }
+}
+
+/// Run a script.
+pub fn Hall.script(h: Hall, d: Dear, mut w: Worker) -> Reply needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, Sys } {
+    // Which program it begins with is settled here: the process of a script sees no hashes, and knows nothing of names that two executables have.
+    h.wait_for_names()
+    let (now, _) = h.now_known()
+    let g = h.enter()
+    let which: Result<str, query.Stop> = std.sync.Shared.with(g, { x => try script_program(x, d.q.programs, now) })
+    leave(move g)
+    let q = d.q.clone()
+    match which {
+        .Ok(id) => q.programs = id
+        .Err(e) => { h.give_up(d); h.count(status_of(e.code)); return wrap(d.id, Reply.wrong(status_of(e.code), e.why)) }
+    }
+    let (r, ms) = if std.perf.now_ns() - d.began > h.limits.long_seconds * 1_000_000_000 { (Reply.wrong(503, "too many scripts are waiting. Ask again in a moment"), 0u64) } else if h.cage.is_empty() { w.run_script(h, q, h.limits.script_seconds) } else { run_far(h, h.cage, q, h.limits.script_seconds) }
+    // It sees one program unless it names others, and whoever named none has to know which.
+    if r.status == 200 || r.status == 400 { let g = h.enter(); let first = std.sync.Shared.with(g, { x => if x.len() > 0 && is_unnamed(d.q.programs, x) { x.id(0) } else { "" } }); leave(move g); if !first.is_empty() { let b = std.bytes.Bytes.with_capacity(r.body.len() + 100); put_head(mut b, first, "", false, true); b.push_bytes(r.body); r = Reply.of(r.status, TEXT, b) } }
+    h.people.with { mut m => if m.lookup(d.login) is .Some(x) { let t = x; t.scripts += 1; t.script_ms += ms; m.insert(d.login.clone(), t) } }
+    h.give_up(d)
+    h.count(r.status)
+    h.slow.add((std.perf.now_ns() - d.began) / 1000)
+    wrap(d.id, move r)
+}
+
+/// Do a long question, on one processor.
+pub fn Hall.think(h: Hall, d: Dear, mut w: Worker) -> Reply needs { std.sys.Process, std.sys.Stdio } {
+    let waited = std.perf.now_ns() - d.began
+    let r = if waited > h.limits.long_seconds * 1_000_000_000 { too_long(d, waited) } else { w.ask(h, d.q, h.limits.long_seconds, 1) }
+    say_wait(d, waited, mut r)
+    h.give_up(d)
+    h.count(r.status)
+    h.slow.add((std.perf.now_ns() - d.began) / 1000)
+    wrap(d.id, move r)
+}
+
+/// Do a search. How many of the processors it may have it uses depends on how many others there are when it begins.
+pub fn Hall.search(h: Hall, d: Dear, mut w: Worker) -> Reply needs { std.sys.Process, std.sys.Stdio } {
+    let others = h.searching.fetch_add(1, .Relaxed)
+    let width = std.num.max(h.limits.cores / (others + 1), 1)
+    // What it waited for counts.
+    let seconds = h.limits.long_seconds
+    if d.lane == .Desk {
+        let r = w.ask_desk(h, d.q, d.who, d.agent)
+        let _ = h.searching.fetch_sub(1, .Relaxed)
+        if r.status == 200 && is_writing(d.q.argv) { h.people.with { mut m => if m.lookup(d.login) is .Some(x) { let t = x; t.writes += 1; m.insert(d.login.clone(), t) } } }
+        h.give_up(d)
+        h.count(r.status)
+        return wrap(d.id, move r)
+    }
+    let waited = std.perf.now_ns() - d.began
+    let r = if waited > seconds * 1_000_000_000 { too_long(d, waited) } else { w.ask(h, d.q, seconds, width) }
+    say_wait(d, waited, mut r)
+    let _ = h.searching.fetch_sub(1, .Relaxed)
+    h.give_up(d)
+    h.count(r.status)
+    h.slow.add((std.perf.now_ns() - d.began) / 1000)
+    wrap(d.id, move r)
+}
+
+/// The search is not done, or done: its person may ask again.
+pub fn Hall.give_up(h: Hall, d: Dear) {
+    if d.lane == .Script { h.people.with { mut m => if m.lookup(d.login) is .Some(x) { let t = x; t.script_now = false; m.insert(d.login.clone(), t) } } } else { h.depart(d.login, true) }
+    h.depart(d.login, false)
+}
+
+/// No room for a search.
+pub fn Hall.busy(h: Hall, d: Dear) -> Reply { h.give_up(d); h.count(503); wrap(d.id, Reply.wrong(503, "too many searches at once. Ask again in a moment")) }
+
+/// Which question a request asks.
+fn Hall.question(h: Hall, r: Request, rights: Rights) -> Asked fails { query.Stop } {
+    if r.path == "/mcp" {
+        if !(r.method is .Post) { return .Ready(Reply.wrong(405, "MCP messages come with POST, one JSON object each")) }
+        if !is_json(r) { return .Ready(Reply.wrong(415, "MCP messages have Content-Type: application/json")) }
+        return read_message(r.body, h.limits.mcp, rights.run && h.limits.scripts > 0)
+    }
+    if r.path == "/metrics" { return .Ready(Reply.of(200, "text/plain; version=0.0.4; charset=utf-8", h.metrics(rights.watch))) }
+    if r.path == "/" { return .Ready(Reply.of(200, TEXT, "gbd: questions about decompiled programs. GET /v1/programs, /v1/fn?string=TEXT, /v1/c?at=ADDRESS and more: docs/API.md. MCP: POST /mcp\n${query.OUR_C} All of it: docs/OUR-C.md\n")) }
+    if !r.path.starts_with("/v1/") { fail query.Stop { code: query.NOTHING, why: "nothing is at ${shown(r.path)}. Questions are under /v1/, such as /v1/fn; MCP is at /mcp" } }
+    let command = r.path[4..].clone()
+    if always_writes(command) || (may_write(command) && r.method is .Post && is_json(r)) {
+        // Nothing is written by a link or a form: a page of another site can send those without asking anybody.
+        if !(r.method is .Post) || !is_json(r) { return .Ready(Reply.wrong(if r.method is .Post { 415 } else { 405 }, "$command is written with POST and Content-Type: application/json, such as {\"program\":\"26.70\",\"at\":\"0x140001000\",\"name\":\"Lemel::tick\",\"reason\":\"...\"}")) }
+        let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => { fail no("the body is no JSON") } }
+        let q = Question.of(command, members(v)?, USUAL)?
+        q.json = q.json || wants_json(r)
+        return .Question(move q, "")
+    }
+    let all = parameters(r.query) ?? { fail no("the parameters cannot be read. Write them as name=value with & between them, and other characters as %XX") }
+    if command == "run" {
+        // As with writing: no link, no form, and nothing that a page of another site can send without asking.
+        let kind = std.text.ascii_lower_str(r.field("content-type"))
+        if !(r.method is .Post) || !(is_json(r) || kind.starts_with("text/x-python")) { return .Ready(Reply.wrong(if r.method is .Post { 415 } else { 405 }, "a script is the body of a POST with Content-Type: text/x-python, or JSON such as {\"script\":\"print(db.id)\",\"program\":\"26.70\"}")) }
+        let script = if is_json(r) { "".clone() } else { std.text.from_utf8_lossy(r.body).clone() }
+        let program = ""
+        if is_json(r) { let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => { fail no("the body is no JSON") } }; for x in members(v)? { all.push((x.0.clone(), x.1.clone())) } }
+        for (k, v) in all { match k { "program" => { if v is .Some(x) { program = x.clone() } }, "script" if is_json(r) => { if v is .Some(x) { script = x.clone() } }, _ => { fail no("run takes program and script, not `${shown(k)}`") } } }
+        return .Question(Question.of_script(script, program)?, "")
+    }
+    if command == "ask" {
+        if !(r.method is .Post) { return .Ready(Reply.wrong(405, "ask takes a command line as the body of a POST")) }
+        let line = std.text.from_utf8_lossy(r.body)
+        // What `curl -d` sends is the line itself.
+        let q = Question.line(line, USUAL)?
+        if is_writing(q.argv) { fail no("${q.argv[0]} is not asked this way: POST /v1/${q.argv[0]} with JSON") }
+        for (k, v) in all { match k { "program" => { if v is .Some(x) { q.programs = x.clone() } }, "json" => q.json = true, _ => { fail no("ask takes program and json, not `$k`") } } }
+        q.json = q.json || wants_json(r)
+        return .Question(move q, "")
+    }
+    if r.method is .Post && !r.body.is_empty() {
+        if std.text.ascii_lower_str(r.field("content-type")).starts_with("application/x-www-form-urlencoded") { let more = parameters(std.text.from_utf8_lossy(r.body)) ?? { fail no("the body cannot be read as a form") }; for x in more { all.push((x.0.clone(), x.1.clone())) } }
+        else { return .Ready(Reply.wrong(415, "parameters come in the address, or in the body as a form")) }
+    }
+    let good = false
+    for c in commands() { if c.name == command { good = true } }
+    if !good && !is_of_gb(command) { fail query.Stop { code: query.NOTHING, why: "there is no question `${shown(command)}`. There are programs info fn search grep strings imports exports c asm pcode callers callees refs frame switches lines mem sig path same class vtable find like run history name comment type types uses field proto data undo" } }
+    // The number is taken before the names are: what is written meanwhile is told once more, and nothing is missed.
+    if command == "list" { for x in all { if x.0 == "state" { fail no("list says its state itself") } }; all.push(("state", .Some("${h.news.with { mut n => n.last }}"))) }
+    let q = Question.of(command, all, USUAL)?
+    // The same door for those that read or write: a link, a form or a page of another site must not be able to.
+    if is_writing(q.argv) { return .Ready(Reply.wrong(if r.method is .Post { 415 } else { 405 }, "$command writes something like this, and that takes POST and Content-Type: application/json with the same parameters")) }
+    q.json = q.json || wants_json(r)
+    .Question(move q, "")
+}
+
+fn shown(s: str) -> str { let b = std.bytes.Bytes.new(); query.quote(mut b, std.bytes.of_str(s)[0..std.num.min(s.len(), 80)], false); b.to_str() ?? "" }
+fn is_json(r: Request) -> bool { std.text.ascii_lower_str(r.field("content-type")).starts_with("application/json") }
+fn wants_json(r: Request) -> bool { std.text.ascii_lower_str(r.field("accept")).starts_with("application/json") }
+
+/// Numbers for watching the server, as Prometheus reads them.
+/// With `names` it says who does what, and why something went wrong, which can name files. Everybody else gets the sums.
+pub fn Hall.metrics(h: Hall, names: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("gbd_seconds ${(std.perf.now_ns() - h.started) / 1_000_000_000}\n")
+    b.push_str("gbd_connections ${h.connections.load(.Relaxed)}\n")
+    b.push_str("gbd_searches_now ${h.searching.load(.Relaxed)}\n")
+    b.push_str("gbd_broken_workers_total ${h.broken.load(.Relaxed)}\n")
+    b.push_str("gbd_refused_strangers_total ${h.strangers.load(.Relaxed)}\n")
+    let answers = h.answers.with { mut a => a }
+    for i in 2..6 { b.push_str("gbd_answers_total{status=\"${i}xx\"} ${answers[i]}\n") }
+    put_clock(mut b, "quick", h.quick)
+    put_clock(mut b, "search", h.slow)
+    let g = h.enter()
+    std.sync.Shared.with(g, { x => {
+        b.push_str("gbd_generation ${x.number}\ngbd_programs ${x.len()}\ngbd_programs_refused ${x.refused.len()}\n")
+        if names { for n in x.notes { put_remark(mut b, n) } }
+    } })
+    leave(move g)
+    h.failed.with { mut s => { b.push_str("gbd_reload_failed ${if s.is_empty() { "0" } else { "1" }}\n"); if names && !s.is_empty() { put_remark(mut b, s) } } }
+    b.push_str("gbd_know_bytes ${h.log_bytes.load(.Relaxed)}\ngbd_disk_free_bytes ${h.disk_free.load(.Relaxed)}\n")
+    b.push_str(h.copies.with { mut s => s.clone() })
+    let sum = Tally {}
+    h.people.with { mut m => m.for_each { k, t => sum.reads += t.reads; sum.writes += t.writes; sum.refused += t.refused; sum.scripts += t.scripts; sum.script_ms += t.script_ms; if names { b.push_str("gbd_questions_total{who=\"$k\"} ${t.reads}\ngbd_writes_total{who=\"$k\"} ${t.writes}\ngbd_too_many_total{who=\"$k\"} ${t.refused}\ngbd_scripts_total{who=\"$k\"} ${t.scripts}\ngbd_script_seconds_total{who=\"$k\"} ${t.script_ms.to_f64() / 1000.0}\n") } } }
+    if !names { b.push_str("gbd_questions_total ${sum.reads}\ngbd_writes_total ${sum.writes}\ngbd_too_many_total ${sum.refused}\ngbd_scripts_total ${sum.scripts}\ngbd_script_seconds_total ${sum.script_ms.to_f64() / 1000.0}\n") }
+    b
+}
+
+/// A remark among the numbers. It can have the names of files in it.
+fn put_remark(mut b: std.bytes.Bytes, s: str) { b.push_str("# "); plain.one_line(mut b, s); b.push_byte('\n') }
+
+fn put_clock(mut b: std.bytes.Bytes, lane: str, c: Clock) {
+    let t = c.t.with { mut x => x }
+    let n: u64 = 0
+    for i in 0..32 {
+        n += t.of[i]
+        if i % 2 == 0 && i < 26 { b.push_str("gbd_answer_seconds_bucket{lane=\"$lane\",le=\"${(1u64 << i).to_f64() / 1000000.0}\"} $n\n") }
+    }
+    b.push_str("gbd_answer_seconds_bucket{lane=\"$lane\",le=\"+Inf\"} $n\ngbd_answer_seconds_sum{lane=\"$lane\"} ${t.sum.to_f64() / 1000000.0}\ngbd_answer_seconds_count{lane=\"$lane\"} $n\n")
+}

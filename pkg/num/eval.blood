@@ -1,0 +1,247 @@
+namespace num
+
+// Evaluates p-code operations on constants, forwards and backwards. Ported from opbehavior.cc.
+//
+// Values are at most 8 bytes, held in a u64. Operands are taken as they are: like the original, most
+// operations do not clear bits above the operand's size first. Sizes over 8 rely on shift counts being
+// taken modulo 64, which is what the original's x86-64 build does.
+
+/// Why an operation has no value.
+@derive(Copy, Eq)
+pub enum EvalFault {
+    /// Not an operation with one, two or three constant inputs that Ghidra evaluates.
+    NoUnary
+    NoBinary
+    NoTernary
+    /// The operation loses information, so its input cannot be recovered.
+    NoRecover
+    DivideByZero
+    RemainderByZero
+    ZextRange
+    SextRange
+    LeftRange
+    RightRange
+    /// The most negative 8-byte value divided by -1, or a denominator that is 0 once cut to its size.
+    /// The original dies with SIGFPE.
+    DivideOverflow
+}
+
+/// The original's message.
+pub fn EvalFault.text(f: EvalFault, op: u8) -> str {
+    match f {
+        .NoUnary => "Unary emulation unimplemented for ${op_name(op)}",
+        .NoBinary => "Binary emulation unimplemented for ${op_name(op)}",
+        .NoTernary => "Ternary emulation unimplemented for ${op_name(op)}",
+        .NoRecover => "Cannot recover input parameter without loss of information",
+        .DivideByZero => "Divide by 0",
+        .RemainderByZero => "Remainder by 0",
+        .ZextRange => "Output is not in range of zext operation",
+        .SextRange => "Output is not in range of sext operation",
+        .LeftRange => "Output is not in range of left shift operation",
+        .RightRange => "Output is not in range of right shift operation",
+        .DivideOverflow => "Signed division overflow",
+    }
+}
+
+/// True for the original's `EvaluationError`, which some callers catch, and false for a plain
+/// `LowlevelError`, which they let through.
+pub fn EvalFault.is_evaluation(f: EvalFault) -> bool {
+    !(f is .NoUnary | .NoBinary | .NoTernary | .NoRecover | .DivideOverflow)
+}
+
+/// `isUnary`: one input. Meaningless for special operations.
+pub fn is_unary(op: u8) -> bool {
+    match op {
+        COPY | INT_ZEXT | INT_SEXT | INT_2COMP | INT_NEGATE | BOOL_NEGATE | POPCOUNT | LZCOUNT => true,
+        FLOAT_NAN | FLOAT_NEG | FLOAT_ABS | FLOAT_SQRT | FLOAT_INT2FLOAT | FLOAT_FLOAT2FLOAT => true,
+        FLOAT_TRUNC | FLOAT_CEIL | FLOAT_FLOOR | FLOAT_ROUND => true,
+        _ => false,
+    }
+}
+
+/// `isSpecial`: control flow, memory and other operations that are never evaluated.
+pub fn is_special(op: u8) -> bool {
+    match op {
+        LOAD | STORE | BRANCH | CBRANCH | BRANCHIND | CALL | CALLIND | CALLOTHER | RETURN => true,
+        MULTIEQUAL | INDIRECT | CAST | SEGMENTOP | CPOOLREF | NEW => true,
+        _ => false,
+    }
+}
+
+@inline
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn format(size: u32) -> FloatFormat fails { EvalFault } {
+    let .Some(f) = FloatFormat.of(size) else { fail .NoUnary }
+    f
+}
+
+/// `evaluateUnary`. `out` and `size` are the sizes of the output and the input.
+@overflow(wrap)
+pub fn eval1(op: u8, out: u32, size: u32, a: u64) -> u64 fails { EvalFault } {
+    match op {
+        COPY | INT_ZEXT => a,
+        INT_SEXT => sext(a, size, out),
+        INT_2COMP => invert(a - 1, size),
+        INT_NEGATE => invert(a, size),
+        BOOL_NEGATE => a ^ 1,
+        POPCOUNT => a.popcount(),
+        // Bits above the input's size make this wrap below zero.
+        LZCOUNT => a.leading_zeros() - 8 * (8 - size.to_u64()),
+        FLOAT_NAN => format(size)?.is_nan(a),
+        FLOAT_NEG => format(size)?.neg(a),
+        FLOAT_ABS => format(size)?.abs(a),
+        FLOAT_SQRT => format(size)?.sqrt(a),
+        FLOAT_INT2FLOAT => format(out)?.from_int(a, size),
+        FLOAT_FLOAT2FLOAT => {
+            let to = format(out)?
+            to.convert(a, format(size)?)
+        }
+        FLOAT_TRUNC => format(size)?.trunc(a, out),
+        FLOAT_CEIL => format(size)?.ceil(a),
+        FLOAT_FLOOR => format(size)?.floor(a),
+        FLOAT_ROUND => format(size)?.round(a),
+        _ => fail .NoUnary,
+    }
+}
+
+/// Is `a` below `b` as signed values of `size` bytes? Bits above the size still count when the signs agree.
+@inline
+@overflow(wrap)
+priv fn signed_less(a: u64, b: u64, size: u32, equal: bool) -> bool {
+    if size == 0 { return false }
+    let top = 0x80u64 << (8 * (size - 1))
+    if (a ^ b) & top != 0 { a & top != 0 } else { a < b || (equal && a == b) }
+}
+
+/// `evaluateBinary`. `out` and `size` are the sizes of the output and the inputs.
+@overflow(wrap)
+pub fn eval2(op: u8, out: u32, size: u32, a: u64, b: u64) -> u64 fails { EvalFault } {
+    match op {
+        INT_EQUAL => bit(a == b),
+        INT_NOTEQUAL => bit(a != b),
+        INT_SLESS => bit(signed_less(a, b, size, false)),
+        INT_SLESSEQUAL => bit(signed_less(a, b, size, true)),
+        INT_LESS => bit(a < b),
+        INT_LESSEQUAL => bit(a <= b),
+        INT_ADD | PTRSUB => (a + b) & mask(out),
+        INT_SUB => (a - b) & mask(out),
+        INT_CARRY => bit(a > (a + b) & mask(size)),
+        INT_SCARRY => {
+            let r = a + b
+            (((r ^ a) & ~(a ^ b)) >> (size * 8 - 1)) & 1
+        }
+        INT_SBORROW => {
+            let r = a - b
+            (((a ^ r) & ~(r ^ b)) >> (size * 8 - 1)) & 1
+        }
+        INT_XOR | BOOL_XOR => a ^ b,
+        INT_AND | BOOL_AND => a & b,
+        INT_OR | BOOL_OR => a | b,
+        INT_LEFT => if b >= out.to_u64() * 8 { 0 } else { (a << b) & mask(out) },
+        INT_RIGHT => if b >= out.to_u64() * 8 { 0 } else { (a & mask(out)) >> b },
+        INT_SRIGHT => {
+            let neg = is_negative(a, size)
+            if b >= out.to_u64() * 8 { return if neg { mask(out) } else { 0 } }
+            let m = mask(size)
+            (a >> b) | (if neg { (m >> b) ^ m } else { 0 })
+        }
+        INT_MULT => (a * b) & mask(out),
+        INT_DIV => { if b == 0 { fail .DivideByZero }; a / b }
+        INT_REM => { if b == 0 { fail .RemainderByZero }; a % b }
+        INT_SDIV => {
+            if b == 0 { fail .DivideByZero }
+            let r = signed(a, b, size)?
+            zext_bit((r.0 / r.1).to_u64(), 8 * out - 1)
+        }
+        INT_SREM => {
+            if b == 0 { fail .RemainderByZero }
+            let r = signed(a, b, size)?
+            zext_bit((r.0 % r.1).to_u64(), 8 * out - 1)
+        }
+        PIECE => (a << ((out - size) * 8)) | b,
+        SUBPIECE => if b >= 8 { 0 } else { (a >> (b * 8)) & mask(out) },
+        FLOAT_EQUAL | FLOAT_NOTEQUAL | FLOAT_LESS | FLOAT_LESSEQUAL | FLOAT_ADD | FLOAT_DIV | FLOAT_MULT | FLOAT_SUB => {
+            let .Some(f) = FloatFormat.of(size) else { fail .NoBinary }
+            match op {
+                FLOAT_EQUAL => f.equal(a, b),
+                FLOAT_NOTEQUAL => f.not_equal(a, b),
+                FLOAT_LESS => f.less(a, b),
+                FLOAT_LESSEQUAL => f.less_eq(a, b),
+                FLOAT_ADD => f.add(a, b),
+                FLOAT_DIV => f.div(a, b),
+                FLOAT_MULT => f.mul(a, b),
+                _ => f.sub(a, b),
+            }
+        }
+        _ => fail .NoBinary,
+    }
+}
+
+/// Operands of a signed division. `b` is not 0, but above 8 bytes its extension can still be.
+@inline
+@overflow(wrap)
+priv fn signed(a: u64, b: u64, size: u32) -> (i64, i64) fails { EvalFault } {
+    let x = sext_bit(a, 8 * size - 1)
+    let y = sext_bit(b, 8 * size - 1)
+    if y == 0 || (y == -1 && x == std.i64.MIN) { fail .DivideOverflow }
+    (x, y)
+}
+
+/// `evaluateTernary`: only PTRADD, `a + b * c`.
+@overflow(wrap)
+pub fn eval3(op: u8, out: u32, size: u32, a: u64, b: u64, c: u64) -> u64 fails { EvalFault } {
+    let _ = size
+    if op != PTRADD { fail .NoTernary }
+    (a + b * c) & mask(out)
+}
+
+/// `recoverInputUnary`: the input that gives `v`.
+@overflow(wrap)
+pub fn recover1(op: u8, out: u32, v: u64, size: u32) -> u64 fails { EvalFault } {
+    match op {
+        COPY => v,
+        INT_ZEXT => { if v & mask(size) != v { fail .ZextRange }; v }
+        INT_SEXT => {
+            let long = mask(out)
+            let short = mask(size)
+            if v & (short ^ (short >> 1)) == 0 {
+                if v & short != v { fail .SextRange }
+            } else {
+                if v & (long ^ short) != long ^ short { fail .SextRange }
+            }
+            v & short
+        }
+        INT_2COMP => invert(v - 1, size),
+        INT_NEGATE => invert(v, size),
+        _ => fail .NoRecover,
+    }
+}
+
+/// `recoverInputBinary`: input `slot`, given that the result is `v` and the other input is `b`.
+@overflow(wrap)
+pub fn recover2(op: u8, slot: u32, out: u32, v: u64, size: u32, b: u64) -> u64 fails { EvalFault } {
+    match op {
+        INT_ADD => return (v - b) & mask(out),
+        INT_SUB => return (if slot == 0 { b + v } else { b - v }) & mask(out),
+        INT_LEFT | INT_RIGHT | INT_SRIGHT => {}
+        _ => fail .NoRecover,
+    }
+    if slot != 0 || b >= out.to_u64() * 8 { fail .NoRecover }
+    let sa = b.to_u32()
+    // With 8-byte values and a shift of 0, the shifts by 64 below leave `v` as it is, so the original
+    // refuses anything but 0.
+    if op == INT_LEFT {
+        if (v << (8 * out - sa)) & mask(out) != 0 { fail .LeftRange }
+        return v >> sa
+    }
+    if op == INT_RIGHT {
+        if v >> (8 * size - sa) != 0 { fail .RightRange }
+        return v << sa
+    }
+    let top = v >> (size * 8 - sa - 1)
+    // All of the `sa + 1` highest bits must be set, so only negative values are recovered.
+    let want = if sa >= 63 { std.u64.MAX } else { (1u64 << (sa + 1)) - 1 }
+    if sa > 63 || top & want != want { fail .RightRange }
+    v << sa
+}

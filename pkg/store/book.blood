@@ -1,0 +1,299 @@
+namespace store
+
+const MAGIC: u64 = 0x32306b6f6f426267                     // "gbBook02"
+const INDEX: u64 = 0x31305844_4e496267
+const TAIL: u64 = 0x31306c6961546267
+pub const FILE_HEAD: u64 = 64
+const FILE_TAIL: u64 = 64
+
+/// Whose C this is. `config` stands for the decompiler's version and its options: C of another one is not used. `names` is 0 for C
+/// exactly as Ghidra prints it, knowing nothing. C made with names and types is a set of its own, in a file of its own, with a
+/// number here for the collection of knowledge that it was made with; when that changes, the functions it touches are marked stale.
+@derive(Copy, Eq)
+pub struct Owner { pub config: u64, pub base: u64, pub size: u64, pub a: u64, pub b: u64, pub names: u64 = 0 }
+
+pub fn write_head(o: Owner, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    for v in [MAGIC, o.config, o.base, o.size, o.a, o.b, o.names] { out.push_u64_le(v) }
+    out.push_u64_le(std.hash.xxh64(out.view_of()[start..start + 56], 0))
+}
+
+/// The file is not a store, or not one of this version.
+pub struct BadStore { pub why: str }
+
+pub fn read_head(d: [u8]) -> Owner fails { BadStore } {
+    if d.len() < FILE_HEAD || std.bytes.load_u64_le(d, 0) != MAGIC { fail BadStore { why: "not a store of this version" } }
+    if std.bytes.load_u64_le(d, 56) != std.hash.xxh64(d[0..56], 0) { fail BadStore { why: "damaged" } }
+    Owner { config: std.bytes.load_u64_le(d, 8), base: std.bytes.load_u64_le(d, 16), size: std.bytes.load_u64_le(d, 24), a: std.bytes.load_u64_le(d, 32), b: std.bytes.load_u64_le(d, 40), names: std.bytes.load_u64_le(d, 48) }
+}
+
+/// Where something is: the chunk's place in the file divided by 8, and the position in it.
+@derive(Copy, Eq)
+pub struct Spot { pub chunk: u32, pub i: u32 }
+
+/// What is in a file, by address and by key. Made from a file without a tail, and by the writer for the tail.
+pub struct Contents { functions: Map<u32, (Spot, u8)>, keys: Vec<(Key, Spot)>, pub failures: u64 = 0 }
+
+pub fn Contents.new() -> Contents { Contents { functions: Map.new(), keys: [] } }
+
+pub fn Contents.len(c: Contents) -> u64 { c.functions.len() }
+/// The kind of a function, if it is there and not stale.
+pub fn Contents.kind(c: Contents, rva: u32) -> Option<u8> { if c.functions.get_view(rva) is .Some(x) { if x.1 == STALE { .None } else { .Some(x.1) } } else { .None } }
+pub fn Contents.has(c: Contents, rva: u32) -> bool { c.kind(rva).is_some() }
+
+/// Note what the chunk at `f` has. `shift` is where the chunk is in the file, less where it is in `d`. What comes later replaces
+/// what was there: a function that failed and was tried again.
+pub fn Contents.add(mut c: Contents, d: [u8], f: Front, shift: u64) {
+    let chunk = ((f.at + shift) / 8).to_u32()
+    for i in 0..f.count {
+        let x = f.function(d, i)
+        if c.functions.get_view(x.0) is .Some(old) { if is_failure(old.1) { c.failures -= 1 } }
+        if is_failure(x.1) { c.failures += 1 }
+        c.functions.insert(x.0, (Spot { chunk, i: i.to_u32() }, x.1))
+    }
+    for i in 0..f.keys { let k = f.key(d, i); c.keys.push((k.0, Spot { chunk, i: k.1 })) }
+}
+
+/// What a file has, whether it is finished or was cut off, and where its last good chunk ends. Every chunk is checked.
+pub fn recover(d: [u8]) -> (Contents, u64) fails { BadStore } {
+    let _ = read_head(d)?
+    let c = Contents.new()
+    let at = FILE_HEAD
+    loop {
+        if front(d, at, true) is .Some(f) { c.add(d, f, 0); at += f.bytes; continue }
+        let n = skip_index(d, at)
+        if n == 0 { break }
+        at += n
+    }
+    (move c, at)
+}
+
+const GAP: u64 = 0x31305041_47426267
+
+/// Append what covers the `n` bytes at the end of a file that are of no use. Gives how many bytes are covered then, `n` or a few
+/// more: the file must have them before this is written.
+pub fn write_gap(n: u64, mut out: std.bytes.Bytes) -> u64 {
+    let size = (std.num.max(n, 16) + 7) & ~7u64
+    out.push_u64_le(GAP)
+    out.push_u64_le(size)
+    size
+}
+
+/// Append a line of text about the file, right behind the head. Readers that do not know it pass over it.
+pub fn write_note(text: str, mut out: std.bytes.Bytes) {
+    let size = (24 + text.len() + 7) & ~7u64
+    let end = out.len() + size
+    for v in [GAP, size, text.len()] { out.push_u64_le(v) }
+    out.push_str(text)
+    while out.len() < end { out.push_byte(0) }
+}
+
+/// The line of text that a file begins with, or "".
+pub fn Book.note(b: Book) -> str {
+    let d = b.d
+    let at = FILE_HEAD
+    if skip_index(d, at) < 24 || std.bytes.load_u64_le(d, at) != GAP { return "" }
+    let n = std.bytes.load_u64_le(d, at + 16)
+    if n > skip_index(d, at) - 24 { return "" }
+    std.text.from_utf8_lossy(d[at + 24..at + 24 + n])
+}
+
+/// How long the index with its tail at `at` is, 0 if there is no whole one. When writing went on behind a finished file, it stays there.
+fn skip_index(d: [u8], at: u64) -> u64 {
+    if at + 16 <= d.len() && std.bytes.load_u64_le(d, at) == GAP { let n = std.bytes.load_u64_le(d, at + 8); return if n >= 16 && n % 8 == 0 && n <= d.len() - at { n } else { 0 } }
+    if at > d.len() || d.len() - at < 40 + FILE_TAIL || std.bytes.load_u64_le(d, at) != INDEX { return 0 }
+    let n = std.bytes.load_u64_le(d, at + 32)
+    if n < 40 + FILE_TAIL || n % 8 != 0 || n > d.len() - at { return 0 }
+    let t = d[at + n - FILE_TAIL..at + n]
+    if std.bytes.load_u64_le(t, 0) == TAIL && std.bytes.load_u64_le(t, 8) == at { n } else { 0 }
+}
+
+/// Append the index and the tail for a file that has `at` bytes so far.
+pub fn Contents.finish(mut c: Contents, at: u64, mut out: std.bytes.Bytes) {
+    let rows: Vec<(u32, Spot, u8)> = Vec.with_capacity(c.functions.len())
+    c.functions.for_each { k, v => rows.push((k, v.0, v.1)) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    c.keys.sort_by { a, b => if a.0.a != b.0.a { a.0.a.cmp(b.0.a) } else if a.1.chunk != b.1.chunk { a.1.chunk.cmp(b.1.chunk) } else { a.1.i.cmp(b.1.i) } }
+    let start = out.len()
+    out.push_u64_le(INDEX)
+    out.push_u64_le(rows.len())
+    out.push_u64_le(c.keys.len())
+    out.push_u64_le(c.failures)
+    out.push_u64_le(0)
+    for r in rows { out.push_u32_le(r.0) }
+    for r in rows { out.push_u32_le(r.1.chunk) }
+    for r in rows { out.push_u32_le(r.1.i) }
+    if rows.len() % 2 != 0 { out.push_u32_le(0) }
+    for k in c.keys { out.push_u64_le(k.0.a) }
+    for k in c.keys { out.push_u32_le(k.1.chunk) }
+    for k in c.keys { out.push_u32_le(k.1.i) }
+    for r in rows { out.push_byte(r.2) }
+    while out.len() % 8 != start % 8 { out.push_byte(0) }
+    let n = out.len() - start
+    out.put_u64_le(start + 32, n + FILE_TAIL)
+    let sum = std.hash.xxh64(out.view_of()[start..], 0)
+    let tail = out.len()
+    for v in [TAIL, at, n, sum, 0, 0, 0] { out.push_u64_le(v) }
+    out.push_u64_le(std.hash.xxh64(out.view_of()[tail..tail + 56], at + n))
+}
+
+/// A file with C, only borrowed. Opening a finished one reads a few pages, whatever its size.
+pub struct Book { d: [u8], pub owner: Owner, pub finished: bool, pub functions: u64, keys: u64, pub failures: u64, at: u64, own: std.bytes.Bytes }
+
+/// One without anything in it.
+pub fn Book.none() -> Book from {} { Book { d: b"", owner: Owner { config: 0, base: 0, size: 0, a: 0, b: 0 }, finished: false, functions: 0, keys: 0, failures: 0, at: 0, own: std.bytes.Bytes.new() } }
+pub fn Book.is_empty(b: Book) -> bool { b.functions == 0 }
+
+/// Where the index of a finished file is.
+fn index_of(d: [u8]) -> Option<(u64, u64)> {
+    if d.len() < FILE_HEAD + FILE_TAIL { return .None }
+    let t = d[d.len() - FILE_TAIL..]
+    let at = std.bytes.load_u64_le(t, 8)
+    let n = std.bytes.load_u64_le(t, 16)
+    if std.bytes.load_u64_le(t, 0) != TAIL || std.bytes.load_u64_le(t, 56) != std.hash.xxh64(t[0..56], at.wrapping_add(n)) || at > d.len() - FILE_TAIL || n != d.len() - FILE_TAIL - at || n < 40 { return .None }
+    .Some((at, n))
+}
+
+pub fn Book.open(d: [u8]) -> Book from { d } fails { BadStore } {
+    let owner = read_head(d)?
+    let b = Book { d, owner, finished: true, functions: 0, keys: 0, failures: 0, at: 0, own: std.bytes.Bytes.new() }
+    let need: u64 = 0
+    if index_of(d) is .Some(x) { b.at = x.0; need = x.1 } else {
+        // Still being written, or cut off: make the index now.
+        b.finished = false
+        let c = recover(d)?
+        c.0.finish(0, mut b.own)
+        need = b.own.len()
+    }
+    let ix = b.index()
+    let n = std.bytes.load_u64_le(ix, 8)
+    let k = std.bytes.load_u64_le(ix, 16)
+    let failures = std.bytes.load_u64_le(ix, 24)
+    if std.bytes.load_u64_le(ix, 0) != INDEX || n > need || k > need || 40 + n * 13 + k * 16 > need { fail BadStore { why: "damaged" } }
+    b.functions = n
+    b.keys = k
+    b.failures = failures
+    // The list has functions, and no chunk can be read: they are in the format of another version, which may have a number of its own when the file's has stayed.
+    if n > 0 && b.first() is .None { fail BadStore { why: "not a store of this version" } }
+    move b
+}
+
+@inline
+fn Book.index(b: Book) -> [u8] { if b.finished { b.d[b.at..] } else { b.own.view_of() } }
+
+fn Book.after(b: Book) -> u64 { 40 + (b.functions * 12 + 7) & ~7u64 }
+
+/// Function `i` by address: the address, where it is and its kind, which can be `STALE`.
+pub fn Book.function(b: Book, i: u64) -> (u32, Spot, u8) {
+    let ix = b.index()
+    let n = b.functions
+    (std.bytes.load_u32_le(ix, 40 + i * 4), Spot { chunk: std.bytes.load_u32_le(ix, 40 + n * 4 + i * 4), i: std.bytes.load_u32_le(ix, 40 + n * 8 + i * 4) }, ix[b.after() + b.keys * 16 + i])
+}
+
+/// The first function at `rva` or later, by position.
+pub fn Book.from(b: Book, rva: u32) -> u64 {
+    let ix = b.index()
+    let lo: u64 = 0
+    let hi = b.functions
+    while lo < hi { let mid = (lo + hi) / 2; if std.bytes.load_u32_le(ix, 40 + mid * 4) < rva { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Where a function's C is, or the reason why it has none. `None` if it is not there, or stale.
+pub fn Book.find(b: Book, rva: u32) -> Option<(Spot, u8)> { let f = b.entry(rva)?; if f.1 == STALE { .None } else { .Some(f) } }
+
+/// Whether there was C for it that is not true any more.
+pub fn Book.is_stale(b: Book, rva: u32) -> bool { if b.entry(rva) is .Some(f) { f.1 == STALE } else { false } }
+
+fn Book.entry(b: Book, rva: u32) -> Option<(Spot, u8)> {
+    if b.functions == 0 { return .None }
+    let i = b.from(rva)
+    if i == b.functions { return .None }
+    let f = b.function(i)
+    if f.0 == rva { .Some((f.1, f.2)) } else { .None }
+}
+
+/// Append the C at `s`, or the reason why there is none.
+pub fn Book.text(b: Book, s: Spot, mut o: Opened, mut out: std.bytes.Bytes) fails { Damaged } {
+    b.open_chunk(s, mut o)?
+    o.text(s.i.to_u64(), mut out)?
+}
+
+/// What `Chunk.more` kept with it.
+pub fn Book.more(b: Book, s: Spot, mut o: Opened) -> Vec<u8> fails { Damaged } { b.open_chunk(s, mut o)?; o.more(s.i.to_u64()).to_vec() }
+
+pub fn Book.open_chunk(b: Book, s: Spot, mut o: Opened) fails { Damaged } {
+    let .Some(f) = front(b.d, s.chunk.to_u64() * 8, false) else { fail Damaged {} }
+    o.open(b.d, f)?
+}
+
+/// Where templates with a key are: call with `n` from 0 until there is none.
+pub fn Book.template(b: Book, k: Key, n: u64) -> Option<Spot> {
+    let ix = b.index()
+    let at = b.after()
+    let lo: u64 = 0
+    let hi = b.keys
+    while lo < hi { let mid = (lo + hi) / 2; if std.bytes.load_u64_le(ix, at + mid * 8) < k.a { lo = mid + 1 } else { hi = mid } }
+    let i = lo + n
+    if i >= b.keys || std.bytes.load_u64_le(ix, at + i * 8) != k.a { return .None }
+    .Some(Spot { chunk: std.bytes.load_u32_le(ix, at + b.keys * 8 + i * 4), i: std.bytes.load_u32_le(ix, at + b.keys * 12 + i * 4) })
+}
+
+/// The first chunk, and the one after `f`, in the order of the file.
+pub fn Book.first(b: Book) -> Option<Front> { b.chunk_at(FILE_HEAD) }
+pub fn Book.next(b: Book, f: Front) -> Option<Front> { b.chunk_at(f.at + f.bytes) }
+fn Book.chunk_at(b: Book, from: u64) -> Option<Front> {
+    let at = from
+    loop {
+        if front(b.d, at, false) is .Some(f) { return .Some(f) }
+        let n = skip_index(b.d, at)
+        if n == 0 { return .None }
+        at += n
+    }
+}
+
+/// Function `i` of a chunk: its address and kind.
+pub fn Book.member(b: Book, f: Front, i: u64) -> (u32, u8) { f.function(b.d, i) }
+
+/// Call `then` with every function that has a note: its address, where its C is in the file, and the note. Not with what a later chunk has
+/// replaced.
+pub fn Book.each_note(b: Book, then: |u32, u64, [u8]|) {
+    let next = b.first()
+    while next is .Some(f) {
+        f.each_note(b.d, { i, note =>
+            let rva = f.function(b.d, i).0
+            if b.entry(rva) is .Some(x) { if x.0.chunk.to_u64() * 8 == f.at && x.0.i.to_u64() == i { then(rva, f.at, note) } }
+        })
+        next = b.next(f)
+    }
+}
+/// The lines of text in the file, by `write_note`, and where each stands. What is behind one was written after it.
+pub fn Book.lines(b: Book) -> Vec<(u64, str)> {
+    let v: Vec<(u64, str)> = []
+    let at = FILE_HEAD
+    loop {
+        if front(b.d, at, false) is .Some(f) { at += f.bytes; continue }
+        let n = skip_index(b.d, at)
+        if n == 0 { return v }
+        if n >= 24 && std.bytes.load_u64_le(b.d, at) == GAP {
+            let m = std.bytes.load_u64_le(b.d, at + 16)
+            if m > 0 && m <= n - 24 { v.push((at, std.text.from_utf8_lossy(b.d[at + 24..at + 24 + m]))) }
+        }
+        at += n
+    }
+}
+
+/// Read everything and compare it with its checksums. Gives the number of chunks.
+pub fn Book.check(b: Book) -> u64 fails { BadStore } {
+    let (c, at) = recover(b.d)?
+    let n: u64 = 0
+    let next = b.first()
+    while next is .Some(f) { n += 1; next = b.next(f) }
+    if b.finished {
+        if at != b.d.len() { fail BadStore { why: "damaged at byte $at" } }
+        let size = b.d.len() - FILE_TAIL - b.at
+        if std.hash.xxh64(b.d[b.at..b.at + size], 0) != std.bytes.load_u64_le(b.d, b.d.len() - FILE_TAIL + 24) { fail BadStore { why: "its index is damaged" } }
+    }
+    if c.len() != b.functions { fail BadStore { why: "its index does not have what is there" } }
+    n
+}

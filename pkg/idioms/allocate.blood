@@ -1,0 +1,366 @@
+namespace idioms
+
+// `operator new`, put in line, and the allocation of blocks that may have 4096 bytes or more.
+//
+//   r = (*heap->table[slot])(heap, n); if (r == 0) no_memory(n);                    r = operator_new(n)
+//   c = operator_new(n + 0x27); a = (c + 0x27) & ~0x1f; a[-1] = c;                  a = allocate_large(n)
+//   if (n < 0x1000) p = operator_new(n); else p = allocate_large(n);                p = allocate(n)
+
+/// Whether a value is what a cell of the program holds.
+priv fn is_cell(fd: ir.Fd, env: ir.Env, vn: u32, cell: u64) -> bool { if where_is(fd, env, vn) is .Some(x) { x.size == 8 && x.space == env.arch.machine.data && x.offset == cell } else { false } }
+/// The table entry that a target was loaded from: the object, and where in its table.
+fn table_entry(fd: ir.Fd, target: u32) -> Option<(u32, u64)> {
+    if !fd.vars[target].is_written() || fd.ops[fd.vars[target].def].code != ir.opc.LOAD { return .None }
+    let at = sum_of(fd, fd.input(fd.vars[target].def, 1))
+    if at.bad || at.n != 1 || at.times[0] != 1 || !fd.vars[at.vars[0]].is_written() { return .None }
+    let load = fd.vars[at.vars[0]].def
+    if fd.ops[load].code != ir.opc.LOAD { return .None }
+    .Some((fd.input(load, 1), at.k))
+}
+fn same_value(fd: ir.Fd, a: u32, b: u32) -> bool { a == b || (fd.vars[a].size == 8 && fd.vars[b].size == 8 && sum_of(fd, a).is_before(sum_of(fd, b), 0)) }
+
+/// `report` tells that there is no memory. Find the call in front of it.
+fn Work.operator_new(mut w: Work, mut fd: ir.Fd, env: ir.Env, report: u32) -> bool fails { ir.Lowlevel } {
+    let z = fd.ops[report].block
+    w.miss = 1
+    if fd.num_input(report) < 2 || fd.ops[report].out != ir.NONE || fd.blocks[z].size_in() != 1 || fd.blocks[z].size_out() != 1 || fd.blocks[z].is_entry_point() { return false }
+    let a = fd.blocks[z].get_in(0)
+    let last = fd.block_last(a)
+    if a == z || last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH || fd.blocks[a].size_out() != 2 { return false }
+    // `r == 0`, and where that leads.
+    let cond = fd.input(last, 1)
+    if !fd.vars[cond].is_written() { return false }
+    let asks = fd.vars[cond].def
+    let c = fd.ops[asks].code
+    if (c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL) || !fd.vars[fd.input(asks, 1)].is_value(fd, 0) { return false }
+    let zero = if (c == ir.opc.INT_EQUAL) != fd.ops[last].is_boolean_flip() { fd.blocks[a].get_true_out() } else { fd.blocks[a].get_false_out() }
+    let next = if fd.blocks[a].get_true_out() == z { fd.blocks[a].get_false_out() } else { fd.blocks[a].get_true_out() }
+    if zero != z || next == z { return false }
+    let r = fd.input(asks, 0)
+    while fd.vars[r].is_written() && fd.ops[fd.vars[r].def].code == ir.opc.CAST { r = fd.input(fd.vars[r].def, 0) }
+    if !fd.vars[r].is_written() { return false }
+    let call = fd.vars[r].def
+    w.miss = 2
+    if fd.ops[call].code != ir.opc.CALLIND || fd.ops[call].block != a || fd.num_input(call) < 3 || fd.vars[r].size != 8 || fd.vars[r].is_addr_tied() { return false }
+    let .Some((heap, slot)) = table_entry(fd, fd.input(call, 0)) else { return false }
+    if slot != env.facts.heap_slot || !same_value(fd, heap, fd.input(call, 1)) || !is_cell(fd, env, fd.input(call, 1), env.facts.heap) { return false }
+    w.miss = 3
+    let n = fd.input(call, 2)
+    if !same_value(fd, n, fd.input(report, 1)) { return false }
+    // Nothing between the call and the test, and nothing but the report behind it.
+    w.miss = 4
+    let op = fd.next_in_block(call)
+    while op != last { let o = fd.ops[op]; if o.is_call() || o.code == ir.opc.STORE { return false }; op = fd.next_in_block(op) }
+    op = fd.begin_op(z)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if op != report && !o.is_branch() && !is_effect_of(fd, op, report) && !is_passing(fd, op) && !(is_pure(o) && !fd.vars[o.out].is_addr_tied()) && !(o.code == ir.opc.COPY && fd.vars[fd.input(op, 0)].is_constant()) { return false }
+        op = fd.next_in_block(op)
+    }
+    // Behind the report the program goes on as if the result had not been looked at.
+    w.miss = 5
+    if !goes_on(fd, env, call, a, z, next, r, report) { return false }
+    w.miss = 0
+    let target = fd.input(call, 0)
+    let object = fd.input(call, 1)
+    fd.delete_call_specs(call)
+    while fd.num_input(call) > 3 { let i = fd.num_input(call) - 1; let vn = fd.input(call, i); fd.op_remove_input(call, i); drop_value(mut fd, vn) }
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.NEW), 0)?
+    fd.op_remove_input(call, 1)
+    drop_value(mut fd, target)
+    if fd.vars[object].is_live() { drop_value(mut fd, object) }
+    let slot_of = fd.blocks[a].get_out_index(z)
+    fd.remove_branch_quietly(a, slot_of.to_u64())?
+    drop_value(mut fd, cond)
+    fd.remove_blocks_quietly([z])?
+    let _ = w.join(mut fd, next)?
+    w.done(fd, ir.idiom.NEW)
+    true
+}
+/// Whether all is the same behind `z` as on the straight way from `a` to `next`, given that `r` is 0. `z` leads to `next`, or to a block that only
+/// makes constants for it.
+priv fn goes_on(fd: ir.Fd, env: ir.Env, call: u32, a: u32, z: u32, next: u32, r: u32, report: u32) -> bool {
+    let from = z
+    let x = fd.blocks[z].get_out(0)
+    if x != next {
+        if fd.blocks[x].size_out() != 1 || fd.blocks[x].get_out(0) != next { return false }
+        let op = fd.begin_op(x)
+        while op != ir.NONE {
+            let o = fd.ops[op]
+            if !o.is_branch() && !(o.code == ir.opc.COPY && fd.vars[fd.input(op, 0)].is_constant()) && !is_passing(fd, op) { return false }
+            op = fd.next_in_block(op)
+        }
+        from = x
+    }
+    let straight = fd.blocks[next].get_in_index(a).to_u64()
+    let round = fd.blocks[next].get_in_index(from).to_u64()
+    let via = if x != next { fd.blocks[x].get_in_index(z).to_u64() } else { 0u64 }
+    let op = fd.begin_op(next)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        let want = fd.input(op, straight)
+        let v = fd.input(op, round)
+        op = fd.next_in_block(op)
+        // What `x` passes on or makes.
+        if x != next && fd.vars[v].is_written() && fd.ops[fd.vars[v].def].block == x {
+            let def = fd.vars[v].def
+            v = if fd.ops[def].code == ir.opc.MULTIEQUAL { fd.input(def, via) } else { fd.input(def, 0) }
+            if fd.vars[v].is_written() && fd.ops[fd.vars[v].def].block == x { return false }
+        }
+        if v == want { continue }
+        // A constant that `z` makes or writes.
+        let copy = before_call(fd, v, report)
+        if fd.vars[copy].is_written() && fd.ops[fd.vars[copy].def].block == z && fd.ops[fd.vars[copy].def].code == ir.opc.COPY && fd.vars[fd.input(fd.vars[copy].def, 0)].is_constant() {
+            v = fd.input(fd.vars[copy].def, 0)
+            if fd.vars[copy].is_addr_tied() {
+                // The place on the stack was given the same constant before the allocator was called, which does not know of it.
+                let was = before_call(fd, want, call)
+                if !fd.vars[was].is_written() || fd.vars[was].space != env.arch.machine.stack { return false }
+                let made = fd.vars[was].def
+                if fd.ops[made].code != ir.opc.COPY || !fd.vars[fd.input(made, 0)].is_constant() || !fd.vars[fd.input(made, 0)].has_offset_of(fd, fd.vars[v]) { return false }
+                continue
+            }
+        }
+        if fd.vars[v].is_constant() {
+            if want == r && fd.vars[v].equals(fd, 0) { continue }
+            if fd.vars[want].is_constant() && fd.vars[want].has_offset_of(fd, fd.vars[v]) { continue }
+            return false
+        }
+        if before_call(fd, v, report) != before_call(fd, want, report) { return false }
+    }
+    true
+}
+
+/// The second and the third form, from the calls that were made just now.
+fn Work.allocations(mut w: Work, mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    w.walk.clear()
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE { if is_named(fd, op, ir.idiom.NEW) { w.walk.push(op) }; op = fd.next_op_code(op) }
+    let list = std.mem.take(mut w.walk)
+    for x in list { w.look_at_op(fd, x); if w.large(mut fd, x)? { n += 1 } else { w.missed(fd, ir.idiom.LARGE, 0) } }
+    for x in list { if is_named(fd, x, ir.idiom.LARGE) { w.look_at_op(fd, x); if w.either(mut fd, x)? { n += 1 } else { w.missed(fd, ir.idiom.ALLOCATE, 0) } } }
+    w.walk = move list
+    n
+}
+priv fn Work.large(mut w: Work, mut fd: ir.Fd, call: u32) -> bool fails { ir.Lowlevel } {
+    // c + 0x27, masked, and c stored in front of that. Nobody else reads c.
+    let c = fd.ops[call].out
+    if c == ir.NONE { return false }
+    let store = ir.NONE
+    let add = ir.NONE
+    let it = fd.begin_descend(c)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].code == ir.opc.STORE && fd.input(r, 2) == c && fd.input(r, 1) != c && store == ir.NONE { store = r }
+        else if (fd.ops[r].code == ir.opc.INT_ADD || fd.ops[r].code == ir.opc.PTRSUB) && fd.vars[fd.input(r, 1)].is_value(fd, 0x27) && add == ir.NONE { add = r }
+        else { return false }
+    }
+    if store == ir.NONE || add == ir.NONE { return false }
+    let mask = fd.lone_descend(fd.ops[add].out)
+    if mask == ir.NONE || fd.ops[mask].code != ir.opc.INT_AND || !fd.vars[fd.input(mask, 1)].is_value(fd, 0xffff_ffff_ffff_ffe0) { return false }
+    let a = fd.ops[mask].out
+    w.miss = 1
+    if fd.ops[mask].block != fd.ops[call].block || fd.ops[store].block != fd.ops[call].block || fd.vars[a].is_addr_tied() { return false }
+    if !sum_of(fd, a).is_before(sum_of(fd, fd.input(store, 1)), 0xffff_ffff_ffff_fff8) { return false }
+    // Nothing between the call and the write that could see it.
+    w.miss = 2
+    let op = fd.next_in_block(call)
+    while op != store {
+        let o = fd.ops[op]
+        if op == ir.NONE || o.is_call() || o.code == ir.opc.STORE || o.code == ir.opc.LOAD { return false }
+        op = fd.next_in_block(op)
+    }
+    w.miss = 3
+    let n = fd.input(call, 1)
+    let want = sum_of(fd, n)
+    want.k = want.k.wrapping_sub(0x27)
+    let size = ir.NONE
+    if fd.vars[n].is_constant() { size = fd.new_constant(8, fd.vars[n].off(fd).wrapping_sub(0x27)) }
+    else if fd.vars[n].is_written() && fd.vars[fd.input(fd.vars[n].def, 0)].size == 8 && want.is_before(sum_of(fd, fd.input(fd.vars[n].def, 0)), 0) && (fd.ops[fd.vars[n].def].code == ir.opc.INT_ADD || fd.ops[fd.vars[n].def].code == ir.opc.PTRSUB) { size = fd.input(fd.vars[n].def, 0) }
+    else if !want.bad && fd.vars[n].is_written() {
+        let def = fd.vars[n].def
+        let c = fd.ops[def].code
+        // `n | 0x27` where the low bits of n are 0.
+        if c == ir.opc.INT_OR && fd.vars[fd.input(def, 1)].is_value(fd, 0x27) && fd.nzm(fd.input(def, 0)) & 0x27 == 0 { size = fd.input(def, 0) }
+        // `(x + 1) + 0x27` was made `x + 0x28`.
+        else if (c != ir.opc.INT_ADD && !(c == ir.opc.PTRADD && fd.vars[fd.input(def, 2)].is_value(fd, 1))) || !fd.vars[fd.input(def, 1)].is_constant() || fd.vars[fd.input(def, 0)].size != 8 { return false }
+        if size == ir.NONE {
+        let now = fd.new_op(2, fd.op_addr(call))
+        fd.op_set_opcode(now, ir.opc.INT_ADD)
+        fd.op_set_input(now, fd.input(def, 0), 0)?
+        fd.op_set_input(now, fd.new_constant(8, fd.vars[fd.input(def, 1)].off(fd).wrapping_sub(0x27)), 1)?
+        size = fd.new_unique_out(8, now)?
+        let _ = fd.update_type(size, fd.ty(n))
+        fd.op_insert_before(now, call)
+        }
+    } else { return false }
+    w.miss = 0
+    // The write is to the new block only, so nothing else changes by it: values before and behind it are the same.
+    drop_store(mut fd, store)?
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.LARGE), 0)?
+    fd.op_set_input(call, size, 1)?
+    if fd.vars[n].is_live() { drop_value(mut fd, n) }
+    let _ = fd.update_type(c, fd.ty(a))
+    fd.total_replace(a, c)?
+    drop_value(mut fd, a)
+    w.done(fd, ir.idiom.LARGE)
+    true
+}
+/// Remove a STORE that surely changes nothing that has a varnode.
+fn drop_store(mut fd: ir.Fd, store: u32) fails { ir.Lowlevel } {
+    let ind = fd.prev_in_block(store)
+    while ind != ir.NONE && is_effect_of(fd, ind, store) {
+        let before = fd.prev_in_block(ind)
+        let out = fd.ops[ind].out
+        let old = fd.input(ind, 0)
+        let forced = fd.vars[out].is_addr_force()
+        fd.total_replace(out, old)?
+        fd.op_destroy(ind)
+        if forced && fd.vars[old].is_written() { fd.set_addr_force(old) }
+        ind = before
+    }
+    let to = fd.input(store, 1)
+    let v = fd.input(store, 2)
+    fd.op_destroy(store)
+    if fd.vars[to].is_live() { drop_value(mut fd, to) }
+    if fd.vars[v].is_live() { drop_value(mut fd, v) }
+}
+/// Whether the block of `call` does nothing else, and gives only its result to the MULTIEQUALs behind it.
+/// With `ends` what stands behind it is not looked at.
+priv fn is_alone(fd: ir.Fd, call: u32, ends: bool) -> bool {
+    let bl = fd.ops[call].block
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if ends && op == call { return true }
+        if op != call && !o.is_branch() && !is_effect_of(fd, op, call) && !is_passing(fd, op) {
+            if !is_pure(o) || fd.vars[o.out].is_addr_tied() || fd.lone_descend(o.out) == ir.NONE || fd.ops[fd.lone_descend(o.out)].block != bl { return false }
+        }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Whether what comes to `j` from the block of `small` is the same as from that of `large`, but for the results of the two.
+priv fn same_ways(fd: ir.Fd, j: u32, small: u32, large: u32) -> bool {
+    let (x, y) = (fd.blocks[j].get_in_index(fd.ops[small].block).to_u64(), fd.blocks[j].get_in_index(fd.ops[large].block).to_u64())
+    let op = fd.begin_op(j)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        let (p, q) = (fd.input(op, x), fd.input(op, y))
+        op = fd.next_in_block(op)
+        if p == q || (p == fd.ops[small].out && q == fd.ops[large].out) { continue }
+        if p == fd.ops[small].out || q == fd.ops[large].out || before_call(fd, p, small) != before_call(fd, q, large) { return false }
+    }
+    true
+}
+/// Whether a test of a count says that the size `n` made from it is over 0xfff. The size must not overflow, so the count was limited before.
+///
+/// The count may be `max(value, c)`: `if (c < value) m = value; else m = c;` with a small c. Then a test of the value is one of the maximum.
+@overflow(wrap)
+priv fn is_count(fd: ir.Fd, a: u32, o: Over, n: Sum) -> bool {
+    if n.bad || n.n != 1 || n.times[0] == 0 || n.times[0] > 0x10000 || n.k > 0xffff || o.k > 0xfff { return false }
+    let m = n.times[0]
+    if m * o.k + n.k > 0xfff || m * (o.k + 1) + n.k <= 0xfff { return false }
+    let bl = a
+    if n.vars[0] != o.value {
+        let .Some(x) = maximum(fd, n.vars[0], o.value) else { return false }
+        if m * x.0 + n.k > 0xfff || x.0 > o.k { return false }
+        // Where the choice was made.
+        if fd.ops[fd.vars[n.vars[0]].def].block != a { return false }
+        bl = x.1
+    }
+    is_limited(fd, bl, o.value, (MINUS - n.k) / m)
+}
+/// If a MULTIEQUAL gives `value` where that is over a number, and else a number that is not greater: the greater of the two, and the block that chooses.
+priv fn maximum(fd: ir.Fd, vn: u32, value: u32) -> Option<(u64, u32)> {
+    if !fd.vars[vn].is_written() { return .None }
+    let phi = fd.vars[vn].def
+    if fd.ops[phi].code != ir.opc.MULTIEQUAL || fd.num_input(phi) != 2 { return .None }
+    let slot: u64 = if fd.input(phi, 0) == value { 0 } else { 1 }
+    if fd.input(phi, slot) != value { return .None }
+    let c = fd.input(phi, 1 - slot)
+    if fd.vars[c].is_written() && fd.ops[fd.vars[c].def].code == ir.opc.COPY { c = fd.input(fd.vars[c].def, 0) }
+    if !fd.vars[c].is_constant() { return .None }
+    let bl = fd.ops[phi].block
+    let from = fd.blocks[bl].get_in(slot.to_u32().to_u64())
+    let p = if fd.blocks[from].size_out() == 1 && fd.blocks[from].size_in() == 1 { fd.blocks[from].get_in(0) } else { from }
+    let .Some(x) = over(fd, p) else { return .None }
+    if x.value != value || x.above == x.below { return .None }
+    // The way of the value, from the exit where it is greater.
+    let (to, last) = beyond(fd, p, x.above)
+    if to != bl || last != from { return .None }
+    let (other, end) = beyond_constants(fd, p, x.below)
+    if other != bl || end != fd.blocks[bl].get_in(1 - slot) { return .None }
+    let k = fd.vars[c].off(fd)
+    .Some((if k > x.k { k } else { x.k }, p))
+}
+/// `beyond` for a block that may make constants.
+fn beyond_constants(fd: ir.Fd, from: u32, bl: u32) -> (u32, u32) {
+    if !only_from(fd, bl, from) || fd.blocks[bl].size_out() != 1 { return (bl, from) }
+    let op = fd.begin_op(bl)
+    while op != ir.NONE { let o = fd.ops[op]; if !o.is_branch() && !(o.code == ir.opc.COPY && fd.vars[fd.input(op, 0)].is_constant()) { return (bl, from) }; op = fd.next_in_block(op) }
+    (fd.blocks[bl].get_out(0), bl)
+}
+/// Whether a value is surely not over `most` in `bl`, because of a condition that was tested on the only way there.
+priv fn is_limited(fd: ir.Fd, bl: u32, value: u32, most: u64) -> bool {
+    if fd.nzm(value) <= most { return true }
+    // `x | 15`, where x was found not to be negative.
+    let x = value
+    if fd.vars[value].is_written() && fd.ops[fd.vars[value].def].code == ir.opc.INT_OR && fd.vars[fd.input(fd.vars[value].def, 1)].is_constant() && fd.vars[fd.input(fd.vars[value].def, 1)].off(fd) < 0x1000 { x = fd.input(fd.vars[value].def, 0) }
+    let at = bl
+    let left: i32 = 12
+    while left > 0 && fd.blocks[at].size_in() == 1 && !fd.blocks[at].is_entry_point() {
+        left -= 1
+        let from = fd.blocks[at].get_in(0)
+        if over(fd, from) is .Some(t) { if t.value == value && t.below == at && t.above != at && t.k <= most { return true } }
+        if most >= 0x7fff_ffff_ffff_ffff && fd.blocks[from].size_out() == 2 {
+            let last = fd.block_last(from)
+            let c = fd.input(last, 1)
+            if fd.ops[last].code == ir.opc.CBRANCH && fd.vars[c].is_written() {
+                let less = fd.vars[c].def
+                // `x < 0`, or `-1 < x` the other way round.
+                let below = fd.ops[less].code == ir.opc.INT_SLESS && fd.input(less, 0) == x && fd.vars[fd.input(less, 1)].is_value(fd, 0)
+                let above = fd.ops[less].code == ir.opc.INT_SLESS && fd.input(less, 1) == x && fd.vars[fd.input(less, 0)].is_value(fd, MINUS)
+                if below || above {
+                    let not = if fd.ops[last].is_boolean_flip() != above { fd.blocks[from].get_true_out() } else { fd.blocks[from].get_false_out() }
+                    if not == at && fd.blocks[from].get_true_out() != fd.blocks[from].get_false_out() { return true }
+                }
+            }
+        }
+        at = from
+    }
+    false
+}
+priv fn Work.either(mut w: Work, mut fd: ir.Fd, large: u32) -> bool fails { ir.Lowlevel } {
+    let l = fd.ops[large].block
+    if fd.blocks[l].size_in() != 1 || fd.blocks[l].size_out() > 1 || fd.blocks[l].is_entry_point() { return false }
+    let a = fd.blocks[l].get_in(0)
+    // If the function ends here, each way has its own end.
+    let ends = fd.blocks[l].size_out() == 0
+    let j = if ends { ir.NONE } else { fd.blocks[l].get_out(0) }
+    let .Some(o) = over(fd, a) else { return false }
+    let s = o.below
+    if o.above != l || fd.vars[o.value].size != 8 || !only_from(fd, s, a) || (if ends { fd.blocks[s].size_out() != 0 } else { fd.blocks[s].size_out() != 1 || fd.blocks[s].get_out(0) != j }) { return false }
+    let small = fd.begin_op(s)
+    while small != ir.NONE && !fd.ops[small].is_call() { small = fd.next_in_block(small) }
+    w.miss = 1
+    if small == ir.NONE || !is_named(fd, small, ir.idiom.NEW) || !is_alone(fd, small, ends) || !is_alone(fd, large, ends) { return false }
+    w.miss = 2
+    let n = fd.input(small, 1)
+    if !same_value(fd, n, fd.input(large, 1)) || !(if same_value(fd, n, o.value) { o.k == 0xfff } else { is_count(fd, a, o, sum_of(fd, n)) }) { return false }
+    w.miss = 3
+    if ends { if !w.same_end(fd, fd.next_in_block(large), fd.next_in_block(small), ir.NONE, fd.ops[large].out, fd.ops[small].out) { return false } }
+    else if !same_ways(fd, j, small, large) { return false }
+    w.miss = 0
+    fd.op_set_input(small, fd.new_constant(4, ir.idiom.ALLOCATE), 0)?
+    if fd.vars[n].is_written() && fd.ops[fd.vars[n].def].block == s && same_value(fd, n, o.value) { fd.op_set_input(small, o.value, 1)?; if fd.vars[n].is_live() { drop_value(mut fd, n) } }
+    let cond = fd.input(fd.block_last(a), 1)
+    fd.remove_branch_quietly(a, fd.blocks[a].get_out_index(l).to_u64())?
+    drop_value(mut fd, cond)
+    fd.remove_blocks_quietly([l])?
+    let _ = w.join(mut fd, s)?
+    if !ends { let _ = w.join(mut fd, j)? }
+    w.done(fd, ir.idiom.ALLOCATE)
+    true
+}

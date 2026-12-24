@@ -1,0 +1,527 @@
+namespace live
+
+// Which varnodes hold a value that comes from a real input or a computation, not only from copies of what a call may have left.
+// Ported from `ActionDirectWrite` in coreaction.cc.
+
+/// Whether a varnode is a direct write by itself, whatever its op reads. `spread` is Ghidra's `propagateIndirect`.
+@inline
+fn is_source(fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_input() {
+        // Lifted as a whole, a vector register that a parameter comes in is wider than any parameter.
+        let size = if v.size >= 16 && env.options.better.keeps_wide() && fd.space_kind(v.space) == ir.sk.PROCESSOR && is_used_here(fd, vn) { 8u32 } else { v.size }
+        return v.is_persist() || v.is_spacebase() || fd.proto.possible_input(env.arch, v.at(fd).to_proto(), size.to_i32())
+    }
+    if !v.is_written() { return v.is_constant() && !v.is_indirect_zero() }
+    let o = fd.ops[v.def]
+    if o.is_marker() { return env.options.better.keeps_moves() && is_brought(fd, vn) }
+    if v.is_persist() { return true }
+    if o.code != ir.opc.COPY { return o.code != ir.opc.PIECE && (o.code != ir.opc.SUBPIECE || env.options.better.keeps_moves() && is_stored_object(fd, vn)) }
+    is_stored_effect(fd, vn) || env.options.better.keeps_moves() && is_stored_object(fd, vn)
+}
+/// Whether the function does something with a vector register that it was given, such as keeping it with `movaps xmm6, xmm1`. If only calls might
+/// take it, it may just as well be what somebody left there, and must not take the place of an argument in a general register.
+@inline(never)
+priv fn is_used_here(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_marker() || o.is_call() { continue }
+        if o.code != ir.opc.SUBPIECE { return true }
+        let r = fd.lone_descend(o.out)
+        if r == ir.NONE { if !fd.vars[o.out].has_no_descend() { return true } } else if !fd.ops[r].is_call() { return true }
+    }
+    false
+}
+/// Whether the output of a COPY was a STORE to the stack, and its value may come from a call. Such a COPY counts.
+@inline
+priv fn is_stored_effect(fd: ir.Fd, vn: u32) -> bool {
+    if !fd.is_stack_store(vn) { return false }
+    let from = fd.input(fd.vars[vn].def, 0)
+    if fd.vars[from].is_written() && fd.ops[fd.vars[from].def].code == ir.opc.COPY { from = fd.input(fd.vars[from].def, 0) }
+    fd.vars[from].is_written() && fd.ops[fd.vars[from].def].is_marker()
+}
+/// With `Better.keeps_moves`.
+@inline(never)
+priv fn is_stored_object(fd: ir.Fd, vn: u32) -> bool { fd.vars[vn].is_addr_tied() && (fd.is_stack_store(vn) || is_moved(fd, vn)) && holds_effect(fd, fd.input(fd.vars[vn].def, 0), 6) }
+/// A COPY from a place in the frame, another one or an earlier value of the same: stores of parts that became one lose their mark, but nothing except the program
+/// moves a value there.
+priv fn is_moved(fd: ir.Fd, vn: u32) -> bool {
+    let d = fd.vars[vn].def
+    if fd.ops[d].code != ir.opc.COPY { return false }
+    let (v, x) = (fd.vars[vn], fd.vars[fd.input(d, 0)])
+    x.space == v.space && fd.space_kind(v.space) == ir.sk.SPACEBASE
+}
+/// Whether an INDIRECT or a MULTIEQUAL on the stack has a value that the program has brought there from another place, and that a call may have left there. The COPY
+/// is gone then: its readers take the value from where it was. With `Better.keeps_moves`.
+@inline(never)
+priv fn is_brought(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if fd.space_kind(v.space) != ir.sk.SPACEBASE { return false }
+    let n: u64 = if fd.ops[v.def].code == ir.opc.INDIRECT { 1 } else { fd.num_input(v.def) }
+    for i in 0..n { let x = fd.input(v.def, i); if fd.vars[x].is_written() && !fd.vars[x].is_same_place(fd, v) && holds_effect(fd, x, 6) { return true } }
+    false
+}
+/// The same for 16 bytes that were read as one, and for the parts they are cut into: any of them may be what a call has left. So may a place in the
+/// frame that nothing seems to set: a call was given a pointer to the start of the object, and nobody knows how far that goes.
+@inline(never)
+priv fn holds_effect(fd: ir.Fd, vn: u32, depth: u32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() { return v.is_input() && fd.space_kind(v.space) == ir.sk.SPACEBASE }
+    if depth == 0 { return false }
+    let d = fd.vars[vn].def
+    if fd.ops[d].is_marker() { return true }
+    match fd.ops[d].code {
+        ir.opc.COPY | ir.opc.SUBPIECE => holds_effect(fd, fd.input(d, 0), depth - 1),
+        ir.opc.PIECE => holds_effect(fd, fd.input(d, 0), depth - 1) || holds_effect(fd, fd.input(d, 1), depth - 1),
+        _ => false,
+    }
+}
+/// Without `propagateIndirect`, the output of an INDIRECT that counts by itself but does not pass that on: storage changes, or
+/// the value has to be in global storage at the call.
+@inline
+fn is_lone_source(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() || fd.ops[v.def].code != ir.opc.INDIRECT { return false }
+    !fd.vars[fd.input(v.def, 0)].is_same_place(fd, v) || v.is_persist()
+}
+
+/// `ActionDirectWrite` just as the original does it.
+pub fn direct_write_plain(mut fd: ir.Fd, env: ir.Env, mut w: Work, spread: bool) -> i32 fails { ir.Lowlevel } {
+    w.list.clear()
+    for i in 0..fd.num_vars() {
+        if !fd.vars[i].is_live() { continue }
+        let on = is_source(fd, env, i)
+        if on { w.list.push(i) }
+        if on || (!spread && is_lone_source(fd, i)) { fd.set_direct_write(i) } else { fd.clear_direct_write(i) }
+    }
+    while w.list.try_pop() is .Some(vn) {
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.ops[op]
+            if o.out == ir.NONE || fd.vars[o.out].is_direct_write() { continue }
+            fd.set_direct_write(o.out)
+            if spread || o.code != ir.opc.INDIRECT || o.is_indirect_store() { w.list.push(o.out) }
+        }
+    }
+    0
+}
+
+/// The equations for `Fix`, where INDIRECTs pass it on.
+@derive(Default)
+struct Direct {
+    ready: bool = false
+    stamp: u64 = 0
+    // For the short way.
+    /// Only inputs have been given the flag. `find_direct` has to do the others that matter.
+    short: bool = false
+    /// By varnode: whether a parameter can be there, with the number of the round of answers. Two numbers for each round.
+    fits: Vec<u32> = []
+    round: u32 = 0
+    /// By varnode: `on` if it counts, which holds from run to run, or the even number of the search that has come by.
+    marks: Vec<u32> = []
+    on: u32 = 1
+    search: u32 = 2
+    /// Of a varnode that counts: the input of its op that it has that from, or itself.
+    via: Vec<u32> = []
+    /// Whether any varnode kept for its address has been found to count. Until then nothing has to be taken back.
+    any: bool = false
+    /// COPYs and parts that count by themselves. That can depend on ops further back, so they are looked at every time.
+    copies: Vec<u32> = []
+    /// Inputs that no longer count, and varnodes to look at again.
+    dropped: Vec<u32> = []
+    doubt: Vec<u32> = []
+    path: Vec<(u32, u64)> = []
+    trail: Vec<u32> = []
+    /// With `checking`: what the original gives, by varnode.
+    should: Vec<u8> = []
+}
+/// Varnodes have new numbers. What was found goes with them, and so do inputs that are to be looked at.
+fn Direct.follow(mut d: Direct, r: ir.Ranks) {
+    ir.by_var(r, mut d.fits, 0)
+    ir.by_var(r, mut d.marks, 0)
+    r.vars_by_var(mut d.via)
+    r.list_of_vars(mut d.copies)
+    r.list_of_vars(mut d.dropped)
+}
+fn Direct.reset(mut d: Direct) { d.ready = false; d.short = false; d.forget() }
+/// Nothing is known to count any more.
+priv fn Direct.forget(mut d: Direct) {
+    d.dropped.clear()
+    d.copies.clear()
+    d.any = false
+    if d.search > 0xffff_0000 { for i in 0..d.marks.len() { d.marks[i] = 0 }; d.search = 0 }
+    d.search += 2
+    d.on = d.search | 1
+}
+
+// ---- The short way
+//
+// Nobody reads the flag of anything but inputs, which have it by themselves, and of varnodes that are kept for their address, which the
+// dead code pass drops without it. So the pass only looks at inputs, and `find_direct` at the others, going back to where a value
+// comes from. States are not the original's then: `Work.exact` has to be off.
+
+/// `ActionDirectWrite` for inputs only.
+priv fn Work.direct_inputs(mut w: Work, mut fd: ir.Fd, env: ir.Env, stamp: u64) -> i32 fails { ir.Lowlevel } {
+    if w.direct.stamp != stamp || !w.direct.short {
+        w.direct.stamp = stamp
+        w.direct.short = true
+        w.direct.round += 1
+        if w.direct.round > 0x7fff_fff0 { for i in 0..w.direct.fits.len() { w.direct.fits[i] = 0 }; w.direct.round = 1 }
+    }
+    extend(mut w.direct.fits, fd.num_vars(), 0)
+    // There the answer depends on the readers.
+    let known = !env.options.better.keeps_wide()
+    let round = w.direct.round * 2
+    for i in 0..fd.inputs.len() {
+        let vn = fd.inputs[i]
+        let v = fd.vars[vn]
+        let yes = known && (v.is_persist() || v.is_spacebase())
+        if !yes {
+            if !known || (w.direct.fits[vn] & ~1) != round { w.direct.fits[vn] = round | (if is_source(fd, env, vn) { 1 } else { 0 }) }
+            yes = (w.direct.fits[vn] & 1) != 0
+        }
+        if fd.put_direct_bit(vn, if yes { 1 } else { 0 }) != 0 && !yes { w.direct.dropped.push(vn) }
+    }
+    if !w.checking { return 0 }
+    // The original's answers, for `find_direct` to compare with, and ours back again.
+    w.next.clear()
+    for vn in 0..fd.num_vars() { w.next.push(if fd.vars[vn].is_direct_write() { 1 } else { 0 }) }
+    let _ = direct_write_plain(mut fd, env, mut w, true)?
+    w.direct.should.clear()
+    for vn in 0..fd.num_vars() { w.direct.should.push(if fd.vars[vn].is_direct_write() { 1 } else { 0 }) }
+    for vn in 0..fd.num_vars() { let _ = fd.put_direct_bit(vn, w.next[vn].to_u32()) }
+    for vn in fd.inputs { if w.direct.should[vn].to_u64() != w.next[vn] { fail ir.Lowlevel { why: "check: direct write of input $vn (${describe(fd, vn)})" } } }
+    0
+}
+/// After `direct_inputs`, and `takes` for the dead code pass: set the flag of varnodes that are kept for their address. Those that are not to
+/// be any more are added to `vars`.
+fn Work.find_direct(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    if !w.direct.short { w.forced.clear(); return }
+    if w.first { w.direct.forget() }
+    if !w.know_unread { for i in 0..w.vars.len() { let vn = w.vars[i]; if fd.vars[vn].is_addr_force() { w.forced.push(vn) } } }
+    if w.forced.len() != 0 || w.direct.any {
+        extend(mut w.direct.marks, fd.num_vars(), 0)
+        extend(mut w.direct.via, fd.num_vars(), 0)
+        if w.direct.any { w.direct.take_back(fd, env, w.vars, w.ops, mut w.forced) }
+        w.direct.search += 2
+        for i in 0..w.forced.len() {
+            let vn = w.forced[i]
+            let v = fd.vars[vn]
+            if !v.is_addr_force() { continue }
+            let yes = w.direct.marks[vn] == w.direct.on || w.direct.comes_from_real(fd, env, vn)
+            let _ = fd.put_direct_bit(vn, if yes { 1 } else { 0 })
+            if yes { w.direct.any = true } else { w.vars.push(vn) }
+        }
+        w.forced.clear()
+    }
+    w.direct.dropped.clear()
+    if !w.checking { return }
+    for vn in 0..fd.num_vars() {
+        if vn.to_u64() >= w.direct.should.len() { break }
+        let v = fd.vars[vn]
+        if v.is_live() && v.is_addr_force() && v.is_direct_write() != (w.direct.should[vn] != 0) { fail ir.Lowlevel { why: "check: direct write of varnode $vn (${describe(fd, vn)}): ${v.is_direct_write()}" } }
+    }
+}
+/// Whether a varnode still counts for the reason it did.
+@inline
+priv fn Direct.is_sound(d: Direct, fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let x = d.via[vn]
+    if x == vn { return is_origin(fd, env, vn) }
+    // What it had that from may be gone.
+    if x == ir.NONE || d.marks[x] != d.on || !fd.vars[vn].is_written() { return false }
+    for y in fd.inputs_of(fd.vars[vn].def) { if y == x { return true } }
+    false
+}
+/// Take back what rested on something that has changed. What is kept for its address is added to `lost`.
+priv fn Direct.take_back(mut d: Direct, fd: ir.Fd, env: ir.Env, vars: Vec<u32>, ops: Vec<u32>, mut lost: Vec<u32>) {
+    let list = std.mem.take(mut d.doubt)
+    list.clear()
+    for op in ops { if fd.op_is_live(op) && fd.ops[op].out != ir.NONE && d.marks[fd.ops[op].out] == d.on { list.push(fd.ops[op].out) } }
+    for vn in vars { if d.marks[vn] == d.on { list.push(vn) } }
+    for vn in d.dropped { list.push(vn) }
+    let n: u64 = 0
+    for i in 0..d.copies.len() { let vn = d.copies[i]; if d.marks[vn] == d.on { list.push(vn); d.copies[n] = vn; n += 1 } }
+    d.copies.truncate(n)
+    while list.try_pop() is .Some(vn) {
+        let v = fd.vars[vn]
+        if d.marks[vn] != d.on || (v.is_live() && d.is_sound(fd, env, vn)) { continue }
+        d.marks[vn] = 0
+        if !v.is_live() { continue }
+        if v.is_addr_force() { lost.push(vn) }
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let y = fd.ops[fd.reader(it)].out
+            if y != ir.NONE && d.marks[y] == d.on && d.via[y] == vn { list.push(y) }
+            it = fd.next_descend(it)
+        }
+    }
+    d.doubt = move list
+}
+/// Go back from a varnode through COPYs, MULTIEQUALs, INDIRECTs and parts until something counts by itself.
+priv fn Direct.comes_from_real(mut d: Direct, fd: ir.Fd, env: ir.Env, root: u32) -> bool {
+    if d.marks[root] == d.search { return false }
+    let marks = std.mem.take(mut d.marks)
+    let via = std.mem.take(mut d.via)
+    let n = fd.vars.len()
+    let yes = d.search_back(fd, env, root, fd.vars.view_of(), fd.ops.view_of(), fd.slots.view_of(), mut marks.items.slice_mut(0, n), mut via.items.slice_mut(0, n))
+    d.marks = move marks
+    d.via = move via
+    yes
+}
+priv fn Direct.search_back(mut d: Direct, fd: ir.Fd, env: ir.Env, root: u32, vars: [ir.Var], ops: [ir.Op], slots: [u32], mut marks: [u32], mut via: [u32]) -> bool {
+    let on = d.on
+    let seen = d.search
+    let moves = env.options.better.keeps_moves()
+    d.path.clear()
+    d.trail.clear()
+    let at = root
+    loop {
+        // `at` has not been looked at by this search, and is not known to count.
+        marks[at] = seen
+        d.trail.push(at)
+        let f = vars[at].get_flags()
+        let found = ir.NONE
+        let itself = false
+        if (f & ir.vf.WRITTEN) == 0 { itself = if (f & ir.vf.INPUT) != 0 { (f & ir.vf.DIRECTWRITE) != 0 } else { is_source(fd, env, at) } } else {
+            let def = vars[at].def
+            let class = CLASS[ops[def].code]
+            if class == 0 { itself = true } else {
+                if class == 1 || class == 4 || moves { itself = is_source(fd, env, at); if itself { d.copies.push(at) } }
+                if !itself {
+                    // One that is known already is the shortest way.
+                    let n = ops[def].count.to_u64()
+                    let first = ops[def].near[0].to_u64()
+                    let ins: [u32] = if class == 3 { ops[def].near[0..1] } else { if n <= 3 { ops[def].near[0..n] } else { slots[first..first + n] } }
+                    for x in ins { if x != ir.NONE && marks[x] == on { found = x; break } }
+                    if found != ir.NONE { marks[at] = on; via[at] = found; found = at } else { d.path.push((at, 0)) }
+                }
+            }
+        }
+        if itself { marks[at] = on; via[at] = at; found = at }
+        if found == ir.NONE {
+            // On to the next that is new, from here or further down the path.
+            at = ir.NONE
+            while d.path.len() > 0 {
+                let top = d.path.len() - 1
+                let o = ops[vars[d.path[top].0].def]
+                let n = if o.code == ir.opc.INDIRECT { 1u64 } else { o.count.to_u64() }
+                let i = d.path[top].1
+                while i < n {
+                    let x = if o.count <= 3 { o.near[i] } else { slots[o.near[0].to_u64() + i] }
+                    i += 1
+                    // None can have become known to count since, or the search would be over.
+                    if x != ir.NONE && marks[x] != seen { at = x; break }
+                }
+                if at != ir.NONE { d.path[top].1 = i; break }
+                d.path.truncate(top)
+            }
+            if at == ir.NONE { return false }
+            continue
+        }
+        // What was left on the way as not counting may have been in a circle with the path: that is open again.
+        for i in 0..d.trail.len() { let vn = d.trail[i]; if marks[vn] == seen { marks[vn] = 0 } }
+        let k = d.path.len()
+        while k > 0 { k -= 1; let vn = d.path[k].0; marks[vn] = on; via[vn] = found; found = vn }
+        return true
+    }
+}
+/// `is_source`, where inputs have the answer in their flag.
+@inline
+priv fn is_origin(fd: ir.Fd, env: ir.Env, vn: u32) -> bool { if fd.vars[vn].is_input() { fd.vars[vn].is_direct_write() } else { is_source(fd, env, vn) } }
+
+impl Equations for Direct {
+    @inline(always)
+    fn value(e: Self, fd: ir.Fd, vn: u32) -> Bits { let _ = e; Bits { on: fd.vars[vn].is_direct_write() } }
+    @inline(always)
+    fn put(mut e: Self, mut fd: ir.Fd, vn: u32, x: Bits) { let _ = e; fd.put_direct(vn, x.on) }
+    @inline(always)
+    fn is_fixed(e: Self, fd: ir.Fd, vn: u32) -> bool { let _ = e; let v = fd.vars[vn]; v.is_constant() && v.is_direct_write() != v.is_indirect_zero() }
+    @inline(always)
+    fn is_whole(e: Self, fd: ir.Fd, vn: u32) -> bool { let _ = e; let _ = fd; let _ = vn; false }
+    fn eval(mut e: Self, fd: ir.Fd, vn: u32, first: bool, second: bool) -> Bits { let _ = e; let _ = fd; let _ = vn; let _ = first; let _ = second; Bits {} }
+    fn gather(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, mut out: Vec<u32>) -> Bits {
+        let _ = e
+        if is_source(fd, env, vn) { return Bits { on: true } }
+        let v = fd.vars[vn]
+        if v.is_written() { for x in fd.inputs_of(v.def) { if x != ir.NONE { out.push(x) } } }
+        Bits {}
+    }
+    fn total(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, enough: Bits) -> Bits {
+        let _ = e
+        let _ = enough
+        if is_source(fd, env, vn) { return Bits { on: true } }
+        let v = fd.vars[vn]
+        if v.is_written() { for x in fd.inputs_of(v.def) { if x != ir.NONE && fd.vars[x].is_direct_write() { return Bits { on: true } } } }
+        Bits {}
+    }
+    @inline(always)
+    fn most(e: Self, fd: ir.Fd, vn: u32) -> Bits { let _ = e; let _ = fd; let _ = vn; Bits { on: true } }
+    @inline(always)
+    fn part(mut e: Self, fd: ir.Fd, vn: u32, from: u32) -> Bits { let _ = e; let _ = vn; Bits { on: fd.vars[from].is_direct_write() } }
+    fn users(e: Self, fd: ir.Fd, vn: u32, mut out: Vec<u32>) { let _ = e; outputs_of_readers(fd, vn, mut out) }
+}
+/// What `is_source` reads of the prototype.
+priv fn proto_stamp(fd: ir.Fd) -> u64 {
+    let h = mix(fd.proto.model.to_u64(), fd.proto.flags.to_u64())
+    for p in fd.proto.ins { h = mix(mix(mix(h, p.flags.to_u64()), (p.at.space.to_u64() << 32) | p.size.to_u32().to_u64()), p.at.offset) }
+    h
+}
+@inline
+fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29).wrapping_add(1) }
+
+/// Compute everything, going through the blocks in order. In `seen`, bit 0 is that a varnode counts, bit 1 that it passes that on,
+/// bit 2 that its op has been looked at, and bit 3 that an op has read it before that.
+/// With `same` the prototype is as it was, and so is the answer for inputs that are. Unread varnodes are only of interest for comparing
+/// states: the dead code pass comes next and removes them.
+priv fn Work.sweep_direct(mut w: Work, mut fd: ir.Fd, env: ir.Env, spread: bool, same: bool) {
+    refill(mut w.seen, fd.num_vars(), 0)
+    w.changed.clear()
+    let listen = fd.is_watched()
+    w.find_unread(fd)
+    for vn in w.unread {
+        let v = fd.vars[vn]
+        let yes = if v.is_input() { is_source(fd, env, vn) } else { v.is_constant() && !v.is_indirect_zero() }
+        if fd.put_direct_bit(vn, if yes { 1 } else { 0 }) != 0 && (listen || v.is_addr_force() || !v.is_input()) { fd.tell_direct(vn) }
+    }
+    for vn in fd.inputs {
+        let yes = if same && vn < w.fresh { fd.vars[vn].is_direct_write() } else { is_source(fd, env, vn) }
+        w.seen[vn] = if yes { 7 } else { 4 }
+        if yes != fd.vars[vn].is_direct_write() { w.changed.push(vn) }
+    }
+    w.compute_direct(fd, spread, env.options.better.keeps_moves())
+    for vn in w.changed {
+        let changed = fd.put_direct_bit(vn, (w.seen[vn] & 1).to_u32())
+        if changed != 0 && (listen || fd.vars[vn].is_addr_force()) { fd.tell_direct(vn) }
+    }
+}
+/// What an op makes of its output here: 0 a value of its own, 1 a COPY, 2 a MULTIEQUAL, 3 an INDIRECT, 4 a part of another value.
+priv const CLASS: [u8; 75] = classes()
+priv fn classes() -> [u8; 75] {
+    let t: [u8; 75] = [0; 75]
+    t[ir.opc.COPY] = 1
+    t[ir.opc.MULTIEQUAL] = 2
+    t[ir.opc.INDIRECT] = 3
+    t[ir.opc.PIECE] = 4
+    t[ir.opc.SUBPIECE] = 4
+    t
+}
+/// The first look at every op, in the order of the blocks. Slices of `fd`, because each write elsewhere would load its pointers again.
+@inline(never)
+priv fn pass_blocks(fd: ir.Fd, spread: bool, wide: bool, vars: [ir.Var], ops: [ir.Op], links: [ir.Link], slots: [u32], mut seen: [u8], mut changed: Vec<u32>, mut list: Vec<u32>) {
+    for b in 0..fd.blocks[fd.flow].parts.len() {
+        let op = fd.begin_op(fd.blocks[fd.flow].parts[b])
+        while op != ir.NONE {
+            let o = ops[op]
+            let n = o.count.to_u64()
+            let first = o.near[0].to_u64()
+            // What the inputs that have been looked at pass on. One that has not has to tell later.
+            let on: u8 = 0
+            for i in 0..n {
+                let x = if n <= 3 { o.near[i] } else { slots[first + i] }
+                if x == ir.NONE { continue }
+                let f = vars[x].flags
+                let k = seen[x]
+                // Constants and the like: 7 for one that counts, else 4. Which they are is as good as random, so this has no branches.
+                if (f & (ir.vf.WRITTEN | ir.vf.INPUT)) == 0 {
+                    let counts = (f >> 1) & 1 & ~(f >> 22)
+                    k = (4 | (counts * 3)).to_u8()
+                    if ((f >> 19) & 1) != counts { changed.push(x) }
+                }
+                on |= k
+                seen[x] = k | (((k >> 2) & 1) ^ 1) << 3
+            }
+            let out = o.out
+            if out != ir.NONE {
+                let v = vars[out]
+                let class = CLASS[o.code]
+                let s: u8 = 7
+                if class != 0 && !((class == 1 || class == 4) && (v.is_persist() || class == 1 && is_stored_effect(fd, out) || o.code != ir.opc.PIECE && wide && is_stored_object(fd, out))) && !(wide && (class == 2 || class == 3) && is_brought(fd, out)) {
+                    if !spread && class == 3 && is_lone_source(fd, out) { s = 5 } else {
+                        s = if (on & 2) == 0 { 4 } else { if spread || class != 3 || o.is_indirect_store() { 7 } else { 5 } }
+                    }
+                }
+                if ((v.flags >> 19) & 1).to_u8() != (s & 1) { changed.push(out) }
+                // Readers further up, in a loop, have to be told.
+                if (s & (seen[out] >> 2) & 2) != 0 { list.push(out) }
+                seen[out] = s
+            }
+            op = links[op].next
+        }
+    }
+}
+priv fn Work.compute_direct(mut w: Work, fd: ir.Fd, spread: bool, wide: bool) {
+    w.list.clear()
+    let seen = std.mem.take(mut w.seen)
+    pass_blocks(fd, spread, wide, fd.vars.view_of(), fd.ops.view_of(), fd.in_block.view_of(), fd.slots.view_of(), mut seen.items.slice_mut(0, fd.vars.len()), mut w.changed, mut w.list)
+    w.seen = move seen
+    while w.list.try_pop() is .Some(vn) {
+        // It counts now, and did not when an op read it.
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.ops[op]
+            if o.out == ir.NONE || (w.seen[o.out] & 1) != 0 { continue }
+            let on = spread || o.code != ir.opc.INDIRECT || o.is_indirect_store()
+            w.seen[o.out] |= if on { 3 } else { 1 }
+            w.changed.push(o.out)
+            if on { w.list.push(o.out) }
+        }
+    }
+}
+
+/// `ActionDirectWrite`, looking only at what changed since the last time. `spread` is Ghidra's `propagateIndirect`.
+pub fn direct_write(mut fd: ir.Fd, env: ir.Env, mut w: Work, spread: bool) -> i32 fails { ir.Lowlevel } {
+    let stamp = mix(proto_stamp(fd), if spread { 1 } else { 0 })
+    if spread && !w.exact && !w.always_full { return w.direct_inputs(mut fd, env, stamp)? }
+    w.direct.short = false
+    // With wide moves an input depends on its readers, and a moved value on what is up to six ops above it.
+    let same = w.direct.ready && w.direct.stamp == stamp && spread && !env.options.better.keeps_moves()
+    w.direct.ready = spread
+    w.direct.stamp = stamp
+    let n = fd.changed(ir.on.DIRECT)
+    if n == 0 && same && !w.always_full { w.idle += 1; return w.check_direct(mut fd, env, spread)? }
+    if w.takes(mut fd, ir.on.DIRECT, same) {
+        for op in w.ops { if fd.op_is_live(op) && fd.ops[op].out != ir.NONE { w.vars.push(fd.ops[op].out) } }
+        // Whether a stored COPY is a source depends on what is up to two COPYs above it.
+        let m = w.vars.len()
+        for i in 0..m {
+            let vn = w.vars[i]
+            if !fd.vars[vn].is_live() { continue }
+            let it = fd.begin_descend(vn)
+            while it != ir.NONE {
+                let op = fd.reader(it)
+                it = fd.next_descend(it)
+                if fd.ops[op].code != ir.opc.COPY || fd.ops[op].out == ir.NONE { continue }
+                let a = fd.ops[op].out
+                if fd.is_stack_store(a) { w.vars.push(a) }
+                let next = fd.begin_descend(a)
+                while next != ir.NONE {
+                    let x = fd.ops[fd.reader(next)]
+                    if x.code == ir.opc.COPY && x.out != ir.NONE && fd.is_stack_store(x.out) { w.vars.push(x.out) }
+                    next = fd.next_descend(next)
+                }
+            }
+        }
+        w.fix.begin(fd)
+        w.fix.only_once(fd, mut w.vars, 0)
+        w.fix.solve(mut w.direct, mut fd, env, w.vars, w.fresh)
+        for x in w.fix.touched { if fd.vars[x.0].is_direct_write() != x.1.on { fd.tell_direct(x.0) } }
+    } else {
+        w.sweep_direct(mut fd, env, spread, same && !w.always_full)
+    }
+    w.check_direct(mut fd, env, spread)?
+}
+priv fn Work.check_direct(mut w: Work, mut fd: ir.Fd, env: ir.Env, spread: bool) -> i32 fails { ir.Lowlevel } {
+    if !w.checking { return 0 }
+    w.next.clear()
+    for vn in 0..fd.num_vars() { w.next.push(if fd.vars[vn].is_direct_write() { 1 } else { 0 }) }
+    let _ = direct_write_plain(mut fd, env, mut w, spread)?
+    for vn in 0..fd.num_vars() { if fd.vars[vn].is_direct_write() != (w.next[vn] != 0) { fail ir.Lowlevel { why: "check: direct write of varnode $vn (${describe(fd, vn)}): ${w.next[vn]}" } } }
+    0
+}

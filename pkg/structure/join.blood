@@ -1,0 +1,138 @@
+namespace structure
+
+// Two blocks that end in the same condition with the same exits get one block after them that has it. Ported from
+// ConditionalJoin and ActionNodeJoin in blockaction.cc.
+
+/// Values that need a MULTIEQUAL in the new block: from the first block, from the second, and the result. Sorted by the first
+/// two, which is the order of Ghidra's map.
+priv fn need(mut list: Vec<(u32, u32, u32)>, a: u32, b: u32) {
+    let i = list.len()
+    while i > 0 && (list[i - 1].0 > a || (list[i - 1].0 == a && list[i - 1].1 >= b)) { i -= 1 }
+    if i < list.len() && list[i].0 == a && list[i].1 == b { return }
+    list.push((a, b, ir.NONE))
+    let k = list.len() - 1
+    while k > i { list.swap(k, k - 1); k -= 1 }
+}
+priv fn merged(list: Vec<(u32, u32, u32)>, a: u32, b: u32) -> u32 {
+    for x in list { if x.0 == a && x.1 == b { return x.2 } }
+    ir.NONE
+}
+/// The CBRANCH a block ends with if its condition is not flipped.
+priv fn settled_branch(fd: ir.Fd, bl: u32) -> u32 {
+    let op = fd.last_op(bl)
+    if op == ir.NONE || fd.ops[op].code != ir.opc.CBRANCH || fd.ops[op].is_boolean_flip() { ir.NONE } else { op }
+}
+/// Whether two conditions are the same but for one input, as RulePushMulti wants it.
+priv fn same_but_one(fd: ir.Fd, x: u32, y: u32) -> bool {
+    if !fd.vars[x].is_written() || !fd.vars[y].is_written() || fd.vars[x].is_spacebase() || fd.vars[y].is_spacebase() { return false }
+    let level = expr.functional_equality_level(fd, x, y).level
+    let code = fd.ops[fd.vars[x].def].code
+    level >= 0 && level <= 1 && code != ir.opc.SUBPIECE && code != ir.opc.COPY
+}
+priv fn check_exit(fd: ir.Fd, exit: u32, a: u32, b: u32, mut list: Vec<(u32, u32, u32)>) {
+    let it = fd.begin_op(exit)
+    while it != ir.NONE {
+        let code = fd.ops[it].code
+        if code == ir.opc.MULTIEQUAL {
+            let x = fd.input(it, a.to_u64())
+            let y = fd.input(it, b.to_u64())
+            if x != y { need(mut list, x, y) }
+        } else { if code != ir.opc.COPY { return } }
+        it = fd.next_in_block(it)
+    }
+}
+/// Replace two inputs of each MULTIEQUAL by the one from the new block.
+priv fn cut_down(mut fd: ir.Fd, exit: u32, a: u32, b: u32, list: Vec<(u32, u32, u32)>) fails { ir.Lowlevel } {
+    let low = (if a > b { b } else { a }).to_u64()
+    let high = (if a > b { a } else { b }).to_u64()
+    let it = fd.begin_op(exit)
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_in_block(it)
+        let code = fd.ops[op].code
+        if code == ir.opc.COPY { continue }
+        if code != ir.opc.MULTIEQUAL { return }
+        let x = fd.input(op, a.to_u64())
+        let y = fd.input(op, b.to_u64())
+        fd.op_remove_input(op, high)
+        if x != y { fd.op_set_input(op, merged(list, x, y), low)? }
+        if fd.num_input(op) == 1 {
+            fd.op_uninsert(op)
+            fd.op_set_opcode(op, ir.opc.COPY)
+            fd.op_insert_begin(op, exit)
+        }
+    }
+}
+/// Join two blocks if they match. True if they were joined.
+priv fn join_pair(mut fd: ir.Fd, a: u32, b: u32, mut list: Vec<(u32, u32, u32)>) -> bool fails { ir.Lowlevel } {
+    if !have_same_exits(fd, a, b) { return false }
+    let no = fd.blocks[a].get_out(0)
+    let yes = fd.blocks[a].get_out(1)
+    let no_a = fd.blocks[a].get_out_rev_index(0)
+    let yes_a = fd.blocks[a].get_out_rev_index(1)
+    let no_b = fd.blocks[b].get_out_rev_index(0)
+    let yes_b = fd.blocks[b].get_out_rev_index(1)
+    let keep = settled_branch(fd, a)
+    let drop = settled_branch(fd, b)
+    if keep == ir.NONE || drop == ir.NONE { return false }
+    let cond_a = fd.input(keep, 1)
+    let cond_b = fd.input(drop, 1)
+    list.clear()
+    if cond_a != cond_b {
+        if !same_but_one(fd, cond_a, cond_b) { return false }
+        need(mut list, cond_a, cond_b)
+    }
+    check_exit(fd, no, no_a, no_b, mut list)
+    check_exit(fd, yes, yes_a, yes_b, mut list)
+    let addr = fd.op_addr(keep)
+    let bl = fd.node_join_create_block(a, b, no, yes, no_a > no_b, yes_a > yes_b, addr)?
+    for i in 0..list.len() {
+        let op = fd.new_op(2, addr)
+        fd.op_set_opcode(op, ir.opc.MULTIEQUAL)
+        let size = fd.vars[list[i].0].size
+        list[i].2 = fd.new_unique_out(size, op)?
+        fd.op_set_input(op, list[i].0, 0)?
+        fd.op_set_input(op, list[i].1, 1)?
+        fd.op_insert_end(op, bl)
+    }
+    fd.op_uninsert(keep)
+    fd.op_insert_end(keep, bl)
+    fd.op_set_input(keep, if cond_a != cond_b { merged(list, cond_a, cond_b) } else { cond_a }, 1)?
+    fd.op_destroy(drop)
+    cut_down(mut fd, no, no_a, no_b, list)?
+    cut_down(mut fd, yes, yes_a, yes_b, list)?
+    true
+}
+/// Look at one block, and join it with the first that matches. True if there was one.
+priv fn join_at(mut fd: ir.Fd, bl: u32, mut list: Vec<(u32, u32, u32)>) -> bool fails { ir.Lowlevel } {
+    if fd.blocks[bl].size_out() != 2 { return false }
+    let side = quieter_exit(fd, bl)
+    let out = fd.blocks[bl].get_out(side)
+    let me = fd.blocks[bl].get_out_rev_index(side)
+    let n = fd.blocks[out].size_in()
+    if n == 1 { return false }
+    for j in 0..n {
+        if j == me { continue }
+        let other = fd.blocks[out].get_in(j)
+        if join_pair(mut fd, bl, other, mut list)? { return true }
+    }
+    false
+}
+/// Join split conditions. `ActionNodeJoin`.
+pub fn node_join(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.find_shapes(fd)?
+    // As long as nothing is joined, only conditions with the same exits need a look.
+    let i: u64 = NOWHERE
+    for at in w.shapes.joins {
+        let bl = fd.blocks[fd.flow].parts[at]
+        if join_at(mut fd, bl, mut w.needs)? { i = at.to_u64() + 1; break }
+    }
+    if i == NOWHERE { return 0 }
+    let count: i32 = 1
+    while i < fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[i]
+        if join_at(mut fd, bl, mut w.needs)? { count += 1 }
+        i += 1
+    }
+    count
+}

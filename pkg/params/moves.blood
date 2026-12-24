@@ -1,0 +1,252 @@
+namespace params
+
+// One instruction as a few moves between registers and memory: what the walk over a function needs, and no more. A register is a number:
+// 0 to 15 as the processor counts them (RAX RCX RDX RBX RSP RBP RSI RDI R8 ...), 16 to 31 for XMM0 to XMM15.
+
+pub const NONE: u32 = 0xffffffff
+const NO: u8 = 255
+const RAX: u8 = 0
+const RCX: u8 = 1
+const RSP: u8 = 4
+const XMM0: u8 = 16
+/// The registers for arguments, integer ones first: positions 0 to 7 in all masks of arguments.
+const ARGS: [u8; 8] = [1, 2, 8, 9, 16, 17, 18, 19]
+/// Registers that a call may change: RAX RCX RDX R8 to R11, XMM0 to XMM5.
+const LOST: u32 = 0x003f_0f07
+/// The position of a register among the arguments, or 8.
+@inline
+fn arg_of(r: u8) -> u32 { if r == 1 { 0 } else if r == 2 { 1 } else if r == 8 { 2 } else if r == 9 { 3 } else if r >= 16 && r < 20 { (r - 12).to_u32() } else { 8 } }
+
+/// What one move does. `size` is in bytes.
+@derive(Copy, Eq)
+enum Does {
+    /// `to` gets the value of `from`, of which `size` bytes count.
+    Copy
+    /// `to` gets `from` plus `by`.
+    Add
+    /// `to` gets `to` minus the register `from`.
+    Take
+    /// `to` gets what is at `from` plus `by`.
+    Load
+    /// `size` bytes at `from` plus `by` are read, whatever for: `cmp dword ptr [rbp+0x30],1`.
+    Peek
+    /// `size` bytes of `from` go to `to` plus `by`. `from` can be `NO`: something else.
+    Store
+    /// `to` is a constant, `by`.
+    Set
+    /// `to` is something calculated.
+    Make
+    /// `from` is looked at.
+    Use
+    /// `to` is rounded down: a stack pointer that is aligned.
+    Align
+    /// `to` gets what is at the address `by` of the program.
+    Cell
+    /// Where a call goes: to `from`, or to what is at `from` plus `by` if `size` is 0.
+    Target
+}
+@derive(Copy)
+struct Move { does: Does, to: u8 = NO, from: u8 = NO, size: u8 = 8, by: i64 = 0 }
+
+/// What a temporary value of an instruction is.
+@derive(Copy, Eq)
+enum Held { Nothing, Register, Memory, Constant, Cell }
+@derive(Copy)
+struct Temp { at: u64, held: Held = .Nothing, reg: u8 = NO, size: u8 = 8, by: i64 = 0 }
+
+/// One instruction.
+@derive(Copy)
+struct Insn {
+    at: u32 = 0
+    len: u8 = 0
+    flags: u8 = 0
+    /// The register that CMOVcc writes, or leaves as it is.
+    either: u8 = NO
+    /// Registers read, and written so that nothing of the old value is left.
+    uses: u32 = 0
+    kills: u32 = 0
+    /// Registers written in any way.
+    writes: u32 = 0
+    /// Those of `writes` whose new value nobody reads, but for calls and returns.
+    idle: u32 = 0
+    /// Its moves, and where they end.
+    first: u32 = 0
+    end: u32 = 0
+    /// Of a call: its number in `Walk.calls`.
+    call: u32 = NONE
+}
+/// Flow never goes on to the next instruction.
+const ENDS: u8 = 1
+const CALLS: u8 = 2
+const RETURNS: u8 = 4
+/// Another instruction jumps here.
+const LANDS: u8 = 8
+/// It writes several registers at a time, or writes one for the sake of something else, such as POP, so an unread one means nothing.
+const LOOSE: u8 = 16
+/// It leaves the function: a jump to another one.
+const TAIL: u8 = 32
+/// It goes to places that are not known.
+const OPEN: u8 = 64
+/// `and [m],0` or `and [m],rax`: with nothing but zeros it does not matter what was there.
+const ANDS: u8 = 128
+
+@derive(Copy)
+struct Spaces { register: u32 = 0, unique: u32 = 0, code: u32 = 0 }
+fn Spaces.of(sla: sleigh.Sla) -> Spaces {
+    let s = Spaces { unique: sla.unique, code: sla.code }
+    if sla.register_named("RAX") is .Some(v) { s.register = v.space }
+    s
+}
+const VECTORS: u64 = 0x1200
+/// The register at an offset and how far into it, or `NO`. Flags and the like are none.
+@inline
+fn register_at(offset: u64) -> (u8, u64) {
+    if offset < 0x40 { return ((offset >> 3).to_u8(), offset & 7) }
+    if offset >= 0x80 && offset < 0xc0 { return ((offset >> 3).to_u8() - 8, offset & 7) }
+    if offset >= VECTORS && offset < VECTORS + 0x400 { return (16 + ((offset - VECTORS) >> 6).to_u8(), offset & 63) }
+    (NO, 0)
+}
+
+/// Turns p-code into moves.
+struct Splitter { temps: Vec<Temp> = [], maybe: bool = false }
+
+@inline
+priv fn Splitter.get(w: Splitter, s: Spaces, v: sleigh.Var) -> Temp {
+    if v.space == 0 { return Temp { at: 0, held: .Constant, by: v.offset.to_i64() } }
+    if v.space == s.register { let r = register_at(v.offset); return if r.0 == NO { Temp { at: 0 } } else { Temp { at: r.1, held: .Register, reg: r.0, size: std.num.min(v.size, 16).to_u8() } } }
+    if v.space == s.code { return Temp { at: 0, held: .Cell, by: v.offset.to_i64() } }
+    if v.space == s.unique { for t in w.temps { if t.at == v.offset { return Temp { at: 0, size: std.num.min(t.size.to_u32(), v.size).to_u8(), ..t } } } }
+    Temp { at: 0 }
+}
+/// What was read from a register is no longer there once it is written.
+@inline
+priv fn Splitter.forget(mut w: Splitter, r: u8) { for i in 0..w.temps.len() { if w.temps[i].reg == r { w.temps[i].held = .Nothing; w.temps[i].reg = NO } } }
+
+@inline
+priv fn look(mut n: Insn, mut out: Vec<Move>, t: Temp, size: u32) {
+    if t.reg == NO { return }
+    // The high half of a vector register, or AH.
+    out.push(Move { does: .Use, from: t.reg, size: if t.held is .Memory { 8 } else if t.at != 0 && t.reg >= 16 { 16 } else { std.num.min(t.size.to_u32(), size).to_u8() } })
+    if n.kills & (1 << t.reg.to_u32()) == 0 { n.uses = n.uses | (1 << t.reg.to_u32()) }
+}
+@inline
+priv fn read(mut n: Insn, r: u8) { if r != NO && n.kills & (1 << r.to_u32()) == 0 { n.uses = n.uses | (1 << r.to_u32()) } }
+
+/// Write a location. `t` says what it gets.
+priv fn Splitter.put(mut w: Splitter, s: Spaces, v: sleigh.Var, t: Temp, mut n: Insn, mut out: Vec<Move>) {
+    if v.space == s.unique {
+        let x = Temp { at: v.offset, held: t.held, reg: t.reg, size: std.num.min(t.size.to_u32(), v.size).to_u8(), by: t.by }
+        for i in 0..w.temps.len() { if w.temps[i].at == v.offset { w.temps[i] = x; return } }
+        if !(x.held is .Nothing) { w.temps.push(x) }
+        return
+    }
+    // To a fixed address.
+    if v.space == s.code { if t.reg != NO { look(mut n, mut out, t, v.size) }; return }
+    if v.space != s.register { return }
+    let r = register_at(v.offset)
+    if r.0 == NO { if t.held is .Register | .Memory { look(mut n, mut out, t, v.size) }; return }
+    let bit: u32 = 1 << r.0.to_u32()
+    // The same register, wider: what a write of 32 bits always does.
+    if t.held is .Register && t.reg == r.0 && t.at == 0 && t.by == 0 && t.size >= 4 && r.1 == 0 { return }
+    // Lanes behind the first of a vector register: a part of a copy, or an insertion.
+    if r.0 >= 16 && r.1 != 0 {
+        if t.reg != NO && t.reg != r.0 { read(mut n, t.reg) }
+        // All of the register then: the size says nothing about what is in it.
+        if !(t.held is .Constant) && out.len() > n.first.to_u64() { let k = out.len() - 1; if out[k].to == r.0 && out[k].does is .Copy | .Load { out[k].size = 16 } }
+        n.writes = n.writes | bit
+        return
+    }
+    let whole = r.1 == 0 && (v.size >= 4) && !w.maybe
+    let size = std.num.min(v.size, 16).to_u8()
+    match t.held {
+        .Register if t.at == 0 && v.size >= 4 && !w.maybe => { read(mut n, t.reg); out.push(Move { does: if t.by == 0 { .Copy } else { .Add }, to: r.0, from: t.reg, size: std.num.min(size, t.size), by: t.by }) }
+        .Memory if v.size >= 4 && !w.maybe => { read(mut n, t.reg); out.push(Move { does: .Load, to: r.0, from: t.reg, size: std.num.min(size, t.size), by: t.by }) }
+        .Cell if v.size == 8 && !w.maybe => out.push(Move { does: .Cell, to: r.0, by: t.by }),
+        .Constant if v.size >= 4 && !w.maybe => out.push(Move { does: .Set, to: r.0, size, by: t.by }),
+        _ => { if t.reg != NO { look(mut n, mut out, t, v.size) }; 
+            // `cmove eax,ecx` writes all of RAX here, but only 4 bytes come from somewhere.
+            out.push(Move { does: .Make, to: r.0, from: if whole { NO } else { r.0 }, size: if t.held is .Register | .Memory && t.size > 0 && t.size < size { t.size } else { size } }) }
+    }
+    w.forget(r.0)
+    n.writes = n.writes | bit
+    // A write of the lowest byte ends the old value as well. The other bytes stay, but a compiler does not want them: it writes `al` for a
+    // flag and then reads `eax` only because that is shorter.
+    if whole || r.1 == 0 && r.0 < 16 && !w.maybe { n.kills = n.kills | bit }
+}
+
+/// The moves of one instruction. Flow is the business of `Walk`.
+fn Splitter.split(mut w: Splitter, s: Spaces, p: sleigh.Pcode, mut n: Insn, mut out: Vec<Move>) {
+    w.temps.clear()
+    w.maybe = false
+    n.first = out.len().to_u32()
+    for k in 0..p.ops.len() {
+        let op = p.ops[k]
+        let at = op.first.to_u64()
+        let ins = at + op.outs.to_u64()
+        match op.code {
+            // COPY, INT_ZEXT
+            1 | 17 => { let t = w.get(s, p.vars[ins]); w.put(s, p.vars[at], t, mut n, mut out) }
+            // LOAD
+            2 => {
+                let a = w.get(s, p.vars[ins + 1])
+                let v = p.vars[at]
+                if a.held is .Register { look(mut n, mut out, a, 8); out.push(Move { does: .Peek, from: a.reg, size: std.num.min(v.size, 16).to_u8(), by: a.by }); w.put(s, v, Temp { at: 0, held: .Memory, reg: a.reg, size: std.num.min(v.size, 16).to_u8(), by: a.by }, mut n, mut out) }
+                else { if a.reg != NO { look(mut n, mut out, a, 8) }; w.put(s, v, Temp { at: 0 }, mut n, mut out) }
+            }
+            // STORE
+            3 => {
+                let a = w.get(s, p.vars[ins + 1])
+                let v = p.vars[ins + 2]
+                let t = w.get(s, v)
+                if a.reg != NO { if !(a.held is .Register && a.reg == RSP) { look(mut n, mut out, a, 8) } else { read(mut n, a.reg) } }
+                let plain = t.held is .Register && t.at == 0 && t.by == 0
+                if plain { read(mut n, t.reg) } else if t.reg != NO { look(mut n, mut out, t, v.size) }
+                if a.held is .Register { out.push(Move { does: .Store, to: a.reg, from: if plain { t.reg } else { NO }, size: std.num.min(v.size, 16).to_u8(), by: a.by }) } else if plain { look(mut n, mut out, t, v.size) }
+            }
+            // BRANCH and CBRANCH inside the instruction: what follows may not happen.
+            4 | 5 => { if op.code == 5 { let c = w.get(s, p.vars[ins + 1]); if c.reg != NO { look(mut n, mut out, c, 1) }; w.maybe = true } }
+            6 | 8 => { let t = w.get(s, p.vars[ins]); if t.reg != NO && t.reg != RSP { read(mut n, t.reg) }; if t.held is .Register | .Memory { out.push(Move { does: .Target, from: t.reg, size: if t.held is .Memory { 0 } else { 8 }, by: t.by }) } }
+            10 => {}
+            7 => {}
+            // INT_ADD, INT_SUB
+            19 | 20 => {
+                let v = p.vars[at]
+                let a = w.get(s, p.vars[ins])
+                let b = w.get(s, p.vars[ins + 1])
+                if v.size == 8 && a.held is .Register && a.at == 0 && a.size == 8 && b.held is .Constant { w.put(s, v, Temp { by: a.by.wrapping_add(if op.code == 19 { b.by } else { 0i64.wrapping_sub(b.by) }), ..a }, mut n, mut out); continue }
+                if v.size == 8 && op.code == 19 && a.held is .Constant && b.held is .Register && b.at == 0 && b.size == 8 { w.put(s, v, Temp { by: a.by.wrapping_add(b.by), ..b }, mut n, mut out); continue }
+                let r = if v.space == s.register { register_at(v.offset) } else { (NO, 0u64) }
+                if op.code == 20 && r.0 == RSP && a.reg == RSP && b.held is .Register && b.by == 0 { read(mut n, b.reg); read(mut n, RSP); out.push(Move { does: .Take, to: RSP, from: b.reg }); continue }
+                w.other(s, p, op, mut n, mut out)
+            }
+            // INT_AND of the stack pointer
+            27 => {
+                let v = p.vars[at]
+                let a = w.get(s, p.vars[ins])
+                if v.space == s.register && v.size == 8 && register_at(v.offset).0 == RSP && a.held is .Register && p.vars[ins + 1].space == 0 { read(mut n, a.reg); out.push(Move { does: .Align, to: RSP }); w.forget(RSP); n.writes = n.writes | 16; n.kills = n.kills | 16; continue }
+                if a.held is .Memory { let b = w.get(s, p.vars[ins + 1]); if b.held is .Register || b.held is .Constant && b.by == 0 { n.flags = n.flags | ANDS } }
+                w.other(s, p, op, mut n, mut out)
+            }
+            // INT_MULT by 1, in addresses with an index
+            32 => { if p.vars[ins + 1].space == 0 && p.vars[ins + 1].offset == 1 { let t = w.get(s, p.vars[ins]); w.put(s, p.vars[at], t, mut n, mut out) } else { w.other(s, p, op, mut n, mut out) } }
+            _ => w.other(s, p, op, mut n, mut out),
+        }
+    }
+    n.end = out.len().to_u32()
+    // Several general registers: DIV, MUL, CPUID, XCHG. One of them may only be there because the instruction does it.
+    let g = n.writes & 0xffef
+    if g & (g.wrapping_sub(1)) != 0 { n.flags = n.flags | LOOSE }
+}
+/// Any other op: it looks at its inputs and makes something.
+@inline
+priv fn Splitter.other(mut w: Splitter, s: Spaces, p: sleigh.Pcode, op: sleigh.Op, mut n: Insn, mut out: Vec<Move>) {
+    let at = op.first.to_u64()
+    let ins = at + op.outs.to_u64()
+    // The same whatever the register holds: `x ^ x`, `x - x`, comparisons with itself.
+    if op.ins == 2 && p.vars[ins] == p.vars[ins + 1] && (op.code >= 11 && op.code <= 16 || op.code == 20 || op.code == 23 || op.code == 26) {
+        if op.outs != 0 { w.put(s, p.vars[at], Temp { at: 0, held: .Constant }, mut n, mut out) }
+        return
+    }
+    for k in 0..op.ins.to_u64() { let v = p.vars[ins + k]; let t = w.get(s, v); if t.reg != NO { look(mut n, mut out, t, v.size) } }
+    if op.outs != 0 { w.put(s, p.vars[at], Temp { at: 0 }, mut n, mut out) }
+}

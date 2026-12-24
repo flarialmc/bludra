@@ -1,0 +1,274 @@
+namespace flow
+
+// Locked operations of ARM64 as one CALLOTHER each, for `Better.atomics`: the same operations that whole.blood makes for x86-64. There are three ways to
+// write them, and compilers use all:
+//
+// - One instruction of ARMv8.1: LDADD, LDCLR, LDEOR, LDSET, SWP, CAS.
+// - A call of a small function that asks which processor it is on: `__aarch64_ldadd4_acq_rel(1, p)`. clang does that for Android unless told
+//   otherwise, and the functions have no names in a stripped program. They are known by their code: such an instruction stands in them (`Facts.library`).
+// - A loop: LDAXR, what makes the new value, STLXR, and back if somebody else was there in between.
+//
+// What does not look exactly as expected stays as it is. How strongly memory is ordered is not shown, as Ghidra shows it for no plain access.
+
+/// The registers that are written, looked up once for a language.
+@derive(Default)
+struct Exclusive {
+    language: str = ""
+    known: bool = false
+    x0: sleigh.Var = sleigh.Var {}
+    sp: sleigh.Var = sleigh.Var {}
+    x30: sleigh.Var = sleigh.Var {}
+    pc: sleigh.Var = sleigh.Var {}
+    /// N, Z, C and V.
+    flags: [sleigh.Var; 4] = [sleigh.Var {}, sleigh.Var {}, sleigh.Var {}, sleigh.Var {}]
+    unique: u32 = 0
+    code: u32 = 0
+}
+/// One operation, whichever way it was written.
+@derive(Copy)
+struct Lock { id: u64, size: u32, at: u32, a: sleigh.Var, not: bool = false, b: sleigh.Var = sleigh.Var {}, gives: u32 }
+
+fn Exclusive.learn(mut x: Exclusive, env: ir.Env) {
+    if x.language == env.arch.id { return }
+    x.language = env.arch.id.clone()
+    x.unique = env.arch.machine.unique
+    x.code = env.arch.machine.code
+    let n: u32 = 0
+    for r in env.arch.machine.registers {
+        let v = sleigh.Var { offset: r.0.offset, space: r.0.space, size: r.0.size }
+        let k = n
+        n += 1
+        match r.1 {
+            "x0" => x.x0 = v,
+            "sp" => x.sp = v,
+            "x30" => x.x30 = v,
+            "pc" => x.pc = v,
+            "NG" => x.flags[0] = v,
+            "ZR" => x.flags[1] = v,
+            "CY" => x.flags[2] = v,
+            "OV" => x.flags[3] = v,
+            _ => n = k,
+        }
+    }
+    x.known = n == 8 && x.x30.offset == x.x0.offset + 240
+}
+/// The lowest `size` bytes of X0 to X30, or 0.
+@inline
+priv fn Exclusive.reg(x: Exclusive, r: u32, size: u32) -> sleigh.Var { if r == 31 { sleigh.Var { offset: 0, space: 0, size } } else { sleigh.Var { offset: x.x0.offset + 8 * r.to_u64(), space: x.x0.space, size } } }
+@inline
+priv fn Exclusive.temp(x: Exclusive, i: u64, size: u32) -> sleigh.Var { sleigh.Var { offset: TEMP + 0x40 + 0x10 * i, space: x.unique, size } }
+
+/// What a single instruction does, if it is one of these.
+fn Exclusive.single(x: Exclusive, w: u32) -> Option<Lock> {
+    let size = 1u32 << (w >> 30)
+    let (rs, rn, rt) = ((w >> 16) & 31, (w >> 5) & 31, w & 31)
+    if w & 0x3fa0_7c00 == 0x08a0_7c00 { return .Some(Lock { id: ir.COMPARE_EXCHANGE, size, at: rn, a: x.reg(rs, size), b: x.reg(rt, size), gives: rs }) }
+    if w & 0x3f20_0c00 != 0x3820_0000 { return .None }
+    let id = match (w >> 12) & 15 { 0 => ir.FETCH_ADD, 1 => ir.FETCH_AND, 2 => ir.FETCH_XOR, 3 => ir.FETCH_OR, 8 => ir.EXCHANGE, _ => return .None }
+    .Some(Lock { id, size, at: rn, a: x.reg(rs, size), not: (w >> 12) & 15 == 1, gives: rt })
+}
+/// The operation, and what it gives in its register.
+priv fn Exclusive.put(x: Exclusive, l: Lock, mut code: sleigh.Pcode) {
+    let a = l.a
+    if l.not { a = if l.a.space == 0 { sleigh.Var { offset: ~l.a.offset & num.mask(l.size), ..l.a } } else { let t = x.temp(1, l.size); push1(mut code, num.INT_NEGATE, t, l.a); t } }
+    let old = x.temp(0, l.size)
+    let first = code.vars.len().to_u32()
+    code.vars.push(old)
+    code.vars.push(sleigh.Var { offset: l.id, space: 0, size: 4 })
+    code.vars.push(if l.at == 31 { x.sp } else { x.reg(l.at, 8) })
+    code.vars.push(a)
+    let ins: u16 = 3
+    if l.id == ir.COMPARE_EXCHANGE { code.vars.push(l.b); ins += 1 }
+    code.ops.push(sleigh.Op { first, ins, outs: 1, code: num.CALLOTHER })
+    if l.gives != 31 { push1(mut code, if l.size == 8 { num.COPY } else { num.INT_ZEXT }, x.reg(l.gives, 8), old) }
+}
+
+/// The constant of AND, ORR and EOR with an immediate: a run of ones, turned and repeated. 0 if it is none.
+fn bit_mask(w: u32) -> u64 {
+    let (n, turn, ones) = ((w >> 22) & 1, (w >> 16) & 63, (w >> 10) & 63)
+    let all = (n << 6) | (~ones & 63)
+    if all < 2 { return 0 }
+    let size = 1u32 << (31 - all.leading_zeros())
+    let s = ones & (size - 1)
+    if s == size - 1 { return 0 }
+    let r = turn & (size - 1)
+    let e = (1u64 << (s + 1)) - 1
+    if r != 0 { e = ((e >> r) | (e << (size - r))) & (if size == 64 { ~0u64 } else { (1u64 << size) - 1 }) }
+    let k = size
+    while k < 64 { e |= e << k; k *= 2 }
+    e
+}
+/// `Rd = old op a` with a register or a number: the operation, whether `a` has to be turned over, `a`, Rd, and the opcode. `wide`: bytes of the registers.
+priv fn Exclusive.makes(x: Exclusive, w: u32, old: u32, wide: u32, size: u32) -> Option<(Lock, u32, u8)> {
+    if (w >> 31) != (if wide == 8 { 1u32 } else { 0 }) { return .None }
+    let (rm, rn, rd) = ((w >> 16) & 31, (w >> 5) & 31, w & 31)
+    let l = Lock { id: 0, size, at: 0, a: sleigh.Var {}, gives: old }
+    let (id, code, not) = match w & 0x7fe0_fc00 {
+        0x0b00_0000 => (ir.FETCH_ADD, num.INT_ADD, false), 0x4b00_0000 => (ir.FETCH_SUB, num.INT_SUB, false),
+        0x0a00_0000 => (ir.FETCH_AND, num.INT_AND, false), 0x0a20_0000 => (ir.FETCH_AND, num.INT_AND, true),
+        0x2a00_0000 => (ir.FETCH_OR, num.INT_OR, false), 0x2a20_0000 => (ir.FETCH_OR, num.INT_OR, true),
+        0x4a00_0000 => (ir.FETCH_XOR, num.INT_XOR, false), 0x4a20_0000 => (ir.FETCH_XOR, num.INT_XOR, true),
+        _ => (0u64, 0u8, false),
+    }
+    if id != 0 {
+        // The old value may stand on either side, but for a subtraction and one that is turned over.
+        let other = if rn == old { rm } else if rm == old && !not && code != num.INT_SUB { rn } else { return .None }
+        if other == old || other == rd || rd == 31 { return .None }
+        l.id = id; l.a = x.reg(other, size); l.not = not
+        return .Some((l, rd, code))
+    }
+    if rn != old || rd == 31 { return .None }
+    let k: u64 = 0
+    match w & 0x7f80_0000 {
+        0x1100_0000 | 0x5100_0000 => {
+            k = ((w >> 10) & 0xfff).to_u64()
+            if w & 0x40_0000 != 0 { k *= 4096 }
+            code = num.INT_ADD
+            id = ir.FETCH_ADD
+            if w & 0x4000_0000 != 0 { k = 0u64.wrapping_sub(k) }
+        }
+        0x1200_0000 => { k = bit_mask(w); code = num.INT_AND; id = ir.FETCH_AND }
+        0x3200_0000 => { k = bit_mask(w); code = num.INT_OR; id = ir.FETCH_OR }
+        0x5200_0000 => { k = bit_mask(w); code = num.INT_XOR; id = ir.FETCH_XOR }
+        _ => return .None,
+    }
+    if k == 0 { return .None }
+    l.id = id; l.a = sleigh.Var { offset: k, space: 0, size: wide }
+    .Some((l, rd, code))
+}
+@inline
+priv fn word(b: [u8], i: u64) -> u32 { if 4 * i + 4 <= b.len() { std.bytes.load_u32_le(b, 4 * i) } else { 0 } }
+/// The loop that begins with the LDXR or LDAXR `w` at `at`, whose bytes are `b`: how many of them it has, or 0. The ops from `first` on are replaced.
+priv fn Exclusive.round(x: Exclusive, at: u64, b: [u8], mut code: sleigh.Pcode, first: u32) -> u32 {
+    let w = word(b, 0)
+    let size = 1u32 << (w >> 30)
+    let wide = std.num.max(size, 4)
+    let (rn, old) = ((w >> 5) & 31, w & 31)
+    if old == 31 || old == rn { return 0 }
+    let i: u64 = 1
+    // In front of the write: a comparison with a way out, or what makes the new value.
+    let asked = 0u32
+    let out: u64 = 0
+    let want = sleigh.Var {}
+    let made: Option<(Lock, u32, u8)> = .None
+    let n = word(b, 1)
+    let away = word(b, 2)
+    if n & 0xff00_001f == (0x3500_0000 | old) || wide == 8 && n & 0xff00_001f == (0xb500_0000 | old) {
+        // Whether it is 0 needs no comparison.
+        want = sleigh.Var { offset: 0, space: 0, size: wide }
+        out = (at + 4).wrapping_add(branch19(n))
+        asked = 1
+        i = 2
+    } else if n & 31 == 31 && away & 0xff00_001f == 0x5400_0001 && (n >> 31) == (if wide == 8 { 1u32 } else { 0 }) && (n >> 5) & 31 == old {
+        let rm = (n >> 16) & 31
+        if n & 0x7fc0_0000 == 0x7100_0000 { want = sleigh.Var { offset: ((n >> 10) & 0xfff).to_u64(), space: 0, size: wide }; if want.offset & ~num.mask(size) != 0 { return 0 } }
+        else if rm == old { return 0 }
+        else if n & 0x7fe0_fc00 == 0x6b00_0000 && size >= 4 || n & 0x7fe0_fc00 == 0x6b20_0000 && size == 1 || n & 0x7fe0_fc00 == 0x6b20_2000 && size == 2 { want = x.reg(rm, size) }
+        else { return 0 }
+        out = (at + 8).wrapping_add(branch19(away))
+        asked = 2
+        i = 3
+    } else if x.makes(n, old, wide, size) is .Some(m) { made = .Some(m); i = 2 }
+    let store = word(b, i)
+    let (rs, new) = ((store >> 16) & 31, store & 31)
+    if store & 0x3fe0_7c00 != 0x0800_7c00 || (store >> 30) != (w >> 30) || (store >> 5) & 31 != rn || rs == 31 || rs == new || rs == rn || rs == old || new == old || new == rn { return 0 }
+    let back = word(b, i + 1)
+    if back & 0x7f00_001f != (0x3500_0000 | rs) || (at + 4 * (i + 1)).wrapping_add(branch19(back)) != at { return 0 }
+    let bytes = (4 * (i + 2)).to_u32()
+    if asked != 0 && (out >= at && out < at + bytes.to_u64() || want.space != 0 && want.offset == x.reg(rs, 4).offset) { return 0 }
+    if made is .Some(m) && (m.1 != new || m.1 == rn || m.0.a.space != 0 && m.0.a.offset == x.reg(rs, 4).offset) { return 0 }
+    if first.to_u64() < code.ops.len() { cut(mut code, first.to_u64()) }
+    let status = x.reg(rs, 8)
+    let zero = sleigh.Var { offset: 0, space: 0, size: 8 }
+    if asked == 0 {
+        let l = if made is .Some(m) { m.0 } else { Lock { id: ir.EXCHANGE, size, at: rn, a: x.reg(new, size), gives: old } }
+        l.at = rn
+        let whole = l.a
+        if l.a.space == 0 { l.a = sleigh.Var { offset: l.a.offset & num.mask(size), space: 0, size } }
+        x.put(l, mut code)
+        if made is .Some(m) {
+            // The new value stays in its register, with all of its bytes.
+            let a = if whole.space == 0 { sleigh.Var { offset: whole.offset & num.mask(wide), space: 0, size: wide } } else { sleigh.Var { size: wide, ..whole } }
+            if l.not { let t = x.temp(2, wide); push1(mut code, num.INT_NEGATE, t, a); a = t }
+            if wide == 8 { push2(mut code, m.2, x.reg(new, 8), x.reg(old, 8), a) }
+            else { let t = x.temp(3, wide); push2(mut code, m.2, t, x.reg(old, wide), a); push1(mut code, num.INT_ZEXT, x.reg(new, 8), t) }
+        }
+        push1(mut code, num.COPY, status, zero)
+        return bytes
+    }
+    x.put(Lock { id: ir.COMPARE_EXCHANGE, size, at: rn, a: if want.space == 0 { sleigh.Var { size, ..want } } else { want }, b: x.reg(new, size), gives: old }, mut code)
+    let p = x.reg(old, wide)
+    let q = want
+    if want.size != wide { q = x.temp(2, wide); push1(mut code, num.INT_ZEXT, q, want) }
+    if asked == 2 {
+        // The flags of the comparison, for whoever asks again behind it.
+        let d = x.temp(3, wide)
+        push2(mut code, num.INT_SUB, d, p, q)
+        push2(mut code, num.INT_SLESS, x.flags[0], d, sleigh.Var { offset: 0, space: 0, size: wide })
+        push2(mut code, num.INT_EQUAL, x.flags[1], p, q)
+        push2(mut code, num.INT_LESSEQUAL, x.flags[2], q, p)
+        push2(mut code, num.INT_SBORROW, x.flags[3], p, q)
+    }
+    let t = x.temp(4, 1)
+    push2(mut code, num.INT_NOTEQUAL, t, p, q)
+    let k = code.vars.len().to_u32()
+    code.vars.push(sleigh.Var { offset: out, space: x.code, size: 8 })
+    code.vars.push(t)
+    code.ops.push(sleigh.Op { first: k, ins: 2, outs: 0, code: num.CBRANCH })
+    push1(mut code, num.COPY, status, zero)
+    bytes
+}
+/// How far a conditional branch goes, from itself.
+@inline
+priv fn branch19(w: u32) -> u64 { (((w << 8).to_i32() >> 13).to_i64() * 4).to_u64() }
+
+/// Look at the instruction at `a`, whose ops begin at `first`. Gives its length: more than 4 if it is a loop that became one operation; and 0 if nothing was done.
+fn Tools.exclusive(mut w: Tools, env: ir.Env, a: ir.Addr, mut code: sleigh.Pcode, first: u32) -> u32 {
+    let off = a.offset.wrapping_sub(w.zone.first)
+    if a.space != w.zone.space || off >= w.zone.len || w.zone.len - off < 4 { return 0 }
+    let d: [u8] = env.memory.data
+    let i = std.bytes.load_u32_le(d, w.zone.at + off)
+    // B and BL; the instructions; LDXR and LDAXR.
+    let jumps = i & 0x7c00_0000 == 0x1400_0000
+    if !jumps && i & 0x3f20_0c00 != 0x3820_0000 && i & 0x3fa0_7c00 != 0x08a0_7c00 && i & 0x3fff_7c00 != 0x085f_7c00 { return 0 }
+    if jumps {
+        let h = ir.role_at(env.facts.library.locks, a.offset.wrapping_add((((i << 6).to_i32() >> 6).to_i64() * 4).to_u64()))
+        if h == 0 { return 0 }
+        w.lock.learn(env)
+        if !w.lock.known { return 0 }
+        let .Some(l) = w.lock.single(h) else { return 0 }
+        let calls = i >> 31 != 0
+        // What a call does besides: the address to come back to.
+        let last = code.ops.len() - 1
+        if last < first.to_u64() || code.ops[last].code != (if calls { num.CALL } else { num.BRANCH }) { return 0 }
+        cut(mut code, last)
+        w.lock.put(l, mut code)
+        if !calls {
+            push1(mut code, num.COPY, w.lock.pc, w.lock.x30)
+            let k = code.vars.len().to_u32()
+            code.vars.push(w.lock.pc)
+            code.ops.push(sleigh.Op { first: k, ins: 1, outs: 0, code: num.RETURN })
+        }
+        return 4
+    }
+    w.lock.learn(env)
+    if !w.lock.known { return 0 }
+    if i & 0x3fff_7c00 == 0x085f_7c00 {
+        let n = std.num.min(w.zone.len - off, 24)
+        if w.record { w.reads.push((a, n.to_u32())) }
+        return w.lock.round(a.offset, d[w.zone.at + off..w.zone.at + off + n], mut code, first)
+    }
+    let .Some(l) = w.lock.single(i) else { return 0 }
+    if first.to_u64() < code.ops.len() { cut(mut code, first.to_u64()) }
+    w.lock.put(l, mut code)
+    4
+}
+
+/// For `pkg/prove`, which runs the instructions themselves and has to know which of them became one operation: how many bytes from here on, or 0.
+pub fn lock_span(b: [u8]) -> u32 {
+    if b.len() < 4 { return 0 }
+    let w = std.bytes.load_u32_le(b, 0)
+    let x = Exclusive { x0: sleigh.Var { offset: 0, space: 1, size: 8 } }
+    if w & 0x3fff_7c00 == 0x085f_7c00 { let c = sleigh.Pcode.new(); return x.round(0x1000_0000, b, mut c, 0) }
+    if x.single(w) is .Some(_) { 4 } else { 0 }
+}

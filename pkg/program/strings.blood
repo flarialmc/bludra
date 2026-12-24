@@ -1,0 +1,157 @@
+namespace program
+
+// Texts in data: runs of readable characters that end with a zero.
+
+@derive(Copy)
+pub struct Text { pub rva: u32, pub size: u32, pub wide: bool }
+
+/// Fewer characters than this are not listed.
+pub const SHORTEST: u32 = 4
+
+@inline
+fn readable(c: u8) -> bool { (c >= ' ' && c < 0x7f) || c == '\n' || c == '\t' || c == '\r' }
+
+/// The length of the character at `i`, 0 if it is none. More than one byte only for well-formed UTF-8.
+@inline
+fn char_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 { return if readable(c) { 1 } else { 0 } }
+    let n: u64 = if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { return 0 }
+    if i + n > b.len() { return 0 }
+    for k in 1..n { if b[i + k] & 0xc0 != 0x80 { return 0 } }
+    n
+}
+
+/// The first place from `i` on where no text of either kind can be under way: behind two zeros, at an even place.
+fn quiet(b: [u8], i: u64) -> u64 {
+    let k = std.num.max((i + 1) & ~1u64, 2)
+    while k < b.len() && (b[k - 1] != 0 || b[k - 2] != 0) { k += 2 }
+    std.num.min(k, b.len())
+}
+
+/// Texts in `b`, which starts at `rva`, that begin from `from` up to `stop`, which are both the ends of `b` or `quiet`.
+fn texts(b: [u8], rva: u32, from: u64, stop: u64, mut out: Vec<Text>) {
+    let i = from
+    // Up to here two-byte characters were looked at and do not end as a text does. Starting later in them does not change that.
+    let tried = from
+    while i < stop {
+        // Two-byte characters: a readable byte and a zero, over and over.
+        if i >= tried && i % 2 == 0 && i + 1 < b.len() && b[i + 1] == 0 && readable(b[i]) {
+            let j = i
+            while j + 1 < b.len() && b[j + 1] == 0 && readable(b[j]) { j += 2 }
+            if j - i >= SHORTEST.to_u64() * 2 && j + 1 < b.len() && b[j] == 0 && b[j + 1] == 0 { out.push(Text { rva: rva + i.to_u32(), size: (j - i).to_u32(), wide: true }); i = j; continue }
+            tried = j
+        }
+        let j = i
+        let chars: u32 = 0
+        while j < b.len() { let n = char_len(b, j); if n == 0 { break }; j += n; chars += 1 }
+        if chars >= SHORTEST && j < b.len() && b[j] == 0 { out.push(Text { rva: rva + i.to_u32(), size: (j - i).to_u32(), wide: false }) }
+        i = j + 1
+    }
+}
+
+const PART: u64 = 1 << 20
+
+@derive(Copy)
+struct Part { section: u64, from: u64, to: u64 }
+
+/// All texts of sections without code, by address.
+pub fn strings(m: Image, d: [u8]) -> Vec<Text> needs { std.tasks.Tasks } {
+    let parts: Vec<Part> = []
+    let reloc = m.dirs[RELOCATIONS].rva
+    let table = m.dirs[EXCEPTIONS].rva
+    for k in 0..m.sections.len() {
+        let s = m.sections[k]
+        // Tables of numbers have no texts, only accidents.
+        if s.stored == 0 || s.flags & EXECUTE != 0 || reloc == s.rva || table == s.rva { continue }
+        let b = d[s.at..s.at + s.stored.to_u64()]
+        let at: u64 = 0
+        while at < b.len() { let to = quiet(b, at + PART); parts.push(Part { section: k, from: at, to }); at = to }
+    }
+    let found = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let s = m.sections[p.section]
+        let out: Vec<Text> = []
+        texts(d[s.at..s.at + s.stored.to_u64()], s.rva, p.from, p.to, mut out)
+        move out
+    }
+    let all: Vec<Text> = []
+    for f in found { all.append_copy(f) }
+    all.sort_by { a, b => a.rva.cmp(b.rva) }
+    move all
+}
+
+/// The characters of a text as UTF-8.
+pub fn text_of(b: [u8], size: u32, wide: bool, mut out: std.bytes.Bytes) {
+    let n = std.num.min(size.to_u64(), b.len())
+    if !wide { out.push_bytes(b[0..n]); return }
+    let i: u64 = 0
+    while i + 1 < n { out.push_byte(b[i]); i += 2 }
+}
+
+/// What is most likely no accident in a table of numbers: a text that something mentions, that is longer than `CHANCE`, or that stands next to
+/// one of these, as the compiler lays them out. And besides, texts that begin inside of another one, or in code, where an instruction or a
+/// pointer has their address.
+fn chosen(m: Image, d: [u8], s: Survey, all: [Text]) -> Vec<Text> {
+    let used: Vec<bool> = Vec.filled(all.len(), false)
+    let inner: Vec<Text> = []
+    let k: u64 = 0
+    for round in 0..2u64 {
+        k = 0
+        let last = NONE
+        for i in 0..PILES {
+            for w in (if round == 0 { s.piles[i].view_of() } else { s.derived[i].view_of() }) {
+                let r = ref_of(i, s.shift, w)
+                if r.kind <= JUMP || r.kind >= INDEXED { continue }
+                while k < all.len() && all[k].rva + all[k].size <= r.to { k += 1 }
+                if k < all.len() && all[k].rva <= r.to {
+                    used[k] = true
+                    // Reading a few bytes in the middle is how short texts are compared and copied, not a text of its own.
+                    let off = r.to - all[k].rva
+                    if off == 0 || off >= all[k].size || r.to == last || !(r.kind == ADDRESS || r.kind == POINTER || r.kind == ARGUMENT) { continue }
+                    let left = all[k].size - off
+                    let b = m.bytes(d, r.to)
+                    if b.len() < left.to_u64() { continue }
+                    if (if all[k].wide { off % 2 != 0 || left < SHORTEST * 2 } else { left < SHORTEST || b[0] & 0xc0 == 0x80 }) { continue }
+                    last = r.to
+                    inner.push(Text { rva: r.to, size: left, wide: all[k].wide })
+                } else if (r.kind == ADDRESS || r.kind == POINTER) && r.to != last && m.is_code(r.to) && !covered(s.functions, s.pieces, r.to) {
+                    let b = m.bytes(d, r.to)
+                    let n: u64 = 0
+                    while n < b.len() && readable(b[n]) { n += 1 }
+                    if n >= SHORTEST.to_u64() && n < b.len() && b[n] == 0 { last = r.to; inner.push(Text { rva: r.to, size: n.to_u32(), wide: false }) }
+                }
+            }
+        }
+    }
+    for i in 0..all.len() { if (if all[i].wide { all[i].size / 2 } else { all[i].size }) > CHANCE || (!used[i] && is_word(m.bytes(d, all[i].rva), all[i])) { used[i] = true } }
+    let out: Vec<Text> = []
+    for i in 0..all.len() {
+        let t = all[i]
+        if used[i] || (i > 0 && used[i - 1] && between(all[i - 1], t) <= CLOSE) || (i + 1 < all.len() && used[i + 1] && between(t, all[i + 1]) <= CLOSE) { out.push(t) }
+    }
+    out.append_copy(inner)
+    out.sort_by { a, b => a.rva.cmp(b.rva) }
+    let one: Vec<Text> = []
+    for t in out { if one.is_empty() || one[one.len() - 1].rva != t.rva { one.push(t) } }
+    move one
+}
+/// A word in one case, or six letters, digits and underscores. In 58 MB of numbers some 70 of these are to be expected by accident; of all
+/// texts with four characters, thousands.
+fn is_word(b: [u8], t: Text) -> bool {
+    let step: u64 = if t.wide { 2 } else { 1 }
+    // Sections of a damaged program can lie over each other: then what is there may be shorter.
+    let n = std.num.min(t.size.to_u64(), b.len()) / step
+    let low: u64 = 0
+    let high: u64 = 0
+    let other: u64 = 0
+    for i in 0..n {
+        let c = b[i * step]
+        if c >= 'a' && c <= 'z' { low += 1 } else if c >= 'A' && c <= 'Z' { if i > 0 && low > 0 { other += 1 }; high += 1 } else if (c >= '0' && c <= '9') || c == '_' { other += 1 } else { return false }
+    }
+    n >= 6 || (other == 0 && (low == 0 || high <= 1))
+}
+/// As many readable characters in front of a zero turn up in tables of numbers by accident.
+const CHANCE: u32 = 8
+fn between(a: Text, b: Text) -> u32 { if b.rva > a.rva + a.size { b.rva - (a.rva + a.size) } else { 0 } }
+/// Between two texts there are the zeros of the first one and what aligns the second.
+const CLOSE: u32 = 16

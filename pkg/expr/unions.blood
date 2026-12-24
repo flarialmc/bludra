@@ -1,0 +1,663 @@
+namespace expr
+
+// Which field of a union an access means, worked out when it is first asked for: every field is tried against the operations
+// around that edge between a varnode and an op. Structures with one field and arrays with one element are treated alike.
+// facing.blood keeps the choices. Ported from unionresolve.cc, funcdata.cc, and the functions of type.cc that take an op.
+//
+// `slot` is the input of the op, or -1 for its output.
+
+/// A field of a structure or union that part of it lies in: its number, its type, and where the part starts in it.
+@derive(Copy, Eq)
+pub struct Cut { pub field: u32 = 0, pub ty: u32 = ir.NONE, pub off: i64 = 0 }
+
+/// The union, structure or array itself, for one, a pointer to one or a part of one.
+priv fn base_of(f: types.Factory, ty: u32) -> u32 {
+    let t = f.at(ty)
+    if t.meta == types.TYPE_PTR { t.elem } else { if t.meta == types.TYPE_PARTIALUNION { t.parent } else { ty } }
+}
+
+// ---- Choices that were made
+
+priv fn look_up<R: ir.Reader>(fd: R, e: Edge) -> Option<ir.UnionChoice> {
+    let bare = fd.plain()
+    fd.see_state()
+    let i = bare.union_choice(e.id, e.encoding, e.time)
+    if i == ir.NONE { .None } else { .Some(bare.unions[i]) }
+}
+/// `Funcdata::getUnionResolution`: the choice for an edge, whatever its size.
+pub fn find_union_choice<R: ir.Reader>(fd: R, ty: u32, op: u32, slot: i32) -> Option<ir.UnionChoice> { look_up(fd, edge_of(fd.plain(), ty, op, slot)) }
+/// `Funcdata::getUnionField`: the choice for an edge, if its type is as big as `ty`.
+pub fn get_union_choice<R: ir.Reader>(fd: R, ty: u32, op: u32, slot: i32) -> Option<ir.UnionChoice> {
+    let bare = fd.plain()
+    let .Some(c) = find_union_choice(fd, ty, op, slot) else { return .None }
+    if bare.types.at(c.resolved).size == bare.types.at(ty).size { .Some(c) } else { .None }
+}
+/// An edge for a choice that holds for every access at an address. Only the low half of the address counts, as in the original.
+priv fn edge_at(fd: ir.Fd, ty: u32, addr: ir.Addr) -> Edge { Edge { encoding: 0x2000, time: addr.offset.to_u32(), ..edge_of(fd, ty, 0, 0) } }
+/// `getAddressBasedUnionField`: a choice the user made for all accesses at an address.
+pub fn get_union_choice_at<R: ir.Reader>(fd: R, ty: u32, addr: ir.Addr) -> Option<ir.UnionChoice> { look_up(fd, edge_at(fd.plain(), ty, addr)) }
+/// `setAddressBasedUnionField`: false if there is a locked choice.
+pub fn set_union_choice_at(mut fd: ir.Fd, ty: u32, addr: ir.Addr, c: ir.UnionChoice) -> bool {
+    let e = edge_at(fd, ty, addr)
+    if look_up(fd, e) is .Some(old) && old.lock { return false }
+    fd.put_union_choice(ir.UnionChoice { type_id: e.id, encoding: e.encoding, time: e.time, ..c })
+    true
+}
+/// `inheritUnionFieldPtr`: give an edge with a pointer the choice of one with the value itself. The field, or -1.
+pub fn inherit_union_choice_ptr(mut fd: ir.Fd, ptr: u32, op: u32, slot: i32, old: u32, old_slot: i32) -> i32 {
+    let to = if slot < 0 && fd.o(old).is_marker() { 0 } else { slot }
+    let .Some(c) = find_union_choice(fd, fd.types.depend(ptr, 0), old, old_slot) else { return -1 }
+    let now = make_choice(mut fd, ptr, c.field)
+    let _ = set_union_choice(mut fd, ptr, op, to, now)
+    c.field
+}
+
+// ---- The type an access sees
+
+/// `Datatype::resolveInFlow`: the type an access means by `ty`, choosing now if that was not done yet. A type that has no such
+/// choice to make is given back.
+pub fn resolve_in_flow(mut fd: ir.Fd, env: ir.Env, mut w: UnionWork, ty: u32, op: u32, slot: i32) -> u32 fails { ir.Lowlevel } {
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return ty }
+    let meta = fd.types.at(ty).meta
+    if meta == types.TYPE_PTR && fd.types.at(fd.types.at(ty).elem).meta != types.TYPE_UNION { return ty }
+    // A choice for a part of a union can have no type, if no piece of the field fits. The original follows the null pointer here.
+    if find_union_choice(fd, ty, op, slot) is .Some(c) {
+        // With types that no person has looked at this happens, and bytes of which nothing is said are the answer.
+        if c.resolved == ir.NONE && env.options.better.imports { return fd.types.base(fd.types.at(ty).size, types.TYPE_UNKNOWN) }
+        if c.resolved == ir.NONE { fail ir.Lowlevel { why: "Part of a union has no data-type; the original crashes here" } }
+        if fd.types.at(c.resolved).size == fd.types.at(ty).size { return c.resolved }
+    }
+    if meta == types.TYPE_STRUCT || meta == types.TYPE_ARRAY {
+        let c = make_choice(mut fd, ty, single_component(fd, ty, op, slot))
+        let _ = set_union_choice(mut fd, ty, op, slot, c)
+        return c.resolved
+    }
+    if meta == types.TYPE_PARTIALUNION { return resolve_part(mut fd, env, mut w, ty, op, slot)? }
+    if get_union_choice_at(fd, ty, fd.op_addr(op)) is .Some(c) {
+        let now = make_choice(mut fd, ty, c.field)
+        // Only a union itself inherits the lock and the type as they are.
+        let _ = set_union_choice(mut fd, ty, op, slot, if meta == types.TYPE_PTR { now } else { c })
+        return now.resolved
+    }
+    let c = w.score(mut fd, env, ty, op, slot)?
+    let _ = set_union_choice(mut fd, ty, op, slot, c)
+    c.resolved
+}
+/// `TypePartialUnion::resolveInFlow`.
+priv fn resolve_part(mut fd: ir.Fd, env: ir.Env, mut w: UnionWork, ty: u32, op: u32, slot: i32) -> u32 fails { ir.Lowlevel } {
+    let size = fd.types.at(ty).size
+    let now = fd.types.at(ty).parent
+    let off = fd.types.at(ty).offset.to_i64()
+    while now != ir.NONE && fd.types.at(now).size > size {
+        // What the parts are looked for in is a union or a part of one.
+        now = match resolve_truncation(mut fd, env, mut w, now, off, op, slot)? { .Some(c) => fd.types.exact_piece(c.ty, c.off.to_i32(), size), .None => ir.NONE }
+        off = 0
+    }
+    if now == ir.NONE || fd.types.at(now).size != size { now = fd.types.at(ty).stripped }
+    // `updateUnionField`.
+    if find_union_choice(fd, ty, op, slot) is .Some(c) { fd.put_union_choice(ir.UnionChoice { resolved: now, ..c }) }
+    now
+}
+/// `TypeStruct::scoreSingleComponent`: -1 if the op handles the structure or array as such, 0 if it means the only component.
+priv fn single_component(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> i32 {
+    let bare = fd.plain()
+    let o = bare.ops[op]
+    if o.code == ir.opc.COPY || o.code == ir.opc.INDIRECT {
+        let vn = if slot == 0 { o.out } else { bare.input(op, 0) }
+        return if bare.vars[vn].is_type_lock() && fd.ty(vn) == ty { -1 } else { 0 }
+    }
+    if (o.code == ir.opc.LOAD && slot == -1) || (o.code == ir.opc.STORE && slot == 2) {
+        let vn = bare.input(op, 1)
+        if !bare.vars[vn].is_type_lock() { return 0 }
+        let t = bare.types.at(fd.read_type(vn, op))
+        return if t.meta == types.TYPE_PTR && t.elem == ty { -1 } else { 0 }
+    }
+    if o.is_call() {
+        let i = fd.get_call_specs(op)
+        if i == ir.NONE { return 0 }
+        let p = bare.calls[i].proto
+        if slot >= 1 && p.input_locked() { return if slot.to_u64() <= p.ins.len() && p.ins[(slot - 1).to_u64()].ty == ty { -1 } else { 0 } }
+        if slot < 0 && p.output_locked() && p.out.ty == ty { return -1 }
+    }
+    0
+}
+/// `Datatype::findTruncation`: the field that `size` bytes at `off` of `ty` lie in, as far as that is known.
+pub fn find_truncation(fd: ir.Fd, ty: u32, off: i64, size: i32, op: u32, slot: i32) -> Option<Cut> {
+    let t = fd.types.at(ty)
+    if t.meta == types.TYPE_PARTIALUNION { return find_truncation(fd, t.parent, off + t.offset.to_i64(), size, op, slot) }
+    if t.meta != types.TYPE_UNION {
+        let .Some(c) = fd.types.field_holding(ty, off, size) else { return .None }
+        return .Some(Cut { field: c.0, ty: t.fields[c.0].ty, off: c.1 })
+    }
+    let .Some(c) = find_union_choice(fd, ty, op, slot) else { return .None }
+    if c.field < 0 { return .None }
+    let r = cut(fd.types, ty, c.field, off)
+    if r.off + size.to_i64() > fd.types.at(r.ty).size.to_i64() { .None } else { .Some(r) }
+}
+priv fn cut(f: types.Factory, ty: u32, field: i32, off: i64) -> Cut { let x = f.at(ty).fields[field.to_u32()]; Cut { field: field.to_u32(), ty: x.ty, off: off - x.offset.to_i64() } }
+/// `Datatype::resolveTruncation`: the field that an access to part of a union means, `off` bytes in, choosing now if that was not
+/// done yet. `None` for the whole, and for anything but a union. A SUBPIECE keeps its choice in slot 1.
+pub fn resolve_truncation(mut fd: ir.Fd, env: ir.Env, mut w: UnionWork, ty: u32, off: i64, op: u32, slot: i32) -> Option<Cut> fails { ir.Lowlevel } {
+    let meta = fd.types.at(ty).meta
+    if meta == types.TYPE_PARTIALUNION {
+        let from = off + fd.types.at(ty).offset.to_i64()
+        return resolve_truncation(mut fd, env, mut w, fd.types.at(ty).parent, from, op, slot)?
+    }
+    if meta != types.TYPE_UNION { return .None }
+    let known = find_union_choice(fd, ty, op, slot)
+    if known is .None {
+        known = get_union_choice_at(fd, ty, fd.op_addr(op))
+        if known is .Some(c) { let _ = set_union_choice(mut fd, ty, op, slot, c) }
+    }
+    if known is .Some(c) { return if c.field < 0 { .None } else { .Some(cut(fd.types, ty, c.field, off)) } }
+    let piece = fd.ops[op].code == ir.opc.SUBPIECE && slot == 1
+    let c = if piece { w.score_piece(mut fd, env, ty, off.to_i32(), op)? } else { w.score_part(mut fd, env, ty, off.to_i32(), op, slot)? }
+    let _ = set_union_choice(mut fd, ty, op, slot, c)
+    if c.field < 0 { return .None }
+    let r = cut(fd.types, ty, c.field, off)
+    // Only fields that fit exactly are tried for a SUBPIECE.
+    if piece { r.off = 0 }
+    .Some(r)
+}
+
+// ---- Trying the fields
+
+/// Trials after which no further round is made, rounds, and trials after which everything stops.
+priv const THRESHOLD: u32 = 256
+priv const MAX_PASSES: u32 = 6
+priv const MAX_TRIALS: u32 = 1024
+
+/// ScoreUnionFields::Trial: field `index` would give `vn` the type `ty`. Does that suit the op that reads it in `slot`, or, if `op`
+/// is `NONE`, the one that writes it? `max` is the size of the array behind a pointer, 0 if it is not known.
+@derive(Copy)
+struct Trial { vn: u32, op: u32, slot: i32, ty: u32, index: u32, max: i32 }
+
+/// Ghidra's ScoreUnionFields. Keep one and use it again: it only allocates to grow.
+@derive(Default)
+pub struct UnionWork {
+    pub scores: Vec<i32> = []
+    /// Type each field gives; entry 0 is the whole.
+    priv kinds: Vec<u32> = []
+    priv trials: Vec<Trial> = []
+    priv next: Vec<Trial> = []
+    /// Varnodes seen with each field: a hash table of `vn << 32 | index`, plus 1, and the places in use.
+    priv seen: Vec<u64> = []
+    priv used: Vec<u32> = []
+    priv base: u32 = 0
+}
+
+/// A composite, code or floating point: nothing to do arithmetic with.
+@inline
+priv fn is_lump(m: u8) -> bool { m == types.TYPE_ARRAY || m == types.TYPE_STRUCT || m == types.TYPE_UNION || m == types.TYPE_CODE || m == types.TYPE_FLOAT }
+/// `TypeOpSubpiece::computeByteOffsetForComposite`.
+priv fn low_byte(fd: ir.Fd, op: u32) -> i32 {
+    let v = fd.vars[fd.input(op, 0)]
+    let low = fd.vars[fd.input(op, 1)].off(fd).to_i32()
+    if fd.is_big_endian(v.space) { v.size.to_i32() - fd.vars[fd.ops[op].out].size.to_i32() - low } else { low }
+}
+
+priv fn UnionWork.start(mut w: UnionWork, f: types.Factory, base: u32) {
+    w.base = base
+    w.scores.clear()
+    w.kinds.clear()
+    w.trials.clear()
+    w.next.clear()
+    for i in w.used { w.seen[i] = 0 }
+    w.used.clear()
+    for i in 0..=f.at(base).fields.len() { let _ = i; w.scores.push(0); w.kinds.push(ir.NONE) }
+}
+/// Note that `vn` was reached with field `index`. False if it was before.
+priv fn UnionWork.visit(mut w: UnionWork, vn: u32, index: u32) -> bool {
+    if w.used.len() * 2 >= w.seen.len() {
+        let old = std.mem.take(mut w.seen)
+        let size = if old.len() == 0 { 256 } else { old.len() * 2 }
+        for i in 0..size { let _ = i; w.seen.push(0) }
+        w.used.clear()
+        for k in old { if k != 0 { let _ = w.enter(k) } }
+    }
+    w.enter(((vn.to_u64() << 32) | index.to_u64()) + 1)
+}
+priv fn UnionWork.enter(mut w: UnionWork, key: u64) -> bool {
+    let top = w.seen.len() - 1
+    let i = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) & top
+    while w.seen[i] != 0 {
+        if w.seen[i] == key { return false }
+        i = (i + 1) & top
+    }
+    w.seen[i] = key
+    w.used.push(i.to_u32())
+    true
+}
+
+/// Score a union, or a pointer to one, for an edge.
+fn UnionWork.score(mut w: UnionWork, mut fd: ir.Fd, env: ir.Env, ty: u32, op: u32, slot: i32) -> ir.UnionChoice fails { ir.Lowlevel } {
+    let base = base_of(fd.types, ty)
+    if is_simple(fd, base, op, slot, ty) { return ir.UnionChoice { resolved: ty, base } }
+    w.start(fd.types, base)
+    let t = fd.types.at(ty)
+    let size = t.size
+    let word = if t.meta == types.TYPE_PTR { t.word } else { 0 }
+    let vn = if slot < 0 { fd.ops[op].out } else { fd.input(op, slot.to_u64()) }
+    let from = if slot < 0 { ir.NONE } else { op }
+    let fits = fd.vars[vn].size.to_i32() == size
+    if fits { w.trials.push(Trial { vn, op: from, slot, ty, index: 0, max: 0 }) } else { w.scores[0] -= 10 }
+    w.kinds[0] = ty
+    let c = fd.ops[op].code
+    // Knowing no better, take a field, unless this may be arithmetic with the pointer.
+    if word == 0 || c == ir.opc.INT_ADD || c == ir.opc.PTRADD || c == ir.opc.PTRSUB || c == ir.opc.STORE || c == ir.opc.LOAD { w.scores[0] -= 1 }
+    let _ = w.visit(vn, 0)
+    for i in 1..w.kinds.len() {
+        let x = fd.types.at(base).fields[i - 1].ty
+        let max: i32 = 0
+        if word != 0 {
+            // The array behind the pointer is forgotten, but not its size.
+            if fd.types.at(x).meta == types.TYPE_ARRAY || fd.types.at(x).size < fd.types.at(base).size { max = fd.types.at(x).size }
+            x = fd.types.pointer_strip_array(size, x, word)
+        }
+        if fd.vars[vn].size.to_i32() != fd.types.at(x).size { w.scores[i] -= 10 }
+        else { w.trials.push(Trial { vn, op: from, slot, ty: x, index: i.to_u32(), max }) }
+        w.kinds[i] = x
+        let _ = w.visit(vn, i.to_u32())
+    }
+    w.run(mut fd, env)?
+    w.best()
+}
+/// Score a union for a SUBPIECE that takes `off` bytes off it. Only fields of exactly that place and size count.
+fn UnionWork.score_piece(mut w: UnionWork, mut fd: ir.Fd, env: ir.Env, ty: u32, off: i32, op: u32) -> ir.UnionChoice fails { ir.Lowlevel } {
+    let vn = fd.ops[op].out
+    let size = fd.vars[vn].size.to_i32()
+    w.start(fd.types, ty)
+    w.kinds[0] = ty
+    w.scores[0] = -10
+    for i in 1..w.kinds.len() {
+        let x = fd.types.at(ty).fields[i - 1].ty
+        w.kinds[i] = x
+        if fd.types.at(x).size != size || fd.types.at(ty).fields[i - 1].offset != off { w.scores[i] = -10 } else { w.push_down(fd, vn, x, i.to_u32(), 0) }
+    }
+    std.mem.swap(mut w.trials, mut w.next)
+    if w.trials.len() > 1 { w.run(mut fd, env)? }
+    let c = w.best()
+    c.resolved = fd.types.exact_piece(c.resolved, off, size)
+    c
+}
+/// Score a union for an op that reads or writes only a part of it.
+fn UnionWork.score_part(mut w: UnionWork, mut fd: ir.Fd, env: ir.Env, ty: u32, off: i32, op: u32, slot: i32) -> ir.UnionChoice fails { ir.Lowlevel } {
+    if is_simple(fd, ty, op, slot, ty) { return ir.UnionChoice { resolved: ty, base: ty } }
+    let vn = if slot < 0 { fd.ops[op].out } else { fd.input(op, slot.to_u64()) }
+    w.start(fd.types, ty)
+    w.kinds[0] = ty
+    w.scores[0] = -10
+    for i in 1..w.kinds.len() {
+        let x = fd.types.at(ty).fields[i - 1].ty
+        w.kinds[i] = x
+        let part = w.truncate(fd, x, vn, off - fd.types.at(ty).fields[i - 1].offset, i.to_u32())
+        if part == ir.NONE { continue }
+        w.trials.push(Trial { vn, op: if slot < 0 { ir.NONE } else { op }, slot, ty: part, index: i.to_u32(), max: 0 })
+        let _ = w.visit(vn, i.to_u32())
+    }
+    if w.trials.len() > 1 { w.run(mut fd, env)? }
+    let c = w.best()
+    c.resolved = fd.types.exact_piece(c.resolved, off, fd.vars[vn].size.to_i32())
+    c
+}
+/// `computeBestIndex`: the first of the best.
+priv fn UnionWork.best(w: UnionWork) -> ir.UnionChoice {
+    let at: u64 = 0
+    for i in 1..w.scores.len() { if w.scores[i] > w.scores[at] { at = i } }
+    ir.UnionChoice { resolved: w.kinds[at], base: w.base, field: at.to_i32() - 1 }
+}
+/// `testSimpleCases`: edges where the union stays whole.
+priv fn is_simple(fd: ir.Fd, base: u32, op: u32, slot: i32, ty: u32) -> bool {
+    if slot < 0 { return fd.ops[op].is_marker() || fd.types.at(ty).meta == types.TYPE_PTR }
+    if fd.types.at(ty).meta != types.TYPE_PTR { return false }
+    // `testArrayArithmetic`: stepping over whole unions.
+    let size = fd.types.at(base).size.to_i64().to_u64()
+    let c = fd.ops[op].code
+    if c == ir.opc.PTRADD { return fd.vars[fd.input(op, 2)].off(fd) >= size }
+    if c != ir.opc.INT_ADD { return false }
+    let v = fd.vars[fd.input(op, 1 - slot.to_u64())]
+    if v.is_constant() { return v.off(fd) >= size }
+    if !v.is_written() || fd.ops[v.def].code != ir.opc.INT_MULT { return false }
+    let k = fd.vars[fd.input(v.def, 1)]
+    k.is_constant() && k.off(fd) >= size
+}
+
+priv fn UnionWork.run(mut w: UnionWork, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let count: u32 = 0
+    for pass in 1..=MAX_PASSES {
+        if w.trials.len() == 0 || count > THRESHOLD { return }
+        let last = pass == MAX_PASSES
+        for i in 0..w.trials.len() {
+            count += 1
+            if count > MAX_TRIALS { break }
+            let t = w.trials[i]
+            if t.op == ir.NONE { w.fit_up(mut fd, env, t, last) } else { w.fit_down(mut fd, t, last)? }
+        }
+        if last { return }
+        std.mem.swap(mut w.trials, mut w.next)
+        w.next.clear()
+    }
+}
+/// `newTrialsDown`: `vn` has type `ty`, so try that on everything that reads it.
+priv fn UnionWork.push_down(mut w: UnionWork, fd: ir.Fd, vn: u32, ty: u32, index: u32, max: i32) {
+    let bare = fd.plain()
+    if !w.visit(vn, index) { return }
+    if bare.vars[vn].is_type_lock() {
+        let lock = def_type(fd, vn)
+        if !bare.types.at(lock).has(types.T_NEEDS_RESOLUTION) { w.scores[index] += score_locked(bare.types, ty, lock); return }
+    }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = bare.reader(it)
+        it = bare.next_descend(it)
+        w.next.push(Trial { vn, op, slot: fd.get_slot(op, vn).to_i32(), ty, index, max })
+    }
+}
+/// `newTrials`: input `slot` of `op` has type `ty`, so try that on what writes it and everything else that reads it.
+priv fn UnionWork.push_around(mut w: UnionWork, fd: ir.Fd, op: u32, slot: u64, ty: u32, index: u32, max: i32) {
+    let bare = fd.plain()
+    let vn = bare.input(op, slot)
+    if !w.visit(vn, index) { return }
+    if bare.vars[vn].is_type_lock() {
+        let lock = fd.read_type(vn, op)
+        if !bare.types.at(lock).has(types.T_NEEDS_RESOLUTION) { w.scores[index] += score_locked(bare.types, ty, lock); return }
+    }
+    w.next.push(Trial { vn, op: ir.NONE, slot: -1, ty, index, max })
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let to = bare.reader(it)
+        it = bare.next_descend(it)
+        let s = fd.get_slot(to, vn)
+        if to != op || s != slot { w.next.push(Trial { vn, op: to, slot: s.to_i32(), ty, index, max }) }
+    }
+}
+
+/// `scoreLockedType`: how well a type suits one that is fixed.
+priv fn score_locked(f: types.Factory, ty: u32, lock: u32) -> i32 {
+    let score: i32 = if ty == lock { 5 } else { 0 }
+    let a = ty
+    let b = lock
+    while f.at(a).meta == types.TYPE_PTR && f.at(b).meta == types.TYPE_PTR { score += 5; a = f.at(a).elem; b = f.at(b).elem }
+    let m = f.at(a).meta
+    let n = f.at(b).meta
+    if m == n { return score + (if is_lump(m) && m != types.TYPE_FLOAT { 10 } else { 3 }) }
+    let near = (m == types.TYPE_INT && n == types.TYPE_UINT) || (m == types.TYPE_UINT && n == types.TYPE_INT)
+    score - (if near { 1 } else { 5 }) - (if f.at(a).size != f.at(b).size { 2 } else { 0 })
+}
+/// `scoreParameter` for a slot from 0, and `scoreReturnType` for -1.
+priv fn score_call(f: types.Factory, ty: u32, p: proto.Func, slot: i32) -> i32 {
+    if slot < 0 { if p.output_locked() { return score_locked(f, ty, p.out.ty) } }
+    else { if p.input_locked() && p.ins.len() > slot.to_u64() { return score_locked(f, ty, p.ins[slot.to_u64()].ty) } }
+    score_free(f.at(ty).meta)
+}
+/// The same without a prototype that says anything.
+priv fn score_free(m: u8) -> i32 { if is_lump(m) && m != types.TYPE_FLOAT { -1 } else { 0 } }
+priv fn score_specs(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> i32 {
+    let bare = fd.plain()
+    let i = fd.get_call_specs(op)
+    if i == ir.NONE { score_free(bare.types.at(ty).meta) } else { score_call(bare.types, ty, bare.calls[i].proto, slot) }
+}
+/// `derefPointer`: the type of a value of `size` bytes read through a pointer, and how well that suits.
+priv fn deref(mut f: types.Factory, t: Trial, size: i32) -> (u32, i32) fails { ir.Lowlevel } {
+    if f.at(t.ty).meta != types.TYPE_PTR { return (ir.NONE, -10) }
+    let to = f.at(t.ty).elem
+    let sub = to
+    while sub != ir.NONE && f.at(sub).size > size { sub = f.sub_type(sub, 0).ty }
+    if sub != ir.NONE && f.at(sub).size == size { return (sub, 10) }
+    let one = f.at(to).size
+    if t.max == 0 || one == 0 || size % one != 0 { return (ir.NONE, -5) }
+    // Perhaps several elements at once.
+    let all = f.array(size / one, to) catch { types.Bad { why } => fail ir.Lowlevel { why: why.clone() } }
+    (all, -4)
+}
+
+/// `scoreTrialDown`: score a type against an op that reads it, and go on with what the op makes of it.
+priv fn UnionWork.fit_down(mut w: UnionWork, mut fd: ir.Fd, t: Trial, last: bool) fails { ir.Lowlevel } {
+    fd.types.see(t.ty)
+    let o = fd.ops[t.op]
+    let m = fd.types.at(t.ty).meta
+    let on = ir.NONE
+    let max: i32 = 0
+    let score: i32 = 0
+    match o.code {
+        ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INDIRECT => { on = t.ty; max = t.max }
+        ir.opc.LOAD => { let r = deref(mut fd.types, t, fd.vars[o.out].size.to_i32())?; on = r.0; score = r.1 }
+        ir.opc.STORE => { if t.slot == 1 {
+            let r = deref(mut fd.types, t, fd.vars[fd.input(t.op, 2)].size.to_i32())?
+            score = r.1
+            if r.0 != ir.NONE && !last { w.push_around(fd, t.op, 2, r.0, t.index, 0) }
+        } else { if t.slot == 2 {
+            if m == types.TYPE_CODE { score = -5 } else {
+                let p = fd.read_type(fd.input(t.op, 1), t.op)
+                if !last && fd.types.at(p).meta == types.TYPE_PTR {
+                    let size = fd.types.at(p).size
+                    let word = fd.types.at(p).word
+                    let to = fd.types.pointer_strip_array(size, t.ty, word)
+                    w.push_around(fd, t.op, 1, to, t.index, fd.types.at(t.ty).size)
+                }
+                score = 1
+            }
+        } } }
+        ir.opc.CALL | ir.opc.CALLOTHER => { if t.slot > 0 { score = score_specs(fd, t.ty, t.op, t.slot - 1) } }
+        ir.opc.CALLIND => { if t.slot != 0 { score = score_specs(fd, t.ty, t.op, t.slot - 1) }
+            else { if m == types.TYPE_PTR { score = if fd.types.at(fd.types.at(t.ty).elem).meta == types.TYPE_CODE { 10 } else { -10 } } } }
+        ir.opc.RETURN => score = score_call(fd.types, t.ty, fd.proto, -1),
+        ir.opc.INT_ADD | ir.opc.INT_SUB | ir.opc.PTRSUB => {
+            if m == types.TYPE_PTR { let r = step(mut fd, t); on = r.0; max = r.1; score = r.2 }
+            else { if m == types.TYPE_INT || m == types.TYPE_UINT || m == types.TYPE_UNKNOWN { score = 1; on = t.ty }
+            else { score = if m == types.TYPE_BOOL { -3 } else { -5 } } }
+        }
+        ir.opc.SUBPIECE => on = w.truncate(fd, t.ty, o.out, low_byte(fd, t.op), t.index),
+        ir.opc.PTRADD => {
+            if m == types.TYPE_PTR {
+                if t.slot != 0 { score = -10 }
+                else { if fd.types.at(fd.types.at(t.ty).elem).align_size.to_i64().to_u64() == fd.vars[fd.input(t.op, 2)].off(fd) { score = 10; on = t.ty } }
+            } else { score = if is_lump(m) { -5 } else { 1 } }
+        }
+        _ => score = read_score(o.code, t.slot, m),
+    }
+    w.scores[t.index] += score
+    if on != ir.NONE && !last { w.push_down(fd, o.out, on, t.index, max) }
+}
+/// Adding to a pointer: the type of the sum or `NONE`, the array behind it, and the score.
+priv fn step(mut fd: ir.Fd, t: Trial) -> (u32, i32, i32) {
+    let none = ir.NONE
+    let v = fd.vars[fd.input(t.op, 1 - t.slot.to_u64())]
+    if v.is_constant() {
+        let off = num.sext_bit(v.off(fd), v.size * 8 - 1)
+        // Past the end of the array.
+        if t.max != 0 && (off < 0 || off >= t.max.to_i64()) { return (none, 0, -1) }
+        let at = t.ty
+        while off != 0 && at != none { let s = fd.types.down_chain(at, off, true); at = s.ty; off = s.off }
+        if at == none { return (none, if t.max != 0 { t.max } else { 0 }, 0) }
+        return (at, fd.types.at(fd.types.at(at).elem).size, 5)
+    }
+    // Indexing into something that is no array.
+    if t.max == 0 { return (none, 0, 5) }
+    let elem: i32 = 1
+    if v.is_written() && fd.ops[v.def].code == ir.opc.INT_MULT {
+        let k = fd.vars[fd.input(v.def, 1)]
+        if k.is_constant() { elem = k.off(fd).to_i32() }
+    }
+    if fd.types.at(fd.types.at(t.ty).elem).align_size != elem { return (none, 0, 1) }
+    // With a single element there is nothing to index.
+    (t.ty, t.max, if elem == t.max { 2 } else { 5 })
+}
+/// The score of a type read by an op that says nothing about its output.
+priv fn read_score(c: u8, slot: i32, m: u8) -> i32 {
+    let lump = is_lump(m)
+    let ptr = m == types.TYPE_PTR
+    let bool = m == types.TYPE_BOOL
+    let sint = m == types.TYPE_INT
+    let uint = m == types.TYPE_UINT
+    let open = m == types.TYPE_UNKNOWN
+    match c {
+        ir.opc.CBRANCH => if bool { 10 } else { -10 },
+        ir.opc.BOOL_NEGATE | ir.opc.BOOL_AND | ir.opc.BOOL_XOR | ir.opc.BOOL_OR => if bool { 10 } else { if sint || uint || open { -1 } else { -10 } },
+        ir.opc.BRANCHIND => if lump || ptr { -5 } else { 1 },
+        ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => if lump { -1 } else { 1 },
+        ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_SCARRY | ir.opc.INT_SBORROW => if lump { -5 } else { if ptr || open || uint || bool { -1 } else { 5 } },
+        ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_CARRY => if lump || sint { -5 } else { if ptr || open || uint { 5 } else { 0 } },
+        ir.opc.INT_ZEXT => if uint { 2 } else { if sint || bool { 1 } else { if open { 0 } else { -5 } } },
+        ir.opc.INT_SEXT => if sint { 2 } else { if uint || bool { 1 } else { if open { 0 } else { -5 } } },
+        ir.opc.INT_2COMP | ir.opc.INT_NEGATE | ir.opc.INT_XOR | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.POPCOUNT | ir.opc.LZCOUNT
+            | ir.opc.INT_MULT | ir.opc.INT_DIV | ir.opc.INT_REM | ir.opc.INT_SDIV | ir.opc.INT_SREM => arithmetic_score(c, m),
+        ir.opc.INT_LEFT | ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => if slot == 0 { arithmetic_score(c, m) } else { if lump || ptr { -5 } else { 1 } },
+        ir.opc.FLOAT_INT2FLOAT => if lump { -10 } else { if ptr { -5 } else { if sint { 5 } else { 0 } } },
+        ir.opc.PIECE => if lump { -5 } else { 0 },
+        ir.opc.SEGMENTOP => if slot == 2 { if ptr { 5 } else { if lump { -5 } else { -1 } } } else { if lump || ptr { -2 } else { 0 } },
+        _ => if (c >= ir.opc.FLOAT_EQUAL && c <= ir.opc.FLOAT_ROUND && c != 45) && m == types.TYPE_FLOAT { 10 } else { -10 },
+    }
+}
+/// What reading and writing have in common: the score of a type for a value that is calculated with.
+priv fn arithmetic_score(c: u8, m: u8) -> i32 {
+    let lump = is_lump(m)
+    let ptr = m == types.TYPE_PTR || m == types.TYPE_BOOL
+    let uint = m == types.TYPE_UINT || m == types.TYPE_UNKNOWN
+    match c {
+        ir.opc.INT_2COMP => if lump { -5 } else { if ptr || m == types.TYPE_UNKNOWN { -1 } else { if m == types.TYPE_INT { 5 } else { 0 } } },
+        ir.opc.INT_SRIGHT => if lump { -5 } else { if ptr || uint { -1 } else { 2 } },
+        ir.opc.INT_MULT => if lump { -10 } else { if ptr { -2 } else { 5 } },
+        ir.opc.INT_DIV | ir.opc.INT_REM => if lump { -10 } else { if ptr { -2 } else { if uint { 5 } else { 0 } } },
+        ir.opc.INT_SDIV | ir.opc.INT_SREM => if lump { -10 } else { if ptr { -2 } else { if m == types.TYPE_INT { 5 } else { 0 } } },
+        // Bits and shifts.
+        _ => if lump { -5 } else { if ptr { -1 } else { if uint { 2 } else { 0 } } },
+    }
+}
+
+/// `scoreTrialUp`: score a type against the op that writes it, and go on with that op's inputs.
+priv fn UnionWork.fit_up(mut w: UnionWork, mut fd: ir.Fd, env: ir.Env, t: Trial, last: bool) {
+    fd.types.see(t.ty)
+    let v = fd.vars[t.vn]
+    if !v.is_written() { if v.is_constant() { w.scores[t.index] += constant_score(fd, env, t) }; return }
+    let c = fd.ops[v.def].code
+    let m = fd.types.at(t.ty).meta
+    if c == ir.opc.COPY || c == ir.opc.MULTIEQUAL || c == ir.opc.INDIRECT {
+        if !last { w.push_around(fd, v.def, 0, t.ty, t.index, t.max) }
+        return
+    }
+    if c == ir.opc.LOAD {
+        let p = fd.types.pointer_strip_array(fd.vars[fd.input(v.def, 1)].size.to_i32(), t.ty, 1)
+        if !last { w.push_around(fd, v.def, 1, p, t.index, fd.types.at(t.ty).size) }
+        return
+    }
+    w.scores[t.index] += match c {
+        ir.opc.CALL | ir.opc.CALLOTHER | ir.opc.CALLIND => score_specs(fd, t.ty, v.def, -1),
+        ir.opc.INT_ADD | ir.opc.INT_SUB | ir.opc.PTRSUB => if m == types.TYPE_PTR {
+            let k = fd.vars[fd.input(v.def, 1)]
+            if t.max == 0 && k.is_constant() && fd.types.at(fd.types.at(t.ty).elem).align_size == k.off(fd).to_i32() { 6 } else { 5 }
+        } else { if m == types.TYPE_INT || m == types.TYPE_UINT { 5 } else { if is_lump(m) { -5 } else { 1 } } },
+        ir.opc.SUBPIECE => if m == types.TYPE_INT || m == types.TYPE_UINT || m == types.TYPE_BOOL { if fd.vars[fd.input(v.def, 1)].equals(fd, 0) { 3 } else { 1 } } else { -5 },
+        ir.opc.PTRADD => if m == types.TYPE_PTR {
+            if fd.types.at(fd.types.at(t.ty).elem).align_size.to_i64().to_u64() == fd.vars[fd.input(v.def, 2)].off(fd) { 10 } else { 2 }
+        } else { if is_lump(m) { -5 } else { 1 } },
+        _ => write_score(c, m, fd.types.at(t.ty).size),
+    }
+}
+/// The score of a type for the output of an op that says nothing about its inputs.
+priv fn write_score(c: u8, m: u8, size: i32) -> i32 {
+    match c {
+        ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_SCARRY | ir.opc.INT_SBORROW
+            | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_CARRY | ir.opc.BOOL_NEGATE | ir.opc.BOOL_AND | ir.opc.BOOL_XOR | ir.opc.BOOL_OR
+            | ir.opc.FLOAT_EQUAL | ir.opc.FLOAT_NOTEQUAL | ir.opc.FLOAT_LESS | ir.opc.FLOAT_LESSEQUAL | ir.opc.FLOAT_NAN =>
+            if m == types.TYPE_BOOL { 10 } else { if size == 1 { 1 } else { -10 } },
+        ir.opc.INT_2COMP | ir.opc.INT_NEGATE | ir.opc.INT_XOR | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.POPCOUNT | ir.opc.LZCOUNT | ir.opc.INT_LEFT
+            | ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT | ir.opc.INT_MULT | ir.opc.INT_DIV | ir.opc.INT_REM | ir.opc.INT_SDIV | ir.opc.INT_SREM => arithmetic_score(c, m),
+        ir.opc.FLOAT_TRUNC => if m == types.TYPE_INT || m == types.TYPE_UINT { 2 } else { -2 },
+        ir.opc.PIECE => if m == types.TYPE_FLOAT || m == types.TYPE_BOOL { -5 } else { if m == types.TYPE_CODE || m == types.TYPE_PTR { -2 } else { 0 } },
+        _ => if c >= ir.opc.FLOAT_ADD && c <= ir.opc.FLOAT_ROUND && m == types.TYPE_FLOAT { 10 } else { -10 },
+    }
+}
+/// `scoreTruncation`: score taking `off` bytes off a value of type `ty` to get `vn`. The type to go on with, or `NONE`.
+priv fn UnionWork.truncate(mut w: UnionWork, fd: ir.Fd, ty: u32, vn: u32, off: i32, index: u32) -> u32 {
+    let f = fd.types
+    let size = fd.vars[vn].size.to_i32()
+    if f.at(ty).meta == types.TYPE_UNION {
+        let score: i32 = -10
+        // `for x in f.at(ty).fields` would copy the list.
+        for i in 0..f.at(ty).fields.len() {
+            if f.at(ty).fields[i].offset == off && f.at(f.at(ty).fields[i].ty).size == size { score = if w.base == ty { 15 } else { 10 }; break }
+        }
+        w.scores[index] += score
+        return ir.NONE
+    }
+    let score: i32 = 10
+    let at = ty
+    let left = off.to_i64()
+    while at != ir.NONE && (left != 0 || f.at(at).size != size) {
+        let t = f.at(at)
+        if t.meta == types.TYPE_INT || t.meta == types.TYPE_UINT {
+            if t.size.to_i64() >= size.to_i64() + left { score = 1; break }
+        } else { if t.meta == types.TYPE_ARRAY {
+            let elem = f.at(t.elem).align_size
+            if elem < size { score = if (left + size.to_i64()) % elem.to_i64() != 0 { -5 } else { 1 }; break }
+        } }
+        let s = f.sub_type(at, left)
+        at = s.ty
+        left = s.off
+    }
+    w.scores[index] += if at == ir.NONE { -10 } else { score }
+    at
+}
+/// `scoreConstantFit`: whether a constant looks like a value of the type.
+priv fn constant_score(fd: ir.Fd, env: ir.Env, t: Trial) -> i32 {
+    let v = fd.vars[t.vn]
+    match fd.types.at(t.ty).meta {
+        types.TYPE_BOOL => if v.size == 1 && v.off(fd) < 2 { 2 } else { -2 },
+        types.TYPE_FLOAT => {
+            let .Some(f) = num.FloatFormat.of(v.size) else { return -1 }
+            let c = f.class(v.off(fd))
+            let e = f.exponent(v.off(fd))
+            // Numbers people write have a small exponent.
+            if c is .Zero || (c is .Normalized && e < 7 && e > -4) { 2 } else { -1 }
+        }
+        types.TYPE_INT | types.TYPE_UINT | types.TYPE_PTR => {
+            if v.equals(fd, 0) { return 2 }
+            let s = env.arch.machine.spaces[fd.types.arch().data]
+            let address = v.off(fd) >= s.pointer_low && v.off(fd) <= s.pointer_high && num.bit_transitions(v.off(fd), v.size) >= 3
+            if fd.types.at(t.ty).meta == types.TYPE_PTR { if address { 2 } else { -2 } } else { if address { 1 } else { 2 } }
+        }
+        types.TYPE_ARRAY => 0,
+        _ => -2,
+    }
+}
+
+// ---- Carrying choices over to new ops
+
+/// Ghidra's ResolveCache: choices that varnodes and ops made in place of others are to inherit, by a number the caller gives.
+@derive(Default)
+pub struct UnionCache { priv list: Vec<(i32, u32, i32)> = [] }
+pub fn UnionCache.clear(mut c: UnionCache) { c.list.clear() }
+/// `addResolution`: remember the choice for an edge, if there is one.
+pub fn UnionCache.add<R: ir.Reader>(mut c: UnionCache, fd: R, key: i32, ty: u32, op: u32, slot: i32) {
+    let bare = fd.plain()
+    if !bare.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return }
+    if find_union_choice(fd, ty, op, slot) is .Some(x) { c.list.push((key, x.base, x.field)) }
+}
+priv fn UnionCache.find(c: UnionCache, key: i32, base: u32) -> Option<i32> {
+    for x in c.list { if x.0 == key && x.1 == base { return .Some(x.2) } }
+    .None
+}
+/// `resolve`: the type `ty` stands for, or `ty`.
+pub fn UnionCache.resolve(c: UnionCache, f: types.Factory, key: i32, ty: u32) -> u32 {
+    let .Some(field) = c.find(key, ty) else { return ty }
+    if field < 0 { ty } else { f.depend(ty, field.to_u32()) }
+}
+/// Is it a pointer to something without a member of this number?
+priv fn points_past(f: types.Factory, ty: u32, field: i32) -> bool {
+    let t = f.at(ty)
+    if t.meta != types.TYPE_PTR || field < 0 { return false }
+    let to = f.at(t.elem).meta
+    to != types.TYPE_PTR && to != types.TYPE_ARRAY && field.to_u32() >= f.depend_count(t.elem)
+}
+/// `inheritResolution`: give the edge of a new varnode the choice for `ty`, of which it is the part at `off`, and that type.
+pub fn UnionCache.inherit(c: UnionCache, mut fd: ir.Fd, key: i32, ty: u32, off: i32, vn: u32, op: u32, slot: i32) {
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return }
+    let .Some(field) = c.find(key, base_of(fd.types, ty)) else { return }
+    let part = fd.types.exact_piece(ty, off, fd.vars[vn].size.to_i32())
+    if part == ir.NONE { return }
+    // The choice was for the whole: `short *f[2]` as the one member of a structure. A part that is a pointer, to something that has no such member, has nothing to choose. The
+    // original follows a null pointer here.
+    if !points_past(fd.types, part, field) { let x = make_choice(mut fd, part, field); let _ = set_union_choice(mut fd, part, op, slot, x) }
+    let _ = fd.update_type(vn, part)
+}

@@ -1,0 +1,235 @@
+namespace print
+
+// Better.fewer_variables: a variable that only carries a value from one statement to the next is not worth a name.
+//
+//   v = f(a); if (v) ...      is  if (f(a)) ...          one use, in the next statement
+//   v = w; ... v ... v ...    is  ... w ... w ...        a copy of something that never changes
+//   v = a + 1;                is  nothing                nobody reads it
+//
+// How often a variable stands in the tree is counted when its nodes are made (`Var.uses`), and rewriting that drops nodes says so with `drop`. If
+// somebody forgets that, the count is too high, and then nothing happens; it must never be too low.
+
+/// This part of the tree is not used any more.
+fn Printer.drop(mut p: Printer, n: u32) {
+    let x = p.tree.nodes[n]
+    if x.kind == K_NUMBER || x.kind == K_TEXT { return }
+    if x.kind == K_NAME { if p.tree.named && x.c != ir.NONE { let v = p.v_real(x.c); if p.vars.all[v].uses > 0 { p.vars.all[v].uses -= 1 } }; return }
+    if x.kind != K_COMMA { p.drop(x.a) }
+    if x.kind == K_TWO && x.oper != MEMBER && x.oper != POINTER_MEMBER || x.kind == K_LOGIC { p.drop(x.b) }
+    let a = if x.kind == K_COMMA { x.a } else if x.kind == K_CALL || x.kind == K_CHOICE { x.b } else { ir.NONE }
+    while a != ir.NONE { let next = p.tree.nodes[a].next; p.drop(a); a = next }
+}
+
+/// The variable that the statement sets as a whole, if nothing else can reach it, or `NONE`.
+fn Printer.o_set(p: Printer, fd: ir.Fd, s: u32) -> u32 {
+    let x = p.tree.stmts[s]
+    if x.kind != S_DO { return ir.NONE }
+    let a = p.tree.nodes[x.a]
+    if a.kind != K_TWO || a.oper != ASSIGNMENT || p.tree.nodes[a.a].kind != K_NAME { return ir.NONE }
+    let v = p.tree.nodes[a.a].c
+    if v == ir.NONE || p.vars.all[v].param || !p.is_own(fd, a.a) { ir.NONE } else { v }
+}
+
+/// The variable that one stands for, by way of copies.
+fn Printer.v_real(p: Printer, v: u32) -> u32 { let at = v; while p.vars.all[at].same_as != ir.NONE { at = p.vars.all[at].same_as }; at }
+
+/// What working out an expression needs or does, as bits.
+const DOES: u32 = 1
+const READS: u32 = 2
+/// Reads a variable of the function's own, and sets one. Only of interest to each other.
+const LOOKS: u32 = 4
+const SETS: u32 = 8
+fn Printer.o_needs(p: Printer, fd: ir.Fd, n: u32) -> u32 {
+    let x = p.tree.nodes[n]
+    // `tls` is read from memory, too, and stays in front of a call.
+    if x.kind == K_TEXT { return if x.b == 3 && begins(p.tree.words.view_range(x.a.to_u64(), (x.a + x.b).to_u64()), "tls") { READS } else { 0 } }
+    if x.kind == K_NUMBER { return 0 }
+    // A name of memory is read like memory.
+    // So is what a call has left in a register, `extraout_XMM0`: read before the call, it would be something else.
+    if x.kind == K_NAME { return if !p.is_own(fd, n) { READS } else if shown_name(fd, x.a).starts_with("extraout") { LOOKS | READS } else { LOOKS } }
+    if x.kind == K_ONE { return if x.oper == ADDRESSOF && p.tree.nodes[x.a].kind == K_NAME { 0 } else { p.o_needs(fd, x.a) | (if x.oper == DEREFERENCE { READS } else { 0 }) } }
+    if x.kind == K_CAST || x.kind == K_HIDDEN { return p.o_needs(fd, x.a) }
+    if x.kind == K_TWO {
+        if x.oper == MEMBER || x.oper == POINTER_MEMBER { return p.o_needs(fd, x.a) | READS }
+        let both = p.o_needs(fd, x.a) | p.o_needs(fd, x.b)
+        if x.oper == SUBSCRIPT { return both | READS }
+        return if x.oper == ASSIGNMENT || (x.oper >= INPLACE && x.oper < SHIFT_SRIGHT) { DOES | READS | SETS | both } else { both }
+    }
+    if x.kind == K_LOGIC || x.kind == K_CHOICE { return p.o_needs(fd, x.a) | p.o_needs(fd, x.b) | (if x.kind == K_CHOICE { p.o_needs(fd, p.tree.nodes[x.b].next) } else { 0 }) }
+    if x.kind == K_LOW { return READS }
+    // A call that Ghidra made up for an operation only calculates.
+    if x.kind == K_CALL && x.c == ir.NONE {
+        let f = p.tree.nodes[x.a]
+        let t = p.tree.words.view_range(f.a.to_u64(), (f.a + f.b).to_u64())
+        if f.kind == K_TEXT && (begins(t, "CONCAT") || begins(t, "SUB") || begins(t, "ZEXT") || begins(t, "SEXT") || begins(t, "exact_div") || begins(t, "as")) {
+            let k: u32 = 0
+            let a = x.b
+            while a != ir.NONE { k = k | p.o_needs(fd, a); a = p.tree.nodes[a].next }
+            return k
+        }
+    }
+    DOES | READS | LOOKS | (if x.kind == K_COMMA { SETS } else { 0 })
+}
+
+/// Find `v` in `n`, where it stands once. Gives the node, or `NONE` if it is not worked out in every case, or if something that is worked out
+/// beside it must not change places with `e`, which needs or does `needs`. `beside` collects what that something needs or does.
+fn Printer.o_place(mut p: Printer, fd: ir.Fd, n: u32, v: u32, mut beside: u32) -> u32 {
+    let x = p.tree.nodes[n]
+    if x.kind == K_NAME { return if x.c != ir.NONE && p.v_real(x.c) == v { n } else { ir.NONE } }
+    if x.kind == K_NUMBER || x.kind == K_TEXT || x.kind == K_LOW { return ir.NONE }
+    if x.kind == K_ONE { return if x.oper == ADDRESSOF { ir.NONE } else { p.o_place(fd, x.a, v, mut beside) } }
+    if x.kind == K_CAST || x.kind == K_HIDDEN { return p.o_place(fd, x.a, v, mut beside) }
+    if x.kind == K_TWO {
+        if x.oper == MEMBER || x.oper == POINTER_MEMBER { return p.o_place(fd, x.a, v, mut beside) }
+        if x.oper == ASSIGNMENT || (x.oper >= INPLACE && x.oper < SHIFT_SRIGHT) {
+            // The left side is written after everything; what its address needs is worked out beside.
+            let l = p.tree.nodes[x.a]
+            let at = p.o_place(fd, x.b, v, mut beside)
+            // `*p += f()` reads `*p` before or after the call, as the compiler likes.
+            if at != ir.NONE { beside = beside | (if x.oper != ASSIGNMENT { p.o_needs(fd, x.a) } else if l.kind != K_NAME { p.o_address(fd, x.a) } else { 0 }); return at }
+            if l.kind == K_NAME { return ir.NONE }
+            let to = p.o_place(fd, x.a, v, mut beside)
+            if to != ir.NONE { beside = beside | p.o_needs(fd, x.b) }
+            return to
+        }
+        let at = p.o_place(fd, x.a, v, mut beside)
+        // The right side of `&&` only follows; whether `e` comes before it does not change.
+        if at != ir.NONE { if x.oper != BOOLEAN_AND && x.oper != BOOLEAN_OR { beside = beside | p.o_needs(fd, x.b) }; return at }
+        if x.oper == BOOLEAN_AND || x.oper == BOOLEAN_OR { return ir.NONE }
+        let to = p.o_place(fd, x.b, v, mut beside)
+        if to != ir.NONE { beside = beside | p.o_needs(fd, x.a) }
+        return to
+    }
+    if x.kind == K_LOGIC || x.kind == K_CHOICE { return p.o_place(fd, x.a, v, mut beside) }
+    if x.kind == K_COMMA { return p.o_place(fd, x.a, v, mut beside) }
+    if x.kind == K_CALL {
+        // All arguments are ready before the call is made.
+        let at = p.o_place(fd, x.a, v, mut beside)
+        if at == ir.NONE { if p.tree.nodes[x.a].kind != K_TEXT { beside = beside | p.o_needs(fd, x.a) } }
+        let a = x.b
+        while a != ir.NONE {
+            let here = if at == ir.NONE { p.o_place(fd, a, v, mut beside) } else { ir.NONE }
+            if here != ir.NONE { at = here; p.as_argument = here == a } else { beside = beside | p.o_needs(fd, a) }
+            a = p.tree.nodes[a].next
+        }
+        return at
+    }
+    ir.NONE
+}
+/// What working out the address of a place needs, without reading the place itself.
+fn Printer.o_address(p: Printer, fd: ir.Fd, n: u32) -> u32 {
+    let x = p.tree.nodes[n]
+    if x.kind == K_NAME { return 0 }
+    if x.kind == K_ONE || x.kind == K_CAST { return p.o_needs(fd, x.a) }
+    if x.kind == K_TWO { if x.oper == MEMBER { return p.o_address(fd, x.a) }; return p.o_needs(fd, x.a) | (if x.oper == SUBSCRIPT { p.o_needs(fd, x.b) } else { 0 }) }
+    p.o_needs(fd, n)
+}
+
+/// `v = e;` in front of `s`: put `e` where `s` reads `v`, if that is the only place. False if it cannot be done.
+fn Printer.o_carry(mut p: Printer, fd: ir.Fd, before: u32, s: u32) -> bool {
+    let v = p.o_set(fd, before)
+    if v == ir.NONE || p.vars.all[v].uses != 2 { return false }
+    let x = p.tree.stmts[s]
+    if x.a == ir.NONE || !(x.kind == S_DO || x.kind == S_RETURN || x.kind == S_IF || x.kind == S_IFGOTO || x.kind == S_SWITCH) { return false }
+    let set = p.tree.nodes[p.tree.stmts[before].a]
+    let e = set.b
+    let beside: u32 = 0
+    p.as_argument = false
+    let at = p.o_place(fd, x.a, v, mut beside)
+    if at == ir.NONE { return false }
+    let needs = p.o_needs(fd, e)
+    // Two that both read may change places; if one of them does something, the other may not look at memory.
+    if needs & DOES != 0 && beside & (DOES | READS) != 0 || beside & DOES != 0 && needs & (DOES | READS) != 0 { return false }
+    if needs & SETS != 0 && beside & (SETS | LOOKS) != 0 || beside & SETS != 0 && needs & (SETS | LOOKS) != 0 { return false }
+    // A line nobody can read is not better than two.
+    if p.l_size(e) + p.l_size(x.a) > 40 { return false }
+    let l = p.tree.nodes[set.a]
+    let y = p.tree.nodes[e]
+    let next = p.tree.nodes[at].next
+    // The variable has a type of its own: the value is converted to it.
+    let same = y.ct == l.ct && l.ct != CT_ANY && l.ct != CT_OTHER && (l.ct != CT_POINTER || y.ty == l.ty)
+    let whole = l.ct == CT_POINTER || (is_whole(l.ct) && ct_size(l.ct) == 8)
+    // A result of 8 bytes is all that the register has: only the type would be said, and nobody asks for it in a test.
+    let top = p.tree.nodes[x.a]
+    let stored = top.kind == K_TWO && top.oper == ASSIGNMENT && top.b == at && (top.ct == CT_POINTER || is_whole(top.ct) && ct_size(top.ct) == 8)
+    let plain = same || (whole && y.kind == K_CALL && y.ct == CT_ANY && (p.as_argument || stored)) || (whole && at == x.a && x.kind != S_DO && x.kind != S_SWITCH) || (whole && y.kind == K_CALL && y.ct == CT_ANY && p.o_only_tested(x, at))
+    if plain { p.tree.nodes[at] = Node { next, ..y } } else {
+        if l.ty == ir.NONE || l.ct == CT_OTHER { return false }
+        p.tree.nodes[at] = Node { kind: K_CAST, oper: TYPECAST, a: e, ty: l.ty, ct: l.ct, next }
+    }
+    p.vars.all[v].uses = 0
+    true
+}
+/// Is the node only asked whether it is zero, by the statement itself or behind a `!`?
+fn Printer.o_only_tested(p: Printer, x: Stmt, at: u32) -> bool {
+    if x.kind != S_IF && x.kind != S_IFGOTO { return false }
+    let n = x.a
+    loop {
+        if n == at { return true }
+        let y = p.tree.nodes[n]
+        if y.kind == K_ONE && y.oper == BOOLEAN_NOT || y.kind == K_LOGIC || y.kind == K_TWO && (y.oper == BOOLEAN_AND || y.oper == BOOLEAN_OR) { n = y.a } else { return false }
+    }
+}
+
+/// `(v = e) != 0`, where nothing else reads `v`: `e != 0`.
+fn Printer.o_inside(mut p: Printer, fd: ir.Fd, n: u32) {
+    let x = p.tree.nodes[n]
+    if x.kind == K_NAME || x.kind == K_NUMBER || x.kind == K_TEXT || x.kind == K_LOW { return }
+    if x.kind == K_TWO && x.oper == ASSIGNMENT && p.tree.nodes[x.a].kind == K_NAME && p.is_own(fd, x.a) {
+        let v = p.tree.nodes[x.a].c
+        let l = p.tree.nodes[x.a]
+        if v != ir.NONE && !p.vars.all[v].param && p.vars.all[v].uses == 1 {
+            let e = p.tree.nodes[x.b]
+            let same = e.ct == l.ct && l.ct != CT_ANY && l.ct != CT_OTHER && (l.ct != CT_POINTER || e.ty == l.ty)
+            if same { p.tree.nodes[n] = Node { next: x.next, ..e } } else if l.ty != ir.NONE && l.ct != CT_OTHER { p.tree.nodes[n] = Node { kind: K_CAST, oper: TYPECAST, a: x.b, ty: l.ty, ct: l.ct, next: x.next } } else { return }
+            p.vars.all[v].uses = 0
+            return
+        }
+    }
+    if x.a != ir.NONE && x.kind != K_COMMA { p.o_inside(fd, x.a) }
+    if x.kind == K_TWO && x.oper != MEMBER && x.oper != POINTER_MEMBER || x.kind == K_LOGIC { p.o_inside(fd, x.b) }
+    let a = if x.kind == K_COMMA { x.a } else if x.kind == K_CALL || x.kind == K_CHOICE { x.b } else { ir.NONE }
+    while a != ir.NONE {
+        let y = p.tree.nodes[a]
+        // `x = e, x > 1`: an assignment that stands for itself has its reader behind it.
+        if x.kind == K_COMMA && y.kind == K_TWO && y.oper == ASSIGNMENT { p.o_inside(fd, y.b) } else { p.o_inside(fd, a) }
+        a = y.next
+    }
+}
+
+/// `v = w;` where both are one value each: `w` for every `v` from now on. A value that is worked out in one place cannot be another one
+/// where the copy is read: to get there, the program has to come by the copy again.
+fn Printer.o_copy(mut p: Printer, fd: ir.Fd, s: u32) -> bool {
+    let v = p.o_set(fd, s)
+    if v == ir.NONE { return false }
+    let x = p.tree.nodes[p.tree.stmts[s].a]
+    let y = p.tree.nodes[x.b]
+    if y.kind != K_NAME || y.c == ir.NONE || y.c == v || !p.is_own(fd, x.b) || p.tree.nodes[x.a].ty != y.ty || !p.v_single(fd, p.tree.nodes[x.a].b) || !p.v_single(fd, y.b) { return false }
+    let w = p.v_real(y.c)
+    // The structure can have one block twice (`gotos`), and then the copy too: the second is `w = w`.
+    if w == p.v_real(v) { p.drop(p.tree.stmts[s].a); return p.vars.all[v].same_as != ir.NONE }
+    if p.vars.all[v].same_as != ir.NONE { return false }
+    p.vars.all[v].same_as = w
+    p.vars.all[w].moved = true
+    // Without the two in this statement.
+    p.vars.all[w].uses = std.num.max(p.vars.all[w].uses + p.vars.all[v].uses, 2) - 2
+    p.vars.all[v].uses = 0
+    true
+}
+/// Is the variable of this value nothing but this value?
+fn Printer.v_single(mut p: Printer, fd: ir.Fd, vn: u32) -> bool {
+    if vn == ir.NONE { return false }
+    let h = fd.high(vn)
+    if fd.highs[h].vars.len() == 1 { return true }
+    let web = p.v_web(fd, vn)
+    web != ir.NONE && p.vars.link[web] == ir.NONE
+}
+
+/// `v = e;` and nobody reads `v`: nothing, if `e` does nothing.
+fn Printer.o_unread(mut p: Printer, fd: ir.Fd, s: u32) -> bool {
+    let v = p.o_set(fd, s)
+    if v == ir.NONE || p.vars.all[v].uses != 1 { return false }
+    if p.o_needs(fd, p.tree.nodes[p.tree.stmts[s].a].b) & DOES != 0 { return false }
+    p.vars.all[v].uses = 0
+    true
+}

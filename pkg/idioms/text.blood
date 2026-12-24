@@ -1,0 +1,317 @@
+namespace idioms
+
+// Text that a compiler stores as numbers: `builtin_strncpy(p, "text", n)` as Ghidra has it for characters. That is exactly the same as the writes:
+// n bytes from p on, those of the text and then zeros.
+//
+// The writes are of constants to neighbouring places in one block. They may overlap and come in any order; a later one wins. Between the first and
+// the last nothing may read or write what they write.
+
+/// A write of a constant.
+@derive(Copy)
+struct Piece { op: u32 = ir.NONE, at: u64 = 0, size: u32 = 0, value: u64 = 0, base: u32 = 0, used: bool = false,
+    /// The first byte of a variable on the stack becomes 0, and the others stay: `v & ~0xff`.
+    partial: bool = false,
+    /// Not a constant but a part of a string that is copied; `value` is how far into it.
+    copied: bool = false,
+    /// Written to a variable on the stack that no pointer reaches: no part of a text.
+    loose: bool = false,
+    /// Written to a temporary that belongs there: `home_of`.
+    away: bool = false }
+
+priv const FEWEST: u64 = 5
+priv const MOST: u64 = 256
+
+fn is_letter(c: u64) -> bool { c >= 0x20 && c < 0x7f }
+/// Whether a constant of 4 or 8 bytes begins with letters: the anchor. Numbers such as 0x20202020 do as well, but have no 5 different ones around them.
+/// The same for an op that writes: also for 16 bytes.
+@inline
+fn writes_text(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_constant() {
+        // An address in a program at 0x140000000 can begin with letters.
+        return v.size >= 4 && v.size <= 8 && !(v.size == 8 && v.is_within(fd, 0x1_0000_0000, 0x8_ffff_ffff)) && v.has_letters(fd)
+    }
+    if v.size != 16 || !v.is_written() { return false }
+    if constant_of(fd, vn) is .Some(c) { looks_like_text(c.0, 8) || looks_like_text(c.1, 8) } else { false }
+}
+fn looks_like_text(v: u64, size: u32) -> bool { size >= 4 && !(size == 8 && v >> 32 != 0 && v >> 32 < 9) && is_letter(v & 0xff) && is_letter((v >> 8) & 0xff) && is_letter((v >> 16) & 0xff) && is_letter((v >> 24) & 0xff) }
+
+/// A constant of up to 8 bytes, or one of 16 in two halves; the low half first.
+fn constant_of(fd: ir.Fd, vn: u32) -> Option<(u64, u64)> {
+    let v = fd.vars[vn]
+    if v.is_constant() { return if v.size <= 8 { .Some((v.off(fd), 0)) } else { .None } }
+    if v.size != 16 || !v.is_written() { return .None }
+    let (op, c) = (v.def, fd.ops[v.def].code)
+    if c == ir.opc.COPY && fd.vars[fd.input(op, 0)].size == 16 { return constant_of(fd, fd.input(op, 0)) }
+    let a = fd.vars[fd.input(op, 0)]
+    // Only the upper half is not 0.
+    if c == ir.opc.INT_LEFT && a.size == 16 && a.is_written() && fd.ops[a.def].code == ir.opc.INT_ZEXT && fd.vars[fd.input(op, 1)].is_value(fd, 64) {
+        let h = fd.vars[fd.input(a.def, 0)]
+        return if h.is_constant() && h.size == 8 { .Some((0, h.off(fd))) } else { .None }
+    }
+    if c == ir.opc.INT_ZEXT && a.is_constant() && a.size == 8 { return .Some((a.off(fd), 0)) }
+    if c != ir.opc.PIECE || !a.is_constant() || a.size != 8 { return .None }
+    let b = fd.vars[fd.input(op, 1)]
+    if b.is_constant() && b.size == 8 { .Some((b.off(fd), a.off(fd))) } else { .None }
+}
+/// Whether an op makes a temporary a small number of 8 bytes: the size or the capacity of a string.
+@inline
+fn is_string_number(fd: ir.Fd, op: u32) -> bool { let o = fd.ops[op]; if o.code != ir.opc.COPY { return false }; let v = fd.vars[fd.input(op, 0)]; v.is_constant() && v.size == 8 && v.off(fd) <= 15 }
+/// If an op writes a constant to memory, note it: where, as a sum or a place on the stack, and what.
+priv fn Work.add_pieces(mut w: Work, fd: ir.Fd, env: ir.Env, op: u32) {
+    let o = fd.ops[op]
+    let (at, base, vn) = (0u64, 0u32, ir.NONE)
+    let (loose, away) = (false, false)
+    if o.code == ir.opc.INT_AND || (o.code == ir.opc.INT_LEFT && constant_of(fd, o.out) is .None) {
+        if clears_first(fd, env, op) { w.pieces.push(Piece { op, at: fd.vars[o.out].off(fd), size: 1, value: 0, base: w.base_of(Sum { bad: true }), partial: true }) }
+        return
+    }
+    if o.code == ir.opc.COPY || o.code == ir.opc.PIECE || o.code == ir.opc.INT_ZEXT || o.code == ir.opc.INT_LEFT {
+        let v = fd.vars[o.out]
+        vn = if o.code == ir.opc.COPY { fd.input(op, 0) } else { o.out }
+        at = v.off(fd)
+        if v.space != env.arch.machine.stack {
+            if !is_string_number(fd, op) { return }
+            let .Some(h) = home_of(fd, env, o.out) else { return }
+            at = h
+            away = true
+        }
+        loose = !v.is_addr_tied()
+        base = w.base_of(Sum { bad: true })
+    } else {
+        if o.code != ir.opc.STORE { return }
+        vn = fd.input(op, 2)
+        if constant_of(fd, vn) is .None { return }
+        let to = sum_of(fd, fd.input(op, 1))
+        if to.bad || to.n > 1 || (to.n == 1 && to.times[0] != 1) { return }
+        if storage_at(fd, env, to) is .Some(s) {
+            if s.0 != env.arch.machine.stack { return }
+            at = s.1
+            base = w.base_of(Sum { bad: true })
+        } else { at = to.k; base = w.base_of(to) }
+    }
+    let .Some(c) = constant_of(fd, vn) else { return }
+    let size = fd.vars[vn].size
+    w.pieces.push(Piece { op, at, size: std.num.min(size, 8), value: c.0, base, loose, away })
+    if size == 16 { w.pieces.push(Piece { op, at: at.wrapping_add(8), size: 8, value: c.1, base, loose, away }) }
+}
+/// A number for what an address counts from; 0 is the stack.
+fn Work.base_of(mut w: Work, s: Sum) -> u32 {
+    if s.bad { if w.bases.len() == 0 { w.bases.push(s) }; return 0 }
+    if w.bases.len() == 0 { w.bases.push(Sum { bad: true }) }
+    for i in 1..w.bases.len() { if w.bases[i].to(s) is .Some(_) { return i.to_u32() } }
+    w.bases.push(s)
+    (w.bases.len() - 1).to_u32()
+}
+
+/// All texts of a block.
+fn Work.texts(mut w: Work, mut fd: ir.Fd, env: ir.Env, bl: u32) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    w.pieces.clear()
+    w.bases.clear()
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let next = fd.next_in_block(op)
+        let o = fd.ops[op]
+        // A call may read all of it.
+        if o.is_call() && !is_text_op(fd, op) { n += w.texts_so_far(mut fd, env)?; w.pieces.clear(); w.bases.clear() }
+        else { w.add_pieces(fd, env, op) }
+        op = next
+    }
+    n += w.texts_so_far(mut fd, env)?
+    n
+}
+fn is_text_op(fd: ir.Fd, op: u32) -> bool { fd.ops[op].code == ir.opc.CALLOTHER && fd.vars[fd.input(op, 0)].off(fd) == expr.STRING_DATA }
+
+priv fn Work.texts_so_far(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    if env.options.better.strings {
+        for i in 0..w.pieces.len() {
+            let p = w.pieces[i]
+            if p.used || p.value != 15 || p.size != 8 { continue }
+            w.look_at_op(fd, p.op)
+            if w.new_string(mut fd, env, i)? { n += 1; continue }
+            w.missed(fd, ir.idiom.STRING_NEW, 0)
+            w.miss = 0
+            if w.text_string(mut fd, env, i)? { n += 1 } else { w.missed(fd, ir.idiom.STRING_TEXT, 0) }
+        }
+    }
+    if !env.options.better.texts { return n }
+    for i in 0..w.pieces.len() {
+        let p = w.pieces[i]
+        if p.used || p.loose || !looks_like_text(p.value, p.size) { continue }
+        w.look_at_op(fd, p.op)
+        if w.text_at(mut fd, env, i)? { n += 1 } else { w.missed(fd, ir.idiom.TEXT, 0) }
+    }
+    n
+}
+/// The text around piece `i`.
+@overflow(wrap)
+priv fn Work.text_at(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64) -> bool fails { ir.Lowlevel } {
+    let me = w.pieces[i]
+    // The bytes from `lo` to `hi`, counted from this piece, as far as pieces of the same base touch each other and are text or zeros.
+    let lo: i64 = 0
+    let hi = me.size.to_i64()
+    let grown = true
+    w.picked.clear()
+    w.picked.push(i.to_u32())
+    while grown {
+        grown = false
+        for k in 0..w.pieces.len() {
+            let p = w.pieces[k]
+            if p.used || p.partial || p.loose || p.base != me.base || w.picked.contains(k.to_u32()) { continue }
+            let from = (p.at - me.at).to_i64()
+            let to = from + p.size.to_i64()
+            if from > hi || to < lo || hi - from > MOST.to_i64() || to - lo > MOST.to_i64() || !is_textual(p) { continue }
+            // A zero in front of the text is something else.
+            if from < lo && first_zero(p) < p.size && from + first_zero(p).to_i64() < lo { continue }
+            // Zeros behind the end of the text are taken only if they are the end of it.
+            if p.value == 0 && from >= hi && p.size > 1 { continue }
+            w.picked.push(k.to_u32())
+            if from < lo { lo = from }
+            if to > hi { hi = to }
+            grown = true
+        }
+    }
+    w.bytes.clear()
+    w.set.clear()
+    for _ in 0..(hi - lo).to_u64() { w.bytes.push(0); w.set.push(false) }
+    // In the order of the program.
+    w.picked.sort()
+    for k in w.picked {
+        let p = w.pieces[k]
+        let from = ((p.at - me.at).to_i64() - lo).to_u64()
+        for x in 0..p.size.to_u64() { w.bytes[from + x] = (p.value >> (8 * x)).to_u8(); w.set[from + x] = true }
+    }
+    let len: u64 = 0
+    while len < w.bytes.len() && w.bytes[len] != 0 { len += 1 }
+    let plain: u64 = 0
+    for x in 0..len { let c = w.bytes[x]; if (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' || c == ' ' || c == '.' || c == '/' || c == ':' || c == '-' { plain += 1 } }
+    if len < FEWEST || plain * 10 < len * 9 { return false }
+    // From here on it is text.
+    w.miss = 1
+    // Both halves of a write, or it stays.
+    for k in w.picked {
+        let op = w.pieces[k].op
+        for x in 0..w.pieces.len() { if w.pieces[x].op == op && !w.picked.contains(x.to_u32()) { return false } }
+    }
+    for x in w.set { if !x { return false } }
+    for x in len..w.bytes.len() { if w.bytes[x] != 0 { return false } }
+    w.miss = 2
+    if !w.is_undisturbed(fd, env, me, me.at + lo.to_u64(), (hi - lo).to_u32()) { return false }
+    w.miss = 0
+    let first = w.pieces[w.picked[0]].op
+    let at = me.at + lo.to_u64()
+    let to = w.text_address(mut fd, env, me.base, at, first)?
+    let char = fd.types.char(fd.types.sizes.char) ?? ir.NONE
+    if char == ir.NONE { return false }
+    let ty = fd.types.pointer(fd.types.sizes.pointer, char, 1)
+    let bytes = std.mem.take(mut w.bytes)
+    let text = fd.new_text(bytes.view_of()[0..len], ty, first)?
+    let whole = bytes.len()
+    w.bytes = move bytes
+    if text == ir.NONE { return false }
+    let _ = fd.types.base(4, types.TYPE_INT)
+    let call = fd.new_op(4, fd.op_addr(first))
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.TEXT), 0)?
+    fd.op_set_input(call, to, 1)?
+    fd.op_set_input(call, text, 2)?
+    let n = fd.new_constant(4, whole)
+    let _ = fd.update_type(n, fd.types.base(4, types.TYPE_INT))
+    fd.op_set_input(call, n, 3)?
+    fd.op_insert_before(call, first)
+    let picked = std.mem.take(mut w.picked)
+    for k in picked { let op = w.pieces[k].op; w.pieces[k].used = true; if !fd.ops[op].is_dead() { take_write(mut fd, call, op)? } }
+    w.picked = move picked
+    w.done(fd, ir.idiom.TEXT)
+    true
+}
+priv fn first_zero(p: Piece) -> u32 { for x in 0..p.size { if (p.value >> (8 * x)) & 0xff == 0 { return x } }; p.size }
+/// Letters, and then nothing but zeros.
+priv fn is_textual(p: Piece) -> bool {
+    let z = first_zero(p)
+    for x in 0..p.size { let c = (p.value >> (8 * x)) & 0xff; if if x < z { !is_letter(c) } else { c != 0 } { return false } }
+    true
+}
+/// Whether nothing between the first and the last of the writes reads or writes these bytes, and the later ones can be made at the place of the first.
+fn Work.is_undisturbed(mut w: Work, fd: ir.Fd, env: ir.Env, me: Piece, at: u64, size: u32) -> bool {
+    let first = w.pieces[w.picked[0]].op
+    let last = w.pieces[w.picked[w.picked.len() - 1]].op
+    let stack = me.base == 0
+    let place = Where { size, space: if stack { env.arch.machine.stack } else { ir.NONE }, offset: at }
+    if !stack { place.at = w.bases[me.base]; place.at.k = at }
+    if first == last { return true }
+    let op = fd.next_in_block(first)
+    while op != last {
+        let o = fd.ops[op]
+        let mine = false
+        for k in w.picked { if w.pieces[k].op == op { mine = true } }
+        // One of the writes, by a pointer, may change what is written here, and nothing says so: `quiet_calls`.
+        if !mine && !stack && o.code != ir.opc.INDIRECT && o.out != ir.NONE && fd.vars[o.out].is_addr_tied() {
+            for k in w.picked { if fd.changes_quietly(w.pieces[k].op, fd.vars[o.out].at(fd), fd.vars[o.out].size) { return false } }
+        }
+        if !mine && o.code != ir.opc.INDIRECT && !is_passing(fd, op) && !keeps_rest(fd, env, op) && !w.goes_to_copy(fd, op) {
+            if o.code == ir.opc.LOAD { if !is_apart(fd, env, place, fd.input(op, 1), fd.vars[o.out].size) { return false } }
+            else if o.code == ir.opc.STORE { if !is_apart(fd, env, place, fd.input(op, 1), fd.vars[fd.input(op, 2)].size) { return false } }
+            else if stack {
+                for i in 0..fd.num_input(op) { let v = fd.vars[fd.input(op, i)]; if v.space == place.space && touches(v.off(fd), v.size, at, size) { return false } }
+                if o.out != ir.NONE { let v = fd.vars[o.out]; if v.space == place.space && touches(v.off(fd), v.size, at, size) { return false } }
+            }
+        } else if o.code == ir.opc.INDIRECT && !mine {
+            // What a write may change besides must not have been written in between, or it would move over that.
+            let by = fd.vars[fd.input(op, 1)].off(fd).to_u32()
+            for k in w.picked {
+                if w.pieces[k].op != by { continue }
+                let from = fd.input(op, 0)
+                while fd.vars[from].is_written() && is_after(fd, fd.vars[from].def, first) && is_passing(fd, fd.vars[from].def) { from = fd.input(fd.vars[from].def, 0) }
+                if fd.vars[from].is_written() && is_after(fd, fd.vars[from].def, first) {
+                    let def = fd.vars[from].def
+                    let ours = false
+                    for j in w.picked { if w.pieces[j].op == def || is_effect_of(fd, def, w.pieces[j].op) { ours = true } }
+                    if !ours { return false }
+                }
+            }
+        }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Whether an op only fetches what a copied write writes.
+priv fn Work.goes_to_copy(w: Work, fd: ir.Fd, op: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code != ir.opc.COPY && o.code != ir.opc.PIECE && o.code != ir.opc.LOAD { return false }
+    let to = fd.lone_descend(o.out)
+    if to == ir.NONE { return false }
+    for k in w.picked { if w.pieces[k].copied && w.pieces[k].op == to { return true } }
+    false
+}
+/// The address of the first byte, computed before `op`.
+fn Work.text_address(mut w: Work, mut fd: ir.Fd, env: ir.Env, base: u32, at: u64, op: u32) -> u32 fails { ir.Lowlevel } {
+    if base == 0 { return address_of(mut fd, env, Where { space: env.arch.machine.stack, offset: at }, op)? }
+    // The pointer of the piece that begins there, if it is there in time.
+    for k in w.picked {
+        let p = w.pieces[k]
+        if p.at != at || p.base != base { continue }
+        let vn = fd.input(p.op, 1)
+        if p.op == op || !fd.vars[vn].is_written() || !is_after(fd, fd.vars[vn].def, op) { return vn }
+        if is_pure(fd.ops[fd.vars[vn].def]) {
+            let def = fd.vars[vn].def
+            for i in 0..fd.num_input(def) { let x = fd.input(def, i); if fd.vars[x].is_written() && is_after(fd, fd.vars[x].def, op) { return w.sum_address(mut fd, base, at, op)? } }
+            return again(mut fd, vn, op)?
+        }
+    }
+    w.sum_address(mut fd, base, at, op)?
+}
+priv fn Work.sum_address(mut w: Work, mut fd: ir.Fd, base: u32, at: u64, op: u32) -> u32 fails { ir.Lowlevel } {
+    let s = w.bases[base]
+    if s.n != 1 || s.times[0] != 1 { fail ir.Lowlevel { why: "idioms: a text without an address" } }
+    if at == 0 { return s.vars[0] }
+    let add = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(add, ir.opc.INT_ADD)
+    fd.op_set_input(add, s.vars[0], 0)?
+    fd.op_set_input(add, fd.new_constant(8, at), 1)?
+    let out = fd.new_unique_out(8, add)?
+    fd.op_insert_before(add, op)
+    out
+}

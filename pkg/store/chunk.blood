@@ -1,0 +1,379 @@
+namespace store
+
+// The C of many functions in one file that only ever grows, and is read where it lies.
+//
+//   head     what program and which decompiler it is for
+//   chunks   each some 32 KB of C, compressed, with a list of its functions in front and a checksum
+//   index    where each function is, by address, and where each template is, by key
+//   tail     where the index is
+//
+// Each chunk can be read by itself. A file that was cut off has lost its last chunk at most: without a tail the chunks are looked
+// through one after another, and writing goes on behind the last good one.
+
+pub const NONE: u32 = 0xffffffff
+
+/// What there is for a function. The numbers are part of the file.
+pub const TEXT: u8 = 0
+/// The C of a function with other addresses in it, in the same chunk.
+pub const LIKE: u8 = 1
+/// C that was made from another version of the program, all of it.
+pub const TAKEN: u8 = 6
+/// A repeat that is there in full, because what it repeats is in another chunk.
+pub const WHOLE: u8 = 7
+/// What was there before is not true any more, such as after a name or a type changed. There is no text.
+pub const STALE: u8 = 8
+/// C that the new engine made, docs/ANEW.md. All other C is the port's.
+pub const NEW: u8 = 9
+/// C as a last resort, for a function that broke the decompiler or took too much: without types, or cut short. Its first line says why.
+pub const LAST: u8 = 10
+/// No C, but why not: too much time, too much memory, a mistake in the decompiler, its own message.
+pub const TIME: u8 = 2
+pub const MEMORY: u8 = 3
+pub const CRASH: u8 = 4
+pub const ERROR: u8 = 5
+
+pub fn is_failure(kind: u8) -> bool { kind >= TIME && kind < TAKEN }
+
+pub fn kind_name(kind: u8) -> str { match kind { TEXT => "text", LIKE | WHOLE => "repeat", TAKEN => "taken", STALE => "stale", NEW => "new", LAST => "incomplete", TIME => "time", MEMORY => "memory", CRASH => "crash", _ => "error" } }
+
+/// The key of a template, as `share.Key`.
+@derive(Copy, Eq)
+pub struct Key { pub a: u64, pub b: u64 }
+
+/// Where a function is in the unpacked part. `base` is the function it is like, by position in the chunk. `more` is where the bytes of `Chunk.more` are.
+@derive(Copy)
+struct Entry { base: u32, at: u32, size: u32, template: u32, more: u32 = NONE }
+const ENTRY: u64 = 20
+
+const CHUNK: u64 = 0x344b4843424700ff
+/// Magic, checksum of all behind it; bytes in all, functions, keys, bytes unpacked; bytes packed, bytes of notes.
+const HEAD: u64 = 40
+
+/// A chunk is closed when it has more than this.
+pub const FULL: u64 = 32768
+/// No chunk is larger unpacked. What says that it is, is refused before anything is unpacked: a file may come from anybody, and a few zeros pack well.
+const MOST: u64 = 1 << 26
+/// So one function has no more C than this, no more differences and no larger template: a chunk that is closed as soon as it is full has less than MOST
+/// then. Not what is left in the chunk, because whether a function has C must not depend on what came before it.
+pub const LARGEST: u64 = 1 << 24
+/// Words of a template: each takes ten bytes at most.
+const WORDS: u64 = LARGEST / 10 - 2
+/// What is stored in place of longer C.
+pub fn too_long(n: u64) -> str { "its C has ${n >> 20} MB, and more than ${LARGEST >> 20} are not stored" }
+
+/// A chunk in the making. One for each thread; it keeps its memory.
+pub struct Chunk {
+    rvas: Vec<u32>
+    kinds: Vec<u8>
+    entries: Vec<Entry>
+    keys: Vec<(Key, u32)>
+    notes: Vec<u8>
+    /// The function that had the last note, plus one.
+    noted: u32 = 0
+    raw: Vec<u8>
+    work: Vec<u8>
+    scratch: std.compress.zstd.CompressScratch
+}
+
+pub fn Chunk.new() -> Chunk { Chunk { rvas: [], kinds: [], entries: [], keys: [], notes: [], raw: [], work: [], scratch: std.compress.zstd.CompressScratch.new() } }
+
+pub fn Chunk.len(c: Chunk) -> u64 { c.rvas.len() }
+/// Bytes of C and of differences so far, and a little for each function, so that a chunk also ends if they are all alike.
+pub fn Chunk.size(c: Chunk) -> u64 { c.raw.len() + c.rvas.len() / 16 }
+
+fn Chunk.entry(mut c: Chunk, rva: u32, kind: u8, base: u32, at: u64) -> u32 {
+    c.rvas.push(rva)
+    c.kinds.push(kind)
+    c.entries.push(Entry { base, at: at.to_u32(), size: (c.raw.len() - at).to_u32(), template: NONE })
+    (c.rvas.len() - 1).to_u32()
+}
+
+/// Add a function's C, or with another kind why it has none. Gives its position, for `like` and `template`. C that is too long is a failure.
+pub fn Chunk.add(mut c: Chunk, rva: u32, kind: u8, text: [u8]) -> u32 {
+    if text.len() > LARGEST { let why = too_long(text.len()); return c.add(rva, MEMORY, why) }
+    let at = c.raw.len()
+    c.raw.push_bytes(text)
+    c.entry(rva, kind, NONE, at)
+}
+
+/// Say that the C of a function that an earlier chunk has must not be used any more.
+pub fn Chunk.stale(mut c: Chunk, rva: u32) { let _ = c.add(rva, STALE, "") }
+
+/// Add a function whose C differs from that of `base` only in places. `moves` are the places where it is longer or shorter: where in
+/// the C of `base`, how many bytes there and how many here. Between them both are equally long.
+pub fn Chunk.like(mut c: Chunk, rva: u32, base: u32, text: [u8], moves: [(u32, u32, u32)]) -> u32 {
+    let e = c.entries[base]
+    assert e.base == NONE
+    let at = c.raw.len()
+    let from = e.at.to_u64()
+    let size = e.size.to_u64()
+    c.work.clear()
+    // What is written so far reaches to `done` in the other text; `a` is there, and `b` the same place in this one.
+    let done: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    for m in 0..moves.len() + 1 {
+        let end = if m < moves.len() { moves[m].0.to_u64() } else { size }
+        assert end >= a && end <= size
+        let shift = b.wrapping_sub(a)
+        let i = a
+        while i < end {
+            i += common(c.raw.view_of()[from + i..from + end], text[i.wrapping_add(shift)..])
+            if i == end { break }
+            // Up to where four bytes in a row are equal again.
+            let to = i + 1
+            let equal: u64 = 0
+            while to < end && equal < 4 { if c.raw[from + to] == text[to.wrapping_add(shift)] { equal += 1 } else { equal = 0 }; to += 1 }
+            to -= equal
+            put(mut c.work, i - done)
+            put(mut c.work, (to - i) << 1)
+            c.work.push_bytes(text[i.wrapping_add(shift)..to.wrapping_add(shift)])
+            done = to
+            i = to
+        }
+        a = end
+        b = end.wrapping_add(shift)
+        if m == moves.len() { break }
+        // Another number of bytes than it takes the place of: that number stands behind.
+        put(mut c.work, a - done)
+        put(mut c.work, (moves[m].2.to_u64() << 1) | 1)
+        put(mut c.work, moves[m].1.to_u64())
+        c.work.push_bytes(text[b..b + moves[m].2.to_u64()])
+        a += moves[m].1.to_u64()
+        b += moves[m].2.to_u64()
+        done = a
+    }
+    assert b == text.len()
+    if c.work.len() > LARGEST { return c.add(rva, WHOLE, text) }
+    let w = std.mem.take(mut c.work)
+    c.raw.push_bytes(w)
+    c.work = move w
+    c.entry(rva, LIKE, base, at)
+}
+
+/// Keep what turns a function's C into that of others: words that only the caller understands. Nothing if it is too much; then nobody finds it.
+pub fn Chunk.template(mut c: Chunk, i: u32, key: Key, layout: [u64], holes: [u64]) {
+    if layout.len() + holes.len() > WORDS { return }
+    c.entries[i].template = c.raw.len().to_u32()
+    c.keys.push((key, i))
+    put(mut c.raw, layout.len())
+    put(mut c.raw, holes.len())
+    for w in layout { put(mut c.raw, w) }
+    for w in holes { put(mut c.raw, w) }
+}
+
+/// Keep some bytes that belong to the C of function `i` and that only the caller understands: its variables. They are packed with the C. A function that is
+/// like another one has those of that one, if it has none of its own.
+pub fn Chunk.more(mut c: Chunk, i: u32, d: [u8]) {
+    c.entries[i].more = c.raw.len().to_u32()
+    put(mut c.raw, d.len())
+    c.raw.push_bytes(d)
+}
+
+/// Keep some bytes for function `i` that only the caller understands, such as what its C depends on. They are not packed, so all of a file
+/// can be read quickly. Once for each function at most, and in their order.
+pub fn Chunk.note(mut c: Chunk, i: u32, d: [u8]) {
+    if d.is_empty() { return }
+    assert i >= c.noted && i.to_u64() < c.rvas.len()
+    put(mut c.notes, (i - c.noted).to_u64())
+    put(mut c.notes, d.len())
+    c.notes.push_bytes(d)
+    c.noted = i + 1
+}
+
+/// How many bytes are equal from the start.
+fn common(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i + 8 <= n && std.bytes.load_u64_le(a, i) == std.bytes.load_u64_le(b, i) { i += 8 }
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+fn put(mut out: Vec<u8>, x: u64) { let v = x; while v >= 128 { out.push(v.to_u8() | 128); v = v >> 7 }; out.push(v.to_u8()) }
+
+/// A number written by `put`; past the end it is 0.
+fn take(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let sh: u64 = 0
+    while at < d.len() && sh < 64 {
+        let b = d[at]
+        at += 1
+        v = v | ((b & 127).to_u64() << sh)
+        if b < 128 { break }
+        sh += 7
+    }
+    v
+}
+
+fn push_u32(mut v: Vec<u8>, x: u32) { v.push(x.to_u8()); v.push((x >> 8).to_u8()); v.push((x >> 16).to_u8()); v.push((x >> 24).to_u8()) }
+
+/// Close the chunk: append it to `out`, compressed, and empty it. Nothing for an empty one.
+pub fn Chunk.seal(mut c: Chunk, mut out: std.bytes.Bytes) {
+    let n = c.rvas.len()
+    if n == 0 { return }
+    c.work.clear()
+    for e in c.entries { push_u32(mut c.work, e.base); push_u32(mut c.work, e.at); push_u32(mut c.work, e.size); push_u32(mut c.work, e.template); push_u32(mut c.work, e.more) }
+    c.work.push_bytes(c.raw)
+    assert c.work.len() <= MOST
+    let packed: Vec<u8> = []
+    let _ = std.compress.zstd.compress_with_scratch_into(c.work, mut c.scratch, mut packed)
+    let start = out.len()
+    out.push_u64_le(CHUNK)
+    out.push_u64_le(0)
+    let front = HEAD + n * 5 + 3 & ~3u64
+    front = (front + 7) & ~7u64
+    let total = (front + c.keys.len() * 24 + c.notes.len() + packed.len() + 7) & ~7u64
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(c.keys.len().to_u32())
+    out.push_u32_le(c.work.len().to_u32())
+    out.push_u32_le(packed.len().to_u32())
+    out.push_u32_le(c.notes.len().to_u32())
+    for r in c.rvas { out.push_u32_le(r) }
+    out.push_bytes(c.kinds)
+    while (out.len() - start) < front { out.push_byte(0) }
+    for (k, i) in c.keys { out.push_u64_le(k.a); out.push_u64_le(k.b); out.push_u64_le(i.to_u64()) }
+    out.push_bytes(c.notes)
+    out.push_bytes(packed)
+    while (out.len() - start) < total { out.push_byte(0) }
+    out.put_u64_le(start + 8, std.hash.xxh64(out.view_of()[start + 16..], 0))
+    c.clear()
+}
+
+pub fn Chunk.clear(mut c: Chunk) { c.rvas.clear(); c.kinds.clear(); c.entries.clear(); c.keys.clear(); c.notes.clear(); c.noted = 0; c.raw.clear(); c.work.clear() }
+
+/// The front of a chunk in a file.
+@derive(Copy)
+pub struct Front { pub at: u64, pub bytes: u64, pub count: u64, pub keys: u64, raw: u64, packed: u64, notes: u64 }
+
+/// How many bytes the chunk at the start of `d` has, once its front is there. 0 while it is not, and for what is no chunk.
+pub fn chunk_bytes(d: [u8]) -> u64 { if d.len() >= HEAD && std.bytes.load_u64_le(d, 0) == CHUNK { std.bytes.load_u32_le(d, 16).to_u64() } else { 0 } }
+
+/// The chunk at `at`, if a whole one is there. Its checksum is only compared when `check` says so.
+pub fn front(d: [u8], at: u64, check: bool) -> Option<Front> {
+    if at > d.len() || d.len() - at < HEAD { return .None }
+    let c = d[at..]
+    let bytes = chunk_bytes(c)
+    if bytes < HEAD || bytes > c.len() || bytes % 8 != 0 { return .None }
+    let f = Front { at, bytes, count: std.bytes.load_u32_le(c, 20).to_u64(), keys: std.bytes.load_u32_le(c, 24).to_u64(), raw: std.bytes.load_u32_le(c, 28).to_u64(), packed: std.bytes.load_u32_le(c, 32).to_u64(), notes: std.bytes.load_u32_le(c, 36).to_u64() }
+    if f.packed > bytes || f.packed_at() + f.packed > at + bytes || f.raw < f.count * ENTRY || f.raw > MOST { return .None }
+    if check && std.hash.xxh64(c[16..bytes], 0) != std.bytes.load_u64_le(c, 8) { return .None }
+    .Some(f)
+}
+
+fn Front.keys_at(f: Front) -> u64 { f.at + ((HEAD + f.count * 5 + 7) & ~7u64) }
+fn Front.notes_at(f: Front) -> u64 { f.keys_at() + f.keys * 24 }
+fn Front.packed_at(f: Front) -> u64 { f.notes_at() + f.notes }
+
+/// Call `then` with every function of the chunk that has a note, by position, and the note.
+pub fn Front.each_note(f: Front, d: [u8], then: |u64, [u8]|) {
+    let n = d[f.notes_at()..f.notes_at() + f.notes]
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < n.len() {
+        let gap = take(n, mut at)
+        let size = take(n, mut at)
+        if size > n.len() - at || gap >= f.count - i { return }
+        then(i + gap, n[at..at + size])
+        at += size
+        i += gap + 1
+        if i >= f.count { return }
+    }
+}
+
+/// Address and kind of the function at position `i`.
+@inline
+pub fn Front.function(f: Front, d: [u8], i: u64) -> (u32, u8) { (std.bytes.load_u32_le(d, f.at + HEAD + i * 4), d[f.at + HEAD + f.count * 4 + i]) }
+
+/// Key `i`, and the position of the function that has its template.
+pub fn Front.key(f: Front, d: [u8], i: u64) -> (Key, u32) { let at = f.keys_at() + i * 24; (Key { a: std.bytes.load_u64_le(d, at), b: std.bytes.load_u64_le(d, at + 8) }, std.bytes.load_u64_le(d, at + 16).to_u32()) }
+
+/// One unpacked chunk, kept until another one is asked for. One for each thread.
+pub struct Opened { at: u64 = 0xffffffffffffffff, count: u64 = 0, raw: Vec<u8>, scratch: std.compress.zstd.DecompressScratch }
+
+pub fn Opened.new() -> Opened { Opened { raw: [], scratch: std.compress.zstd.DecompressScratch.new() } }
+
+/// The file is damaged there.
+pub struct Damaged {}
+
+/// Unpack a chunk, unless it is the one that is open.
+pub fn Opened.open(mut o: Opened, d: [u8], f: Front) fails { Damaged } {
+    if o.at == f.at { return }
+    o.at = std.u64.MAX
+    o.raw.clear()
+    o.count = 0
+    let from = f.packed_at()
+    let n = std.compress.zstd.decompress_with_scratch_into(d[from..from + f.packed], f.raw, mut o.scratch, mut o.raw) catch { _ => fail Damaged {} }
+    if n != f.raw || o.raw.len() != f.raw { fail Damaged {} }
+    o.count = f.count
+    o.at = f.at
+}
+
+fn Opened.entry(o: Opened, i: u64) -> Entry {
+    let at = i * ENTRY
+    Entry { base: std.bytes.load_u32_le(o.raw, at), at: std.bytes.load_u32_le(o.raw, at + 4), size: std.bytes.load_u32_le(o.raw, at + 8), template: std.bytes.load_u32_le(o.raw, at + 12), more: std.bytes.load_u32_le(o.raw, at + 16) }
+}
+
+fn Opened.part(o: Opened, e: Entry) -> [u8] fails { Damaged } {
+    let from = o.count * ENTRY + e.at.to_u64()
+    if from + e.size.to_u64() > o.raw.len() { fail Damaged {} }
+    o.raw.view_of()[from..from + e.size.to_u64()]
+}
+
+/// Append the text of the function at position `i` of the open chunk.
+pub fn Opened.text(o: Opened, i: u64, mut out: std.bytes.Bytes) fails { Damaged } {
+    if i >= o.count { fail Damaged {} }
+    let e = o.entry(i)
+    if e.base == NONE { out.push_bytes(o.part(e)?); return }
+    if e.base >= o.count { fail Damaged {} }
+    let b = o.entry(e.base.to_u64())
+    if b.base != NONE { fail Damaged {} }
+    let x = o.part(b)?
+    let d = o.part(e)?
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < d.len() {
+        let same = take(d, mut at)
+        let n = take(d, mut at)
+        let gone = if n & 1 != 0 { take(d, mut at) } else { n >> 1 }
+        n = n >> 1
+        if n > d.len() - at || same > x.len() - from || gone > x.len() - from - same { fail Damaged {} }
+        out.push_bytes(x[from..from + same])
+        out.push_bytes(d[at..at + n])
+        at += n
+        from += same + gone
+    }
+    out.push_bytes(x[from..])
+}
+
+/// What `Chunk.more` has kept for the function at position `i`, its own or that of the one it is like. Nothing if there is none, or if it is damaged.
+pub fn Opened.more(o: Opened, i: u64) -> [u8] from { o } {
+    let none = o.raw.view_of()[0..0]
+    if i >= o.count { return none }
+    let e = o.entry(i)
+    if e.more == NONE && e.base != NONE && e.base < o.count { e = o.entry(e.base.to_u64()) }
+    let at = o.count * ENTRY + e.more.to_u64()
+    if e.more == NONE || at >= o.raw.len() { return none }
+    let n = take(o.raw, mut at)
+    if n > o.raw.len() - at { none } else { o.raw.view_of()[at..at + n] }
+}
+
+/// The words of a function's template: the layout, then the holes, and how many the layout has.
+pub fn Opened.template(o: Opened, i: u64, mut words: Vec<u64>) -> u64 fails { Damaged } {
+    words.clear()
+    if i >= o.count { fail Damaged {} }
+    let e = o.entry(i)
+    let from = o.count * ENTRY + e.template.to_u64()
+    if e.template == NONE || from > o.raw.len() { fail Damaged {} }
+    let d = o.raw.view_of()[from..]
+    let at: u64 = 0
+    let layout = take(d, mut at)
+    let holes = take(d, mut at)
+    if layout > WORDS || holes > WORDS - layout { fail Damaged {} }
+    for _ in 0..layout + holes { words.push(take(d, mut at)) }
+    layout
+}
+
+/// Forget the open chunk, before another file or other bytes at the same place.
+pub fn Opened.close(mut o: Opened) { o.at = std.u64.MAX }

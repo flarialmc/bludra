@@ -1,0 +1,349 @@
+namespace proto
+
+// Deciding which trials are parameters. Ported from the fillinMap methods in fspec.cc.
+
+/// The place to stand for a group that no trial matched.
+fn ParamList.stand_in(l: ParamList, group: i32, class: u8) -> u32 {
+    let best: i32 = -1
+    let at = NONE
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        if e.group() != group { continue }
+        let score: i32 = if e.class == class { 2 } else { if class == GENERAL { 1 } else { 0 } }
+        if score > best { best = score; at = i.to_u32() }
+    }
+    at
+}
+
+priv fn Active.fill_gap(mut a: Active, m: Machine, mut w: Work, l: ParamList, entry: u32, slot: i32) fails { Bad } {
+    let e = l.entries[entry]
+    let size = if e.exclusive() { e.size } else { e.align }
+    let next = slot
+    let at = e.take_plain(m, mut w.joins, mut next, size, 1)?
+    if !at.valid() { fail Bad { why: "the original crashes: a gap has no address" } }
+    a.register(m, at, size)
+    let k = a.trials.len() - 1
+    a.trials[k].set_unref()
+    a.trials[k].entry = entry
+    a.trials[k].offset = 0
+}
+
+/// Note in `out` which slots of a place the trials cover.
+@overflow(wrap)
+priv fn taken_slots(e: Entry, a: Active, entry: u32, mut out: Vec<bool>) {
+    out.clear()
+    for t in a.trials {
+        if t.entry != entry { continue }
+        let x = e.slot(t.at, 0) - e.group()
+        let y = e.slot(t.at, t.size - 1) - e.group()
+        // On a reversed stack the end comes first.
+        for s in (if y < x { y } else { x })..=(if y < x { x } else { y }) {
+            while out.len() <= s.to_u64() { out.push(false) }
+            out[s.to_u64()] = true
+        }
+    }
+}
+
+/// Match trials with places, add trials for the gaps between them, and sort.
+priv fn ParamList.match_trials(l: ParamList, m: Machine, mut w: Work, mut a: Active) fails { Bad } {
+    w.hits.clear()
+    let floats: i32 = 0
+    let ints: i32 = 0
+    for i in 0..a.trials.len() {
+        let t = a.trials[i]
+        let k = l.find(m, t.at, t.size, true)
+        if k == NONE { a.trials[i].set_not_used(); continue }
+        a.trials[i].entry = k
+        a.trials[i].offset = 0
+        if t.has(ACTIVE) { if l.entries[k].class == CLASS_FLOAT { floats += 1 } else { ints += 1 } }
+        let g = l.entries[k].group().to_u64()
+        while w.hits.len() <= g { w.hits.push(NONE) }
+        if w.hits[g] == NONE { w.hits[g] = k }
+    }
+    for i in 0..w.hits.len() {
+        let k = w.hits[i]
+        if k == NONE {
+            k = l.stand_in(i.to_i32(), if floats > ints { CLASS_FLOAT } else { GENERAL })
+            if k != NONE { a.fill_gap(m, mut w, l, k, 0)? }
+            continue
+        }
+        if l.entries[k].exclusive() { continue }
+        taken_slots(l.entries[k], a, k, mut w.taken)
+        for s in 0..w.taken.len() { if !w.taken[s] { a.fill_gap(m, mut w, l, k, s.to_i32())? } }
+    }
+    a.sort(l, mut w.spare)
+}
+
+/// Where each section's trials begin, and the number of trials.
+priv fn ParamList.sections(l: ParamList, a: Active, mut out: Vec<u64>) fails { Bad } {
+    out.clear()
+    out.push(0)
+    let next: u64 = 1
+    for i in 0..a.trials.len() {
+        if a.trials[i].entry == NONE { continue }
+        // The original reads past the end of its list here if floats have no section of their own.
+        if next >= l.starts.len() { fail Bad { why: "Missing next resource start" } }
+        if l.entries[a.trials[i].entry].group() >= l.starts[next] { next += 1; out.push(i) }
+    }
+    out.push(a.trials.len())
+}
+
+/// Trial `keep` is the one that counts; drop the others from `from` on that use the same slots.
+priv fn ParamList.only(l: ParamList, mut a: Active, keep: u64, from: u64) {
+    let e = a.trials[keep].entry
+    for i in from..a.trials.len() {
+        if i == keep || a.trials[i].has(NOT_USED) { continue }
+        if !l.entries[a.trials[i].entry].shares_group(l.entries[e]) { break }
+        a.trials[i].set_not_used()
+    }
+}
+
+/// Of several inactive trials for a group, keep the likeliest.
+priv fn ParamList.keep_best(l: ParamList, mut a: Active, group: i32, from: u64) {
+    let best: i32 = -1
+    let at: u64 = 0
+    for i in from..a.trials.len() {
+        let t = a.trials[i]
+        if t.has(NOT_USED) { continue }
+        let e = l.entries[t.entry]
+        if e.group() != group { break }
+        if e.groups.len() > 1 { continue }
+        let score: i32 = 0
+        if t.has(ANCESTOR_REALISTIC) { score = if t.has(ANCESTOR_SOLID) { 10 } else { 5 } }
+        if e.class == GENERAL { score += 1 }
+        if score > best { best = score; at = i }
+    }
+    if best >= 0 { l.only(mut a, at, from) }
+}
+
+/// At most one trial of an exclusive group may be used.
+priv fn ParamList.one_per_group(l: ParamList, mut a: Active) {
+    let group: i32 = -1
+    let from: u64 = 0
+    let idle: i32 = 0
+    for i in 0..a.trials.len() {
+        let t = a.trials[i]
+        if t.has(NOT_USED) || !l.entries[t.entry].exclusive() { continue }
+        let g = l.entries[t.entry].group()
+        if g != group {
+            if idle > 1 { l.keep_best(mut a, group, from) }
+            group = g
+            from = i
+            idle = 0
+        }
+        if t.has(ACTIVE) { l.only(mut a, i, from) } else { idle += 1 }
+    }
+    if idle > 1 { l.keep_best(mut a, group, from) }
+}
+
+/// Once a whole group is certainly unused, so is everything after it.
+priv fn ParamList.stop_at_unused(l: ParamList, mut a: Active, from: u64, to: u64) {
+    let seen = false
+    let group: i32 = -1
+    let all = false
+    for i in from..to {
+        let t = a.trials[i]
+        if t.entry == NONE { continue }
+        let e = l.entries[t.entry]
+        if e.group() <= group && e.exclusive() { if !t.has(NOT_USED) { all = false } } else {
+            if all { seen = true }
+            all = t.has(NOT_USED)
+            group = e.group()
+        }
+        if seen { a.trials[i].set_inactive() }
+    }
+}
+
+priv fn ParamList.last_slot(l: ParamList, t: Trial) -> i32 { l.entries[t.entry].slot(t.at, t.size - 1) }
+
+/// Nothing after a gap of more than two slots is a parameter; what is in smaller gaps is.
+@overflow(wrap)
+priv fn ParamList.stop_at_gap(l: ParamList, m: Machine, mut a: Active, from: u64, to: u64, group: i32) {
+    let seen = false
+    let len: i32 = 0
+    let end = from
+    for i in from..to {
+        let t = a.trials[i]
+        if t.has(NOT_USED) { continue }
+        if t.has(ACTIVE) {
+            len = 0
+            if !seen { end = i + 1 }
+        } else {
+            // A register that the function never mentions may still be passed on; the stack cannot be.
+            if t.has(UNREF) && a.for_call && m.kind(t.at.space) is .Stack { seen = true }
+            len += if i == from { l.last_slot(t) - group + 1 } else { l.last_slot(t) - l.last_slot(a.trials[i - 1]) }
+            if len > 2 { seen = true }
+        }
+        if seen { a.trials[i].set_inactive() }
+    }
+    for i in from..end { if !a.trials[i].has(NOT_USED | ACTIVE) { a.trials[i].set_active() } }
+}
+
+/// Decide which trials are parameters. Sorts them, and adds trials for gaps.
+pub fn ParamList.fill(l: ParamList, m: Machine, mut w: Work, mut a: Active) fails { Bad } {
+    if l.kind is .Merged { fail Bad { why: "Cannot determine prototype before model has been resolved" } }
+    if a.trials.is_empty() { return }
+    if l.kind is .Register { l.fill_registers(m, mut w, mut a); return }
+    if l.is_out() { l.fill_output(m, mut w, mut a); return }
+    if l.entries.is_empty() { fail Bad { why: "Cannot derive parameter storage for prototype model without parameter entries" } }
+    l.match_trials(m, mut w, mut a)?
+    l.one_per_group(mut a)
+    l.sections(a, mut w.cuts)?
+    for i in 0..w.cuts.len() - 1 { l.stop_at_unused(mut a, w.cuts[i], w.cuts[i + 1]) }
+    for i in 0..w.cuts.len() - 1 { l.stop_at_gap(m, mut a, w.cuts[i], w.cuts[i + 1], l.starts[i]) }
+    for t in mut a.trials { if t.has(ACTIVE) { t.flags |= USED } }
+}
+
+/// `fill`, for a caller that afterwards wants only the trials that are used. A function with many arguments somewhere has a
+/// trial for each stack slot at every call, most of them ruled out before. Those behind the last one that is not ruled out are
+/// left out: each step of `fill` looks forward only, so no used trial depends on them. `slot_base` comes out the same.
+pub fn ParamList.fill_used(l: ParamList, m: Machine, mut w: Work, mut a: Active) fails { Bad } {
+    let holes = l.drop_tail(m, mut w, mut a)
+    l.fill(m, mut w, mut a)?
+    a.slot_base += holes
+}
+
+/// The slots of the last entry that a trial takes, counted from the first one, or `None` if it does not fit there.
+@inline
+fn Entry.range_of(e: Entry, m: Machine, t: Trial) -> Option<(i32, i32)> {
+    if e.min_size > t.size || e.justified(m, t.at, t.size) != 0 { return .None }
+    let x = e.slot(t.at, 0) - e.group()
+    let y = e.slot(t.at, t.size - 1) - e.group()
+    .Some(if y < x { (y, x) } else { (x, y) })
+}
+/// Remove those trials. Returns how many trials `fill` would have added for gaps between them.
+priv fn ParamList.drop_tail(l: ParamList, m: Machine, mut w: Work, mut a: Active) -> i32 {
+    if !(l.kind is .Standard) || l.entries.len() == 0 || a.trials.len() <= 4 { return 0 }
+    // The stack has to come last, and have its space for itself.
+    let k = l.entries.len() - 1
+    let e = l.entries[k]
+    if e.exclusive() || e.pieces.len() != 0 { return 0 }
+    for i in 0..k { let o = l.entries[i]; if o.space == e.space || o.pieces.len() != 0 || o.group() >= e.group() { return 0 } }
+    // The last slot that counts, or else the first slot that has a trial: `fill` must still see that the stack is used at all.
+    let last: i32 = -1
+    let first = std.i32.MAX
+    let first_end: i32 = 0
+    let wide = false
+    for t in a.trials {
+        if t.at.space != e.space { continue }
+        let .Some(r) = e.range_of(m, t) else { return 0 }
+        if !t.has(NOT_USED) { if r.1 > last { last = r.1 } }
+        if r.0 < first { first = r.0; first_end = r.1 }
+        if r.0 != r.1 { wide = true }
+    }
+    if first == std.i32.MAX { return 0 }
+    if last < 0 { last = first_end }
+    // One that reaches over that end would have to stay.
+    if wide { for t in a.trials { if t.at.space == e.space && e.range_of(m, t) is .Some(r) && r.0 <= last && r.1 > last { return 0 } } }
+    // Which slots after it are taken.
+    w.taken.clear()
+    let n: u64 = 0
+    for i in 0..a.trials.len() {
+        let t = a.trials[i]
+        if t.at.space == e.space && t.has(NOT_USED) {
+            let (from, to) = e.range_of(m, t) ?? (0, 0)
+            if from > last {
+                while w.taken.len() <= (to - last - 1).to_u64() { w.taken.push(false) }
+                for s in from..=to { w.taken[(s - last - 1).to_u64()] = true }
+                continue
+            }
+        }
+        a.trials[n] = t
+        n += 1
+    }
+    a.trials.truncate(n)
+    let holes: i32 = 0
+    for x in w.taken { if !x { holes += 1 } }
+    holes
+}
+
+priv fn ParamList.fill_registers(l: ParamList, m: Machine, mut w: Work, mut a: Active) {
+    for t in mut a.trials {
+        let k = l.find(m, t.at, t.size, true)
+        if k == NONE { t.set_not_used(); continue }
+        t.entry = k
+        t.offset = 0
+        if t.has(ACTIVE) { t.flags |= USED }
+    }
+    a.sort(l, mut w.spare)
+}
+
+priv fn Trial.reject(mut t: Trial) { t.set_not_used(); t.entry = NONE; t.offset = 0 }
+
+priv fn ParamList.fill_output(l: ParamList, m: Machine, mut w: Work, mut a: Active) {
+    // Without anything active nothing below finds anything, but for a list without places.
+    let any = l.entries.is_empty()
+    for t in a.trials { if t.has(ACTIVE) { any = true; break } }
+    if !any { for t in mut a.trials { t.reject() }; return }
+    if l.fallback { l.fill_best(m, mut w, mut a, false); return }
+    for t in mut a.trials {
+        t.entry = NONE
+        t.offset = 0
+        if !t.has(ACTIVE) { continue }
+        let k = l.find(m, t.at, t.size, false)
+        if k == NONE || (t.has(REM_FORMED | INDCREATE_FORMED) && !l.entries[k].has(FIRST_STORAGE)) { t.set_not_used(); continue }
+        t.entry = k
+        t.offset = l.entries[k].justified(m, t.at, t.size)
+    }
+    a.sort(l, mut w.spare)
+    for r in l.rules {
+        if !r.recognises(l, mut a) { continue }
+        for t in mut a.trials { if t.has(ACTIVE) { t.flags |= USED } else { t.reject() } }
+        return
+    }
+    l.fill_best(m, mut w, mut a, true)
+}
+
+/// Find the one place that the active trials cover best. With `first_only`, single registers after the
+/// first of their class do not count.
+@overflow(wrap)
+priv fn ParamList.fill_best(l: ParamList, m: Machine, mut w: Work, mut a: Active, first_only: bool) {
+    let best = NONE
+    let cover: i32 = 0
+    let class = CLASS_PTR
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        if first_only && !e.has(FIRST_STORAGE) && e.exclusive() && e.groups.len() == 1 { continue }
+        let any = false
+        for t in mut a.trials {
+            let off: i32 = if t.has(ACTIVE) { e.justified(m, t.at, t.size) } else { -1 }
+            if off >= 0 { any = true; t.entry = i.to_u32(); t.offset = off } else { t.entry = NONE; t.offset = 0 }
+        }
+        if !any { continue }
+        a.sort(l, mut w.spare)
+        // Count the bytes that are covered without a hole, from the least significant end.
+        let got: i32 = 0
+        let k: u64 = 0
+        while k < a.trials.len() {
+            let t = a.trials[k]
+            if t.entry != NONE {
+                if got != t.offset { break }
+                if e.has(if got == 0 { CHECK_LOW } else { CHECK_HIGH }) && t.has(REM_FORMED | INDCREATE_FORMED) { break }
+                got += t.size
+            }
+            k += 1
+        }
+        if got < e.min_size { k = 0 }
+        if k == a.trials.len() && (e.class < class || got > cover) { best = i.to_u32(); cover = got; class = e.class }
+    }
+    if best == NONE { for t in mut a.trials { t.set_not_used() }; return }
+    for t in mut a.trials {
+        let off: i32 = if t.has(ACTIVE) { l.entries[best].justified(m, t.at, t.size) } else { -1 }
+        if off >= 0 { t.flags |= USED; t.entry = best; t.offset = off } else { t.reject() }
+    }
+    a.sort(l, mut w.spare)
+}
+
+/// Which argument a register is for: 0 for the first, and 4 more if it is one for floating-point numbers. -1 if it is none, or not one of
+/// the first four.
+pub fn ParamList.register_slot(l: ParamList, m: Machine, at: Addr, size: i32) -> i32 {
+    let k = l.find(m, at, size, true)
+    if k == NONE || !l.entries[k].exclusive() || l.entries[k].group() > 3 { return -1 }
+    if l.entries[k].class == GENERAL { l.entries[k].group() } else { if l.entries[k].class == CLASS_FLOAT { l.entries[k].group() + 4 } else { -1 } }
+}
+/// The register for an argument, numbered like that: its first `size` bytes. Not valid if there is none.
+pub fn ParamList.register_of(l: ParamList, slot: i32) -> Addr {
+    let class = if slot > 3 { CLASS_FLOAT } else { GENERAL }
+    for e in l.entries { if e.exclusive() && e.class == class && e.group() == slot & 3 { return Addr { space: e.space, offset: e.base } } }
+    Addr {}
+}

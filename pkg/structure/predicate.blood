@@ -1,0 +1,122 @@
+namespace structure
+
+// Values that are set under a condition, zero otherwise, and then combined. Ported from RuleOrPredicate in condexe.cc.
+//
+//     a = c ? x : 0;  b = c ? 0 : y;  r = a | b      becomes      r = c ? x : y
+//     a = (y == 0) ? x : 0;  r = a | y               becomes      r = (y == 0) ? x : y
+//
+// It reads through the recording getters, as rules must (docs/status/rules.md), and can move to pkg/rules as it is.
+
+/// Ghidra's MultiPredicate: a MULTIEQUAL of two inputs, one of which copies zero.
+@derive(Copy)
+pub struct Predicate {
+    pub op: u32 = ir.NONE
+    /// The input that is zero, and the value of the other.
+    pub zero_slot: u64 = 0
+    pub other: u32 = ir.NONE
+    /// The block the zero comes from, the one whose CBRANCH decides, and that op.
+    pub zero_block: u32 = ir.NONE
+    pub cond_block: u32 = ir.NONE
+    pub branch: u32 = ir.NONE
+    /// Whether the zero is what one gets when the condition is true.
+    pub zero_if_true: bool = false
+}
+
+/// `discoverZeroSlot`: whether a varnode comes from such a MULTIEQUAL.
+pub fn find_predicate(fd: ir.Fd, vn: u32) -> Option<Predicate> {
+    if fd.def_code(vn) != ir.opc.MULTIEQUAL { return .None }
+    let op = fd.v(vn).def
+    if fd.o(op).num_input() != 2 { return .None }
+    for slot in 0..2u64 {
+        let x = fd.arg(op, slot)
+        if fd.def_code(x) != ir.opc.COPY || !fd.v(fd.arg(fd.v(x).def, 0)).is_value(fd, 0) { continue }
+        let other = fd.arg(op, 1 - slot)
+        return if fd.v(other).is_free() { .None } else { .Some(Predicate { op, zero_slot: slot, other }) }
+    }
+    .None
+}
+/// `discoverCbranch`: find the one condition that decides which input it is.
+pub fn Predicate.find_branch(mut p: Predicate, fd: ir.Fd) -> bool {
+    let base = fd.o(p.op).block
+    p.zero_block = fd.b(base).get_in(p.zero_slot)
+    let other = fd.b(base).get_in(1 - p.zero_slot)
+    p.cond_block = decider(fd, p.zero_block)
+    if p.cond_block == ir.NONE || fd.b(p.cond_block).size_out() != 2 || decider(fd, other) != p.cond_block { return false }
+    p.branch = fd.block_last(p.cond_block)
+    p.branch != ir.NONE && fd.o(p.branch).code == ir.opc.CBRANCH
+}
+/// The block itself if it has two exits, or the one before it if it has one way in and out.
+priv fn decider(fd: ir.Fd, bl: u32) -> u32 {
+    let b = fd.b(bl)
+    if b.size_out() == 2 { bl } else { if b.size_out() == 1 && b.size_in() == 1 { b.get_in(0) } else { ir.NONE } }
+}
+/// `discoverPathIsTrue`.
+pub fn Predicate.find_side(mut p: Predicate, fd: ir.Fd) {
+    let b = fd.b(p.cond_block)
+    p.zero_if_true = if b.get_true_out() == p.zero_block { true } else { if b.get_false_out() == p.zero_block { false } else { b.get_true_out() == fd.o(p.op).block } }
+}
+/// `discoverConditionalZero`: whether the condition compares `vn` to zero. Then `zero_if_true` tells whether one gets the zero
+/// when `vn` is zero.
+pub fn Predicate.compares_zero(mut p: Predicate, fd: ir.Fd, vn: u32) -> bool {
+    let cond = fd.arg(p.branch, 1)
+    let code = fd.def_code(cond)
+    if code != ir.opc.INT_EQUAL && code != ir.opc.INT_NOTEQUAL { return false }
+    let op = fd.v(cond).def
+    let slot: u64 = if fd.arg(op, 0) == vn { 1 } else { if fd.arg(op, 1) == vn { 0 } else { return false } }
+    if !fd.v(fd.arg(op, slot)).is_value(fd, 0) { return false }
+    if (code == ir.opc.INT_NOTEQUAL) != fd.o(p.branch).is_boolean_flip() { p.zero_if_true = !p.zero_if_true }
+    true
+}
+/// `checkSingle`: the form where one side is the value that is compared.
+priv fn join_single(mut fd: ir.Fd, op: u32, vn: u32, found: Predicate) -> i32 fails { ir.Lowlevel } {
+    let p = found
+    if fd.v(vn).is_free() || !p.find_branch(fd) { return 0 }
+    let out = fd.o(p.op).out
+    if fd.lone_descend(out) != op { return 0 }
+    p.find_side(fd)
+    if !p.compares_zero(fd, vn) || p.zero_if_true { return 0 }
+    fd.op_set_input(p.op, vn, p.zero_slot)?
+    fd.op_remove_input(op, 1)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_set_input(op, out, 0)?
+    1
+}
+/// `RuleOrPredicate`, for INT_OR and INT_XOR.
+pub fn rule_orpredicate(mut fd: ir.Fd, env: ir.Env, op: u32) -> i32 fails { ir.Lowlevel } {
+    let _ = env
+    let x = fd.arg(op, 0)
+    let y = fd.arg(op, 1)
+    let first = find_predicate(fd, x)
+    let second = find_predicate(fd, y)
+    let .Some(a) = first else {
+        let .Some(only) = second else { return 0 }
+        return join_single(mut fd, op, x, only)?
+    }
+    let .Some(b) = second else { return join_single(mut fd, op, y, a)? }
+    if !a.find_branch(fd) || !b.find_branch(fd) { return 0 }
+    if a.cond_block == b.cond_block { if a.zero_block == b.zero_block { return 0 } } else {
+        // The conditions must be the same, and the zeros on different sides of it.
+        let .Some(flip) = expr.same_condition(fd, a.branch, b.branch) else { return 0 }
+        a.find_side(fd)
+        b.find_side(fd)
+        if (a.zero_if_true == b.zero_if_true) != flip { return 0 }
+    }
+    let order = fd.compare_order(a.op, b.op)
+    if order == 0 { return 0 }
+    // The new MULTIEQUAL goes where the later one is, and takes the value that is not zero for each way in.
+    let last = if order < 0 { b } else { a }
+    let a_first = if order < 0 { b.zero_slot == 0 } else { a.zero_slot == 1 }
+    let bl = fd.o(last.op).block
+    let addr = fd.get_start(bl)
+    let now = fd.new_op(2, addr)
+    fd.op_set_opcode(now, ir.opc.MULTIEQUAL)
+    fd.op_set_input(now, if a_first { a.other } else { b.other }, 0)?
+    fd.op_set_input(now, if a_first { b.other } else { a.other }, 1)?
+    let size = fd.v(a.other).size
+    let vn = fd.new_unique_out(size, now)?
+    fd.op_insert_begin(now, bl)
+    fd.op_remove_input(op, 1)
+    fd.op_set_input(op, vn, 0)?
+    fd.op_set_opcode(op, ir.opc.COPY)
+    1
+}

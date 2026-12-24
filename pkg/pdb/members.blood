@@ -1,0 +1,524 @@
+namespace pdb
+
+// Builds a structure or union from the flat list of members in a PDB. Nameless unions and structures inside it leave no trace
+// there but members whose offsets go back; this finds them again. Ported from Ghidra's DefaultCompositeMember and
+// BitFieldGroupCompositeMember.
+
+/// A member as the PDB has it: a data type at an offset. `ty` can be a `Bits` type.
+struct Raw { name: str, ty: u32, offset: i32, comment: str = "", empty_array: bool = false }
+
+@derive(Copy, Eq)
+priv enum Shape { Structure, Union, Leaf, Group }
+
+priv struct Node {
+    shape: Shape
+    parent: u32 = NONE
+    name: str = ""
+    /// The data type. A container has one of its own, still being built.
+    ty: u32 = NONE
+    offset: i32 = 0
+    comment: str = ""
+    empty_array: bool = false
+    /// Of a bit field: the group it is in.
+    group: u32 = NONE
+    /// Of a structure: its members by offset, and which one each stretch of bytes belongs to. Of a union or group: its members.
+    kids: Vec<u32> = []
+    taken: Vec<Taken> = []
+    largest: i32 = 8
+    padded: bool = false
+}
+@derive(Copy)
+priv struct Taken { from: i32, to: i32, by: i32 }
+
+pub const NONE: u32 = 0xffff_ffff
+priv const DEPTH: u32 = 20
+const PADDING: str = "_padding_"
+
+@derive(Default)
+struct Builder { nodes: Vec<Node> = [], temps: u32 = 0 }
+
+/// Fill the composite `whole` with `members`. When that fails it is left empty, as Ghidra does.
+fn Types.build(mut t: Types, whole: u32, size: i32, members: Vec<Raw>) {
+    let b = std.mem.take(mut t.builder)
+    b.nodes.clear()
+    let union = t.composite(whole).union
+    b.nodes.push(Node { shape: if union { .Union } else { .Structure }, ty: whole, offset: -1 })
+    let good = true
+    for m in members {
+        let n = b.nodes.len().to_u32()
+        b.nodes.push(Node { shape: .Leaf, name: m.name.clone(), ty: m.ty, offset: m.offset, comment: m.comment.clone(), empty_array: m.empty_array })
+        if !b.add(mut t, 0, n) { good = false; break }
+    }
+    if good { b.finish(mut t, 0, size, true) } else { t.change(whole) { mut c, _ => c.clear() } }
+    t.builder = move b
+}
+
+priv fn Builder.is_container(b: Builder, n: u32) -> bool { b.nodes[n].shape == .Structure || b.nodes[n].shape == .Union }
+priv fn Builder.is_bits(b: Builder, t: Types, n: u32) -> bool { b.nodes[n].shape == .Group || (b.nodes[n].shape == .Leaf && t.at(b.nodes[n].ty).kind == .Bits) }
+
+/// Bytes a member takes: for a bit field, those of its declared type.
+priv fn Builder.length(b: Builder, t: Types, n: u32) -> i32 {
+    if b.nodes[n].shape == .Group { return if b.nodes[n].kids.is_empty() { 0 } else { b.length(t, b.nodes[n].kids[0]) } }
+    let d = t.at(b.nodes[n].ty)
+    if d.kind == .Bits { t.length(d.of) } else { t.length(b.nodes[n].ty) }
+}
+priv fn Builder.offset(b: Builder, n: u32) -> i32 { if b.nodes[n].shape == .Group { if b.nodes[n].kids.is_empty() { 0 } else { b.nodes[b.nodes[n].kids[0]].offset } } else { b.nodes[n].offset } }
+priv fn Builder.set_offset(mut b: Builder, n: u32, at: i32) {
+    if b.nodes[n].shape == .Group { for k in 0..b.nodes[n].kids.len() { let m = b.nodes[n].kids[k]; b.nodes[m].offset = at } } else { b.nodes[n].offset = at }
+}
+
+/// The member of structure `s` that starts at `at`, if any.
+priv fn Builder.kid_at(b: Builder, s: u32, at: i32) -> u32 { for k in b.nodes[s].kids { if b.offset(k) == at { return k } }; NONE }
+priv fn Builder.put_kid(mut b: Builder, s: u32, n: u32) {
+    let at = b.offset(n)
+    let i = b.nodes[s].kids.len()
+    while i > 0 && b.offset(b.nodes[s].kids[i - 1]) >= at { i -= 1 }
+    if i < b.nodes[s].kids.len() && b.offset(b.nodes[s].kids[i]) == at { b.nodes[s].kids[i] = n } else { insert_in(mut b.nodes[s].kids, i, n) }
+}
+
+/// Which member the byte at `at` belongs to: its offset, or -1.
+priv fn Builder.taken_by(b: Builder, s: u32, at: i32) -> i32 {
+    let i = b.nodes[s].taken.len()
+    while i > 0 { i -= 1; let r = b.nodes[s].taken[i]; if at >= r.from && at <= r.to { return r.by }; if r.to < at { break } }
+    -1
+}
+/// Say that `from..=to` belongs to the member at `by`, or with -1 to none.
+priv fn Builder.take(mut b: Builder, s: u32, from: i32, to: i32, by: i32) {
+    if to < from { return () }
+    let old = std.mem.take(mut b.nodes[s].taken)
+    if old.is_empty() || old[old.len() - 1].to < from { if by >= 0 { old.push(Taken { from, to, by }) }; b.nodes[s].taken = move old; return () }
+    let out: Vec<Taken> = []
+    let done = by < 0
+    for r in old {
+        if r.from < from { out.push(Taken { from: r.from, to: std.num.min(r.to, from - 1), by: r.by }) }
+        if !done && r.to >= from { out.push(Taken { from, to, by }); done = true }
+        if r.to > to { out.push(Taken { from: std.num.max(r.from, to + 1), to: r.to, by: r.by }) }
+    }
+    if !done { out.push(Taken { from, to, by }) }
+    b.nodes[s].taken = move out
+}
+
+/// Bits of a group, or up to the end of one bit field, that are in use.
+priv fn Builder.used_bits(b: Builder, t: Types, n: u32) -> i32 {
+    if b.nodes[n].shape == .Group { let sum: i32 = 0; for k in b.nodes[n].kids { sum += t.bits_of(b.nodes[k].ty) }; return sum }
+    t.at(b.nodes[n].ty).bit + t.bits_of(b.nodes[n].ty)
+}
+
+/// Can bit field `n` go into the same storage as `old`, a member of `c`?
+priv fn Builder.is_related(b: Builder, t: Types, c: u32, old: u32, n: u32) -> bool {
+    if !b.is_bits(t, n) || old == NONE { return false }
+    if b.nodes[c].shape == .Union && b.nodes[old].shape == .Structure { return b.is_related_at(t, old, b.nodes[n].offset, n) }
+    if !b.is_bits(t, old) || b.offset(old) != b.nodes[n].offset || b.length(t, old) != b.length(t, n) { return false }
+    let whole = t.composite(b.nodes[c].ty)
+    if whole.parts.is_empty() { return false }
+    let last = whole.parts[whole.parts.len() - 1]
+    // An undefined byte at the end will do as well.
+    if !last.is_bits() && (whole.union || last.offset + last.len >= whole.len) { return false }
+    let d = t.at(b.nodes[n].ty)
+    let used = b.used_bits(t, old)
+    let gap = d.bit_in_base - used
+    if gap < 0 { return false }
+    used + gap + t.bits_of(b.nodes[n].ty) <= 8 * t.length(d.of)
+}
+priv fn Builder.is_related_at(b: Builder, t: Types, s: u32, at: i32, n: u32) -> bool { if at < 0 || !b.is_bits(t, n) { return false }; b.is_related(t, s, b.kid_at(s, at), n) }
+
+/// Unused bits before bit field `n`, as a member of their own, or `NONE`.
+priv fn Builder.bit_padding(mut b: Builder, mut t: Types, group: u32, n: u32) -> u32 {
+    let next = if group == NONE { 0 } else { b.used_bits(t, group) }
+    let of = t.at(b.nodes[n].ty).of
+    let at = t.at(b.nodes[n].ty).bit_in_base
+    if at <= next { return NONE }
+    let ty = t.bits_type(of, at - next, next)
+    b.nodes.push(Node { shape: .Leaf, name: PADDING, ty, offset: b.nodes[n].offset })
+    b.nodes.len().to_u32() - 1
+}
+
+priv fn Node.note(n: Node) -> str {
+    if !n.empty_array { return n.comment.clone() }
+    let gap = if n.comment.len() > 0 { "; " } else { "" }
+    "${n.comment}${gap}warning: zero length array forced to have one element"
+}
+
+/// Add member `n` to `c`, which becomes a union or structure if it is not one yet.
+priv fn Builder.add(mut b: Builder, mut t: Types, c: u32, n: u32) -> bool {
+    if t.length(b.nodes[n].ty) <= 0 { return false }
+    if b.nodes[c].shape == .Group {
+        // The whole group becomes one alternative, through its first field.
+        let first = b.nodes[c].kids[0]
+        let _ = try b.nodes[c].kids.remove(0)
+        return b.add(mut t, first, n)
+    }
+    if b.nodes[c].shape == .Leaf { if !(if b.nodes[n].offset != 0 { b.to_structure(mut t, c) } else { b.to_union(mut t, c) }) { return false } }
+    if b.nodes[c].shape == .Union { b.add_to_union(mut t, c, n) } else { b.add_to_structure(mut t, c, n) }
+}
+
+priv fn Builder.add_bits(mut b: Builder, mut t: Types, s: u32, n: u32) {
+    let d = t.at(b.nodes[n].ty)
+    let of = d.of
+    let bits = d.count
+    let bit = d.bit
+    let at = b.nodes[n].offset + d.bit_in_base / 8
+    let width = storage(t.bits_of(b.nodes[n].ty), bit)
+    let name = b.nodes[n].name.clone()
+    let note = b.nodes[n].note()
+    t.change(b.nodes[s].ty) { mut c, _ => c.insert_bits(at, width, bit, of, bits, name, note) }
+}
+
+priv fn Builder.add_to_structure(mut b: Builder, mut t: Types, s: u32, member: u32) -> bool {
+    let n = member
+    let clash = b.taken_by(s, b.nodes[n].offset)
+    if clash < 0 {
+        let later = NONE
+        if b.is_bits(t, n) {
+            let pad = b.bit_padding(mut t, NONE, n)
+            if pad != NONE { later = n; n = pad }
+            let of = t.at(b.nodes[n].ty).of
+            b.pad(mut t, s, b.nodes[n].offset, of)
+            b.add_bits(mut t, s, n)
+        } else {
+            b.pad(mut t, s, b.nodes[n].offset, b.nodes[n].ty)
+            let p = Part { offset: b.nodes[n].offset, len: t.part_length(b.nodes[n].ty), ty: b.nodes[n].ty, name: b.nodes[n].name.clone(), comment: b.nodes[n].note() }
+            t.change(b.nodes[s].ty) { mut c, _ => c.insert_at(p.clone()) }
+        }
+        b.nodes[n].parent = s
+        b.put_kid(s, n)
+        let at = b.nodes[n].offset
+        b.take(s, at, at + b.length(t, n) - 1, at)
+        if later != NONE { return b.add_to_structure(mut t, s, later) }
+        b.grew(mut t, s)
+        return true
+    }
+    let old = b.kid_at(s, clash)
+    if old == NONE { return false }
+    if b.is_related_at(t, s, clash, n) {
+        let group = old
+        if b.nodes[old].shape != .Group {
+            b.nodes.push(Node { shape: .Group, kids: [old] })
+            group = b.nodes.len().to_u32() - 1
+            b.nodes[old].group = group
+            b.put_kid(s, group)
+        }
+        let later = NONE
+        let pad = b.bit_padding(mut t, group, n)
+        if pad != NONE { later = n; n = pad }
+        b.nodes[group].kids.push(n)
+        b.nodes[n].group = group
+        b.add_bits(mut t, s, n)
+        b.nodes[n].parent = s
+        return if later != NONE { b.add_to_structure(mut t, s, later) } else { true }
+    }
+    b.nodes[n].offset -= b.offset(old)
+    b.add(mut t, old, n)
+}
+
+/// `n` got longer. Tell what contains it.
+priv fn Builder.grew(mut b: Builder, mut t: Types, n: u32) {
+    let c = n
+    while b.nodes[c].parent != NONE {
+        let p = b.nodes[c].parent
+        t.tell(b.nodes[p].ty, b.nodes[c].ty)
+        if b.nodes[p].shape == .Structure { let at = b.nodes[c].offset; b.take(p, at, at + b.length(t, c) - 1, at) }
+        c = p
+    }
+}
+
+priv fn Builder.add_to_union(mut b: Builder, mut t: Types, u: u32, n: u32) -> bool {
+    let last = if b.nodes[u].kids.is_empty() { NONE } else { b.nodes[u].kids[b.nodes[u].kids.len() - 1] }
+    if b.nodes[n].offset == 0 {
+        if last != NONE && b.is_bits(t, n) && b.is_related(t, u, last, n) {
+            if b.nodes[last].shape == .Leaf && b.nodes[last].group == NONE && b.is_bits(t, last) && !b.to_structure(mut t, last) { return false }
+            return b.add(mut t, last, n)
+        }
+        b.nodes[n].parent = u
+        let note = b.nodes[n].note()
+        let d = t.at(b.nodes[n].ty)
+        let p = if d.kind == .Bits { let bits = t.bits_of(b.nodes[n].ty); Part { len: storage(bits, 0), ty: d.of, bits, name: b.nodes[n].name.clone(), comment: note } } else { Part { len: t.part_length(b.nodes[n].ty), ty: b.nodes[n].ty, name: b.nodes[n].name.clone(), comment: note } }
+        t.change(b.nodes[u].ty) { mut c, ts => { c.parts.push(p.clone()); c.repack(ts) } }
+        b.nodes[u].kids.push(n)
+        b.grew(mut t, u)
+        return true
+    }
+    if last == NONE {
+        b.nodes[n].parent = u
+        if !b.to_structure(mut t, n) { return false }
+        let p = Part { len: t.length(b.nodes[n].ty), ty: b.nodes[n].ty, name: b.nodes[n].name.clone() }
+        t.change(b.nodes[u].ty) { mut c, ts => { c.parts.push(p.clone()); c.repack(ts) } }
+        b.nodes[u].kids.push(n)
+        b.grew(mut t, u)
+        return true
+    }
+    if b.nodes[last].shape == .Structure && b.nodes[n].offset >= b.nodes[last].offset && b.is_related_at(t, last, b.nodes[n].offset - b.nodes[last].offset, n) {
+        b.nodes[n].offset -= b.nodes[last].offset
+        return b.add(mut t, last, n)
+    }
+    if b.nodes[n].offset >= b.offset(last) + b.length(t, last) {
+        b.nodes[n].offset -= b.offset(last)
+        return b.add(mut t, last, n)
+    }
+    if b.nodes[last].shape == .Union && !b.to_structure(mut t, last) { return false }
+    b.add(mut t, last, n)
+}
+
+priv fn Builder.depth(b: Builder, n: u32) -> u32 { let d: u32 = 0; let p = b.nodes[n].parent; while p != NONE { d += 1; p = b.nodes[p].parent }; d }
+
+/// A copy of `n` with everything that is in it. `n` itself becomes a container for it.
+priv fn Builder.split(mut b: Builder, n: u32) -> u32 {
+    let copy = b.nodes[n].clone()
+    copy.largest = 8
+    copy.padded = false
+    copy.group = NONE
+    b.nodes.push(move copy)
+    let c = b.nodes.len().to_u32() - 1
+    for k in 0..b.nodes[c].kids.len() { let m = b.nodes[c].kids[k]; b.nodes[m].parent = c }
+    b.nodes[n].kids.clear()
+    b.nodes[n].taken.clear()
+    b.nodes[n].largest = 8
+    b.nodes[n].padded = false
+    b.nodes[n].empty_array = false
+    c
+}
+
+/// Member `n` turns out to be the first alternative of a nameless union. What follows it so far belongs to that alternative.
+priv fn Builder.to_union(mut b: Builder, mut t: Types, n: u32) -> bool {
+    if b.depth(n) >= DEPTH { return false }
+    let later = b.kidnap(mut t, n)
+    let copy = b.split(n)
+    b.nodes[copy].offset = 0
+    let old = b.nodes[n].name.clone()
+    let temp = "_tmp_union${b.temps}"
+    b.temps += 1
+    let ty = t.new_composite(true, temp)
+    let note = b.nodes[copy].note()
+    let d = t.at(b.nodes[copy].ty)
+    let p = if d.kind == .Bits { let bits = t.bits_of(b.nodes[copy].ty); Part { len: storage(bits, 0), ty: d.of, bits, name: old.clone(), comment: note } } else { Part { len: t.part_length(b.nodes[copy].ty), ty: b.nodes[copy].ty, name: old.clone(), comment: note } }
+    t.change(ty) { mut c, ts => { c.parts.push(p.clone()); c.repack(ts) } }
+    b.nodes[n].name = move temp
+    b.nodes[n].ty = ty
+    b.nodes[n].shape = .Union
+    b.nodes[n].kids.push(copy)
+    b.nodes[copy].parent = n
+    if !later.is_empty() {
+        if !b.to_structure(mut t, copy) { return false }
+        for m in later {
+            b.set_offset(m, b.offset(m) - b.nodes[n].offset)
+            if b.nodes[m].shape == .Group {
+                let good = true
+                let fields = b.nodes[m].kids.clone()
+                for f in fields { b.nodes[f].group = NONE; good = b.add_to_structure(mut t, copy, f) && good }
+                if !good { return false }
+            } else if !b.add_to_structure(mut t, copy, m) { return false }
+        }
+    }
+    b.swap(mut t, old, n)
+    true
+}
+
+/// Member `n` turns out to be the first of a nameless structure.
+priv fn Builder.to_structure(mut b: Builder, mut t: Types, n: u32) -> bool {
+    if b.depth(n) >= DEPTH { return false }
+    let copy = b.split(n)
+    let temp = "_tmp_struct${b.temps}"
+    b.temps += 1
+    let ty = t.new_composite(false, temp)
+    let old = b.nodes[n].name.clone()
+    b.nodes[n].name = move temp
+    b.nodes[n].offset = 0
+    b.nodes[n].ty = ty
+    b.nodes[n].shape = .Structure
+    b.swap(mut t, old, n)
+    b.add_to_structure(mut t, n, copy)
+}
+
+/// The composite that holds `n` gets its new type in place of the member it was, named `old`.
+priv fn Builder.swap(mut b: Builder, mut t: Types, old: str, n: u32) {
+    let p = b.nodes[n].parent
+    if p == NONE { return () }
+    let ty = b.nodes[n].ty
+    let len = t.length(ty)
+    let name = b.nodes[n].name.clone()
+    let at = b.nodes[n].offset
+    if b.nodes[p].shape == .Union {
+        t.change(b.nodes[p].ty) { mut c, ts =>
+            for i in 0..c.parts.len() {
+                if c.parts[i].name != old { continue }
+                c.parts[i] = Part { len, ty, name: name.clone() }
+                c.repack(ts)
+                break
+            }
+        }
+    } else {
+        t.change(b.nodes[p].ty) { mut c, ts => { c.delete_at(ts, at); c.insert_at(Part { offset: at, len, ty }) } }
+        b.put_kid(p, n)
+    }
+    b.grew(mut t, n)
+}
+
+/// Take the members that follow `n` out of the structure that holds it, and return them.
+priv fn Builder.kidnap(mut b: Builder, mut t: Types, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = b.nodes[n].parent
+    if p == NONE || b.nodes[p].shape != .Structure { return move out }
+    let at = b.nodes[n].offset
+    for k in b.nodes[p].kids { if b.offset(k) >= at && k != n { out.push(k) } }
+    let parts = t.composite(b.nodes[p].ty)
+    let cut: i32 = -1
+    let skip = true
+    let gone: Vec<i32> = []
+    let pos: i32 = 0
+    for i in 0..parts.parts.len() {
+        let x = parts.parts[i]
+        // Undefined bytes in front of this part count as components too.
+        if cut < 0 && pos < x.offset && x.offset > at { let from = std.num.max(pos, at); if from < x.offset { let first = x.ordinal - (x.offset - from); if skip && from == at { skip = false; if from + 1 < x.offset { cut = first + 1 } } else { cut = first } } }
+        pos = x.offset + x.len
+        if x.offset < at { continue }
+        if skip && x.offset == at { skip = false } else { if cut < 0 { cut = x.ordinal }; gone.push(x.offset) }
+    }
+    if cut < 0 && pos < parts.len && parts.len > at { cut = parts.count - (parts.len - std.num.max(pos, at)); if skip && pos <= at { cut += 1 } }
+    for g in gone { for i in 0..b.nodes[p].kids.len() { if b.offset(b.nodes[p].kids[i]) == g { let _ = try b.nodes[p].kids.remove(i); break } } }
+    if cut >= 0 { t.change(b.nodes[p].ty) { mut c, ts => c.cut(ts, cut) } }
+    let end = t.length(b.nodes[p].ty)
+    b.take(p, at + b.length(t, n), std.num.max(end, at + b.length(t, n)) + 0x1000_0000, -1)
+    move out
+}
+
+// ---- Padding
+
+/// Fill the space up to `next` in a structure where the rule alone would put a member of type `ty` too early.
+priv fn Builder.pad(mut b: Builder, mut t: Types, s: u32, next: i32, ty: u32) {
+    let len: i32 = 0
+    if b.nodes[s].kids.len() > 0 { let k = b.nodes[s].kids[b.nodes[s].kids.len() - 1]; len = b.offset(k) + b.length(t, k) }
+    // Ghidra fills a gap of any size. A real one is what the bases take that it leaves out; more than this means a damaged file.
+    if next <= len || next - len > 0x4_0000 { return () }
+    if t.is_integer(ty) { b.nodes[s].largest = std.num.max(b.nodes[s].largest, t.length(ty)) }
+    let align = t.align(ty)
+    while next > len {
+        if aligned(align, len) == next { return () }
+        let p = t.padding_type(b.nodes[s].largest, next, len)
+        let at = aligned(t.align(p), len)
+        let size = t.length(p)
+        t.change(b.nodes[s].ty) { mut c, _ => c.insert_at(Part { offset: at, len: size, ty: p, name: PADDING }) }
+        b.nodes[s].padded = true
+        len = t.length(b.nodes[s].ty)
+    }
+}
+
+/// Name the nameless, trim to size and look for a packing rule.
+priv fn Builder.finish(mut b: Builder, mut t: Types, n: u32, size: i32, root: bool) {
+    if !b.is_container(n) { return () }
+    let p = b.nodes[n].parent
+    if p != NONE {
+        let union = b.nodes[n].shape == .Union
+        let old = b.nodes[n].name.clone()
+        let number = b.nodes[n].offset
+        if b.nodes[p].shape == .Union { number = 0; for i in 0..t.composite(b.nodes[p].ty).parts.len() { if t.composite(b.nodes[p].ty).parts[i].name == old { number = i.to_i32(); break } } }
+        let name = if union { "_u_$number" } else { "_s_$number" }
+        t.name_inside(b.nodes[n].ty, b.nodes[p].ty, name)
+        b.nodes[n].name = name.clone()
+        t.change(b.nodes[p].ty) { mut c, _ => for i in 0..c.parts.len() { if c.parts[i].name == old && old.len() > 0 { c.parts[i].name = name.clone(); break } } }
+    }
+    let kids = b.nodes[n].kids.clone()
+    for k in kids { b.finish(mut t, k, 0, false) }
+    if b.nodes[n].shape == .Structure {
+        if kids.len() > 0 {
+            let k = kids[kids.len() - 1]
+            if b.nodes[k].shape == .Leaf && b.nodes[k].empty_array {
+                let at = b.nodes[k].offset
+                let ty = b.nodes[k].ty
+                let name = b.nodes[k].name.clone()
+                let comment = b.nodes[k].comment.clone()
+                t.change(b.nodes[n].ty) { mut c, ts => { c.delete(ts, c.count - 1); c.insert_at(Part { offset: at, len: 0, ty, name: name.clone(), comment: comment.clone() }) } }
+            }
+        }
+        t.change(b.nodes[n].ty) { mut c, _ => {
+            let end = if c.parts.is_empty() { 0 } else { let x = c.parts[c.parts.len() - 1]; x.offset + x.len }
+            // Ghidra adds what is missing to a length that is never less than 1, so one with nothing but an empty array stays short by one.
+            if c.count == 0 && size > 0 { c.len = size } else if std.num.max(c.len, 1) < size { c.len += size - std.num.max(c.len, 1) } else if c.len > size { c.len = std.num.max(end, size) }
+            c.settle()
+        } }
+    }
+    b.align(mut t, n, size)
+    if !root { b.grew(mut t, n) }
+}
+
+/// Do the parts of `c` lie where `d` has them, and is it as long as it should be?
+priv fn is_same(c: Composite, d: Composite, size: i32, whole: i32) -> bool {
+    if size > 0 && c.count != 0 && whole != size { return false }
+    if d.union { return true }
+    for i in 0..c.parts.len() {
+        let x = c.parts[i]
+        let y = d.parts[i]
+        if x.offset != y.offset || x.len != y.len || x.is_bits() != y.is_bits() || (x.is_bits() && (x.bit != y.bit || x.bits != y.bits)) { return false }
+    }
+    true
+}
+
+priv fn Builder.align(mut b: Builder, mut t: Types, n: u32, size: i32) {
+    let ty = b.nodes[n].ty
+    let union = b.nodes[n].shape == .Union
+    if b.nodes[n].kids.is_empty() { return () }
+    if union && size > t.length(ty) {
+        let pad = t.array_of_chars(size)
+        t.change(ty) { mut c, ts => { c.parts.push(Part { len: size, ty: pad, name: PADDING }); c.repack(ts) } }
+    }
+    let padded = b.nodes[n].padded
+    let c = t.composite(ty).to_owned()
+    let was = c.clone()
+    c.pack = 0
+    c.repack(t)
+    let good = is_same(c, was, size, std.num.max(c.len, 1))
+    if good {
+        if padded { trim_padding(mut c, t) }
+        t.change(ty) { mut x, _ => x = c.clone() }
+        return ()
+    }
+    if !union {
+        if size > 0 && std.num.max(c.len, 1) != size {
+            c = was.clone()
+            c.pack = 0
+            c.min = -1
+            c.repack(t)
+            if is_same(c, was, size, std.num.max(c.len, 1)) {
+                if padded { trim_padding(mut c, t) }
+                t.change(ty) { mut x, _ => x = c.clone() }
+                return ()
+            }
+        }
+        // Without a rule that fits, undefined bytes say more than padding.
+        let bare = was.clone()
+        let i = bare.parts.len()
+        while i > 0 { i -= 1; if bare.parts[i].name == PADDING { let _ = take_part(mut bare.parts, i) } }
+        bare.settle()
+        if !padded {
+            // The copy to test has the padding still.
+            c = was.clone()
+            c.pack = 1
+            c.repack(t)
+            if is_same(c, bare, size, std.num.max(c.len, 1)) && c.parts.len() == bare.parts.len() { bare.pack = 1; bare.repack(t); t.change(ty) { mut x, _ => x = bare.clone() }; return () }
+        }
+        was = move bare
+    }
+    let least: i32 = 1
+    let fits = true
+    for i in 0..was.parts.len() { let a = t.align(was.parts[i].ty); if was.parts[i].offset % a != 0 { fits = false; break }; least = std.num.max(least, a) }
+    if fits && std.num.max(was.len, 1) % least == 0 { was.min = least; was.repack(t) }
+    t.change(ty) { mut x, _ => x = was.clone() }
+}
+
+/// Take out padding that the rule makes unnecessary.
+priv fn trim_padding(mut c: Composite, t: Types) {
+    let len = c.len
+    let offsets: Vec<i32> = [p.offset for p in c.parts]
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < c.parts.len() {
+        if c.parts[i].name != PADDING || c.parts[i].is_bits() { i += 1; k += 1; continue }
+        let p = take_part(mut c.parts, i)
+        c.repack(t)
+        if c.len != len || (k + 1 < offsets.len() && i < c.parts.len() && c.parts[i].offset != offsets[k + 1]) {
+            insert_in(mut c.parts, i, move p)
+            c.repack(t)
+            i += 1
+        }
+        k += 1
+    }
+}

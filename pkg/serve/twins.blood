@@ -1,0 +1,146 @@
+namespace serve
+
+// The same function in other programs, from the files that pkg/match (its namespace is `twin`) makes.
+
+/// A file of matches between two programs, by the hashes of their executables. Side 0 is `a`.
+pub struct Matched { at: str, sign: u64, a: u64, b: u64, file: FileMap }
+
+/// The files in DATA/matches, with what tells them from others.
+pub fn look_matches(folder: str) -> Vec<(str, u64)> needs { std.sys.Fs, Sys } {
+    let v: Vec<(str, u64)> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") || !e.name.ends_with(".match") { continue }
+        let st = std.sys.Fs.stat("$folder/${e.name}") catch { std.sys.IoError { .. } => continue }
+        v.push(("$folder/${e.name}", st.len ^ st.modified.ns.to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ (st.inode ^ st.dev << 40 ^ provide { std.mem.Arena } { changed("$folder/${e.name}") }).wrapping_mul(0xc2b2ae3d27d4eb4f)))
+    }
+    v.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    v
+}
+
+fn open_matches(at: str, sign: u64) -> Option<Matched> needs { std.sys.Fs, Sys } {
+    let file = FileMap.open(at) catch { std.sys.IoError { .. } => return .None }
+    let s = twin.stamps_of(file.bytes()) catch { twin.Bad { .. } => return .None }
+    if (try twin.Matches.open(file.bytes())).is_err() { return .None }
+    .Some(Matched { at: at.clone(), sign, a: s.0.a, b: s.1.a, file: move file })
+}
+
+/// What function `i` of the program with hash `from` is in the one with hash `to`, with the side it is on. `None` if they were never compared.
+pub fn Generation.twin(g: Generation, from: u64, i: u64, to: u64) -> Option<(twin.Answer, u64, u64)> {
+    for k in 0..g.matches.len() {
+        let side: u64 = if g.matches[k].a == from && g.matches[k].b == to { 0 } else if g.matches[k].b == from && g.matches[k].a == to { 1 } else { continue }
+        let .Ok(m) = (try twin.Matches.open(g.matches[k].file.bytes())) else { continue }
+        if i < m.functions(side) { return .Some((m.of(side, i), side, k)) }
+    }
+    .None
+}
+
+fn put_score(mut o: query.Out, s: f32) { let n = std.num.clamp((s.to_f64() * 1000.0).to_u64(), 0, 1000); o.word("score", if n == 1000 { "1.000" } else { "0.${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n" }) }
+
+fn same_function(a: query.Args, p: Program, g: Generation, mut o: query.Out) fails { query.Stop } {
+    let i = query.function_at(p.db, query.resolve(p.db, a.words[0])?)?.to_u64()
+    let which = if a.get("in") is .Some(s) { chosen(g, s)? } else { chosen(g, "all")? }
+    columns(mut o, "program fate address score reasons size name")
+    let never: Vec<str> = []
+    let any = false
+    let b = std.bytes.Bytes.new()
+    for k in which {
+        if g.hash(k) == p.hash { continue }
+        any = true
+        let q = g.program(k)?
+        let .Some(t) = g.twin(p.hash, i, q.hash) else { never.push(q.id.clone()); continue }
+        let x = t.0
+        let rows: Vec<(str, u32, f32)> = [(match x.fate { .Same => "same", .Inlined => "inlined-in", .Gone => "gone", .Unknown => if x.of == twin.NONE { "unknown" } else { "maybe" } }, x.of, x.score)]
+        // Where it is not certain, what else it could be.
+        if x.fate is .Unknown { if (try twin.Matches.open(g.matches[t.2].file.bytes())) is .Ok(m) { for j in 0..twin.OTHERS { let y = m.other(t.1, i, j); if y.of != twin.NONE && y.of != x.of { rows.push(("maybe", y.of, y.score)) } } } }
+        for r in rows {
+            o.row()
+            o.word("program", q.id)
+            o.word("fate", r.0)
+            if r.1 == twin.NONE || r.1.to_u64() >= q.db.functions() { o.none("address"); o.none("score"); o.none("reasons"); o.none("size"); o.end()?; continue }
+            let f = q.db.function(r.1.to_u64())
+            o.address("address", address_of(q, f.rva))
+            put_score(mut o, r.2)
+            b.clear()
+            if r.1 == x.of { twin.push_reasons(mut b, x.reasons) }
+            o.word("reasons", b)
+            o.number("size", query.whole_size(q.db, r.1.to_u64()).to_u64())
+            let n = query.name_of(q.db, f.rva)
+            if !n.is_empty() { o.word("name", n) }
+            o.end()?
+        }
+        if a.has("diff") && x.of != twin.NONE && !(x.fate is .Gone) { difference(p, i, q, x.of.to_u64(), a, mut o)? }
+    }
+    if !any { fail query.Stop { code: query.NOTHING, why: "there is no other program here" } }
+    if never.len() > 0 { o.note("never compared with ${p.id}: ${std.text.join(never, " ")}", "never_compared", never.len())? }
+}
+
+/// The C of a function, wherever it is.
+fn c_of(p: Program, rva: u32, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if !p.text.is_empty() { if p.text[0].c_at(rva) is .Some(d) { out.push_bytes(d); return true } }
+    let .Some(x) = p.book.find(rva) else { return false }
+    let o = store.Opened.new()
+    !store.is_failure(x.1) && (try p.book.text(x.0, mut o, mut out)).is_ok()
+}
+
+/// Lines as numbers, equal for lines that differ only in addresses and in the numbers that variables were given.
+fn line_keys(d: [u8], mut at: Vec<(u64, u64)>, mut keys: Vec<u64>) {
+    let k: u64 = 0
+    while k < d.len() {
+        let e = d.find_byte(k, d.len(), '\n')
+        let h: u64 = 0
+        let i = k
+        while i < e {
+            if !part_of_word(d[i]) { if d[i] != ' ' { h = (h ^ d[i].to_u64()).wrapping_mul(0x9e3779b97f4a7c15); h = h ^ (h >> 29) }; i += 1; continue }
+            let from = i
+            while i < e && part_of_word(d[i]) { i += 1 }
+            let to = i
+            // `func_0x000140001000` and `FUN_140001000`: eight or more digits at the end are an address. `lVar12`: a variable.
+            let digits: u64 = 0
+            while to > from && hex_of_one(d[to - 1]) != 255 { to -= 1; digits += 1 }
+            if digits < 8 { to = i; while to > from && d[to - 1] >= '0' && d[to - 1] <= '9' { to -= 1 }; if !std.bytes.ends_with(d[from..to], b"Var") { to = i } }
+            for c in d[from..to] { h = (h ^ c.to_u64()).wrapping_mul(0x9e3779b97f4a7c15); h = h ^ (h >> 29) }
+        }
+        at.push((k, e))
+        keys.push(h)
+        k = e + 1
+    }
+}
+
+const MOST_CELLS: u64 = 16_000_000
+
+/// What is different in the C of two functions, as lines with `-` and `+`.
+fn difference(p: Program, i: u64, q: Program, j: u64, a: query.Args, mut o: query.Out) fails { query.Stop } {
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    if !c_of(p, p.db.function(i).rva, mut x) || !c_of(q, q.db.function(j).rva, mut y) { o.note("no C to compare", "no_c", 1)?; return }
+    let xa: Vec<(u64, u64)> = []
+    let xk: Vec<u64> = []
+    let ya: Vec<(u64, u64)> = []
+    let yk: Vec<u64> = []
+    line_keys(x, mut xa, mut xk)
+    line_keys(y, mut ya, mut yk)
+    let head: u64 = 0
+    while head < xk.len() && head < yk.len() && xk[head] == yk[head] { head += 1 }
+    let n = xk.len() - head
+    let m = yk.len() - head
+    while n > 0 && m > 0 && xk[head + n - 1] == yk[head + m - 1] { n -= 1; m -= 1 }
+    if n == 0 && m == 0 { o.note("the C is the same but for addresses", "same_c", 1)?; return }
+    if (n + 1) * (m + 1) > MOST_CELLS { o.note("the C differs in most of its $n and $m lines. code shows both", "different_lines", n + m)?; return }
+    // How long the common part is from each pair of lines on.
+    let w = m + 1
+    let t: Vec<u16> = Vec.filled((n + 1) * w, 0)
+    let r = n
+    while r > 0 { r -= 1; let c = m; while c > 0 { c -= 1; t[r * w + c] = if xk[head + r] == yk[head + c] { t[(r + 1) * w + c + 1] + 1 } else { std.num.max(t[(r + 1) * w + c], t[r * w + c + 1]) } } }
+    let page = query.Page.of(a, 80)?
+    let u: u64 = 0
+    let v: u64 = 0
+    while u < n || v < m {
+        if u < n && v < m && xk[head + u] == yk[head + v] { u += 1; v += 1; continue }
+        let old = v == m || (u < n && t[(u + 1) * w + v] >= t[u * w + v + 1])
+        let l = if old { let s = xa[head + u]; x.view_of()[s.0..s.1] } else { let s = ya[head + v]; y.view_of()[s.0..s.1] }
+        if page.next(o) { o.row(); o.word("side", if old { "-" } else { "+" }); o.number("line", head + (if old { u } else { v }) + 1); o.line("text", l); o.end()? }
+        if old { u += 1 } else { v += 1 }
+    }
+    page.close(mut o, "nothing differs")?
+}

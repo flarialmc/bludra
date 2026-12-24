@@ -1,0 +1,126 @@
+namespace gb
+
+// Where the files are, and the index: made when there is none for this very program.
+
+struct Paths { exe: str, sla: Option<str>, folder: str }
+
+fn stop(e: std.sys.IoError) -> query.Stop { query.Stop { code: query.FILE, why: "${e.path}: ${e.kind.message()}" } }
+
+fn basename(p: str) -> str { let b = p; let i = b.len(); while i > 0 && b.byte(i - 1) != '/' { i -= 1 }; b[i..] }
+
+/// The processor description for a language, in a file or in a Ghidra installation.
+fn find_sla(given: str, language: str) -> Option<str> needs { std.sys.Fs } {
+    let tail = program.code_file(language)
+    for p in [given.clone(), "$given/${basename(tail)}", "$given/$tail", "$given/Ghidra/Processors/$tail"] {
+        if p.ends_with(".sla") && (std.sys.Fs.exists(p) ?? false) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { query.Stop } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "$path: ${kind.message()}" } } }
+}
+
+/// What identifies the program: its size and time, and hashes that are only calculated when those differ.
+fn stamp(exe: [u8], st: std.sys.Stat, whole: bool) -> program.Stamp {
+    let s = program.Stamp { size: st.len, time: st.modified.ns }
+    if whole { s.a = std.hash.xxh64(exe, 0); s.b = std.hash.wyhash(exe, 1) }
+    s
+}
+
+fn load_sla(given: Option<str>, language: str) -> sleigh.Sla needs { std.sys.Fs } fails { query.Stop } {
+    let .Some(g) = given else { fail query.Stop { code: query.FILE, why: "no processor description. Set GB_GHIDRA to the folder of Ghidra 12.2" } }
+    let .Some(path) = find_sla(g, language) else { fail query.Stop { code: query.FILE, why: "$g: no ${basename(program.code_file(language))} in it. Set GB_GHIDRA to the folder of Ghidra 12.2" } }
+    let d = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "$path: ${kind.message()}" } } }
+    sleigh.Sla.load(d) catch { sleigh.Bad { why } => { fail query.Stop { code: query.FILE, why: "$path: $why" } } }
+}
+
+fn paths(a: query.Args, exe: [u8], name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("GB_DIR") is .Some(d) { return d }
+    let home = std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/tmp"}/.cache"
+    let tag = std.bytes.Bytes.new()
+    tag.push_hex(std.hash.xxh64(exe[0..std.num.min(exe.len(), 4096)], exe.len()), 16, .Lower)
+    "$home/gb/${basename(name)}-${tag.to_str() ?? ""}"
+}
+
+/// What an index has to have besides itself. Signatures and types take seconds, so they are only made when C is wanted that needs them.
+@derive(Copy)
+struct Wanted { signs: bool = false, types: bool = false }
+
+/// Make sure that the index at `path` belongs to this program and has what is wanted. What is missing is made in one go and written once.
+/// Whether something was missing.
+fn ensure_index(path: str, exe: [u8], st: std.sys.Stat, sla: Option<str>, again: bool, want: Wanted) -> bool needs { std.sys.Fs, std.tasks.Tasks, batch.Sys } fails { query.Stop } {
+    let out = std.bytes.Bytes.new()
+    let has = Wanted {}
+    let there = false
+    // Types that another gb has worked out may be others than those of this one.
+    let maker: u64 = if want.types { batch.own_stamp() } else { 0 }
+    if !again && (std.sys.Fs.exists(path) ?? false) {
+        let old = map(path)?
+        there = is_for(old.view_of(), exe, st)
+        if there {
+            has = try {
+                let db = program.Db.open(exe, old.view_of())?
+                Wanted { signs: !want.signs || facts.has_signs(db), types: !want.types || typing.is_kept(db, maker) }
+            } catch { program.BadIndex { .. } => Wanted {}, pe.Bad { .. } => Wanted {} }
+            if !(has.signs && has.types) {
+                let gone: Vec<u64> = []
+                if !has.signs { for k in facts.SIGN_TABLES { gone.push(k) } }
+                if !has.types { for k in typing.TABLES { gone.push(k) } }
+                there = try { program.without(old.view_of(), gone, mut out)?; true } catch { program.BadIndex { .. } => { out.clear(); has = Wanted {}; false } }
+            }
+        }
+        let _ = try old.close()
+        if has.signs && has.types { return false }
+    }
+    batch.give_back_early()
+    let image = program.Image.parse(exe) catch { pe.Bad { why } => { fail query.Stop { code: query.FILE, why: "not a program gb can read: $why" } } }
+    let s = load_sla(sla, image.language)?
+    // The same decoders for all of it: they have to learn what the program has.
+    let crew: Vec<program.Crew> = [program.Crew.new(s, image, exe)]
+    // Again, because the threads have begun only now.
+    batch.give_back_early()
+    if !there { let _ = crew[0].build(image, exe, s, stamp(exe, st, true), mut out) }
+    let first = want.signs && !has.signs
+    let second = want.types && !has.types
+    if first || second {
+        let signs: Vec<facts.Signs> = []
+        let types: Vec<typing.Book> = []
+        {
+            let db = open_db(exe, out)?
+            if first && second {
+                // The last step of the signatures is on one thread, and the types keep the others busy.
+                let begun = facts.Begun.of(exe, s, db, mut crew[0])
+                let asked = begun.asked_of(db)
+                let b = std.sync.Mutex.new(move begun)
+                let (x, y) = scope {
+                    let task = fork { ended(s, db, b) }
+                    let y = types_of(s, db, crew.try_pop() ?? program.Crew.fresh(s), asked)
+                    (std.tasks.Task.join_ok(move task), move y)
+                }
+                let _ = std.sync.Mutex.into_inner(move b)
+                signs.push(move x)
+                types.push(move y)
+            } else if first { signs.push(facts.Signs.of(exe, s, db, mut crew[0])) } else { types.push(types_of(s, db, crew.try_pop() ?? program.Crew.fresh(s), facts.asked_of(db))) }
+        }
+        for x in signs { x.keep(mut out) }
+        for x in types { x.keep(mut out, maker) }
+    }
+    std.sys.Fs.write_atomic(path, out) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "cannot write $path: ${kind.message()}. Set GB_DIR to a folder that can be written" } } }
+    true
+}
+/// `typing.derive_with`, but what each stage needed goes back before the next one: together they need the most memory of all that an index needs.
+fn types_of(sla: sleigh.Sla, db: program.Db, move c: program.Crew, asked: [u32]) -> typing.Book needs { std.tasks.Tasks, batch.Sys } {
+    let all = typing.gathered(sla, db, move c, asked)
+    batch.give_back_now()
+    let s = typing.solve(db, mut all, typing.Policy {})
+    batch.give_back_now()
+    typing.bind(db, all, mut s)
+}
+fn ended(sla: sleigh.Sla, db: program.Db, b: std.sync.Mutex<facts.Begun>) -> facts.Signs needs { std.tasks.Tasks } { b.with { mut b => b.end(sla, db) } }
+fn is_for(ix: [u8], exe: [u8], st: std.sys.Stat) -> bool {
+    let s = program.stamp_of(ix) catch { _ => return false }
+    if s.size == st.len && s.time == st.modified.ns { return true }
+    let now = stamp(exe, st, true)
+    s.size == now.size && s.a == now.a && s.b == now.b
+}

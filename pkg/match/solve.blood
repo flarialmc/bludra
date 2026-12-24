@@ -1,0 +1,385 @@
+namespace twin
+
+// Rounds: what is matched speaks for its neighbours in the call graph, in tables and in the order of the code, and so on, until nothing
+// changes.
+
+/// A pair that was looked at. `odds` is the logarithm of the odds that it is right, `content` what of it does not come from the order.
+@derive(Copy)
+struct Try { a: u32, b: u32, odds: f32, content: f32 = 0.0 }
+
+const ROUNDS: u32 = 7
+/// How probable a pair must be to speak for others.
+const SPEAKS: f32 = 0.8
+/// Pairs kept for each function.
+const KEPT: u64 = 4
+
+fn field(da: program.Db, db: program.Db, hide: u32, learned: bool) -> Field needs { std.tasks.Tasks } {
+    let a = Side.read(da, hide)
+    let b = Side.read(db, hide)
+    weigh(mut a, mut b)
+    let most = half_bits((a.n + b.n) / 2)
+    let near = nearest(a, rare_things(b, most), most)
+    let ea = codes(a, a.exact)
+    let eb = codes(b, b.exact)
+    let la = codes(a, a.loose)
+    let lb = codes(b, b.loose)
+    Field { a: move a, b: move b, most, exact: [move ea, move eb], loose: [move la, move lb], near: move near, learned }
+}
+
+/// Texts and imports that both programs have exactly once: pairs of addresses, sorted.
+fn same_data(da: program.Db, db: program.Db, hide: u32) -> Vec<u64> {
+    let x = contents(da, hide)
+    let y = contents(db, hide)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        let u = x[i].0
+        let v = y[j].0
+        if u < v { i += 1; continue }
+        if v < u { j += 1; continue }
+        let once = (i + 1 == x.len() || x[i + 1].0 != u) && (j + 1 == y.len() || y[j + 1].0 != v)
+        if once { out.push((x[i].1.to_u64() << 32) | y[j].1.to_u64()); i += 1; j += 1; continue }
+        while i < x.len() && x[i].0 == u { i += 1 }
+        while j < y.len() && y[j].0 == u { j += 1 }
+    }
+    out.sort_unstable()
+    move out
+}
+
+fn contents(db: program.Db, hide: u32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for k in 0..db.texts() {
+        let t = db.text(k)
+        // Only what something refers to: the rest is accident or debris.
+        let r = db.refs_to(t.rva, t.rva + 1)
+        if t.size < 5 || r.0 == r.1 { continue }
+        let b = db.image.bytes(db.exe, t.rva)
+        if hidden(b[0..std.num.min(std.num.min(t.size.to_u64(), 256), b.len())], hide) { continue }
+        out.push((std.hash.xxh64(b[0..std.num.min(t.size.to_u64(), b.len())], if t.wide { 11 } else { 7 }), t.rva))
+    }
+    for k in 0..db.names() { let n = db.name(k); if n.1 is .Import | .Delayed && !db.image.is_code(n.0) { out.push((std.hash.xxh64(n.2, 13), n.0)) } }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    move out
+}
+
+fn turned(v: [u64]) -> Vec<u64> { let out: Vec<u64> = Vec.with_capacity(v.len()); for w in v { out.push((w << 32) | (w >> 32)) }; out.sort_unstable(); move out }
+
+/// From everything said about data, the pairs that most agree on. `fixed` always holds.
+fn settle(move said: Vec<u64>, fixed: [u64]) -> Vec<u64> {
+    said.sort_unstable()
+    // For each pair how often, then for each address of side 0 the most frequent one if it has most of all.
+    let best: Vec<(u32, u32, u32)> = []
+    let i: u64 = 0
+    while i < said.len() {
+        let a = said[i] >> 32
+        let all: u32 = 0
+        let top: (u32, u32, u32) = (a.to_u32(), NONE, 0)
+        while i < said.len() && said[i] >> 32 == a {
+            let w = said[i]
+            let n: u32 = 0
+            while i < said.len() && said[i] == w { n += 1; i += 1 }
+            all += n
+            if n > top.2 { top = (a.to_u32(), w.to_u32(), n) }
+        }
+        if top.2 * 5 >= all * 3 { best.push(top) }
+    }
+    best.sort_by { x, y => if x.1 != y.1 { x.1.cmp(y.1) } else { y.2.cmp(x.2) } }
+    let out: Vec<u64> = Vec.with_capacity(best.len())
+    let last = NONE
+    for x in best { if x.1 == last { continue }; last = x.1; if twin_of(fixed, x.0) == NONE { out.push((x.0.to_u64() << 32) | x.1.to_u64()) } }
+    for w in fixed { out.push(w) }
+    out.sort_unstable()
+    move out
+}
+
+/// The functions that a table of pointers at `rva` holds, up to the next address that something refers to.
+fn table(db: program.Db, s: Side, rva: u32, mut out: Vec<u32>) {
+    out.clear()
+    let b = db.image.bytes(db.exe, rva)
+    let next = db.target_from(rva + 1)
+    let end = if next < db.targets() { db.target(next).0 } else { NONE }
+    let i: u64 = 0
+    while i + 8 <= b.len() && rva + i.to_u32() < end && i < 8 * 2048 {
+        let v = std.bytes.load_u64_le(b, i).wrapping_sub(db.image.base)
+        if v >= db.image.end || !db.image.is_code(v.to_u32()) { break }
+        let f = db.from(v.to_u32())
+        out.push(if f < s.n && db.function(f).rva == v { f.to_u32() } else { NONE })
+        i += 8
+    }
+}
+
+/// Tables that are the same speak for the functions in them.
+fn slots(da: program.Db, db: program.Db, f: Field, k: Belief, from: [u64], mut l: Lines, mut out: Vec<u64>) {
+    let x: Vec<u32> = []
+    let y: Vec<u32> = []
+    for w in from {
+        table(da, f.a, (w >> 32).to_u32(), mut x)
+        if x.is_empty() { continue }
+        table(db, f.b, w.to_u32(), mut y)
+        if y.is_empty() { continue }
+        l.x.clear()
+        l.y.clear()
+        for i in x { l.x.push(if i == NONE { 1 } else if k.to[0][i] != NONE { k.to[0][i] } else { f.a.loose[i].to_u32() | 0x80000000 }) }
+        for j in y { l.y.push(if j == NONE { 2 } else if k.to[1][j] != NONE { j } else { f.b.loose[j].to_u32() | 0x80000000 }) }
+        l.align()
+        l.pairs.push((l.x.len().to_u32(), l.y.len().to_u32()))
+        let last: (u32, u32) = (0, 0)
+        for p in l.pairs {
+            let n = p.0 - last.0
+            if n == p.1 - last.1 { for q in 0..n { slot(x[last.0 + q], y[last.1 + q], mut out) } }
+            if p.0.to_u64() < x.len() { slot(x[p.0], y[p.1], mut out) }
+            last = (p.0 + 1, p.1 + 1)
+        }
+    }
+}
+
+fn slot(i: u32, j: u32, mut out: Vec<u64>) { if i != NONE && j != NONE { out.push((i.to_u64() << 32) | j.to_u64()) } }
+
+struct Heard { sure: Vec<u64>, weak: Vec<u64>, slot: Vec<u64>, data: Vec<u64> }
+
+/// Everything the matched functions and tables say.
+fn listen(da: program.Db, db: program.Db, f: Field, k: Belief) -> Heard needs { std.tasks.Tasks } {
+    let pairs: Vec<u64> = []
+    for i in f.a.main { if k.to[0][i] != NONE && k.sure[0][i] >= SPEAKS { pairs.push((i.to_u64() << 32) | k.to[0][i].to_u64()) } }
+    let parts = std.tasks.par_map_dynamic(chunks(pairs.len(), 2048, 0), 1) { c =>
+        let v = Votes.new()
+        let l = Lines.new()
+        for n in c.from..c.to { v.collect(mut l, f.a, f.b, pairs[n] >> 32, pairs[n] & 0xffffffff) }
+        move v
+    }
+    let slotted = std.tasks.par_map_dynamic(chunks(k.data[0].len(), 1024, 0), 1) { c =>
+        let l = Lines.new()
+        let out: Vec<u64> = []
+        slots(da, db, f, k, k.data[0].view_of()[c.from..c.to], mut l, mut out)
+        move out
+    }
+    let h = Heard { sure: [], weak: [], slot: [], data: [] }
+    for p in parts { h.sure.append_copy(p.sure); h.weak.append_copy(p.weak); h.data.append_copy(p.data) }
+    for p in slotted { h.slot.append_copy(p) }
+    h.sure.sort_unstable()
+    h.weak.sort_unstable()
+    h.slot.sort_unstable()
+    move h
+}
+
+fn round(f: Field, k: Belief, h: Heard, number: u32) -> Round {
+    let r = Round { number, tallies: [], first: Vec.filled(f.a.n + 1, 0), said: [Vec.filled(f.a.n, 0), Vec.filled(f.b.n, 0)], before: [], after: [], matched: 0.0 }
+    let x: u64 = 0
+    let y: u64 = 0
+    let z: u64 = 0
+    let top: u64 = 0xffffffff_ffffffff
+    loop {
+        let w = std.num.min(if x < h.sure.len() { h.sure[x] } else { top }, std.num.min(if y < h.weak.len() { h.weak[y] } else { top }, if z < h.slot.len() { h.slot[z] } else { top }))
+        if w == top { break }
+        let t = Tally { a: (w >> 32).to_u32(), b: w.to_u32(), sure: 0, weak: 0, slot: 0 }
+        while x < h.sure.len() && h.sure[x] == w { t.sure += 1; x += 1 }
+        while y < h.weak.len() && h.weak[y] == w { t.weak += 1; y += 1 }
+        while z < h.slot.len() && h.slot[z] == w { t.slot += 1; z += 1 }
+        r.tallies.push(t)
+        r.first[t.a + 1] += 1
+        let n = 2 * t.sure + t.weak + 2 * t.slot
+        r.said[0][t.a] += n
+        r.said[1][t.b] += n
+    }
+    for i in 0..f.a.n { r.first[i + 1] += r.first[i] }
+    let last = NONE
+    let matched: u64 = 0
+    for p in 0..f.a.main.len() { r.before.push(last); let i = f.a.main[p]; if k.to[0][i] != NONE && k.sure[0][i] >= SPEAKS { last = p.to_u32(); matched += 1 } }
+    last = NONE
+    r.after = Vec.filled(f.a.main.len(), NONE)
+    for q in 0..f.a.main.len() { let p = f.a.main.len() - 1 - q; r.after[p] = last; let i = f.a.main[p]; if k.to[0][i] != NONE && k.sure[0][i] >= SPEAKS { last = p.to_u32() } }
+    r.matched = matched.to_f32() / std.num.max(f.a.main.len(), 1).to_f32()
+    move r
+}
+
+fn add(mut v: Vec<u32>, f: Field, j: u32) { if j != NONE && f.b.rank[j] != NONE && !v.contains(j) { v.push(j) } }
+
+/// The functions with the same code that lie closest to where `i` is expected.
+fn add_group(mut v: Vec<u32>, f: Field, words: [u64], expect: u32) {
+    if words.len() <= 6 { for w in words { add(mut v, f, w.to_u32()) }; return }
+    if expect == NONE { return }
+    let lo: u64 = 0
+    let hi = words.len()
+    while lo < hi { let mid = (lo + hi) / 2; if words[mid].to_u32() < expect { lo = mid + 1 } else { hi = mid } }
+    let from = if lo >= 3 { lo - 3 } else { 0 }
+    for n in from..std.num.min(lo + 3, words.len()) { add(mut v, f, words[n].to_u32()) }
+}
+
+/// Everything `i` could be.
+fn candidates(f: Field, k: Belief, r: Round, i: u32, mut v: Vec<u32>) {
+    v.clear()
+    let here = f.a.rank[i]
+    // The most often named first.
+    let lo = r.first[i].to_u64()
+    let hi = r.first[i + 1].to_u64()
+    if hi - lo <= 8 { for n in lo..hi { add(mut v, f, r.tallies[n].b) } }
+    else {
+        let least: u32 = 0
+        for n in lo..hi { let t = r.tallies[n]; least = std.num.max(least, 2 * t.sure + t.weak + 2 * t.slot) }
+        for n in lo..hi { let t = r.tallies[n]; if (2 * t.sure + t.weak + 2 * t.slot) * 4 >= least && v.len() < 12 { add(mut v, f, t.b) } }
+    }
+    // Where the order puts it.
+    let expect = NONE
+    let last = f.b.main.len().to_i64()
+    for side in 0..2 {
+        let p = if side == 0 { r.before[here] } else { r.after[here] }
+        if p == NONE { continue }
+        let at = f.b.rank[k.to[0][f.a.main[p]]].to_i64() + here.to_i64() - p.to_i64()
+        for d in -2i64..3 { let q = at + d; if q >= 0 && q < last { add(mut v, f, f.b.main[q.to_u64()]) } }
+        if at >= 0 && at < last { expect = f.b.main[at.to_u64()] }
+    }
+    if k.to[0][i] != NONE { add(mut v, f, k.to[0][i]) }
+    add_group(mut v, f, f.exact[1].find((f.a.exact[i] >> 32).to_u32()), expect)
+    add_group(mut v, f, f.loose[1].find((f.a.loose[i] >> 32).to_u32()), expect)
+    for n in 0..NEAR { add(mut v, f, f.near[here.to_u64() * NEAR + n]) }
+    // Who calls what it calls.
+    let x = part(f.a.callees, f.a.callee_first, i.to_u64())
+    for n in 0..std.num.min(x.len(), 24) {
+        let t = k.to[0][x[n]]
+        if t == NONE || v.len() > 40 { continue }
+        let y = part(f.b.callers, f.b.caller_first, t.to_u64())
+        if y.len() <= 6 { for j in y { add(mut v, f, j) } }
+    }
+}
+
+fn Round.tally(r: Round, i: u32, j: u32) -> Tally {
+    for n in r.first[i]..r.first[i + 1] { if r.tallies[n].b == j { return r.tallies[n] } }
+    Tally { a: i, b: j, sure: 0, weak: 0, slot: 0 }
+}
+
+/// Judge the candidates of all functions: up to `KEPT` for each, best first. Of every `sample`th function and those in `wanted` all facts go to `noted`.
+fn judge_all(f: Field, k: Belief, r: Round, last: [Try], rows: Rows, sample: u32, wanted: [u32], mut noted: std.bytes.Bytes) -> Vec<Try> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(chunks(f.a.main.len(), 512, 0), 1) { c =>
+        let out: Vec<Try> = []
+        let v: Vec<u32> = []
+        let kept: Vec<Try> = []
+        let note = std.bytes.Bytes.new()
+        let all: Vec<[f32; 35]> = []
+        let told: Vec<f32> = []
+        for p in c.from..c.to {
+            let i = f.a.main[p]
+            candidates(f, k, r, i, mut v)
+            // Where the neighbours probably are, even if none is certain.
+            for d in 1..3u64 {
+                for way in 0..2 {
+                    if (way == 0 && p < d) || (way == 1 && p + d >= f.a.main.len()) { continue }
+                    let t = rows.first[if way == 0 { p - d } else { p + d }].to_u64()
+                    if t == rows.first[(if way == 0 { p - d } else { p + d }) + 1].to_u64() { continue }
+                    let q = f.b.rank[last[t].b].to_u64() + (if way == 0 { d } else { 0 })
+                    if way == 1 { if q < d { continue }; q -= d }
+                    if q < f.b.main.len() { add(mut v, f, f.b.main[q]) }
+                }
+            }
+            kept.clear()
+            let noting = (sample != 0 && p % sample.to_u64() == 0) || has(wanted, i)
+            all.clear()
+            for j in v { all.push(weigh_up(f, k, r, i, j, r.tally(i, j), (lead(f, last, rows.first, rows.before, p, f.b.rank[j], -1), lead(f, last, rows.first, rows.after, p, f.b.rank[j], 1)))) }
+            // The best and the next best in both respects.
+            let row: (f32, f32) = (-20.0, -20.0)
+            let most: (f32, f32) = (-60.0, -60.0)
+            told.clear()
+            for x in all {
+                let c = content(x)
+                told.push(c)
+                let w = x[30] + x[31]
+                if w > row.0 { row = (w, row.0) } else if w > row.1 { row.1 = w }
+                if c > most.0 { most = (c, most.0) } else if c > most.1 { most.1 = c }
+            }
+            for n in 0..v.len() {
+                let j = v[n]
+                let c = told[n]
+                let w = all[n][30] + all[n][31]
+                all[n][32] = within(w - (if w == row.0 { row.1 } else { row.0 }), 20.0)
+                all[n][33] = within(c - (if c == most.0 { most.1 } else { most.0 }), 30.0)
+                let o = if rows.rival.is_empty() { Rival {} } else { rows.rival[j] }
+                all[n][34] = within(c - (if o.a == i { o.next } else { o.most }), 30.0)
+                all[n][26] = by_hand(all[n])
+                let t = Try { a: i, b: j, odds: if f.learned { judge(all[n]) } else { all[n][26] }, content: c }
+                if noting { note.push_u32_le(i); note.push_u32_le(j); for x in all[n] { note.push_u32_le(x.to_bits()) } }
+                let m = kept.len()
+                kept.push(t)
+                while m > 0 && kept[m - 1].odds < t.odds { kept[m] = kept[m - 1]; m -= 1 }
+                kept[m] = t
+                kept.truncate(KEPT)
+            }
+            out.append_copy(kept)
+        }
+        (move out, move note)
+    }
+    let all: Vec<Try> = []
+    for p in parts { all.append_copy(p.0); noted.push_bytes(p.1) }
+    move all
+}
+
+@inline
+fn chance(odds: f32) -> f32 { let x = std.f64.exp(odds.to_f64()); (x / (1.0 + x)).to_f32() }
+
+/// Choose. A pair competes with the other pairs of both its functions.
+fn choose(f: Field, tries: [Try], mut k: Belief) {
+    // For each function of side 1 the best and the second best pair.
+    let best: Vec<Try> = Vec.filled(f.b.n, Try { a: NONE, b: NONE, odds: -99.0 })
+    let second: Vec<f32> = Vec.filled(f.b.n, -99.0)
+    for t in tries { if t.odds > best[t.b].odds { second[t.b] = best[t.b].odds; best[t.b] = t } else if t.odds > second[t.b] { second[t.b] = t.odds } }
+    for s in 0..2 { for i in 0..k.to[s].len() { k.to[s][i] = NONE; k.sure[s][i] = 0.0 } }
+    let i: u64 = 0
+    while i < tries.len() {
+        let t = tries[i]
+        let rival: f32 = -99.0
+        i += 1
+        if i < tries.len() && tries[i].a == t.a { rival = tries[i].odds }
+        while i < tries.len() && tries[i].a == t.a { i += 1 }
+        let other = if best[t.b].a == t.a { second[t.b] } else { best[t.b].odds }
+        let p = decide(t.odds, rival, other)
+        k.to[0][t.a] = t.b
+        k.sure[0][t.a] = p
+        if best[t.b].a == t.a { k.to[1][t.b] = t.a; k.sure[1][t.b] = p }
+    }
+}
+
+/// How probable a pair with these odds is, when the best other pair of either function has those.
+fn decide(odds: f32, rival: f32, other: f32) -> f32 {
+    let x = std.f64.exp(odds.to_f64())
+    let y = std.f64.exp(rival.to_f64()) + std.f64.exp(other.to_f64())
+    (x / (1.0 + x + y)).to_f32()
+}
+
+pub struct Solved { field: Field, belief: Belief, rows: std.bytes.Bytes, tries: Vec<Try>, clues: Vec<(u32, Clue)> }
+
+/// Match two programs. `hide` is for measuring: see `hidden`. Without `learned` pairs are
+/// judged by hand-made weights. With a `sample`, or for the functions in `wanted` (sorted), the facts of
+/// the pairs that were looked at are kept, for learning.
+pub fn solve(da: program.Db, db: program.Db, sample: u32, wanted: [u32], hide: u32, learned: bool, mut log: std.bytes.Bytes) -> Solved needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let f = field(da, db, hide, learned)
+    // Names of types are the truth that virtual functions are measured with: not seen when something is hidden.
+    let ta = Tables.read(da, f.a, hide == 0)
+    let tb = Tables.read(db, f.b, hide == 0)
+    let fixed = join(same_data(da, db, hide), same_names(ta, tb))
+    let k = Belief { to: [Vec.filled(f.a.n, NONE), Vec.filled(f.b.n, NONE)], sure: [Vec.filled(f.a.n, 0.0), Vec.filled(f.b.n, 0.0)], data: [fixed.clone(), turned(fixed)] }
+    log.push_str("read ${(std.perf.now_ns() - t0) / 1000000} ms, ${fixed.len()} fixed data\n")
+    let rows = std.bytes.Bytes.new()
+    let tries: Vec<Try> = []
+    let spoken: Vec<u64> = []
+    for n in 0..ROUNDS {
+        let said = std.mem.take(mut spoken)
+        let held = same_contents(f, k, ta, tb)
+        k.data[0] = join(join(fixed, held), settle(move said, fixed))
+        k.data[1] = turned(k.data[0])
+        let h = listen(da, db, f, k)
+        spoken = std.mem.take(mut h.data)
+        let r = round(f, k, h, n)
+        let note = std.bytes.Bytes.new()
+        let near = if tries.is_empty() { Rows.none(f.a.main.len()) } else { Rows.of(f, tries) }
+        tries = judge_all(f, k, r, tries, near, sample, wanted, mut note)
+        rows.push_bytes(note)
+        choose(f, tries, mut k)
+        let counts: [u64; 3] = [0, 0, 0]
+        for i in f.a.main { let p = k.sure[0][i]; if p >= 0.5 { counts[0] += 1 }; if p >= 0.8 { counts[1] += 1 }; if p >= 0.95 { counts[2] += 1 } }
+        log.push_str("round $n: ${r.tallies.len()} said, ${k.data[0].len()} data, ${held.len()} of ${ta.len()} tables, ${tries.len()} tries, over .5 .8 .95: ${counts[0]} ${counts[1]} ${counts[2]}, ${(std.perf.now_ns() - t0) / 1000000} ms\n")
+    }
+    let r = round(f, k, listen(da, db, f, k), ROUNDS)
+    let c = clues(da, db, f, k, r, tries)
+    log.push_str("${c.len()} without counterpart, ${(std.perf.now_ns() - t0) / 1000000} ms\n")
+    Solved { field: move f, belief: move k, rows: move rows, tries: move tries, clues: move c }
+}

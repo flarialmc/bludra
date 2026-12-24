@@ -1,0 +1,556 @@
+namespace wide
+
+// A value kept in two varnodes, one for each half. Ported from SplitVarnode in double.cc; the forms of calculations with such
+// pairs are in forms.blood, the rules at the end.
+
+/// Ghidra's SplitVarnode. Without `lo` it is a constant; without `hi` only, the upper half is 0.
+@derive(Copy)
+struct Pair {
+    lo: u32 = ir.NONE
+    hi: u32 = ir.NONE
+    /// A varnode with the whole value.
+    whole: u32 = ir.NONE
+    /// Op and block where both halves are there. No block for inputs of the function.
+    at: u32 = ir.NONE
+    block: u32 = ir.NONE
+    size: u32 = 0
+    /// Value of a constant. The original leaves it unset for a pair of which only `hi` is known.
+    val: u64 = 0
+}
+fn pair_constant(size: u32, val: u64) -> Pair { Pair { size, val } }
+/// `initPartial`: two constants become one.
+fn pair_of(fd: ir.Traced, size: u32, lo: u32, hi: u32) -> Pair {
+    let l = fd.v(lo)
+    if hi == ir.NONE { return if l.is_constant() { Pair { size, val: l.off(fd.plain()) } } else { Pair { size, lo } } }
+    if l.is_constant() && fd.v(hi).is_constant() { return Pair { size, val: left(fd.v(hi).off(fd.plain()), l.size.to_i32() * 8) | l.off(fd.plain()) } }
+    Pair { size, lo, hi }
+}
+@inline
+fn Pair.is_constant(p: Pair) -> bool { p.lo == ir.NONE }
+@inline
+fn Pair.has_both(p: Pair) -> bool { p.lo != ir.NONE && p.hi != ir.NONE }
+/// A constant that does not fit 8 bytes.
+@inline
+fn Pair.too_big(p: Pair) -> bool { p.is_constant() && p.size > 8 }
+
+/// `inHandLo`: the pair that `lo` belongs to, if both were taken from one varnode.
+fn pair_from_low(fd: ir.Traced, lo: u32) -> Option<Pair> {
+    let l = fd.v(lo)
+    if !l.is_precis_lo() || fd.def_code(lo) != ir.opc.SUBPIECE || !fd.v(fd.arg(l.def, 1)).equals(fd.plain(), 0) { return .None }
+    let whole = fd.arg(l.def, 0)
+    let size = fd.v(whole).size
+    let it = fd.begin_descend(whole)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.SUBPIECE { continue }
+        let hi = fd.o(op).out
+        if !fd.v(hi).is_precis_hi() || fd.v(hi).size + l.size != size || fd.v(fd.arg(op, 1)).off(fd.plain()) != l.size.to_u64() { continue }
+        return .Some(Pair { lo, hi, whole, size })
+    }
+    .None
+}
+/// `inHandLoOut`: the upper half, if exactly one PIECE joins `lo` with one.
+fn high_joined(fd: ir.Traced, lo: u32) -> u32 {
+    let hi = ir.NONE
+    let it = fd.begin_descend(lo)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.PIECE || fd.arg(op, 1) != lo || !fd.v(fd.arg(op, 0)).is_precis_hi() { continue }
+        if hi != ir.NONE { return ir.NONE }
+        hi = fd.arg(op, 0)
+    }
+    hi
+}
+
+/// The op that writes a varnode, before one COPY.
+priv fn behind_copy(fd: ir.Traced, vn: u32) -> u32 {
+    let op = fd.v(vn).def
+    if op != ir.NONE && fd.o(op).code == ir.opc.COPY { fd.v(fd.arg(op, 0)).def } else { op }
+}
+/// `findWholeSplitToPieces`: the varnode that both halves were taken from.
+priv fn Pair.find_split(mut p: Pair, fd: ir.Traced) -> bool {
+    if p.whole == ir.NONE {
+        if !p.has_both() { return false }
+        let h = behind_copy(fd, p.hi)
+        if h == ir.NONE || fd.o(h).code != ir.opc.SUBPIECE || fd.v(fd.arg(h, 1)).off(fd.plain()) != p.size.wrapping_sub(fd.v(p.hi).size).to_u64() { return false }
+        let whole = fd.arg(h, 0)
+        if fd.v(whole).size != p.size { return false }
+        let l = behind_copy(fd, p.lo)
+        if l == ir.NONE || fd.o(l).code != ir.opc.SUBPIECE || fd.arg(l, 0) != whole || !fd.v(fd.arg(l, 1)).equals(fd.plain(), 0) { return false }
+        p.whole = whole
+    }
+    let v = fd.v(p.whole)
+    if v.is_written() { p.at = v.def; p.block = fd.o(v.def).block } else { if v.is_input() { p.at = ir.NONE; p.block = ir.NONE } }
+    true
+}
+/// Whether `block` is one of those above `bl` in the dominator tree.
+fn is_above(fd: ir.Traced, block: u32, bl: u32) -> bool {
+    let at = fd.b(bl).idom
+    while at != ir.NONE { if at == block { return true }; at = fd.b(at).idom }
+    false
+}
+/// `findDefinitionPoint`: where both halves are there.
+priv fn Pair.find_definition(mut p: Pair, fd: ir.Traced) -> bool {
+    if (p.hi != ir.NONE && fd.v(p.hi).is_constant()) || fd.v(p.lo).is_constant() { return false }
+    let l = fd.v(p.lo)
+    if p.hi == ir.NONE {
+        if l.is_input() { p.at = ir.NONE; p.block = ir.NONE; return true }
+        if !l.is_written() { return false }
+        p.at = l.def
+        p.block = fd.o(l.def).block
+        return true
+    }
+    let h = fd.v(p.hi)
+    if h.is_written() {
+        if !l.is_written() { return false }
+        let x = fd.o(h.def).block
+        let y = fd.o(l.def).block
+        if x == y {
+            p.at = if fd.o(l.def).order > fd.o(h.def).order { l.def } else { h.def }
+            p.block = x
+            return true
+        }
+        p.at = h.def
+        p.block = x
+        if is_above(fd, y, x) { return true }
+        p.at = l.def
+        p.block = y
+        if is_above(fd, x, y) { return true }
+        p.block = ir.NONE
+        return false
+    }
+    if h.is_input() {
+        if !l.is_input() { return false }
+        p.at = ir.NONE
+        p.block = ir.NONE
+    }
+    true
+}
+/// `findEarliestSplitPoint`: the first of the two ops that write the halves, if both are in one block.
+fn Pair.first_write(p: Pair, fd: ir.Traced) -> u32 {
+    let h = fd.v(p.hi).def
+    let l = fd.v(p.lo).def
+    if h == ir.NONE || l == ir.NONE || fd.o(h).block != fd.o(l).block { return ir.NONE }
+    if fd.o(l).order < fd.o(h).order { l } else { h }
+}
+/// `findWholeBuiltFromPieces`: the first PIECE of both halves in the block where the lower is written.
+priv fn Pair.find_joined(mut p: Pair, fd: ir.Traced) -> bool fails { ir.Lowlevel } {
+    if !p.has_both() { return false }
+    let l = fd.v(p.lo)
+    let block = ir.NONE
+    if l.is_written() { block = fd.o(l.def).block } else { if !l.is_input() { fail ir.Lowlevel { why: "Trying to find whole on free varnode" } } }
+    let best = ir.NONE
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.PIECE || fd.arg(op, 0) != p.hi { continue }
+        if block != ir.NONE { if fd.o(op).block != block { continue } } else { if !fd.b(fd.o(op).block).is_entry_point() { continue } }
+        if best == ir.NONE || fd.o(op).order < fd.o(best).order { best = op }
+    }
+    if best == ir.NONE { p.whole = ir.NONE; return false }
+    p.at = best
+    p.block = fd.o(best).block
+    p.whole = fd.o(best).out
+    true
+}
+priv fn Pair.locate(mut p: Pair, fd: ir.Traced) -> bool fails { ir.Lowlevel } { p.find_split(fd) || p.find_joined(fd)? || p.find_definition(fd) }
+/// `isWholeFeasible`: the whole is there before `op`, or can be made there.
+fn Pair.feasible(mut p: Pair, fd: ir.Traced, op: u32) -> bool fails { ir.Lowlevel } {
+    if p.is_constant() { return true }
+    if p.hi != ir.NONE && fd.v(p.lo).is_constant() != fd.v(p.hi).is_constant() { return false }
+    if !p.locate(fd)? { return false }
+    if p.block == ir.NONE { return true }
+    let bl = fd.o(op).block
+    if bl == p.block { return fd.o(p.at).order <= fd.o(op).order }
+    is_above(fd, p.block, bl)
+}
+/// `isWholePhiFeasible`: the same before the end of a block.
+fn Pair.feasible_in(mut p: Pair, fd: ir.Traced, bl: u32) -> bool fails { ir.Lowlevel } {
+    if p.is_constant() || !p.locate(fd)? { return false }
+    p.block == ir.NONE || bl == p.block || is_above(fd, p.block, bl)
+}
+/// `findOutExist`: the first op that needs the whole of a result.
+fn Pair.needed_at(mut p: Pair, fd: ir.Traced) -> u32 fails { ir.Lowlevel } { if p.find_joined(fd)? { p.at } else { p.first_write(fd) } }
+
+// ---- Making the whole
+
+/// `findCreateWhole`: a varnode with the whole value, after `feasible`.
+fn Pair.make(mut p: Pair, mut fd: ir.Traced) fails { ir.Lowlevel } {
+    if p.is_constant() { p.whole = fd.new_constant(p.size, p.val); return }
+    fd.set_precis_lo(p.lo)
+    if p.hi != ir.NONE { fd.set_precis_hi(p.hi) }
+    if p.whole != ir.NONE { return }
+    let top = ir.NONE
+    if p.block == ir.NONE { top = fd.get_start_block(fd.now.flow)? }
+    let addr = if p.block != ir.NONE { fd.op_addr(p.at) } else { fd.get_start(top) }
+    let both = p.hi != ir.NONE
+    let op = fd.new_op(if both { 2 } else { 1 }, addr)
+    p.whole = fd.new_unique_out(p.size, op)?
+    fd.op_set_opcode(op, if both { ir.opc.PIECE } else { ir.opc.INT_ZEXT })
+    fd.op_set_input(op, if both { p.hi } else { p.lo }, 0)?
+    if both { fd.op_set_input(op, p.lo, 1)? }
+    if p.block != ir.NONE { fd.op_insert_after(op, p.at) } else { fd.op_insert_begin(op, top) }
+    p.at = op
+    // unrecorded: the rule applies
+    p.block = fd.now.ops[op].block
+}
+/// `findCreateOutputWhole`: a varnode for the whole result, without the op that writes it.
+fn Pair.make_output(mut p: Pair, mut fd: ir.Traced) {
+    fd.set_precis_lo(p.lo)
+    fd.set_precis_hi(p.hi)
+    if p.whole == ir.NONE { p.whole = fd.new_unique(p.size) }
+}
+/// `createJoinedWhole`: the same, in the storage of the two halves.
+fn Pair.make_joined(mut p: Pair, mut fd: ir.Traced, env: ir.Env) fails { ir.Lowlevel } {
+    fd.set_precis_lo(p.lo)
+    fd.set_precis_hi(p.hi)
+    if p.whole != ir.NONE { return }
+    let addr = if contiguous(fd, p.lo, p.hi) is .Some(a) { a } else { fd.join_address(env, place_of(fd, p.hi), place_of(fd, p.lo))? }
+    p.whole = fd.new_varnode(p.size, addr)?
+    fd.set_write_mask(p.whole)
+}
+@inline
+priv fn place_of(fd: ir.Traced, vn: u32) -> ir.Place { let v = fd.now.vars[vn]; ir.Place { space: v.space, offset: v.off(fd.plain()), size: v.size } }  // unrecorded: the rule applies
+/// `buildLoFromWhole` and `buildHiFromWhole`: a half that something else wrote so far becomes a SUBPIECE of the whole.
+priv fn take_from(mut fd: ir.Traced, half: u32, whole: u32, by: u32, mut list: Vec<u32>) fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let op = fd.now.vars[half].def
+    if op == ir.NONE { fail ir.Lowlevel { why: "Building low piece that was originally undefined" } }
+    list.clear()
+    list.push(whole)
+    list.push(fd.new_constant(4, by.to_u64()))
+    let code = fd.now.ops[op].code
+    // MULTIEQUALs come first in a block, and an INDIRECT just before its op, so the SUBPIECE has to move.
+    let bl = fd.now.ops[op].block
+    let after = if code == ir.opc.INDIRECT { fd.now.vars[fd.input(op, 1)].off(fd.plain()).to_u32() } else { ir.NONE }
+    if after != ir.NONE && fd.now.ops[after].is_dead() { after = ir.NONE }
+    if code == ir.opc.MULTIEQUAL || after != ir.NONE { fd.op_uninsert(op) }
+    fd.op_set_opcode(op, ir.opc.SUBPIECE)
+    fd.op_set_all_input(op, list)?
+    if code == ir.opc.MULTIEQUAL { fd.op_insert_begin(op, bl) }
+    if after != ir.NONE { fd.op_insert_after(op, after) }
+}
+fn Pair.take_halves(p: Pair, mut fd: ir.Traced, mut list: Vec<u32>) fails { ir.Lowlevel } {
+    take_from(mut fd, p.lo, p.whole, 0, mut list)?
+    // unrecorded: the rule applies
+    take_from(mut fd, p.hi, p.whole, fd.now.vars[p.lo].size, mut list)?
+}
+
+// ---- Two halves side by side
+
+/// `adjacentOffsets`: whether pointer `b` is known to be `size` more than pointer `a`.
+priv fn is_next(fd: ir.Traced, a: u32, b: u32, size: u64) -> bool {
+    let v = fd.v(a)
+    let w = fd.v(b)
+    if v.is_constant() { return w.is_constant() && v.off(fd.plain()).wrapping_add(size) == w.off(fd.plain()) }
+    if fd.def_code(b) != ir.opc.INT_ADD || !fd.v(fd.arg(w.def, 1)).is_constant() { return false }
+    let far = fd.v(fd.arg(w.def, 1)).off(fd.plain())
+    if fd.arg(w.def, 0) == a { return size == far }
+    if fd.def_code(a) != ir.opc.INT_ADD || !fd.v(fd.arg(v.def, 1)).is_constant() { return false }
+    fd.arg(v.def, 0) == fd.arg(w.def, 0) && fd.v(fd.arg(v.def, 1)).off(fd.plain()).wrapping_add(size) == far
+}
+/// `testContiguousPointers`: whether two LOADs or STOREs of the upper and lower half access memory side by side. Gives them in
+/// order of address.
+priv fn in_a_row(fd: ir.Traced, hi: u32, lo: u32) -> Option<(u32, u32)> {
+    let space = fd.v(fd.arg(lo, 0)).off(fd.plain())
+    if !fd.v(fd.arg(hi, 0)).equals(fd.plain(), space) { return .None }
+    let big = fd.is_big_endian(space.to_u32())
+    let first = if big { hi } else { lo }
+    let second = if big { lo } else { hi }
+    if fd.v(fd.arg(first, 1)).is_free() { return .None }
+    let size = fd.v(if fd.o(first).code == ir.opc.LOAD { fd.o(first).out } else { fd.arg(first, 2) }).size
+    if is_next(fd, fd.arg(first, 1), fd.arg(second, 1), size.to_u64()) { .Some((first, second)) } else { .None }
+}
+/// Neither has a symbol, or both the same.
+priv fn same_symbol(fd: ir.Traced, a: u32, b: u32) -> bool {
+    let x = fd.symbol(a)
+    let y = fd.symbol(b)
+    if x == ir.NONE || y == ir.NONE { return x == y }
+    x == y || symbol_of(fd, x) == symbol_of(fd, y)
+}
+/// `isAddrTiedContiguous`: where the whole starts, if both halves belong to an address and are side by side.
+fn contiguous(fd: ir.Traced, lo: u32, hi: u32) -> Option<ir.Addr> {
+    let l = fd.v(lo)
+    let h = fd.v(hi)
+    if !l.is_addr_tied() || !h.is_addr_tied() || !same_symbol(fd, lo, hi) || l.space != h.space { return .None }
+    let first = if fd.is_big_endian(l.space) { h } else { l }
+    let second = if fd.is_big_endian(l.space) { l } else { h }
+    if first.off(fd.plain()) >= second.off(fd.plain()) || first.off(fd.plain()).wrapping_add(first.size.to_u64()) != second.off(fd.plain()) { return .None }
+    .Some(first.at(fd.plain()))
+}
+
+/// `wholeList`: the pairs that hold the value of `whole`: its halves, and copies of them.
+priv fn pairs_of(fd: ir.Traced, whole: u32, mut list: Vec<Pair>) {
+    list.clear()
+    let p = Pair { whole, size: fd.v(whole).size }
+    let it = fd.begin_descend(whole)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.SUBPIECE { continue }
+        let vn = fd.o(op).out
+        let v = fd.v(vn)
+        let from = fd.v(fd.arg(op, 1)).off(fd.plain())
+        if v.is_precis_hi() { if from == p.size.wrapping_sub(v.size).to_u64() { p.hi = vn } } else { if v.is_precis_lo() && from == 0 { p.lo = vn } }
+    }
+    if p.lo == ir.NONE && p.hi == ir.NONE { return }
+    if !p.has_both() { list.push(p); return }
+    if fd.v(p.lo).size + fd.v(p.hi).size != p.size { return }
+    list.push(p)
+    // `findCopies`: both copied in one block to places side by side.
+    it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let a = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(a).code != ir.opc.COPY { continue }
+        let lo = fd.o(a).out
+        let l = fd.v(lo)
+        let at = fd.addr_add(l.at(fd.plain()), if fd.is_big_endian(l.space) { 0i64 - fd.v(p.hi).size.to_i64() } else { l.size.to_i64() })
+        let jt = fd.begin_descend(p.hi)
+        while jt != ir.NONE {
+            let b = fd.reader(jt)
+            jt = fd.next_descend(jt)
+            if fd.o(b).code != ir.opc.COPY { continue }
+            let hi = fd.o(b).out
+            if fd.v(hi).is_at(fd.plain(), at) && fd.o(b).block == fd.o(a).block { list.push(Pair { lo, hi, whole, size: p.size }) }
+        }
+    }
+}
+
+// ---- The rules
+
+/// Whether a value that `code` computes or reads is a number of its own, and no pair of things.
+@inline
+priv fn is_number_op(code: u8) -> bool { ir.is_arithmetic_op(code) || ir.is_floating_point_op(code) }
+@inline
+priv fn is_locked_group(fd: ir.Traced, vn: u32) -> bool { fd.v(vn).is_type_lock() && !fd.now.types.is_primitive_whole(fd.ty(vn)) }
+
+/// A SUBPIECE: mark the halves of a number, or find a calculation on two halves and do it with the whole.
+pub fn rule_doublein(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let out = fd.o(op).out
+    let v = fd.v(out)
+    if !v.is_precis_lo() { return if v.is_precis_hi() { 0 } else { mark_halves(mut fd, out, op) } }
+    fd.see_state()
+    if fd.has_unreachable_blocks() { return 0 }
+    let list = std.mem.take(mut w.pairs)
+    pairs_of(fd, fd.arg(op, 0), mut list)
+    let done = false
+    for p in list { if apply_forms(mut fd, env, mut w, p)? { done = true; break } }
+    w.pairs = move list
+    if done { 1 } else { 0 }
+}
+/// `RuleDoubleIn::attemptMarking`.
+priv fn mark_halves(mut fd: ir.Traced, vn: u32, op: u32) -> i32 {
+    // C++ converts the offset to an int.
+    let from = fd.v(fd.arg(op, 1)).off(fd.plain()).to_u32()
+    let whole = fd.arg(op, 0)
+    let size = fd.v(vn).size
+    if from != size || from.wrapping_mul(2) != fd.v(whole).size || is_locked_group(fd, whole) { return 0 }
+    let w = fd.v(whole)
+    if w.is_input() { if !w.is_type_lock() { return 0 } } else { if !w.is_written() || !is_number_op(fd.o(w.def).code) { return 0 } }
+    let it = fd.begin_descend(whole)
+    while it != ir.NONE {
+        let other = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(other).code != ir.opc.SUBPIECE || !fd.v(fd.arg(other, 1)).equals(fd.plain(), 0) { continue }
+        let lo = fd.o(other).out
+        if fd.v(lo).size != size { continue }
+        fd.set_precis_lo(lo)
+        fd.set_precis_hi(vn)
+        return 1
+    }
+    0
+}
+/// A PIECE of two inputs that are global: mark them if the result is used as a number, and then make one input of them.
+pub fn rule_doubleout(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let hi = fd.arg(op, 0)
+    let lo = fd.arg(op, 1)
+    let h = fd.v(hi)
+    let l = fd.v(lo)
+    if !h.is_input() || !l.is_input() || !h.is_persist() || !l.is_persist() { return 0 }
+    if h.is_precis_hi() && l.is_precis_lo() {
+        fd.see_state()
+        if fd.has_unreachable_blocks() || contiguous(fd, lo, hi) is .None { return 0 }
+        fd.combine_input_varnodes(hi, lo)?
+        return 1
+    }
+    let whole = fd.o(op).out
+    if is_locked_group(fd, whole) || h.size != l.size || !same_symbol(fd, hi, lo) { return 0 }
+    let it = fd.begin_descend(whole)
+    while it != ir.NONE {
+        if is_number_op(fd.o(fd.reader(it)).code) {
+            fd.set_precis_hi(hi)
+            fd.set_precis_lo(lo)
+            return 1
+        }
+        it = fd.next_descend(it)
+    }
+    0
+}
+
+/// Ops that may do anything.
+@inline
+priv fn stops(c: u8) -> bool { c == ir.opc.CALL || c == ir.opc.CALLIND || c == ir.opc.CALLOTHER || c == ir.opc.RETURN || c == ir.opc.BRANCH || c == ir.opc.CBRANCH || c == ir.opc.BRANCHIND }
+/// `noWriteConflict`: the later of two LOADs or STOREs, if nothing between them may write to `space`. INDIRECTs that
+/// belong to the two are collected in `list`.
+priv fn no_conflict(fd: ir.Traced, x: u32, y: u32, space: u32, mut list: Vec<u32>) -> u32 {
+    list.clear()
+    if fd.o(x).block != fd.o(y).block { return ir.NONE }
+    let swap = fd.o(y).order < fd.o(x).order
+    let a = if swap { y } else { x }
+    let b = if swap { x } else { y }
+    let at = a
+    if fd.o(a).code == ir.opc.STORE {
+        let before = fd.prev_in_block(at)
+        while before != ir.NONE && fd.o(before).code == ir.opc.INDIRECT { at = before; before = fd.prev_in_block(at) }
+    }
+    while at != b {
+        let op = at
+        at = fd.next_in_block(at)
+        if op == a { continue }
+        let o = fd.o(op)
+        if o.code == ir.opc.STORE { if fd.v(fd.arg(op, 0)).off(fd.plain()) == space.to_u64() { return ir.NONE }; continue }
+        if o.code == ir.opc.INDIRECT {
+            let by = fd.v(fd.arg(op, 1)).off(fd.plain()).to_u32()
+            if by == a || by == b { list.push(op); continue }
+        } else { if stops(o.code) { return ir.NONE } }
+        if o.out != ir.NONE && fd.v(o.out).space == space { return ir.NONE }
+    }
+    b
+}
+/// `concat(*(p + 4), *p)` to one LOAD. The upper part may be the start of a larger LOAD.
+pub fn rule_doubleload(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let hi = fd.arg(op, 0)
+    let lo = fd.arg(op, 1)
+    if fd.def_code(lo) != ir.opc.LOAD { return 0 }
+    let load = fd.v(hi).def
+    if load == ir.NONE { return 0 }
+    let skip: u32 = 0
+    if fd.o(load).code == ir.opc.SUBPIECE {
+        if !fd.v(fd.arg(load, 1)).equals(fd.plain(), 0) { return 0 }
+        let from = fd.v(fd.arg(load, 0))
+        if !from.is_written() { return 0 }
+        skip = from.size - fd.v(hi).size
+        load = from.def
+    }
+    if fd.o(load).code != ir.opc.LOAD { return 0 }
+    let .Some((first, second)) = in_a_row(fd, load, fd.v(lo).def) else { return 0 }
+    let space = fd.v(fd.arg(first, 0)).off(fd.plain()).to_u32()
+    let last = no_conflict(fd, first, second, space, mut w.a)
+    if last == ir.NONE { return 0 }
+    let now = fd.new_op(2, fd.op_addr(last))
+    // unrecorded: the rule applies
+    let out = fd.new_unique_out(fd.now.vars[hi].size + fd.now.vars[lo].size, now)?
+    let where = fd.new_varnode_space(space)
+    fd.op_set_opcode(now, ir.opc.LOAD)
+    fd.op_set_input(now, where, 0)?
+    let ptr = fd.input(first, 1)
+    if fd.is_big_endian(space) && skip != 0 {
+        // What is left out comes first in memory.
+        let size = fd.now.vars[ptr].size
+        let add = fd.new_op(2, fd.op_addr(last))
+        let sum = fd.new_unique_out(size, add)?
+        fd.op_set_opcode(add, ir.opc.INT_ADD)
+        fd.op_set_input(add, ptr, 0)?
+        fd.op_set_input(add, fd.new_constant(size, skip.to_u64()), 1)?
+        fd.op_insert_after(add, last)
+        ptr = sum
+        last = add
+    }
+    fd.op_set_input(now, ptr, 1)?
+    fd.op_insert_after(now, last)
+    fd.op_remove_input(op, 1)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_set_input(op, out, 0)?
+    1
+}
+/// Two STOREs of the halves of a value, side by side, to one.
+pub fn rule_doublestore(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let lo = fd.arg(op, 2)
+    if !fd.v(lo).is_precis_lo() || fd.def_code(lo) != ir.opc.SUBPIECE { return 0 }
+    let from = fd.v(lo).def
+    if !fd.v(fd.arg(from, 1)).equals(fd.plain(), 0) { return 0 }
+    let whole = fd.arg(from, 0)
+    if fd.v(whole).is_free() { return 0 }
+    let size = fd.v(lo).size
+    let it = fd.begin_descend(whole)
+    while it != ir.NONE {
+        let sub = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(sub).code != ir.opc.SUBPIECE || sub == from || fd.v(fd.arg(sub, 1)).off(fd.plain()).to_u32() != size { continue }
+        let hi = fd.o(sub).out
+        if !fd.v(hi).is_precis_hi() || fd.v(hi).size != fd.v(whole).size.wrapping_sub(size) { continue }
+        let jt = fd.begin_descend(hi)
+        while jt != ir.NONE {
+            let other = fd.reader(jt)
+            jt = fd.next_descend(jt)
+            if fd.o(other).code != ir.opc.STORE || fd.arg(other, 2) != hi { continue }
+            let .Some((first, second)) = in_a_row(fd, other, op) else { continue }
+            let space = fd.v(fd.arg(first, 0)).off(fd.plain()).to_u32()
+            let last = no_conflict(fd, first, second, space, mut w.a)
+            if last == ir.NONE || !unused_between(fd, first, second, w.a) { continue }
+            let now = fd.new_op(3, fd.op_addr(last))
+            let where = fd.new_varnode_space(space)
+            fd.op_set_opcode(now, ir.opc.STORE)
+            fd.op_set_input(now, where, 0)?
+            // unrecorded: the rule applies
+            let ptr = fd.input(first, 1)
+            if fd.now.vars[ptr].is_constant() { ptr = fd.new_constant(fd.now.vars[ptr].size, fd.now.vars[ptr].off(fd.plain())) }
+            fd.op_set_input(now, ptr, 1)?
+            fd.op_set_input(now, whole, 2)?
+            fd.op_insert_after(now, last)
+            // unrecorded: the rule applies
+            fd.now.hand_effects(op, now)
+            fd.now.hand_effects(other, now)
+            fd.op_destroy(op)
+            fd.op_destroy(other)
+            reassign(mut fd, now, w.a)?
+            return 1
+        }
+    }
+    0
+}
+/// `testIndirectUse`: nothing between two STOREs reads what one of their INDIRECTs writes, but INDIRECTs of the second.
+priv fn unused_between(fd: ir.Traced, x: u32, y: u32, list: Vec<u32>) -> bool {
+    let swap = fd.o(y).order < fd.o(x).order
+    let a = if swap { y } else { x }
+    let b = if swap { x } else { y }
+    for ind in list {
+        let uses: u32 = 0
+        let paired: u32 = 0
+        let it = fd.begin_descend(fd.o(ind).out)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            uses += 1
+            let o = fd.o(op)
+            if o.block != fd.o(a).block || o.order < fd.o(a).order || o.order > fd.o(b).order { continue }
+            if o.code != ir.opc.INDIRECT || fd.v(fd.arg(op, 1)).off(fd.plain()) != b.to_u64() { return false }
+            paired += 1
+        }
+        if paired > 1 || (paired == 1 && uses != 1) { return false }
+    }
+    true
+}
+/// `reassignIndirects`: the INDIRECTs of two STOREs become those of the new one. Of two in a row the later stays.
+priv fn reassign(mut fd: ir.Traced, store: u32, list: Vec<u32>) fails { ir.Lowlevel } {
+    for op in list {
+        fd.op_set_mark(op)
+        // unrecorded: the rule applies
+        let early = fd.now.vars[fd.input(op, 0)].def
+        if early != ir.NONE && fd.now.ops[early].is_mark() {
+            fd.op_set_input(op, fd.input(early, 0), 0)?
+            fd.op_destroy(early)
+        }
+    }
+    for op in list {
+        fd.op_clear_mark(op)
+        if fd.now.ops[op].is_dead() { continue }
+        fd.op_uninsert(op)
+        fd.op_insert_before(op, store)
+        fd.op_set_input(op, fd.new_varnode_iop(store), 1)?
+    }
+}

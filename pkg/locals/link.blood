@@ -1,0 +1,149 @@
+namespace locals
+
+// Which symbol a varnode has, and which varnode a symbol. Ported from funcdata_varnode.cc and funcdata.cc.
+
+/// Attach a map entry to a varnode and its variable, which must not have another symbol. The result is the symbol.
+fn attach(mut fd: ir.Fd, vn: u32, entry: u32) -> u32 fails { ir.Lowlevel } {
+    let y = fd.syms.entry(fd.base, entry).symbol
+    let h = fd.high(vn)
+    if h != ir.NONE {
+        let old = fd.highs[h].symbol
+        if old != ir.NONE && old != y && fd.highs[h].highflags & ir.hf.SYMBOLDIRTY == 0 {
+            fail bad("Symbols \"${fd.syms.name(fd.base, old)}\" and \"${fd.syms.name(fd.base, y)}\" assigned to the same variable")
+        }
+    }
+    fd.set_symbol_entry(vn, entry)
+    y
+}
+
+/// `detectSymbolConflicts`: whether the instruction that writes `vn` also writes the same place for another variable. Then a place
+/// and an instruction are not enough to tell them apart.
+priv fn is_shared(mut fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_addr_tied() || !v.is_written() { return false }
+    if fd.space_kind(v.space) == ir.sk.INTERNAL { return true }
+    let h = fd.high(vn)
+    let pc = fd.op_addr(v.def)
+    let op = fd.begin_op_addr(pc)
+    while op != ir.NONE && fd.op_addr(op) == pc {
+        let o = fd.ops[op].out
+        op = fd.next_op_all(op)
+        if o == ir.NONE || o == vn { continue }
+        let other = fd.high(o)
+        if other != h && fd.intersects(vn, fd.vars[o].at(fd), fd.vars[o].size) && !fd.same_group(h, other) { return true }
+    }
+    false
+}
+
+/// `linkProtoPartial`: a piece of a bigger variable has the symbol of the whole.
+priv fn link_piece(mut fd: ir.Fd, env: ir.Env, vn: u32) fails { ir.Lowlevel } {
+    let h = fd.high(vn)
+    if fd.high_symbol(h)? != ir.NONE { return }
+    let root = fd.piece_root(env, vn)?
+    if root == vn { return }
+    let whole = fd.high(root)
+    if !fd.same_group(whole, h) { return }
+    let y = link_symbol(mut fd, env, fd.name_representative(whole))?
+    if y == ir.NONE { return }
+    fd.establish_group_symbol_offset(whole)?
+    let e = first_entry(fd, y)?
+    let _ = attach(mut fd, vn, e)?
+}
+fn first_entry(fd: ir.Fd, y: u32) -> u32 fails { ir.Lowlevel } { fd.syms.first_entry_of(fd.base, y) catch { symbols.Bad { why } => fail bad(why) } }
+
+/// `linkSymbol`: the symbol of a varnode's variable, made now if there is none. Only something global can go without.
+pub fn link_symbol(mut fd: ir.Fd, env: ir.Env, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_proto_partial() { link_piece(mut fd, env, vn)? }
+    let h = fd.high(vn)
+    let y = fd.high_symbol(h)?
+    if y != ir.NONE { return y }
+    let s = fd.syms.local_scope()
+    let at = v.at(fd).to_proto()
+    let using = fd.get_use_point(vn).to_proto()
+    fd.ask(symbols.ask.SYMBOL, s, at, 1)
+    let e = fd.syms.query_properties(fd.base, s, at, 1, using).entry
+    if e != ir.NONE && !fd.syms.entry(fd.base, e).is_conflict() { return attach(mut fd, vn, e)? }
+    if v.is_persist() { return ir.NONE }
+    let ty = fd.high_type(vn)
+    let e = if is_shared(mut fd, vn) {
+        fd.syms.add_conflict(fd.base, env.arch, fd.storage.joins, fd.types, s, "", ty, at, v.size.to_i32(), v.def, using) catch { symbols.Bad { why } => fail bad(why) }
+    } else { add_symbol(mut fd, env, "", ty, at, if v.is_addr_tied() { proto.Addr {} } else { using })? }
+    attach(mut fd, vn, e)?
+}
+
+/// `linkSymbolReference`: the symbol that a PTRSUB points to, given its second input. Or `NONE`.
+fn link_reference(mut fd: ir.Fd, env: ir.Env, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.lone_descend(vn)
+    let first = fd.input(op, 0)
+    let ty = fd.high_type(first)
+    if fd.types.at(ty).meta != types.TYPE_PTR { return ir.NONE }
+    let (meta, space, id) = { let t = fd.types.at(fd.types.at(ty).elem); (t.meta, t.space, t.scope) }
+    if meta != types.TYPE_SPACEBASE { return ir.NONE }
+    let s = fd.syms.scope_by_id(fd.base, id)
+    if s == ir.NONE { fail bad("Trying to get scope from unattached Typespacebase") }
+    // An offset from the program's own base is a whole pointer.
+    let size: i32 = if id == 0 { -1 } else { fd.vars[first].size.to_i32() }
+    let at = fd.resolve_constant(env, space, fd.vars[vn].as_component(fd, true), size, fd.op_addr(op))?.0
+    if at.is_invalid() { fail bad("Unable to generate proper address from spacebase") }
+    fd.ask(symbols.ask.SYMBOL, s, at.to_proto(), 1)
+    let e = fd.syms.query_container(fd.base, s, at.to_proto(), 1, proto.Addr {})
+    if e == ir.NONE { return ir.NONE }
+    let x = fd.syms.entry(fd.base, e).to_owned()
+    fd.set_high_symbol_reference(fd.high(vn), x.symbol, at.offset.wrapping_sub(x.offset).to_i32() + x.piece_at)
+    x.symbol
+}
+
+/// `remapVarnode`: a symbol now stands for this varnode, by its place.
+fn remap_varnode(mut fd: ir.Fd, env: ir.Env, vn: u32, y: u32, using: proto.Addr) fails { ir.Lowlevel } {
+    fd.clear_symbol_links(vn)
+    let at = fd.vars[vn].at(fd).to_proto()
+    let e = fd.syms.remap(fd.base, env.arch, fd.types, y, at, using) catch { symbols.Bad { why } => fail bad(why) }
+    let _ = attach(mut fd, vn, e)?
+}
+/// `remapDynamicVarnode`: the same by a hash.
+fn remap_dynamic_varnode(mut fd: ir.Fd, env: ir.Env, vn: u32, y: u32, using: proto.Addr, hash: u64) fails { ir.Lowlevel } {
+    fd.clear_symbol_links(vn)
+    let e = fd.syms.remap_dynamic(fd.base, env.arch, fd.types, y, hash, using) catch { symbols.Bad { why } => fail bad(why) }
+    let _ = attach(mut fd, vn, e)?
+}
+/// `remapConflictSymbol`: find a symbol that shares its place by a hash from now on.
+pub fn remap_conflict(mut fd: ir.Fd, env: ir.Env, mut w: Work, y: u32) fails { ir.Lowlevel } {
+    let x = fd.syms.entry(fd.base, first_entry(fd, y)?).to_owned()
+    if !x.is_conflict() { return }
+    let vn = fd.find_written(x.size.to_u32(), ir.addr_of(x.addr()), ir.addr_of(x.first_use()), x.op)
+    let why: view str = "Cannot resolve SymbolEntry conflict on "
+    if vn == ir.NONE { fail bad("$why${fd.syms.name(fd.base, y)}: no varnode") }
+    w.hash.unique(fd, vn)
+    if w.hash.hash == 0 { fail bad("$why${fd.syms.name(fd.base, y)}: cannot generate hash") }
+    let using = fd.get_use_point(vn).to_proto()
+    let hash = w.hash.hash
+    remap_dynamic_varnode(mut fd, env, vn, y, using, hash)?
+}
+
+/// `buildDynamicSymbol`: give a varnode a symbol that is found by the data flow around it. Nothing happens if it has one.
+pub fn build_dynamic_symbol(mut fd: ir.Fd, env: ir.Env, mut w: Work, vn: u32) fails { ir.Lowlevel } {
+    if !fd.is_high_on() { fail bad("Cannot create dynamic symbols until decompile has completed") }
+    if fd.high_symbol(fd.high(vn))? != ir.NONE { return }
+    w.hash.unique(fd, vn)
+    if w.hash.hash == 0 { fail bad("Unable to find unique hash for varnode") }
+    let s = fd.syms.local_scope()
+    let v = fd.vars[vn]
+    let at = w.hash.addr.to_proto()
+    let hash = w.hash.hash
+    let ty = if v.is_constant() { ir.NONE } else { fd.high_type(vn) }
+    let y = try {
+        if v.is_constant() { fd.syms.add_equate(fd.base, env.arch, mut fd.types, s, "", symbols.show.HEX, v.off(fd), at, hash)? } else { fd.syms.add_dynamic(fd.base, env.arch, fd.types, s, "", ty, at, hash)? }
+    } catch { symbols.Bad { why } => fail bad(why) }
+    let e = first_entry(fd, y)?
+    let _ = attach(mut fd, vn, e)?
+}
+
+/// `findHigh`: the variable of the first symbol with this name, or `NONE`.
+pub fn find_variable(mut fd: ir.Fd, mut w: Work, name: str) -> u32 fails { ir.Lowlevel } {
+    let y = fd.syms.query_name(fd.base, fd.syms.local_scope(), name)
+    if y == ir.NONE { return ir.NONE }
+    let e = first_entry(fd, y)?
+    let vn = expr.linked_varnode(mut fd, mut w.hash, e)
+    if vn == ir.NONE { ir.NONE } else { fd.high(vn) }
+}

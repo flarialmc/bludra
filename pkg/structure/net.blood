@@ -1,0 +1,601 @@
+namespace structure
+
+// The graph that `collapse` works on: small records with nothing in them but what its rules ask for.
+//
+// A place is where a block stands. When blocks are grouped, the group takes over the place of the first of them, so whatever leads
+// there needs no change, and the other places are left. Edges are linked into the list of the place they leave and of the one they
+// enter. When a block becomes part of a group, its lists are cut down to the edges between the parts and kept with it (`ir.Kept`);
+// those edges name blocks from then on, not places.
+//
+// Places and edges are passed as slices, `pl` and `ar`: a slice is borrowed once, while a list inside a struct is looked up and
+// checked for being shared on every write. That was half of the time.
+
+const NO: u32 = ir.NONE
+const GOTO: u32 = ir.ef.IRREDUCIBLE | ir.ef.GOTO_EDGE
+/// An edge without any of these was decided by a condition, and a trace follows it if it does not leave the loop either.
+const TURN: u32 = GOTO | ir.ef.BACK_EDGE
+const AWAY: u32 = TURN | ir.ef.LOOP_EXIT_EDGE
+
+@derive(Copy)
+struct Place {
+    /// Of `ir.bf`, for the block that stands here.
+    flags: u32 = 0
+    ins: u32 = 0
+    outs: u32 = 0
+    first_in: u32 = NO
+    last_in: u32 = NO
+    first_out: u32 = NO
+    last_out: u32 = NO
+    /// The block that stands here: a copy of a block of the flow graph, by its position there, or a group after those.
+    block: u32 = 0
+    index: i32 = 0
+    /// Position in the list of the graph, `Net.list`.
+    at: u32 = 0
+    /// The place that holds this one, itself while it stands.
+    up: u32 = 0
+    /// Whether some place leads here twice, or the other way round.
+    twice: bool = false
+    /// Whether some edge into it has two labels.
+    uneven: bool = false
+    /// The last group that this place was a part of, or that an edge was seen for, with that edge.
+    group: u32 = 0
+    seen: u32 = 0
+    seen_edge: u32 = NO
+}
+@derive(Default)
+struct Net {
+    /// Blocks copied from the flow graph, and those blocks.
+    copies: u32 = 0
+    flow: Vec<u32> = []
+    /// Places by position; `NO` where one has left.
+    list: Vec<u32> = []
+    /// Edges in use; there are always some more.
+    used: u32 = 0
+    /// Whether an edge closes a loop.
+    loops: bool = false
+    /// Whether the last group may have made one edge of two.
+    odd: bool = false
+    /// Where the last group leads by one edge instead of two, or `NO`.
+    fewer: u32 = NO
+    /// Number of the last group, for `Place.group`.
+    stamp: u32 = 0
+    /// Positions that the last group left, for the walk.
+    left: Vec<u32> = []
+    kept: Vec<ir.Kept> = []
+    groups: Vec<ir.Group> = []
+    parts: Vec<u32> = []
+    more: Vec<(u32, u32)> = []
+    cases: Vec<ir.Case> = []
+}
+/// Edges that must be free before a rule is tried.
+const SPARE: u32 = 4
+
+// ---- Edges
+
+@inline
+fn is_switch(pl: [Place], p: u32) -> bool { (pl[p].flags & ir.bf.SWITCH_OUT) != 0 }
+/// Where the first exit leads, and the last.
+@inline
+fn out0(pl: [Place], ar: [ir.Arc], p: u32) -> u32 { ar[pl[p].first_out].to }
+@inline
+fn out1(pl: [Place], ar: [ir.Arc], p: u32) -> u32 { ar[pl[p].last_out].to }
+/// The first exit of `p` that leads to `to`, or `NO`.
+@inline
+fn find_out(pl: [Place], ar: [ir.Arc], p: u32, to: u32) -> u32 {
+    let e = pl[p].first_out
+    while e != NO && ar[e].to != to { e = ar[e].next_out }
+    e
+}
+@inline
+fn link_in(mut pl: [Place], mut ar: [ir.Arc], e: u32, p: u32) {
+    let last = pl[p].last_in
+    ar[e].to = p
+    ar[e].prev_in = last
+    ar[e].next_in = NO
+    if last == NO { pl[p].first_in = e } else { ar[last].next_in = e }
+    pl[p].last_in = e
+    pl[p].ins += 1
+}
+@inline
+priv fn unlink_out(mut pl: [Place], mut ar: [ir.Arc], e: u32) {
+    let next = ar[e].next_out
+    let prev = ar[e].prev_out
+    let p = ar[e].from
+    if prev == NO { pl[p].first_out = next } else { ar[prev].next_out = next }
+    if next == NO { pl[p].last_out = prev } else { ar[next].prev_out = prev }
+    pl[p].outs -= 1
+}
+@inline
+fn unlink_in(mut pl: [Place], mut ar: [ir.Arc], e: u32) {
+    let next = ar[e].next_in
+    let prev = ar[e].prev_in
+    let p = ar[e].to
+    if prev == NO { pl[p].first_in = next } else { ar[prev].next_in = next }
+    if next == NO { pl[p].last_in = prev } else { ar[next].prev_in = prev }
+    pl[p].ins -= 1
+}
+fn remove(mut pl: [Place], mut ar: [ir.Arc], e: u32) { unlink_out(mut pl, mut ar, e); unlink_in(mut pl, mut ar, e) }
+/// Exchange two exits. `BlockGraph::swapEdges`.
+fn swap_exits(mut pl: [Place], mut ar: [ir.Arc], p: u32) {
+    let a = pl[p].first_out
+    let b = pl[p].last_out
+    ar[a].prev_out = b
+    ar[a].next_out = NO
+    ar[b].prev_out = NO
+    ar[b].next_out = a
+    pl[p].first_out = b
+    pl[p].last_out = a
+    pl[p].flags ^= ir.bf.FLIP_PATH
+}
+
+// ---- Loading and handing over
+
+/// Take over the flow graph: a copy of each block. `BlockGraph::buildCopy`. Blocks are numbered in the order of their list there.
+fn Net.load(mut g: Net, fd: ir.Fd, mut places: Vec<Place>, mut arcs: Vec<ir.Arc>) {
+    let parts = fd.blocks[fd.flow].parts
+    let n = parts.len()
+    places.clear()
+    g.flow.clear()
+    g.list.clear()
+    g.kept.clear()
+    g.groups.clear()
+    g.parts.clear()
+    g.more.clear()
+    g.cases.clear()
+    g.left.clear()
+    g.stamp = 0
+    g.copies = n.to_u32()
+    let used: u32 = 0
+    for i in 0..n {
+        let bl = parts[i]
+        let me = i.to_u32()
+        let b = fd.blocks[bl]
+        let outs = b.outs.len().to_u32()
+        let flags = b.get_flags() | (if outs > 2 { ir.bf.SWITCH_OUT } else { 0 })
+        // Exits are numbered one after another. The other list is linked when all of them are known.
+        places.push(Place { flags, outs, first_out: if outs == 0 { NO } else { used }, last_out: if outs == 0 { NO } else { used + outs - 1 }, block: me, index: b.index, at: me, up: me })
+        g.flow.push(bl)
+        g.list.push(me)
+        g.kept.push(ir.Kept {})
+        used += outs
+    }
+    while arcs.len() < used.to_u64() + 2 * SPARE.to_u64() { arcs.push(ir.Arc {}) }
+    g.used = used
+    g.loops = false
+    if fill_edges(fd, parts, mut places, mut arcs) { g.loops = true }
+}
+/// The number of a block in the copy. The graph is sorted by index.
+@inline
+priv fn number(fd: ir.Fd, bl: u32) -> u32 { fd.blocks[bl].index.to_u32() }
+/// Returns whether an edge closes a loop.
+priv fn fill_edges(fd: ir.Fd, parts: [u32], mut pl: [Place], mut ar: [ir.Arc]) -> bool {
+    let labels: u32 = 0
+    for i in 0..parts.len() {
+        let me = i.to_u32()
+        let outs = fd.blocks[parts[i]].outs
+        let n = outs.len().to_u32()
+        let first = pl[i].first_out
+        for k in 0..n {
+            let x = outs[k]
+            let e = first + k
+            labels |= x.label
+            ar[e] = ir.Arc { label: x.label, label_in: x.label, from: me, to: number(fd, x.block), next_out: if k + 1 == n { NO } else { e + 1 }, prev_out: if k == 0 { NO } else { e - 1 } }
+        }
+    }
+    for i in 0..parts.len() {
+        let me = i.to_u32()
+        for x in fd.blocks[parts[i]].ins {
+            let e = pl[number(fd, x.block)].first_out + x.reverse
+            if ar[e].label != x.label { ar[e].label_in = x.label; pl[i].uneven = true }
+            link_in(mut pl, mut ar, e, me)
+        }
+    }
+    // Two exits to one place.
+    for i in 0..parts.len() {
+        let n = pl[i].outs
+        if n < 2 { continue }
+        let e = pl[i].first_out
+        if n == 2 {
+            let to = ar[e].to
+            if to == ar[e + 1].to { pl[i].twice = true; pl[to].twice = true }
+            continue
+        }
+        for k in 0..n {
+            let to = ar[e + k].to
+            if pl[to].seen_edge == i.to_u32() { pl[i].twice = true; pl[to].twice = true }
+            pl[to].seen_edge = i.to_u32()
+        }
+    }
+    (labels & ir.ef.BACK_EDGE) != 0
+}
+
+/// Write the graph as it is now into `ir`.
+fn Net.store(mut g: Net, pl: [Place], mut ar: [ir.Arc], mut fd: ir.Fd) {
+    // In `left`, which nobody needs any more.
+    g.left.clear()
+    for p in g.list { if p != NO {
+        g.left.push(pl[p].block)
+        g.kept[pl[p].block].flags = pl[p].flags
+    } }
+    fd.put_structure(g.flow, g.kept, g.groups, mut ar, g.parts, g.left, g.more, g.cases)
+}
+
+// ---- Grouping
+
+/// Whether every shape below may be used for a group that begins at `p`: nothing leads there twice, and no way in has two labels.
+@inline
+fn is_even(pl: [Place], p: u32) -> bool { !pl[p].twice && !pl[p].uneven }
+/// What a group gets from its parts.
+@derive(Copy)
+priv struct Sum { leaves: i32 = 0, depth: i32 = 1, index: i32 = std.i32.MAX, flags: u32 = 0 }
+/// `p` becomes a part, with these edges to other parts.
+@inline
+priv fn Net.part(mut g: Net, mut pl: [Place], p: u32, first_in: u32, first_out: u32, mut sum: Sum) {
+    let block = pl[p].block
+    let at = pl[p].at
+    let flags = pl[p].flags
+    g.parts.push(block)
+    g.left.push(at)
+    g.list[at] = NO
+    if block < g.copies { sum.leaves += 1 } else {
+        let x = g.groups[block - g.copies]
+        sum.leaves += x.leaves
+        if x.depth >= sum.depth { sum.depth = x.depth + 1 }
+    }
+    if pl[p].index < sum.index { sum.index = pl[p].index }
+    sum.flags |= flags & (ir.bf.INTERIOR_GOTOOUT | ir.bf.INTERIOR_GOTOIN)
+    g.kept[block] = ir.Kept { flags, first_in, first_out }
+}
+/// The group stands in the place of `p` now. Its exits are the caller's business.
+@inline
+priv fn Net.finish(mut g: Net, mut pl: [Place], p: u32, kind: ir.BlockKind, parts: u32, sum: Sum) -> u32 {
+    g.odd = false
+    g.fewer = NO
+    let me = g.groups.len().to_u32()
+    pl[p].flags = sum.flags
+    pl[p].block = g.copies + me
+    pl[p].index = sum.index
+    pl[p].at = g.list.len().to_u32()
+    g.list.push(p)
+    g.kept.push(ir.Kept {})
+    g.groups.push(ir.Group { kind, index: sum.index, leaves: sum.leaves, depth: sum.depth, parts, parts_len: g.parts.len().to_u32() - parts })
+    me
+}
+/// `e` is between two parts, and the only one in both lists from here on.
+@inline
+priv fn inside(mut ar: [ir.Arc], e: u32, from: u32, to: u32) {
+    ar[e].from = from
+    ar[e].to = to
+    ar[e].next_out = NO
+    ar[e].next_in = NO
+}
+/// `e` is the only exit of the group at `p`.
+@inline
+priv fn only_exit(mut pl: [Place], mut ar: [ir.Arc], p: u32, e: u32) {
+    ar[e].from = p
+    ar[e].prev_out = NO
+    ar[e].next_out = NO
+    pl[p].first_out = e
+    pl[p].last_out = e
+    pl[p].outs = 1
+}
+/// `other` goes where `kept` goes, from the same group: they become one.
+@inline
+priv fn merge_exits(mut pl: [Place], mut ar: [ir.Arc], kept: u32, other: u32) {
+    let label = ar[kept].label_in | ar[other].label_in
+    ar[kept].label = label
+    if label != ar[kept].label_in { pl[ar[kept].to].uneven = true }
+    unlink_in(mut pl, mut ar, other)
+}
+/// The block at `p`, which is no switch, alone in a group, with the same edges. None leads to itself.
+fn Net.group_one(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], kind: ir.BlockKind, p: u32) -> u32 {
+    let parts = g.parts.len().to_u32()
+    let sum = Sum {}
+    g.left.clear()
+    g.part(mut pl, p, NO, NO, mut sum)
+    let e = pl[p].first_out
+    while e != NO { ar[e].label = ar[e].label_in; e = ar[e].next_out }
+    g.finish(mut pl, p, kind, parts, sum)
+}
+/// A condition with one body: `inner` leads from `p` to `c`, `exit` from `p` onwards, and `other` from `c` to the same place, if it is
+/// not `NO`.
+fn Net.group_if(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], p: u32, inner: u32, exit: u32, other: u32) -> u32 {
+    let parts = g.parts.len().to_u32()
+    let c = ar[inner].to
+    let sum = Sum {}
+    g.left.clear()
+    let from = pl[p].block
+    g.part(mut pl, p, NO, inner, mut sum)
+    g.part(mut pl, c, inner, NO, mut sum)
+    if other != NO { merge_exits(mut pl, mut ar, exit, other) } else { ar[exit].label = ar[exit].label_in }
+    inside(mut ar, inner, from, pl[c].block)
+    only_exit(mut pl, mut ar, p, exit)
+    pl[c].up = p
+    let me = g.finish(mut pl, p, .If, parts, sum)
+    if other != NO { g.fewer = ar[exit].to }
+    me
+}
+/// A condition with two bodies that go on at one place. The second exit of `p` comes first.
+fn Net.group_if_else(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], p: u32) -> u32 {
+    let parts = g.parts.len().to_u32()
+    let no = pl[p].first_out
+    let yes = pl[p].last_out
+    let a = ar[yes].to
+    let b = ar[no].to
+    let exit = pl[a].first_out
+    let sum = Sum {}
+    g.left.clear()
+    let from = pl[p].block
+    g.part(mut pl, p, NO, no, mut sum)
+    g.part(mut pl, a, yes, NO, mut sum)
+    g.part(mut pl, b, no, NO, mut sum)
+    merge_exits(mut pl, mut ar, exit, pl[b].first_out)
+    inside(mut ar, yes, from, pl[a].block)
+    inside(mut ar, no, from, pl[b].block)
+    ar[no].next_out = yes
+    only_exit(mut pl, mut ar, p, exit)
+    pl[a].up = p
+    pl[b].up = p
+    let me = g.finish(mut pl, p, .IfElse, parts, sum)
+    g.fewer = ar[exit].to
+    me
+}
+/// Two conditions: `inner` leads from `p` to the second, `exit` from `p` and `other` from the second to one place, and `last` is the other
+/// exit of the second.
+fn Net.group_condition(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], p: u32, inner: u32, exit: u32, other: u32, last: u32) -> u32 {
+    let parts = g.parts.len().to_u32()
+    let c = ar[inner].to
+    let sum = Sum {}
+    g.left.clear()
+    let from = pl[p].block
+    g.part(mut pl, p, NO, inner, mut sum)
+    g.part(mut pl, c, inner, NO, mut sum)
+    merge_exits(mut pl, mut ar, exit, other)
+    inside(mut ar, inner, from, pl[c].block)
+    ar[last].label = ar[last].label_in
+    only_exit(mut pl, mut ar, p, exit)
+    ar[exit].next_out = last
+    ar[last].from = p
+    ar[last].prev_out = exit
+    ar[last].next_out = NO
+    pl[p].last_out = last
+    pl[p].outs = 2
+    pl[c].up = p
+    let me = g.finish(mut pl, p, .Condition, parts, sum)
+    g.fewer = ar[exit].to
+    me
+}
+/// Blocks that follow one another, none of them a switch. No exit of the last leads back to the first, and no two to one place.
+fn Net.group_list(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], nodes: [u32]) -> u32 {
+    let parts = g.parts.len().to_u32()
+    let p = nodes[0]
+    let sum = Sum {}
+    g.left.clear()
+    let before = NO
+    let from = NO
+    let last = nodes.len() - 1
+    for i in 0..last + 1 {
+        let c = nodes[i]
+        let block = pl[c].block
+        let next = pl[c].first_out
+        g.part(mut pl, c, before, if i == last { NO } else { next }, mut sum)
+        if i > 0 { inside(mut ar, before, from, block); pl[c].up = p }
+        before = next
+        from = block
+    }
+    let c = nodes[last]
+    let e = pl[c].first_out
+    pl[p].first_out = e
+    pl[p].last_out = pl[c].last_out
+    pl[p].outs = pl[c].outs
+    while e != NO { ar[e].label = ar[e].label_in; ar[e].from = p; e = ar[e].next_out }
+    g.finish(mut pl, p, .List, parts, sum)
+}
+/// Whether an exit of `p` leads to `to`.
+@inline
+fn leads_to(pl: [Place], ar: [ir.Arc], p: u32, to: u32) -> bool { find_out(pl, ar, p, to) != NO }
+/// Any group: put a block in the place of `nodes`, with edges to itself until it has `exits` exits. Returns its position in `groups`.
+/// `newBlock...`, `identifyInternal`, `selfIdentify` and `dedup` of BlockGraph.
+fn Net.group(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], kind: ir.BlockKind, nodes: [u32], exits: u32) -> u32 {
+    let me = g.groups.len().to_u32()
+    let head = nodes[0]
+    let stamp = g.stamp + 1
+    g.stamp = stamp
+    let parts = g.parts.len().to_u32()
+    let leaves: i32 = 0
+    let depth: i32 = 0
+    let index: i32 = std.i32.MAX
+    let flags: u32 = 0
+    let odd = false
+    g.odd = true
+    g.left.clear()
+    for p in nodes {
+        pl[p].group = stamp
+        let block = pl[p].block
+        g.parts.push(block)
+        g.left.push(pl[p].at)
+        g.list[pl[p].at] = NO
+        if block < g.copies { leaves += 1; if depth == 0 { depth = 1 } } else {
+            let x = g.groups[block - g.copies]
+            leaves += x.leaves
+            if x.depth >= depth { depth = x.depth + 1 }
+        }
+        if pl[p].index < index { index = pl[p].index }
+        flags |= pl[p].flags & (ir.bf.INTERIOR_GOTOOUT | ir.bf.INTERIOR_GOTOIN)
+        if pl[p].twice || pl[p].uneven { odd = true }
+        // Usually only the head is entered from elsewhere.
+        pl[p].seen = 0
+    }
+    // Exits first: those between the parts stay with them, the others become the group's, in order.
+    let first = NO
+    let last = NO
+    let outs: u32 = 0
+    for p in nodes {
+        let e = pl[p].first_out
+        let mine = NO
+        let end = NO
+        let outside = false
+        while e != NO {
+            let next = ar[e].next_out
+            let to = ar[e].to
+            if pl[to].group == stamp {
+                pl[to].seen += 1
+                ar[e].prev_out = end
+                if end == NO { mine = e } else { ar[end].next_out = e }
+                end = e
+            } else {
+                outside = true
+                ar[e].prev_out = last
+                if last == NO { first = e } else { ar[last].next_out = e }
+                last = e
+                outs += 1
+            }
+            e = next
+        }
+        if end != NO { ar[end].next_out = NO }
+        if outside { flags |= pl[p].flags & ir.bf.SWITCH_OUT }
+        g.kept[pl[p].block] = ir.Kept { flags: pl[p].flags, first_out: mine }
+    }
+    if last != NO { ar[last].next_out = NO }
+    // Ways in between the parts. All parts but the first have only those: every rule asks for one way in.
+    for p in nodes {
+        let n = pl[p].seen
+        if n == 0 { continue }
+        if n == pl[p].ins {
+            g.kept[pl[p].block].first_in = pl[p].first_in
+            pl[p].first_in = NO
+            pl[p].last_in = NO
+            pl[p].ins = 0
+            continue
+        }
+        // Take them out, in order.
+        let e = pl[p].first_in
+        let mine = NO
+        let end = NO
+        while e != NO {
+            let next = ar[e].next_in
+            if pl[ar[e].from].group == stamp {
+                unlink_in(mut pl, mut ar, e)
+                ar[e].prev_in = end
+                if end == NO { mine = e } else { ar[end].next_in = e }
+                end = e
+            }
+            e = next
+        }
+        ar[end].next_in = NO
+        g.kept[pl[p].block].first_in = mine
+    }
+    // The edges between the parts name blocks now.
+    for p in nodes {
+        let block = pl[p].block
+        let e = g.kept[block].first_in
+        while e != NO { ar[e].to = block; ar[e].from = pl[ar[e].from].block; e = ar[e].next_in }
+    }
+    if odd {
+        let e = pl[head].first_in
+        while e != NO { ar[e].label_in = ar[e].label; e = ar[e].next_in }
+        pl[head].uneven = false
+        keep_one_way_in(mut pl, mut ar, head)
+    }
+    // Each exit takes the label of its other end. Of several to one place the first stays.
+    if outs == 1 { ar[first].label = ar[first].label_in; ar[first].from = head } else { if outs > 1 {
+        let e = first
+        while e != NO {
+            let next = ar[e].next_out
+            let to = ar[e].to
+            let was = ar[e].from
+            let label = ar[e].label_in
+            ar[e].label = label
+            if pl[to].seen == stamp {
+                let kept = pl[to].seen_edge
+                ar[kept].label |= label
+                if ar[kept].label != ar[kept].label_in || label != ar[kept].label_in { pl[to].uneven = true }
+                // Two edges between the same two blocks move in the order they come in at the other end.
+                if ar[kept].slot == was && comes_before(ar, e, kept) { ar[kept].label_in = label; take_way_in(mut pl, mut ar, kept, e) } else { unlink_in(mut pl, mut ar, e) }
+                let prev = ar[e].prev_out
+                ar[prev].next_out = next
+                if next == NO { last = prev } else { ar[next].prev_out = prev }
+                outs -= 1
+            } else {
+                pl[to].seen = stamp
+                pl[to].seen_edge = e
+                ar[e].slot = was
+                ar[e].from = head
+            }
+            e = next
+        }
+    } }
+    for p in nodes { pl[p].up = head }
+    pl[head].flags = flags
+    pl[head].first_out = first
+    pl[head].last_out = last
+    pl[head].outs = outs
+    pl[head].block = g.copies + me
+    pl[head].index = index
+    pl[head].at = g.list.len().to_u32()
+    pl[head].twice = false
+    pl[head].seen = 0
+    g.list.push(head)
+    g.kept.push(ir.Kept {})
+    g.groups.push(ir.Group { kind, index, leaves, depth, parts, parts_len: nodes.len().to_u32() })
+    while pl[head].outs < exits { g.add_loop(mut pl, mut ar, head) }
+    me
+}
+/// An edge of a block to itself.
+fn Net.add_loop(mut g: Net, mut pl: [Place], mut ar: [ir.Arc], p: u32) {
+    let e = g.used
+    g.used += 1
+    let last = pl[p].last_out
+    ar[e] = ir.Arc { label: ir.ef.LOOP_EDGE | ir.ef.BACK_EDGE, label_in: ir.ef.LOOP_EDGE | ir.ef.BACK_EDGE, from: p, to: p, prev_out: last }
+    if last == NO { pl[p].first_out = e } else { ar[last].next_out = e }
+    pl[p].last_out = e
+    pl[p].outs += 1
+    link_in(mut pl, mut ar, e, p)
+}
+/// Whether `a` comes before `b` in the list of the place they enter.
+priv fn comes_before(ar: [ir.Arc], a: u32, b: u32) -> bool {
+    let e = ar[a].next_in
+    while e != NO { if e == b { return true }; e = ar[e].next_in }
+    false
+}
+/// `e` enters where `other` did, which is gone.
+priv fn take_way_in(mut pl: [Place], mut ar: [ir.Arc], e: u32, other: u32) {
+    unlink_in(mut pl, mut ar, e)
+    let a = ar[other]
+    ar[e].prev_in = a.prev_in
+    ar[e].next_in = a.next_in
+    if a.prev_in == NO { pl[a.to].first_in = e } else { ar[a.prev_in].next_in = e }
+    if a.next_in == NO { pl[a.to].last_in = e } else { ar[a.next_in].prev_in = e }
+}
+/// Leave only one edge from each place, with the labels of all. It is the first exit of that place that leads here, in the position
+/// of the first way in from there.
+priv fn keep_one_way_in(mut pl: [Place], mut ar: [ir.Arc], p: u32) {
+    let e = pl[p].first_in
+    while e != NO {
+        let from = ar[e].from
+        if pl[from].outs > 1 {
+            // There are few such edges, or few blocks have them.
+            let k = ar[e].next_in
+            while k != NO {
+                let after = ar[k].next_in
+                if ar[k].from == from {
+                    let sooner = false
+                    let x = ar[k].next_out
+                    while x != NO { if x == e { sooner = true; break }; x = ar[x].next_out }
+                    let both = ar[e].label_in | ar[k].label_in
+                    pl[p].uneven = true
+                    if sooner {
+                        // `k` is what stays, where `e` was.
+                        ar[k].label_in = both
+                        take_way_in(mut pl, mut ar, k, e)
+                        unlink_out(mut pl, mut ar, e)
+                        e = k
+                    } else { ar[e].label_in = both; remove(mut pl, mut ar, k) }
+                    after = ar[e].next_in
+                }
+                k = after
+            }
+        }
+        e = ar[e].next_in
+    }
+}

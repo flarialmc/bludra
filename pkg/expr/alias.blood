@@ -1,0 +1,170 @@
+namespace expr
+
+// Which places on the stack a pointer may reach. Ported from AliasChecker in varmap.cc.
+
+/// Ghidra's AliasChecker::AddBase: a pointer into the space, and what is added to it besides constants, or `NONE`. `offset` is
+/// `sum_offset` of `base`, and `marked` for the walk itself.
+@derive(Copy)
+pub struct AddBase { pub base: u32 = ir.NONE, pub index: u32 = ir.NONE, pub offset: u64 = 0, marked: bool = false }
+
+/// Ghidra's AliasChecker. Keep one and `gather` again for each function or pass; nothing is allocated once it has grown.
+@derive(Default)
+pub struct AliasChecker {
+    pub space: u32 = ir.NONE
+    /// `addBase` and `alias`: the pointers that are used for more than another sum, in the original's order, and where in the
+    /// space each points. `sort_alias` puts `alias` in order, and then the two no longer correspond.
+    pub bases: Vec<AddBase> = []
+    pub alias: Vec<u64> = []
+    /// Every varnode that the walk from the stack pointer reached, in order. While no list of readers of these changes, nor the
+    /// op that reads one of them, a new walk finds the same.
+    pub visited: Vec<AddBase> = []
+    pub calculated: bool = false
+    /// `direction == 1`: the stack grows towards lower addresses.
+    pub negative: bool = true
+    pub local_extreme: u64 = 0
+    pub local_boundary: u64 = 0
+    pub alias_boundary: u64 = 0
+}
+
+/// Look for pointers into a stack-like space. With `defer`, only when `has_local_alias` is first asked.
+pub fn AliasChecker.gather(mut c: AliasChecker, mut fd: ir.Fd, env: ir.Env, space: u32, defer_: bool) {
+    c.space = space
+    c.calculated = false
+    c.bases.clear()
+    c.alias.clear()
+    c.visited.clear()
+    c.negative = env.arch.machine.spaces[space].grows_negative
+    c.derive_boundaries(fd, env)
+    if !defer_ { c.gather_now(mut fd) }
+}
+priv fn AliasChecker.derive_boundaries(mut c: AliasChecker, fd: ir.Fd, env: ir.Env) {
+    c.local_boundary = 0x100_0000
+    c.local_extreme = if c.negative { std.u64.MAX } else { c.local_boundary }
+    if fd.proto.model == ir.NONE { return }
+    let m = env.arch.models[fd.proto.model]
+    let n = m.params.list.len()
+    if m.locals.list.len() == 0 || n == 0 { return }
+    if c.negative { c.local_boundary = m.params.list[n - 1].last; return }
+    c.local_boundary = m.params.list[0].first
+    c.local_extreme = c.local_boundary
+}
+/// `gatherInternal`.
+pub fn AliasChecker.gather_now(mut c: AliasChecker, mut fd: ir.Fd) {
+    c.calculated = true
+    c.alias_boundary = c.local_extreme
+    let base = fd.find_spacebase_input(c.space)
+    if base == ir.NONE { return }
+    additive_bases(mut fd, base, mut c.visited, mut c.bases)
+    let word = fd.spaces[c.space].word_size.to_u64()
+    for i in 0..c.bases.len() {
+        let off = c.bases[i].offset.wrapping_mul(word)
+        c.alias.push(off)
+        // A reference to a parameter.
+        if (if c.negative { off < c.local_boundary } else { off > c.local_boundary }) { continue }
+        // Whatever comes after a pointer counts as reachable, whichever way the stack grows.
+        if off < c.alias_boundary { c.alias_boundary = off }
+    }
+}
+/// Whether a pointer may reach this varnode. A rough guess.
+pub fn AliasChecker.has_local_alias(mut c: AliasChecker, mut fd: ir.Fd, vn: u32) -> bool {
+    if vn == ir.NONE { return false }
+    if !c.calculated { c.gather_now(mut fd) }
+    let v = fd.v(vn)
+    // Where the stack grows upwards, parameters being passed lie behind all local variables.
+    v.space == c.space && c.negative && v.off(fd) >= c.alias_boundary
+}
+pub fn AliasChecker.sort_alias(mut c: AliasChecker) { c.alias.sort() }
+
+/// `gatherAdditiveBase`: the ends of all sums that `start` is part of. `queue` is left with every varnode on the way.
+///
+/// The constant part of each sum comes along, because in a chain of sums going back to the start for each costs its length squared.
+pub fn additive_bases(mut fd: ir.Fd, start: u32, mut queue: Vec<AddBase>, mut out: Vec<AddBase>) {
+    queue.clear()
+    queue.push(AddBase { base: start, offset: sum_offset(fd, start) })
+    let marks = false
+    let i: u64 = 0
+    while i < queue.len() {
+        let vn = queue[i].base
+        let sum = queue[i].offset
+        // The original does not go back to the old index for the next reader.
+        let index = queue[i].index
+        i += 1
+        let size = fd.vars[vn].size
+        let other_use = false
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.ops[op]
+            // The sum that the op makes, unless it is not as simple as this one plus something.
+            let next = sum
+            let simple = true
+            // Only an op that reads another varnode of the walk can be met twice.
+            let once = true
+            match o.code {
+                // A COPY is both the end of a sum and part of one.
+                ir.opc.COPY => other_use = true,
+                ir.opc.INT_SUB => {
+                    let y = fd.input(op, 1)
+                    if y == vn { other_use = true; continue }
+                    let v = fd.vars[y]
+                    if v.is_constant() { next = sum.wrapping_sub(v.off(fd)) } else { index = y; once = false; simple = false }
+                }
+                ir.opc.INT_ADD => {
+                    let y = fd.input(op, 1)
+                    if y == vn { y = fd.input(op, 0) }
+                    let v = fd.vars[y]
+                    if v.is_constant() { next = sum.wrapping_add(v.off(fd)) } else { index = y; once = false; simple = false }
+                }
+                ir.opc.PTRADD => {
+                    let y = fd.input(op, 1)
+                    if y == vn { y = fd.input(op, 0); simple = false }
+                    let v = fd.vars[y]
+                    if v.is_constant() { next = sum.wrapping_add(v.off(fd).wrapping_mul(fd.vars[fd.input(op, 2)].off(fd))) } else { index = y; once = false; simple = false }
+                }
+                ir.opc.PTRSUB => {
+                    let v = fd.vars[fd.input(op, 1)]
+                    if v.is_constant() { next = sum.wrapping_add(v.off(fd)) } else { once = false; simple = false }
+                }
+                ir.opc.SEGMENTOP => { once = false; simple = false }
+                _ => { other_use = true; continue }
+            }
+            if !once { if fd.vars[o.out].is_mark() { continue }; fd.set_mark(o.out); marks = true }
+            if !simple || fd.vars[o.out].size != size { next = sum_offset(fd, o.out) }
+            queue.push(AddBase { base: o.out, index, offset: next, marked: !once })
+        }
+        if other_use { out.push(AddBase { base: vn, index, offset: sum & num.mask(size) }) }
+    }
+    if marks { for q in queue { if q.marked { fd.clear_mark(q.base) } } }
+}
+
+/// `gatherOffset`: the constant part of a sum.
+pub fn sum_offset<R: ir.Reader>(fd: R, vn: u32) -> u64 {
+    // Follow the first operand in a loop. All are of one size, so that one mask at the end is as good as one at every step.
+    let size = fd.v(vn).size
+    let at = vn
+    let sum: u64 = 0
+    loop {
+        let v = fd.v(at)
+        if v.size != size { sum = sum.wrapping_add(sum_offset(fd, at)); break }
+        if v.is_constant() { if at == vn { return v.off(fd.plain()) }; sum = sum.wrapping_add(v.off(fd.plain())); break }
+        if v.def == ir.NONE { break }
+        match fd.o(v.def).code {
+            ir.opc.COPY => {}
+            ir.opc.PTRSUB | ir.opc.INT_ADD => sum = sum.wrapping_add(sum_offset(fd, fd.arg(v.def, 1))),
+            ir.opc.INT_SUB => sum = sum.wrapping_sub(sum_offset(fd, fd.arg(v.def, 1))),
+            ir.opc.PTRADD => {
+                let y = fd.v(fd.arg(v.def, 1))
+                let by = fd.v(fd.arg(v.def, 2)).off(fd.plain())
+                if y.is_constant() { sum = sum.wrapping_add(y.off(fd.plain()).wrapping_mul(by)) } else {
+                    // The same as an addition only if nothing is multiplied.
+                    if by == 1 { sum = sum.wrapping_add(sum_offset(fd, fd.arg(v.def, 1))) }
+                }
+            }
+            ir.opc.SEGMENTOP => { at = fd.arg(v.def, 2); continue }
+            _ => break,
+        }
+        at = fd.arg(v.def, 0)
+    }
+    sum & num.mask(size)
+}

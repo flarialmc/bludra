@@ -1,0 +1,438 @@
+namespace prove
+
+// The data flow graph that the C is printed from, run in the same world. Each varnode is computed where it is written, so what this finds
+// are mistakes of the passes. What the printer makes of the graph is text.blood's business.
+
+@derive(Copy)
+struct Node {
+    code: u8 = 0
+    /// Position of the op in `Fd.ops`.
+    op: u32 = 0
+    out: u32 = 0
+    size: u32 = 0
+    /// Where the inputs are in `vals`, and their sizes.
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    na: u32 = 0
+    nb: u32 = 0
+    nc: u32 = 0
+    /// More about it: a call's place in `Sites`, a user operation's number, a table, or for an INDIRECT where it gets its value.
+    more: u64 = 0
+    /// Where the variable is in memory, or 0.
+    home: u64 = 0
+    /// Inputs that the C reads from memory: from, to in `Graph.reads`.
+    r0: u32 = 0
+    r1: u32 = 0
+    flip: bool = false
+    halt: bool = false
+}
+@derive(Copy)
+struct Bl { phi: u32 = 0, first: u32 = 0, end: u32 = 0, outs: u32 = 0, count: u32 = 0 }
+@derive(Copy)
+struct Way { to: u32 = 0, slot: u32 = 0 }
+
+pub struct Graph {
+    nodes: Vec<Node> = []
+    blocks: Vec<Bl> = []
+    ways: Vec<Way> = []
+    /// Inputs of MULTIEQUALs and of calls and user operations: where in `vals`, and size.
+    args: Vec<(u32, u32)> = []
+    /// Cases of switches: value, way out.
+    cases: Vec<(u64, u32)> = []
+    vals: Vec<u64> = []
+    slot: Vec<u32> = []
+    /// Inputs of the function: slot and place. For memory, `space` is `NONE` and `offset` the address.
+    inputs: Vec<(u32, ir.Place)> = []
+    /// Where in `vals`, the address, and size.
+    reads: Vec<(u32, u64, u32)> = []
+    texts: Vec<(u64, Vec<u8>)> = []
+    entry: u32 = 0
+    classes: Vec<u8> = []
+    forms: Vec<u32> = []
+    pub f: Follower = Follower {}
+    /// Ops that ran at least once in any state.
+    pub hit: Vec<bool> = []
+    /// Note every op in `path`, with its result and the address in memory.
+    pub tracing: bool = false
+    pub path: Vec<(u32, u64, u64)> = []
+    /// The graph uses something that is not modelled.
+    pub bad: str = ""
+    /// Its `try` blocks are graphs of their own, which nobody runs here: only the C is compared.
+    pub folded: bool = false
+    /// What stands in the head of a `for`: not printed as a statement, but done.
+    heads: Set<u32> = Set.new()
+    shape: Shape = Shape {}
+}
+/// How an INDIRECT gets its value: from memory, from the register that a call leaves behind, or it is what it was.
+priv const FROM_MEMORY: u64 = 1
+priv const FROM_CALL: u64 = 2
+priv const AS_BEFORE: u64 = 3
+
+/// Whether registers are in this space.
+fn is_register(env: view ir.Env, space: u32) -> bool { if env.facts.words { space == env.arch.machine.registers[0].0.space } else { space == env.facts.target.space } }
+pub fn Graph.new(env: view ir.Env) -> Graph { let g = Graph { shape: Shape.of(env) }; for u in env.arch.userops { g.classes.push(class_of(u.name)); g.forms.push(form_of(u.name)) }; move g }
+
+/// The address of a varnode that is in memory, or 0.
+priv fn address(fd: view ir.Fd, env: view ir.Env, v: ir.Var) -> u64 { if v.space == env.arch.machine.stack { stack_of(env).wrapping_add(v.off(fd)) } else if v.space == env.arch.machine.code { v.off(fd) } else { 0 } }
+/// Where a variable is in memory: any of its members may have the address.
+pub fn home_of(fd: view ir.Fd, env: view ir.Env, vn: u32) -> u64 {
+    let v = fd.vars[vn]
+    let a = address(fd, env, v)
+    // A place on the stack that nobody else can reach is a variable like any other: the write that filled it may have been left out.
+    // One that is itself no fixed place, but in a variable that has one, is there: d10ac0 of node.exe, where `[rsp+0x38]` and an argument's home are one variable.
+    if a != 0 && (v.space == env.arch.machine.code || v.is_addr_tied()) { return a }
+    let h = fd.high(vn)
+    if h == ir.NONE || v.is_implied() { return 0 }
+    for x in fd.highs[h].vars { if fd.vars[x].size == v.size && fd.vars[x].is_addr_tied() { let b = address(fd, env, fd.vars[x]); if b != 0 { return b } } }
+    // A field that is written by itself (`p.x = 1`): only the symbol knows of the whole.
+    let (y, off) = symbol_of(fd, h)
+    if y == ir.NONE || off < 0 { return 0 }
+    let whole = fd.syms.symbol(fd.base, y)
+    if whole.first == ir.NONE || fd.types.at(whole.ty).size.to_u32() <= v.size { return 0 }
+    let e = fd.syms.entry(fd.base, whole.first)
+    if e.is_dynamic() || e.space != env.arch.machine.stack { return 0 }
+    stack_of(env).wrapping_add(e.offset) + off.to_u64()
+}
+priv fn Graph.at(g: Graph, vn: u32) -> u32 { g.slot[vn] }
+
+/// Get ready for a finished function.
+pub fn Graph.load(mut g: Graph, fd: view ir.Fd, env: view ir.Env, sites: Sites) {
+    g.nodes.clear()
+    g.blocks.clear()
+    g.ways.clear()
+    g.args.clear()
+    g.cases.clear()
+    g.vals.clear()
+    g.slot.clear()
+    g.inputs.clear()
+    g.reads.clear()
+    g.texts.clear()
+    g.bad.clear()
+    g.folded = fd.tries.blocks.len() > 0
+    g.heads.clear()
+    for bl in 0..fd.blocks.len() { if fd.blocks[bl].kind is .WhileDo { for op in [fd.get_initialize_op(bl.to_u32()), fd.get_iterate_op(bl.to_u32())] { if op != ir.NONE { let _ = g.heads.insert(op) } } } }
+    for vn in 0..fd.num_vars() {
+        g.slot.push(g.vals.len().to_u32())
+        let v = fd.vars[vn]
+        if !v.is_live() || v.is_annotation() { continue }
+        if v.size > 64 { g.bad = "a value of ${v.size} bytes"; continue }
+        let words: u32 = std.num.max(1u32, (v.size + 7) / 8)
+        for i in 0..words { g.vals.push(if v.is_constant() && i == 0 { v.off(fd) & ones(v.size) } else { 0 }) }
+        if v.is_constant() { continue }
+        if v.is_input() { let a = address(fd, env, v); g.inputs.push((g.slot[vn], if a != 0 { ir.Place { offset: a, size: v.size } } else { ir.Place { space: v.space, offset: v.off(fd), size: v.size } })) }
+    }
+    let calls: std.Map<u32, u32> = std.Map.new()
+    for i in 0..sites.list.len() { calls.insert(sites.list[i].op, i.to_u32()) }
+    let place: std.Map<u32, u32> = std.Map.new()
+    let parts = fd.blocks[fd.flow].parts
+    for i in 0..parts.len() { place.insert(parts[i], i.to_u32()); if fd.blocks[parts[i]].is_entry_point() { g.entry = i.to_u32() } }
+    let waiting: Vec<u32> = []
+    for bl in parts {
+        let b = Bl { phi: g.nodes.len().to_u32(), first: g.nodes.len().to_u32() }
+        waiting.clear()
+        let op = fd.begin_op(bl)
+        let phis = true
+        while op != ir.NONE {
+            let o = fd.ops[op]
+            let next = fd.next_in_block(op)
+            if o.code == ir.opc.INDIRECT {
+                let by = fd.vars[fd.input(op, 1)]
+                if fd.space_kind(by.space) == ir.sk.IOP && fd.op_is_live(by.off(fd).to_u32()) && !fd.ops[by.off(fd).to_u32()].is_dead() { waiting.push(op) } else { g.indirect(fd, env, op) }
+                op = next
+                continue
+            }
+            if phis && o.code != ir.opc.MULTIEQUAL { phis = false; b.first = g.nodes.len().to_u32() }
+            if !only_told(fd, op, 0) { g.node(fd, env, op, calls) }
+            let k: u64 = 0
+            for w in waiting { if fd.vars[fd.input(w, 1)].off(fd) == op.to_u64() { g.indirect(fd, env, w) } }
+            waiting.retain { w => fd.vars[fd.input(w, 1)].off(fd) != op.to_u64() }
+            let _ = k
+            op = next
+        }
+        for w in waiting { g.indirect(fd, env, w) }
+        if phis { b.first = g.nodes.len().to_u32() }
+        b.end = g.nodes.len().to_u32()
+        b.outs = g.ways.len().to_u32()
+        for e in fd.blocks[bl].outs { g.ways.push(Way { to: place.lookup(e.block) ?? 0, slot: e.reverse }) }
+        b.count = g.ways.len().to_u32() - b.outs
+        g.blocks.push(b)
+    }
+    g.hit.clear()
+    for i in 0..g.nodes.len() { let _ = i; g.hit.push(false) }
+}
+/// Whether an op only makes something that a note says. The machine does not do that.
+priv fn only_told(fd: view ir.Fd, op: u32, depth: u32) -> bool {
+    if fd.tries.told.is_empty() || depth > 12 { return false }
+    let o = fd.ops[op]
+    if o.code == ir.opc.CALLOTHER && fd.is_note(op) { return true }
+    if o.out == ir.NONE || o.is_marker() || o.is_call() || !fd.vars[o.out].is_implied() { return false }
+    let r = fd.begin_descend(o.out)
+    if r == ir.NONE { return false }
+    while r != ir.NONE { if !only_told(fd, fd.reader(r), depth + 1) { return false }; r = fd.next_descend(r) }
+    true
+}
+priv fn Graph.indirect(mut g: Graph, fd: view ir.Fd, env: view ir.Env, op: u32) {
+    let out = fd.ops[op].out
+    let v = fd.vars[out]
+    let in0 = fd.input(op, 0)
+    let n = Node { code: ir.opc.INDIRECT, op, out: g.at(out), size: v.size, a: g.at(in0), na: fd.vars[in0].size, home: home_of(fd, env, out) }
+    n.b = v.off(fd).to_u32()
+    n.c = v.space
+    n.more = if n.home != 0 { FROM_MEMORY } else if fd.ops[op].is_indirect_creation() || is_register(env, v.space) && g.shape.lost(v.off(fd) / 8) && !fd.ops[op].is_indirect_store() { FROM_CALL } else { AS_BEFORE }
+    g.nodes.push(n)
+}
+priv fn Graph.node(mut g: Graph, fd: view ir.Fd, env: view ir.Env, op: u32, calls: std.Map<u32, u32>) {
+    let o = fd.ops[op]
+    let n = Node { code: o.code, op, flip: o.is_boolean_flip(), halt: o.get_halt_type() != 0 }
+    if o.out != ir.NONE { n.out = g.at(o.out); n.size = fd.vars[o.out].size; if o.code != ir.opc.MULTIEQUAL && (!o.not_printed() || g.heads.contains(op)) { n.home = home_of(fd, env, o.out) } }
+    let count = fd.num_input(op)
+    match o.code {
+        ir.opc.MULTIEQUAL | ir.opc.CALLOTHER | ir.opc.CALL | ir.opc.CALLIND => {
+            n.a = g.args.len().to_u32()
+            n.b = count.to_u32()
+            for i in 0..count { let v = fd.input(op, i); g.args.push((g.at(v), fd.vars[v].size)) }
+            if o.code == ir.opc.CALLOTHER {
+                n.more = fd.vars[fd.input(op, 0)].off(fd)
+                if n.more == 0x1000_0000 { n.more = g.text_of(fd, op); n.code = ir.opc.COPY; n.a = g.vals.len().to_u32(); n.na = 8; g.vals.push(n.more) }
+                // Ghidra's way to read a register that may change by itself. That of the thread does not.
+                else if n.more == 0x1000_0001 && g.shape.thread != 0 && count == 2 && fd.vars[fd.input(op, 1)].off(fd) == g.shape.thread { n.code = ir.opc.COPY; n.a = g.vals.len().to_u32(); n.na = 8; g.vals.push(GS_BASE) }
+                else { n.c = ir.idiom.shown(n.more, count - 1).to_u32() }
+            }
+            if o.code == ir.opc.CALL || o.code == ir.opc.CALLIND {
+                n.more = (calls.lookup(op) ?? ir.NONE).to_u64()
+                if o.code == ir.opc.CALL { let f = fd.vars[fd.input(op, 0)]; g.cases.push((if fd.space_kind(f.space) == ir.sk.FSPEC { fd.calls[f.off(fd)].entry.offset } else { f.off(fd) }, 0)); n.c = g.cases.len().to_u32() - 1 }
+            }
+        }
+        ir.opc.BRANCHIND => {
+            let v = fd.input(op, 0)
+            n.a = g.at(v)
+            n.na = fd.vars[v].size
+            n.b = g.cases.len().to_u32()
+            n.more = ir.NONE.to_u64()
+            for j in fd.jumps {
+                if j.op != op { continue }
+                n.more = if j.default_block >= 0 { j.default_block.to_u64() } else { ir.NONE.to_u64() }
+                for p in j.block2addr { if p.1.to_u64() < j.labels.len() { g.cases.push((j.labels[p.1.to_u64()], p.0.to_u32())) } }
+            }
+            n.c = g.cases.len().to_u32()
+        }
+        _ => {
+            if count > 0 { let v = fd.input(op, 0); if !fd.vars[v].is_annotation() { n.a = g.at(v); n.na = fd.vars[v].size } }
+            if count > 1 { let v = fd.input(op, 1); if !fd.vars[v].is_annotation() { n.b = g.at(v); n.nb = fd.vars[v].size } }
+            if count > 2 { let v = fd.input(op, 2); n.c = g.at(v); n.nc = fd.vars[v].size }
+            if count > 3 { n.more = fd.vars[fd.input(op, 3)].off(fd) }
+            if o.code == ir.opc.RETURN { n.nc = count.to_u32() }
+        }
+    }
+    n.r0 = g.reads.len().to_u32()
+    if o.code != ir.opc.MULTIEQUAL {
+        for i in 0..count {
+            let v = fd.input(op, i)
+            if fd.vars[v].is_constant() || fd.vars[v].is_annotation() || fd.vars[v].is_implied() || !fd.vars[v].is_addr_tied() && !is_tied(fd, v) { continue }
+            let at = home_of(fd, env, v)
+            if at != 0 { g.reads.push((g.at(v), at, fd.vars[v].size)) }
+        }
+    }
+    n.r1 = g.reads.len().to_u32()
+    g.nodes.push(n)
+}
+/// Whether the variable has a fixed place in memory.
+fn is_tied(fd: view ir.Fd, vn: u32) -> bool { let h = fd.high(vn); if h == ir.NONE { return false }; for x in fd.highs[h].vars { if fd.vars[x].size == fd.vars[vn].size && fd.vars[x].is_addr_tied() { return true } }; false }
+/// Put a string that the C has as a literal where it can be read, and say where.
+priv fn Graph.text_of(mut g: Graph, fd: view ir.Fd, op: u32) -> u64 {
+    let at = fd.vars[fd.input(op, 1)].at(fd)
+    for t in fd.texts {
+        if t.at != at { continue }
+        let b: Vec<u8> = []
+        for i in 0..t.len { b.push(fd.text_bytes[t.first + i]) }
+        let where_ = TEXTS + 0x1000 * g.texts.len()
+        g.texts.push((where_, move b))
+        return where_
+    }
+    g.bad = "a string that is not there"
+    0
+}
+
+@inline
+priv fn Graph.value(g: Graph, at: u32, size: u32) -> Value { let r = Value {}; let i: u64 = 0; while 8 * i < size.to_u64() { r.w[i] = g.vals[at.to_u64() + i]; i += 1 }; r }
+@inline
+priv fn Graph.keep(mut g: Graph, c: Case, m: Ground, n: Node, v: Value) {
+    if g.tracing { let a = if n.home != 0 { n.home } else if n.code == ir.opc.LOAD { g.vals[n.b] } else { 0 }; g.path.push((n.op, v.w[0], a)) }
+    let i: u64 = 0
+    while 8 * i < n.size.to_u64() { g.vals[n.out.to_u64() + i] = v.w[i]; i += 1 }
+    if n.home != 0 { g.f.mem.write_wide(c.world, m, n.home, n.size, v) }
+}
+
+/// Run it in the world of `c` and compare with what the machine did there. `g.f` has the result.
+pub fn Graph.run(mut g: Graph, c: Case, m: Ground) {
+    g.f.begin(c)
+    if g.folded { g.f.done = true; return }
+    g.path.clear()
+    if g.f.done { return }
+    for x in g.inputs {
+        let v = if x.1.space == ir.NONE { g.f.mem.read_wide(c.world, m, x.1.offset, x.1.size) } else { c.world.start_of(x.1) }
+        let i: u64 = 0
+        while 8 * i < x.1.size.to_u64() { g.vals[x.0.to_u64() + i] = v.w[i]; i += 1 }
+    }
+    for t in g.texts { for i in 0..t.1.len() / 8 + 1 { let v: u64 = 0; for k in 0..8u64 { if 8 * i + k < t.1.len() { v = v | (t.1[8 * i + k].to_u64() << (8 * k)) } }; g.f.mem.set(c.world, m, t.0 + 8 * i, v) } }
+    let bl = g.entry
+    let from: u32 = 0
+    let first = true
+    let most = 40 * c.log.steps + 20000
+    let call: u64 = 0
+    let held: Vec<Value> = []
+    while !g.f.done {
+        let b = g.blocks[bl]
+        held.clear()
+        if !first { for i in b.phi..b.first { let n = g.nodes[i]; let a = g.args[n.a + from]; held.push(g.value(a.0, a.1)) } }
+        if !first { for i in b.phi..b.first { let n = g.nodes[i]; g.hit[i] = true; g.keep(c, m, Node { home: 0, ..n }, held[i - b.phi]) } }
+        first = false
+        let out: u32 = 0
+        let ended = b.count == 0
+        for i in b.first..b.end {
+            let n = g.nodes[i]
+            g.hit[i] = true
+            g.f.steps += 1
+            for k in n.r0..n.r1 { let r = g.reads[k]; let v = g.f.mem.read_wide(c.world, m, r.1, r.2); let j: u64 = 0; while 8 * j < r.2.to_u64() { g.vals[r.0.to_u64() + j] = v.w[j]; j += 1 } }
+            match n.code {
+                ir.opc.INDIRECT => {
+                    if n.more == FROM_MEMORY { let v = g.f.mem.read_wide(c.world, m, n.home, n.size); g.keep(c, m, Node { home: 0, ..n }, v) }
+                    else if n.more == FROM_CALL { let v = g.f.left(c, m, call, ir.Place { space: n.c, offset: n.b.to_u64(), size: n.size }); g.keep(c, m, n, v) }
+                    else { let v = g.value(n.a, n.na); g.keep(c, m, n, v) }
+                }
+                ir.opc.LOAD => {
+                    let a = g.vals[n.b]
+                    if !g.f.usable(c, a) { return }
+                    let v = g.f.mem.read_wide(c.world, m, a, n.size)
+                    g.keep(c, m, n, v)
+                }
+                ir.opc.STORE => {
+                    let a = g.vals[n.b]
+                    if !g.f.usable(c, a) { return }
+                    let v = g.value(n.c, n.nc)
+                    if g.tracing { g.path.push((n.op, v.w[0], a)) }
+                    g.f.mem.write_wide(c.world, m, a, n.nc, v)
+                }
+                ir.opc.BRANCH => {}
+                ir.opc.CBRANCH => out = if (g.vals[n.b] != 0) != n.flip { 1 } else { 0 }
+                ir.opc.BRANCHIND => {
+                    let v = g.vals[n.a]
+                    out = n.more.to_u32()
+                    for k in n.b..n.c { if g.cases[k].0 & ones(n.na) == v { out = g.cases[k].1 } }
+                    if out == ir.NONE || out >= b.count { g.f.part(c, .Case, "no case for ${hex(v)}"); return }
+                }
+                ir.opc.CALL | ir.opc.CALLIND => {
+                    let given: Vec<Given> = []
+                    for k in 1..n.b { let a = g.args[n.a + k]; given.push(Given { v: g.vals[a.0], size: std.num.min(a.1, 8), place: if n.more != ir.NONE.to_u64() { env_arg(c.sites, n.more, k - 1) } else { ir.Place {} } }) }
+                    if n.more != ir.NONE.to_u64() { for k in 1..n.b { let a = g.args[n.a + k]; if a.1 > 8 { add_upper(mut given, m, env_arg(c.sites, n.more, k - 1), g.value(a.0, a.1), a.1, false) } } }
+                    let to = if n.code == ir.opc.CALL { g.cases[n.c].0 } else { let a = g.args[n.a]; g.vals[a.0] }
+                    let before = g.f.n
+                    if !g.f.meet(c, m, CALL, to, given) { return }
+                    call = g.f.n - 1
+                    let _ = before
+                    if n.size > 0 {
+                        let p = if n.more != ir.NONE.to_u64() { c.sites.list[n.more].out } else { ir.Place {} }
+                        if p.space == ir.NONE { g.f.part(c, .NoMeaning, "a result from nowhere: ${if n.more != ir.NONE.to_u64() { c.sites.list[n.more].why.clone() } else { "no call" }}"); return }
+                        let v = c.sites.list[n.more].result(g.f.left(c, m, call, ir.Place { size: n.size, ..p }))
+                        g.keep(c, m, n, v)
+                    }
+                }
+                ir.opc.CALLOTHER => { if !g.other(c, m, n) { return } }
+                ir.opc.RETURN => {
+                    if n.halt { g.f.halt(c); return }
+                    let v = Value {}
+                    if n.nc > 1 { for k in 0..(n.nb.to_u64() + 7) / 8 { if k < 8 { v.w[k] = g.vals[n.b.to_u64() + k] } } }
+                    let given = if n.nc > 1 { c.sites.returned(v, n.nb, false) } else { let one: Vec<Given> = [Given { v: 0, size: std.num.min(n.nb, 8), place: ir.Place {} }]; one }
+                    if n.nc > 1 { add_upper(mut given, m, c.sites.out, v, n.nb, false) }
+                    let _ = g.f.meet(c, m, RETURN, BACK, given)
+                    g.f.done = true
+                    return
+                }
+                _ => {
+                    let r = try g.compute(n)
+                    match r {
+                        .Ok(v) => g.keep(c, m, n, v)
+                        .Err(e) => { if e is .Division { g.f.part(c, .Division, "a division that the machine does not make") } else { g.f.part(c, .NoMeaning, "${ir.opc.NAMES[n.code]} of ${n.na} bytes") }; return }
+                    }
+                }
+            }
+        }
+        if g.f.done { return }
+        if ended { g.f.part(c, .Early, "the C ends without a return"); return }
+        // The machine was stopped in the same loop: nothing more to compare.
+        if g.f.steps > most { if c.log.end is .Cut && g.f.n >= c.log.events.len() { g.f.done = true } else { g.f.part(c, .Hang, "more than $most operations") }; return }
+        let w = g.ways[b.outs + out]
+        g.f.steps += 1
+        bl = w.to
+        from = w.slot
+    }
+}
+priv fn env_arg(s: Sites, site: u64, k: u32) -> ir.Place { let x = s.list[site]; if k < x.count { s.args[x.first + k] } else { ir.Place {} } }
+
+/// `INSERT`, `ZPULL` and `SPULL`: a field of `count` bits from bit `low` on.
+pub fn insert_bits(old: u64, v: u64, low: u64, count: u64) -> u64 { let m = if count >= 64 { ~0u64 } else { (1u64 << count) - 1 }; if low >= 64 { old } else { (old & ~(m << low)) | ((v & m) << low) } }
+pub fn pull_bits(v: u64, low: u64, count: u64, signed: bool) -> u64 {
+    if low >= 64 || count == 0 { return 0 }
+    let x = v >> low
+    if count >= 64 { return x }
+    let y = x & ((1u64 << count) - 1)
+    if signed && (y >> (count - 1)) & 1 != 0 { y | ~((1u64 << count) - 1) } else { y }
+}
+@overflow(wrap)
+priv fn Graph.compute(g: Graph, n: Node) -> Value fails { NoValue } {
+    if n.code == ir.opc.PTRADD { return Value.of((g.vals[n.a] + extend(g.vals[n.b], n.nb) * g.vals[n.c]) & ones(n.size)) }
+    if n.code == ir.opc.INSERT { return Value.of(insert_bits(g.vals[n.a], g.vals[n.b], g.vals[n.c], n.more) & ones(n.size)) }
+    if n.code == ir.opc.ZPULL || n.code == ir.opc.SPULL { return Value.of(pull_bits(g.vals[n.a], g.vals[n.b], g.vals[n.c], n.code == ir.opc.SPULL) & ones(n.size)) }
+    if n.size <= 8 && n.na <= 8 && n.nb <= 8 { 
+        let a = g.vals[n.a]
+        let b = if n.nb > 0 { g.vals[n.b] } else { 0 }
+        let r = try small(n.code, n.size, n.na, n.nb, a, b)
+        return match r { .Ok(v) => Value.of(v), .Err(e) => { if e is .Division { fail e }; some(1000 + n.code.to_u64(), [Value.of(a), Value.of(b)], n.size) } }
+    }
+    let a = g.value(n.a, n.na)
+    let b = if n.nb > 0 { g.value(n.b, n.nb) } else { Value {} }
+    let r = try wide(n.code, n.size, n.na, n.nb, a, b)
+    match r { .Ok(v) => v, .Err(e) => { if e is .Division { fail e }; some(1000 + n.code.to_u64(), [a, b], n.size) } }
+}
+/// A user operation. False if the run is over.
+priv fn Graph.other(mut g: Graph, c: Case, m: Ground, n: Node) -> bool {
+    if ir.packed.is_one(n.more) {
+        let vals: Vec<Value> = []
+        let sizes: Vec<u32> = []
+        for i in 1..n.b { let a = g.args[n.a + i]; vals.push(g.value(a.0, a.1)); sizes.push(a.1) }
+        if n.size > 0 { g.keep(c, m, n, packed(n.more, vals, sizes, n.size)) }
+        return true
+    }
+    // Notes, and questions about exceptions: here nothing throws.
+    if ir.eh.is_one(n.more) { if n.size > 0 { g.keep(c, m, n, Value.of(0)) }; return true }
+    if n.more >= g.classes.len() {
+        let a: [u64; 4] = [0, 0, 0, 0]
+        let k = std.num.min(n.c, 4)
+        for i in 0..k { a[i] = g.vals[g.args[n.a + 1 + i].0] }
+        // A locked operation works on as many bytes as its operand has.
+        let size = if n.b > 2 { g.args[n.a + 2].1 } else { 8 }
+        let r = g.f.named(c, m, n.more, a[0..k], size)
+        if r is .Some(v) { if n.size > 0 { g.keep(c, m, n, Value.of(v & ones(n.size))) }; return true }
+        return false
+    }
+    let class = g.classes[n.more]
+    if class == NOTHING || class == LOCK { return true }
+    if class == UNLOCK {
+        if g.f.done { return false }
+        g.f.skip_quiet(c, 0, 0)
+        if g.f.done { return false }
+        // The C does not say which address was locked.
+        let to = if c.log.events[g.f.n].kind == LOCKED { c.log.events[g.f.n].target } else { 0 }
+        return g.f.meet(c, m, LOCKED, to, [])
+    }
+    let ins: [Value; 5] = [Value {}, Value {}, Value {}, Value {}, Value {}]
+    let k = std.num.min(n.b - 1, if class == PURE && g.forms[n.more] & COMPARE != 0 { 5 } else { 4 })
+    for i in 0..k { let a = g.args[n.a + 1 + i]; ins[i] = g.value(a.0, a.1) }
+    if class != PURE || n.size == 0 && g.f.is_event(c, n.more) { if !g.f.meet(c, m, OTHER, n.more, []) { return false } }
+    if n.size > 0 {
+        let v = if class == PURE { pure(n.more, g.forms[n.more], ins[0..k.to_u64()], n.size) } else { some(n.more ^ (g.f.n << 32) ^ c.world.seed, ins[0..0], n.size) }
+        g.keep(c, m, n, v)
+    }
+    true
+}

@@ -1,0 +1,163 @@
+namespace print
+
+// Packed operations (pkg/ir/packed.blood) as C with vectors, the way GCC, Clang and OpenCL write it:
+//
+//   a * b, -a, a << 4        lane by lane
+//   a < b                    a mask: all bits of a lane, or none
+//   m ? a : b                each lane from a or b
+//   a.x, a.zyx               one lane, and several in a new order
+//   a * 0.5                  a number stands for all lanes
+//   all(a == b), any(m)      whether all lanes of a mask are set, whether one is
+//   vec4(1.0), vec4(a.xy, b.zw)    all lanes the same, and put together
+//   std::min(a, b)           lane by lane what std::min does, also for zeros and what is not a number
+//
+// What has no operator there is a function with a plain name: to_float, to_int, abs, sqrt, signs, zip_low.
+
+/// The C of a packed operation.
+fn Printer.x_packed(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, m: u32) -> u32 fails { ir.Lowlevel } {
+    let id = fd.vars[fd.input(op, 0)].off(fd)
+    let what = ir.packed.op_of(id)
+    let oper = match what {
+        ir.packed.ADD => PLUS, ir.packed.SUB => MINUS, ir.packed.MUL => MULTIPLY, ir.packed.DIV => DIVIDE,
+        ir.packed.AND => BITWISE_AND, ir.packed.OR => BITWISE_OR, ir.packed.XOR => BITWISE_XOR,
+        ir.packed.EQ => EQUAL, ir.packed.NE => NOT_EQUAL, ir.packed.LT | ir.packed.NLT => LESS_THAN, ir.packed.LE | ir.packed.NLE => LESS_EQUAL, ir.packed.GT => GREATER_THAN,
+        ir.packed.SHL => SHIFT_LEFT, ir.packed.SAR => SHIFT_RIGHT,
+        _ => NO_OPER,
+    }
+    if oper != NO_OPER {
+        // `v * 0.5`: a number beside a vector stands for all lanes.
+        let one = if p.is_spread(fd, id, fd.input(op, 1), fd.input(op, 2)) { fd.vars[fd.input(op, 1)].def } else { ir.NONE }
+        let two = if one == ir.NONE && p.is_spread(fd, id, fd.input(op, 2), fd.input(op, 1)) { fd.vars[fd.input(op, 2)].def } else { ir.NONE }
+        let a = if one != ir.NONE { p.x_value(fd, env, fd.input(one, 1), one, m)? } else { p.x_value(fd, env, fd.input(op, 1), op, m)? }
+        let b = if two != ir.NONE { p.x_value(fd, env, fd.input(two, 1), two, m)? } else { p.x_value(fd, env, fd.input(op, 2), op, m)? }
+        let n = p.tree.two(oper, a, b)
+        return if what == ir.packed.NLT || what == ir.packed.NLE { p.tree.one(BITWISE_NOT, n) } else { n }
+    }
+    match what {
+        ir.packed.NEG => { let a = p.x_value(fd, env, fd.input(op, 1), op, m)?; return p.tree.one(UNARY_MINUS, a) }
+        ir.packed.NOT => { let a = p.x_value(fd, env, fd.input(op, 1), op, m)?; return p.tree.one(BITWISE_NOT, a) }
+        ir.packed.ANDN => {
+            let a = p.x_value(fd, env, fd.input(op, 1), op, m)?
+            let no = p.tree.one(BITWISE_NOT, a)
+            let b = p.x_value(fd, env, fd.input(op, 2), op, m)?
+            return p.tree.two(BITWISE_AND, no, b)
+        }
+        ir.packed.SELECT | ir.packed.CHOOSE => {
+            let c = p.x_value(fd, env, fd.input(op, 1), op, m)?
+            let a = p.x_value(fd, env, fd.input(op, 2), op, m)?
+            let b = p.x_value(fd, env, fd.input(op, 3), op, m)?
+            p.tree.nodes[a].next = b
+            return p.tree.add(Node { kind: K_CHOICE, a: c, b: a })
+        }
+        ir.packed.SWIZZLE => if ir.packed.lane_size(id) >= 4 {
+            let from = fd.input(op, 1)
+            let n = fd.vars[fd.ops[op].out].size / ir.packed.lane_size(id)
+            let a = p.x_value(fd, env, from, op, m)?
+            return p.lanes_of(a, fd.vars[fd.input(op, 2)].off(fd), 0, n)
+        },
+        ir.packed.SHUFFLE => if ir.packed.lane_size(id) >= 4 { let r = p.x_shuffle(fd, env, op, m)?; if r != ir.NONE { return r } },
+        ir.packed.SPLAT | ir.packed.MAKE => {
+            let t = fd.ty(fd.ops[op].out)
+            let f = p.tree.text(vector_name(fd, id, fd.vars[fd.ops[op].out].size, t))
+            let args = if what == ir.packed.MAKE { p.x_letters(fd, op) } else { ir.NONE }
+            if args == ir.NONE { args = p.x_arguments(fd, env, op, 1, m)? }
+            return p.tree.call(f, args)
+        }
+        _ => {}
+    }
+    let at = p.tree.words.len()
+    if what == ir.packed.MIN || what == ir.packed.UMIN { p.tree.words.push_str("std::min") } else if what == ir.packed.MAX || what == ir.packed.UMAX { p.tree.words.push_str("std::max") }
+    else { ir.packed.push_name(id, mut p.tree.words) }
+    let f = p.tree.text_from(at)
+    let args = p.x_arguments(fd, env, op, 1, m)?
+    p.tree.call(f, args)
+}
+/// Whether `vn` is one float in all lanes, beside something that has the type of a vector in C, so that the number alone says the same.
+priv fn Printer.is_spread(p: Printer, fd: ir.Fd, id: u64, vn: u32, other: u32) -> bool {
+    let what = ir.packed.op_of(id)
+    if !p.tree.on || !ir.packed.is_float(id) || what >= ir.packed.AND && what < ir.packed.EQ || !fd.types.at(fd.ty(other)).has(types.T_LANES) { return false }
+    let v = fd.vars[vn]
+    if !v.is_written() || !v.is_implied() || fd.ops[v.def].code != ir.opc.CALLOTHER { return false }
+    let by = fd.vars[fd.input(v.def, 0)].off(fd)
+    ir.packed.is_one(by) && ir.packed.op_of(by) == ir.packed.SPLAT && ir.packed.kind_of(by) == ir.packed.kind_of(id) && fd.types.at(fd.ty(fd.input(v.def, 1))).meta == types.TYPE_FLOAT
+}
+/// `u8vec16("minecraft:surfac")` for 16 letters, as compilers compare texts; zeros at the end are not written. `NONE` if it is no text.
+priv fn Printer.x_letters(mut p: Printer, fd: ir.Fd, op: u32) -> u32 {
+    if !p.tree.on || ir.packed.kind_of(fd.vars[fd.input(op, 0)].off(fd)) != ir.packed.I1 { return ir.NONE }
+    let n: u64 = 0
+    let over = false
+    for i in 1..fd.num_input(op) {
+        let v = fd.vars[fd.input(op, i)]
+        if !v.is_constant() { return ir.NONE }
+        let c = v.off(fd)
+        if c == 0 { over = true; continue }
+        if over || c < 0x20 || c > 0x7e || c == 0x22 || c == 0x5c { return ir.NONE }
+        n += 1
+    }
+    if n < 4 { return ir.NONE }
+    let at = p.tree.words.len()
+    p.tree.words.push_byte('"')
+    for i in 1..n + 1 { p.tree.words.push_byte(fd.vars[fd.input(op, i)].off(fd).to_u8()) }
+    p.tree.words.push_byte('"')
+    p.tree.text_from(at)
+}
+/// The bits of 8 bytes of lanes: `*(u64 *)&v`, or a number. `NONE` for what has no address.
+fn Printer.x_lane_bits(mut p: Printer, fd: ir.Fd, vn: u32, n: u32, m: u32) -> u32 fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_constant() { return p.x_integer(fd, v.off(fd), 8, false, vn, m | FORCE_HEX, 0)? }
+    let x = p.tree.nodes[n]
+    if x.kind == K_LOW && x.b == 8 { return n }
+    if x.kind != K_NAME && !(x.kind == K_TWO && x.oper == MEMBER && x.part == 0) { return ir.NONE }
+    p.tree.add(Node { kind: K_LOW, a: n, b: 8, ct: CT_UINT | 8 })
+}
+/// The name of a vector type: that of the value if it is one, else by the kind of the lanes.
+priv fn vector_name(fd: ir.Fd, id: u64, size: u32, ty: u32) -> str {
+    let t = fd.types.at(ty)
+    if t.has(types.T_LANES) { return t.name.clone() }
+    match ir.packed.kind_of(id) {
+        ir.packed.F4 => if size == 16 { "vec4" } else { "vec2" },
+        ir.packed.F8 => "dvec2",
+        ir.packed.I1 => if size == 16 { "u8vec16" } else { "u8vec8" },
+        ir.packed.I2 => if size == 16 { "i16vec8" } else { "i16vec4" },
+        ir.packed.I4 => if size == 16 { "ivec4" } else { "ivec2" },
+        _ => "i64vec2",
+    }
+}
+/// `a.zyx`: `n` lanes of `a`, from the picks at lane `from` on. All of them in order is `a` itself.
+fn Printer.lanes_of(mut p: Printer, a: u32, picks: u64, from: u32, n: u32) -> u32 {
+    let at = p.tree.words.len()
+    for i in from..from + n { let k = (picks >> (4 * i).to_u64()) & 3; p.tree.words.push_str("xyzw"[k..k + 1]) }
+    let name = p.tree.text_from(at)
+    p.tree.two(MEMBER, a, name)
+}
+/// `vec4(a.xy, b.zw)`: lanes of two values. `NONE` if one of them would have to be written twice and is no variable.
+priv fn Printer.x_shuffle(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, m: u32) -> u32 fails { ir.Lowlevel } {
+    let id = fd.vars[fd.input(op, 0)].off(fd)
+    let size = ir.packed.lane_size(id)
+    let n = fd.vars[fd.ops[op].out].size / size
+    let picks = fd.vars[fd.input(op, 3)].off(fd)
+    let of_x = fd.vars[fd.input(op, 1)].size / size
+    // How often each is written.
+    let runs: [i32; 2] = [0, 0]
+    let last: u64 = 2
+    for i in 0..n { let w: u64 = if ((picks >> (4 * i).to_u64()) & 15).to_u32() < of_x { 0 } else { 1 }; if w != last { runs[w] += 1; last = w } }
+    for w in 0..2u64 { if runs[w] > 1 && fd.vars[fd.input(op, w + 1)].is_implied() { return ir.NONE } }
+    let f = p.tree.text(vector_name(fd, id, fd.vars[fd.ops[op].out].size, fd.ty(fd.ops[op].out)))
+    let head = ir.NONE
+    let tail = ir.NONE
+    let i: u32 = 0
+    while i < n {
+        let first = ((picks >> (4 * i).to_u64()) & 15).to_u32() < of_x
+        let k = i
+        let own: u64 = 0
+        while k < n && (((picks >> (4 * k).to_u64()) & 15).to_u32() < of_x) == first { let q = ((picks >> (4 * k).to_u64()) & 15).to_u32(); own = own | ((if first { q } else { q - of_x }).to_u64() << (4 * (k - i)).to_u64()); k += 1 }
+        let from = fd.input(op, if first { 1 } else { 2 })
+        let a = p.x_value(fd, env, from, op, m)?
+        // Half of a value in its order is still written: `a.xy`.
+        let part = if k - i == fd.vars[from].size / size && own == (if k - i == 2 { 0x10u64 } else { 0x3210u64 }) { a } else { p.lanes_of(a, own, 0, k - i) }
+        if tail == ir.NONE { head = part } else { p.tree.nodes[tail].next = part }
+        tail = part
+        i = k
+    }
+    p.tree.call(f, head)
+}

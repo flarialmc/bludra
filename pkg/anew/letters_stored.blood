@@ -1,0 +1,319 @@
+namespace anew
+
+// What a row of stores says together: a text that the compiler has stored as numbers, `builtin_strncpy(p, "text", n)`, and a string made empty,
+// `string::string(s)`. The rules are those of pkg/idioms, text.blood and empty.blood: the same bytes are written, and nobody between the first and the last
+// store reads or writes them. The last store becomes the operation, the others are gone.
+
+/// Eight bytes or fewer that store `fx` writes, a number: where, counted from `base`, `Engine.split`.
+@derive(Copy)
+struct Piece { fx: u32, base: u32, at: i64, size: u32, value: u64, used: bool = false, picked: bool = false }
+
+priv const SHORTEST_TEXT: u64 = 5
+priv const LONGEST_TEXT: i64 = 256
+
+priv fn is_letter(c: u64) -> bool { c >= 0x20 && c < 0x7f }
+/// Whether a number begins with four letters. An address in a program at 0x140000000 can do that.
+priv fn is_like_text(v: u64, size: u32) -> bool {
+    size >= 4 && !(size == 8 && v >> 32 != 0 && v >> 32 < 9) && is_letter(v & 0xff) && is_letter((v >> 8) & 0xff) && is_letter((v >> 16) & 0xff) && is_letter((v >> 24) & 0xff)
+}
+/// The number that value `i` is, in two halves; also if it is read from where nobody writes.
+priv fn Engine.known_number(e: Engine, g: Ground, exe: [u8], i: u32) -> Option<(u64, u64)> {
+    let v = e.vals[i]
+    if v.op == V_CONST { return .Some((v.number(), 0)) }
+    if v.op == V_PAIR && e.is_const(v.a) && e.is_const(v.b) { return .Some((e.vals[v.a].number(), e.vals[v.b].number())) }
+    if v.op != V_LOAD || !e.is_const(v.a) { return .None }
+    let at = e.vals[v.a].number().wrapping_sub(e.base)
+    if at >= 0x8000_0000 { return .None }
+    let z = g.zone(at.to_u32())
+    if z == NONE || g.zones[z].write || at.to_u32() - g.zones[z].from + v.size.to_u32() > g.zones[z].stored { return .None }
+    let k = g.zones[z].at + (at - g.zones[z].from.to_u64())
+    if v.size == 1 { return .Some((exe[k].to_u64(), 0)) }
+    if v.size == 2 { return .Some((exe[k].to_u64() | exe[k + 1].to_u64() << 8, 0)) }
+    .Some(if v.size == 4 { (std.bytes.load_u32_le(exe, k).to_u64(), 0) } else { (std.bytes.load_u64_le(exe, k), if v.size == 16 { std.bytes.load_u64_le(exe, k + 8) } else { 0 }) })
+}
+/// Whether there is a store in front of effect `k`, and nothing between but what is gone: then they have been looked at together.
+fn Engine.in_run(e: Engine, b: u32, k: u32) -> bool { let i = k; while i > e.blocks[b].fx { i -= 1; let n = e.fx[i].kind; if n != 0 { return n == E_STORE } }; false }
+/// Whether a store of `size` bytes with value `v` is one that a text or an empty string begins with.
+@inline
+fn Engine.may_be_text(e: Engine, v: Value, size: u8) -> bool {
+    if size < 4 { return false }
+    if v.op == V_CONST { let n = v.number(); return n == ir.idiom.STRING.inside && size == 8 || is_like_text(n, size.to_u32()) }
+    size == 16 && (v.op == V_PAIR && e.is_const(v.a) && e.is_const(v.b) || v.op == V_LOAD && e.is_const(v.a))
+}
+/// Effects `from` to `to` of block `b` are stores, one behind the other. True if some of them have become something with a name.
+fn Engine.known_texts(mut e: Engine, g: Ground, exe: [u8], b: u32, from: u32, to: u32) -> bool {
+    let strings = g.library & LIB_STRINGS != 0
+    let texts = g.library & LIB_TEXTS != 0
+    if !strings && !texts || to - from < 2 { return false }
+    // Whether there is anything to begin with: a capacity of 15, or letters.
+    e.pieces.clear()
+    let some = false
+    for k in from..to {
+        let x = e.fx[k]
+        if x.kind != E_STORE { continue }
+        let .Some(n) = e.known_number(g, exe, x.b) else { continue }
+        if strings && (n.0 == ir.idiom.STRING.inside && x.size == 8 || n.1 == ir.idiom.STRING.inside) || texts && (is_like_text(n.0, x.size.to_u32()) || x.size == 16 && is_like_text(n.1, 8)) { some = true; break }
+    }
+    if !some { return false }
+    for k in from..to {
+        let x = e.fx[k]
+        if x.kind != E_STORE { continue }
+        let .Some(n) = e.known_number(g, exe, x.b) else { continue }
+        let s = e.split(x.a)
+        e.pieces.push(Piece { fx: k, base: s.0, at: s.1, size: std.num.min(x.size, 8).to_u32(), value: n.0 & ones(x.size) })
+        if x.size == 16 { e.pieces.push(Piece { fx: k, base: s.0, at: s.1 + 8, size: 8, value: n.1 }) }
+    }
+    let done = false
+    if strings {
+        for i in 0..e.pieces.len() {
+            let p = e.pieces[i]
+            if p.used || p.size != 8 || p.value != ir.idiom.STRING.inside { continue }
+            if e.empty_string(b, i) || texts && e.text_string(b, i) { done = true }
+        }
+    }
+    if texts { for i in 0..e.pieces.len() { let p = e.pieces[i]; if !p.used && is_like_text(p.value, p.size) && e.text_around(b, i) { done = true } } }
+    done
+}
+/// The picked pieces are one operation, `size` bytes from `at` on. Gives its effect, the last of their stores, or `NONE` if it cannot be: a store that is only
+/// half picked, or somebody who reads or writes there in between.
+priv fn Engine.take_picked(mut e: Engine, b: u32, base: u32, at: i64, size: u32) -> u32 {
+    let first = NONE
+    let last: u32 = 0
+    for i in 0..e.pieces.len() {
+        let p = e.pieces[i]
+        if !p.picked { continue }
+        for q in e.pieces { if q.fx == p.fx && !q.picked { return NONE } }
+        first = std.num.min(first, p.fx)
+        last = std.num.max(last, p.fx)
+    }
+    if !e.is_untouched(b, first, last, base, at, size) { return NONE }
+    for i in 0..e.pieces.len() { if e.pieces[i].picked { let k = e.pieces[i].fx; if k != last { e.leave_out(k) }; e.pieces[i].used = true; e.pieces[i].picked = false } }
+    last
+}
+/// Whether nobody but the picked stores writes one of `size` bytes from `at` on between effects `first` and `last`, and nobody reads one there.
+priv fn Engine.is_untouched(e: Engine, b: u32, first: u32, last: u32, base: u32, at: i64, size: u32) -> bool {
+    for k in first..last + 1 {
+        let x = e.fx[k]
+        if x.kind == 0 { continue }
+        let mine = false
+        for p in e.pieces { if p.fx == k && p.picked { mine = true } }
+        if mine { continue }
+        if x.kind != E_STORE { return false }
+        let s = e.split(x.a)
+        if !(s.0 == base && (s.1 + x.size.to_i64() <= at || s.1 >= at + size.to_i64())) && !(s.0 <= 1 && base <= 1 && s.0 != base) { return false }
+    }
+    // Who reads between the first and the last of them wants to see those before it.
+    if first != last {
+        for i in e.blocks[b].made..(if b.to_u64() + 1 < e.blocks.len() { e.blocks[b + 1].made } else { e.vals.len().to_u32() }) {
+            let v = e.vals[i]
+            if v.op != V_LOAD && v.op != V_DATA || v.block != b || v.at <= first || v.at > last { continue }
+            let s = e.split(v.a)
+            let n = if v.op == V_DATA { 32 } else { v.size.to_i64() }
+            if !(s.0 == base && (s.1 + n <= at || s.1 >= at + size.to_i64())) && !(s.0 <= 1 && base <= 1 && s.0 != base) { return false }
+        }
+    }
+    true
+}
+priv fn Engine.pick_none(mut e: Engine) { for i in 0..e.pieces.len() { e.pieces[i].picked = false } }
+/// The address `at` bytes from `base`.
+priv fn Engine.address_at(mut e: Engine, b: u32, k: u32, base: u32, at: i64) -> u32 {
+    let w = Where { block: b, at: k }
+    if base == 0 { return e.number(w, 8, at.to_u64()) }
+    if base == 1 { return e.make(Where { block: 0, at: 0 }, V_STACK, 8, at.to_u64().to_u32(), 0, 0) }
+    let n = e.number(w, 8, at.to_u64())
+    e.add(w, 8, base, n)
+}
+/// Piece `i` is the capacity of a string: with its size and its characters, or the first of them, it is an empty one.
+priv fn Engine.empty_string(mut e: Engine, b: u32, i: u64) -> bool {
+    let t = ir.idiom.STRING
+    let me = e.pieces[i]
+    let at = me.at - t.fits.to_i64()
+    // The nearest stores of the size and of the characters.
+    let near: [u32; 4] = [NONE, NONE, NONE, NONE]
+    for k in 0..e.pieces.len() {
+        let p = e.pieces[k]
+        if p.used || p.base != me.base || p.value != 0 { continue }
+        let w = if p.at == at + t.size.to_i64() && p.size == 8 { 0 } else if p.at == at && p.size == 1 { 1 } else if p.at == at && p.size == 8 { 2 } else if p.at == at + 8 && p.size == 8 { 3 } else { continue }
+        if near[w] == NONE || away(k, i) < away(near[w].to_u64(), i) { near[w] = k.to_u32() }
+    }
+    let zeroed = near[1] == NONE
+    if near[0] == NONE || zeroed && (near[2] == NONE || near[3] == NONE) { return false }
+    e.pick_none()
+    e.pieces[i].picked = true
+    let least = std.num.min(i, near[0].to_u64())
+    for w in (if zeroed { [0u64, 2, 3] } else { [0u64, 1, 1] }) { e.pieces[near[w]].picked = true; least = std.num.min(least, near[w].to_u64()) }
+    // The capacity may have been 0 first, together with other zeros.
+    for k in 0..i { let p = e.pieces[k]; if !p.used && p.base == me.base && p.value == 0 && p.at == me.at && p.size == 8 && (k + 1 >= least || k > 0 && e.pieces[k - 1].picked) && k.to_u32() != near[0] { e.pieces[k].picked = true } }
+    let had = e.pieces.len()
+    let target: Option<(u32, i64)> = if zeroed { .None } else { e.moved_to(b, me.base, at) }
+    let k = e.take_picked(b, me.base, at, t.bytes.to_u32())
+    e.pieces.truncate(had)
+    if k == NONE { e.pick_none(); return false }
+    let to = e.address_at(b, k, me.base, at)
+    if target is .Some(z) { let there = e.address_at(b, k, z.0, z.1); e.becomes(k, ir.idiom.STRING_MOVE, [there, to]); return true }
+    e.becomes(k, if zeroed { ir.idiom.STRING_ZERO } else { ir.idiom.STRING_NEW }, [to])
+    true
+}
+/// The picked stores make the string at `at` empty. Whether all of it was copied to one other place in front of them: then those stores are picked too, as pieces
+/// behind the others, and this is the place. The operation reads all 32 bytes, then writes the copy, then empties the string.
+priv fn Engine.moved_to(mut e: Engine, b: u32, base: u32, at: i64) -> Option<(u32, i64)> {
+    let t = ir.idiom.STRING
+    let had = e.pieces.len()
+    let last: u32 = 0
+    let empties = NONE
+    for p in e.pieces { if p.picked { last = std.num.max(last, p.fx); empties = std.num.min(empties, p.fx) } }
+    // Copies out of the string, the nearest first: `value` is how far from its start.
+    let k = last
+    while k > e.blocks[b].fx && last - k < 60 {
+        k -= 1
+        let x = e.fx[k]
+        if x.kind == 0 { continue }
+        if x.kind != E_STORE { break }
+        let v = e.vals[x.b]
+        if v.op != V_LOAD || v.size != x.size || x.size < 8 || v.block != b { continue }
+        let s = e.split(v.a)
+        let far = s.1 - at
+        if s.0 != base || far < 0 || far + v.size.to_i64() > t.bytes.to_i64() { continue }
+        let to = e.split(x.a)
+        e.pieces.push(Piece { fx: k, base: to.0, at: to.1, size: x.size.to_u32(), value: far.to_u64() })
+    }
+    for i in had..e.pieces.len() {
+        let one = e.pieces[i]
+        if one.value != 0 { continue }
+        let have: u64 = 0
+        let first = empties
+        let end: u32 = 0
+        let read: u32 = 0
+        for j in had..e.pieces.len() {
+            let p = e.pieces[j]
+            let bytes = ((1u64 << p.size.to_u64()) - 1) << p.value
+            if p.base != one.base || p.at - p.value.to_i64() != one.at || have & bytes != 0 { continue }
+            have = have | bytes
+            e.pieces[j].picked = true
+            first = std.num.min(first, p.fx)
+            end = std.num.max(end, p.fx)
+            read = std.num.max(read, e.vals[e.fx[p.fx].b].at)
+        }
+        let size = t.bytes.to_u8()
+        let from = e.address_at(b, last, base, at)
+        let to = e.address_at(b, last, one.base, one.at)
+        // All was read before anything was written, and what was read is what stands there: no other store since.
+        let good = have == 0xffff_ffff && read <= first && (end < empties || e.apart(from, size, to, size))
+        if good { for j in had..e.pieces.len() { if e.pieces[j].picked { let v = e.vals[e.fx[e.pieces[j].fx].b]; for m in v.at..first { let y = e.fx[m]; if y.kind != 0 && (y.kind != E_STORE || !e.apart(from, size, y.a, y.size)) { good = false } } } } }
+        if good && e.is_untouched(b, first, last, one.base, one.at, t.bytes.to_u32()) { return .Some((one.base, one.at)) }
+        for j in had..e.pieces.len() { e.pieces[j].picked = false }
+    }
+    e.pieces.truncate(had)
+    .None
+}
+/// Piece `i` is the capacity of a string that is made of a short text: 16 characters that are all written, the text and then zeros, and its length.
+priv fn Engine.text_string(mut e: Engine, b: u32, i: u64) -> bool {
+    let t = ir.idiom.STRING
+    let me = e.pieces[i]
+    let at = me.at - t.fits.to_i64()
+    let size = NONE
+    for k in 0..e.pieces.len() {
+        let p = e.pieces[k]
+        if p.used || p.base != me.base || p.at != at + t.size.to_i64() || p.size != 8 || p.value == 0 || p.value > t.inside { continue }
+        if size == NONE || away(k, i) < away(size.to_u64(), i) { size = k.to_u32() }
+    }
+    if size == NONE { return false }
+    let n = e.pieces[size].value
+    e.pick_none()
+    let chars: [u8; 16] = [0; 16]
+    let set: u64 = 0
+    for k in 0..e.pieces.len() {
+        let p = e.pieces[k]
+        if k == i || k == size.to_u64() { e.pieces[k].picked = true; continue }
+        let far = p.at - at
+        let end = far + p.size.to_i64()
+        if p.used || p.base != me.base || end <= 0 || far >= 32 { continue }
+        if far >= 16 {
+            // The size or the capacity may have been 0 first.
+            if p.value == 0 && end <= 32 && k < std.num.max(i, size.to_u64()) { e.pieces[k].picked = true }
+            continue
+        }
+        if far < 0 || end > 16 { e.pick_none(); return false }
+        for x in 0..p.size.to_u64() { chars[far.to_u64() + x] = (p.value >> (8 * x)).to_u8(); set = set | (1u64 << (far.to_u64() + x)) }
+        e.pieces[k].picked = true
+    }
+    let good = set == 0xffff
+    for x in 0..16u64 { if if x < n { !is_letter(chars[x].to_u64()) } else { chars[x] != 0 } { good = false } }
+    let k = if good { e.take_picked(b, me.base, at, t.bytes.to_u32()) } else { NONE }
+    if k == NONE { e.pick_none(); return false }
+    let to = e.address_at(b, k, me.base, at)
+    e.becomes(k, ir.idiom.STRING_TEXT, [to])
+    e.fx[k].b = e.text_bytes.len().to_u32()
+    e.fx[k].unset = n.to_u32()
+    for x in 0..n { e.text_bytes.push(chars[x]) }
+    true
+}
+priv fn away(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+priv fn first_zero(p: Piece) -> u32 { for x in 0..p.size { if (p.value >> (8 * x)) & 0xff == 0 { return x } }; p.size }
+/// Letters, and then nothing but zeros.
+priv fn is_textual(p: Piece) -> bool {
+    let z = first_zero(p)
+    for x in 0..p.size { let c = (p.value >> (8 * x)) & 0xff; if if x < z { !is_letter(c) } else { c != 0 } { return false } }
+    true
+}
+/// The text around piece `i`, which begins with letters.
+priv fn Engine.text_around(mut e: Engine, b: u32, i: u64) -> bool {
+    let me = e.pieces[i]
+    // As far as pieces touch each other and are letters or zeros.
+    let lo = me.at
+    let hi = me.at + me.size.to_i64()
+    e.pick_none()
+    e.pieces[i].picked = true
+    let grown = true
+    while grown {
+        grown = false
+        for k in 0..e.pieces.len() {
+            let p = e.pieces[k]
+            if p.used || p.picked || p.base != me.base { continue }
+            let end = p.at + p.size.to_i64()
+            if p.at > hi || end < lo || hi - p.at > LONGEST_TEXT || end - lo > LONGEST_TEXT || !is_textual(p) { continue }
+            // A zero in front of the text is something else.
+            if p.at < lo && first_zero(p) < p.size && p.at + first_zero(p).to_i64() < lo { continue }
+            // Zeros behind the end of the text are taken only if they are the end of it.
+            if p.value == 0 && p.at >= hi && p.size > 1 { continue }
+            e.pieces[k].picked = true
+            lo = std.num.min(lo, p.at)
+            hi = std.num.max(hi, end)
+            grown = true
+        }
+    }
+    // Written in the order of the program: a later one wins.
+    let n = (hi - lo).to_u64()
+    let from = e.text_bytes.len()
+    for _ in 0..n { e.text_bytes.push(0) }
+    let set: u64 = 0
+    for p in e.pieces { if p.picked { let k = (p.at - lo).to_u64(); for x in 0..p.size.to_u64() { e.text_bytes[from + k + x] = (p.value >> (8 * x)).to_u8() } } }
+    // Every byte is written by somebody.
+    for x in 0..n { let at = lo + x.to_i64(); for p in e.pieces { if p.picked && at >= p.at && at < p.at + p.size.to_i64() { set += 1; break } } }
+    let len: u64 = 0
+    while len < n && e.text_bytes[from + len] != 0 { len += 1 }
+    let plain: u64 = 0
+    for x in 0..len { let c = e.text_bytes[from + x]; if c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c == ' ' || c == '.' || c == '/' || c == ':' || c == '-' { plain += 1 } }
+    let good = len >= SHORTEST_TEXT && plain * 10 >= len * 9 && set == n
+    for x in len..n { if e.text_bytes[from + x] != 0 { good = false } }
+    let k = if good { e.take_picked(b, me.base, lo, n.to_u32()) } else { NONE }
+    if k == NONE { e.pick_none(); e.text_bytes.truncate(from); return false }
+    let to = e.address_at(b, k, me.base, lo)
+    e.becomes(k, ir.idiom.TEXT, [to])
+    // Which text: `text_text`.
+    e.fx[k].b = from.to_u32()
+    e.fx[k].unset = len.to_u32()
+    e.fx[k].doubt = n.to_u32()
+    true
+}
+/// `builtin_strncpy(p, "text", n)`, `string::string_text(s, "text")`
+fn Engine.text_text(mut e: Engine, g: Ground, x: Effect) fails { Refused } {
+    e.put(name_of_named(x.a))
+    e.put("(")
+    e.named_arguments(g, x.first, 1, false)?
+    e.put(", \"")
+    for k in 0..x.unset.to_u64() { let c = e.text_bytes[x.b.to_u64() + k]; if c == '"' || c == '\\' { e.put_byte('\\') }; e.put_byte(c) }
+    e.put("\"")
+    if x.doubt != 0 { e.put(", "); e.put_number(x.doubt.to_u64()) }
+    e.put(")")
+}

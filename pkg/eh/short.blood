@@ -1,0 +1,250 @@
+namespace eh
+
+// The instructions that most handlers are made of, as p-code that means the same to `Runner` as that of pkg/sleigh. Flags are only made where a jump or `sete` can ask
+// for them. What is not here gives 0, and then the general decoder does the whole handler. `eh ... handlers` in tools/oracle/eh compares both for all of a program.
+
+/// Temporaries of one instruction, and the flag for "equal", ZF, behind RAX.
+priv const T: u64 = 0x10
+priv const EQUAL: u64 = 0x206
+
+@inline
+priv fn temp(env: ir.Env, n: u64, size: u32) -> sleigh.Var { sleigh.Var { offset: T + 8 * n, space: env.arch.machine.unique, size } }
+@inline
+priv fn equal(env: ir.Env) -> sleigh.Var { sleigh.Var { offset: env.facts.target.offset + EQUAL, space: env.facts.target.space, size: 1 } }
+@inline
+priv fn number(v: u64, size: u32) -> sleigh.Var { sleigh.Var { offset: if size >= 8 { v } else { v & ((1u64 << (8 * size)) - 1) }, space: 0, size } }
+@inline
+priv fn in_code(env: ir.Env, at: u64) -> sleigh.Var { sleigh.Var { offset: at, space: env.arch.machine.code, size: 8 } }
+priv fn emit(mut c: sleigh.Pcode, code: u8, out: sleigh.Var, a: sleigh.Var, b: sleigh.Var, d: sleigh.Var, ins: u16) {
+    let first = c.vars.len().to_u32()
+    if out.size != 0 { c.vars.push(out) }
+    if ins > 0 { c.vars.push(a) }
+    if ins > 1 { c.vars.push(b) }
+    if ins > 2 { c.vars.push(d) }
+    c.ops.push(sleigh.Op { first, ins, outs: if out.size != 0 { 1 } else { 0 }, code })
+}
+priv fn one(mut c: sleigh.Pcode, code: u8, out: sleigh.Var, a: sleigh.Var) { emit(mut c, code, out, a, a, a, 1) }
+priv fn two(mut c: sleigh.Pcode, code: u8, out: sleigh.Var, a: sleigh.Var, b: sleigh.Var) { emit(mut c, code, out, a, b, b, 2) }
+priv fn load(mut c: sleigh.Pcode, env: ir.Env, out: sleigh.Var, at: sleigh.Var) { two(mut c, num.LOAD, out, number(env.arch.machine.code.to_u64(), 8), at) }
+priv fn store(mut c: sleigh.Pcode, env: ir.Env, at: sleigh.Var, v: sleigh.Var) { emit(mut c, num.STORE, sleigh.Var {}, number(env.arch.machine.code.to_u64(), 8), at, v, 3) }
+/// A write of four bytes clears the rest of the register.
+priv fn write(mut c: sleigh.Pcode, env: ir.Env, r: u64, size: u32, code: u8, a: sleigh.Var, b: sleigh.Var, ins: u16) {
+    let full = register(env, r)
+    let part = sleigh.Var { size, ..full }
+    emit(mut c, code, part, a, b, b, ins)
+    if size == 4 { one(mut c, num.INT_ZEXT, full, part) }
+}
+
+/// An operand `rm`: a register, or the address of memory in `at`, which is a constant place if `fixed`.
+@derive(Copy)
+struct Operand { reg: u64 = 0, memory: bool = false, fixed: bool = false, at: sleigh.Var = sleigh.Var {}, base: u64 = 99, size: u32 = 0 }
+/// Read ModRM, SIB and distance at `i`. `size` of the result: how many bytes that took, 0 if it is a form that handlers do not have.
+priv fn operand(mut c: sleigh.Pcode, env: ir.Env, b: [u8], i: u64, rex: u8, next: u64) -> Operand {
+    let m = b[i]
+    let rm = (m & 7).to_u64()
+    if m >> 6 == 3 { return Operand { reg: rm + if rex & 1 != 0 { 8u64 } else { 0 }, size: 1 } }
+    let n: u64 = 1
+    if rm == 4 {
+        // Only `[rsp + ...]` and the like: no index.
+        if b[i + 1] >> 3 & 7 != 4 || rex & 2 != 0 { return Operand {} }
+        rm = (b[i + 1] & 7).to_u64()
+        n = 2
+    }
+    if m >> 6 == 0 && rm == 5 {
+        if n == 2 { return Operand {} }
+        // From the end of the instruction, which `next` corrects for a number behind it.
+        let d = std.bytes.load_u32_le(b, i + 1).to_i32().to_i64()
+        return Operand { memory: true, fixed: true, at: in_code(env, next.wrapping_add(i + 5).wrapping_add(d.to_u64())), size: 5 }
+    }
+    let base = rm + if rex & 1 != 0 { 8u64 } else { 0 }
+    let d: i64 = 0
+    if m >> 6 == 1 { d = (b[i + n] ^ 0x80).to_i64() - 0x80; n += 1 } else if m >> 6 == 2 { d = std.bytes.load_u32_le(b, i + n).to_i32().to_i64(); n += 4 }
+    let r = register(env, base)
+    if d == 0 { return Operand { memory: true, at: r, base, size: n.to_u32() } }
+    let t = temp(env, 0, 8)
+    two(mut c, num.INT_ADD, t, r, number(d.to_u64(), 8))
+    Operand { memory: true, at: t, base, size: n.to_u32() }
+}
+/// Its value, as wide as `size`.
+priv fn value(mut c: sleigh.Pcode, env: ir.Env, x: Operand, size: u32, t: u64) -> sleigh.Var {
+    if !x.memory { return sleigh.Var { size, ..register(env, x.reg) } }
+    if x.fixed { return sleigh.Var { size, ..x.at } }
+    let v = temp(env, t, size)
+    load(mut c, env, v, x.at)
+    v
+}
+
+/// The number of a register from three bits and the one in the prefix.
+@inline
+priv fn high(low: u8, bit: u8) -> u64 { low.to_u64() + if bit != 0 { 8u64 } else { 0 } }
+/// `b` has 16 bytes. The size of the instruction, or 0.
+fn Runner.lift_short(mut u: Runner, env: ir.Env, at: u64, b: [u8], mut c: sleigh.Pcode) -> u32 {
+    let i: u64 = 0
+    let locked = false
+    let half = false
+    if b[0] == 0xf0 { locked = true; i = 1 }
+    if b[i] == 0x66 { half = true; i += 1 }
+    let rex: u8 = 0
+    if b[i] & 0xf0 == 0x40 { rex = b[i]; i += 1 }
+    let op = b[i]
+    i += 1
+    let size: u32 = if rex & 8 != 0 { 8 } else { 4 }
+    let reg = high((b[i] >> 3) & 7, rex & 4)
+    if locked {
+        // `lock dec dword [r + 8]`.
+        if op != 0xff || (b[i] >> 3) & 7 != 1 || size != 4 || half { return 0 }
+        one(mut c, num.CALLOTHER, sleigh.Var {}, number(u.lock, 4))
+        let x = operand(mut c, env, b, i, rex, at)
+        if x.size == 0 || !x.memory || x.fixed { return 0 }
+        let old = temp(env, 1, 4)
+        load(mut c, env, old, x.at)
+        let new = temp(env, 2, 4)
+        two(mut c, num.INT_SUB, new, old, number(1, 4))
+        store(mut c, env, x.at, new)
+        two(mut c, num.INT_EQUAL, equal(env), new, number(0, 4))
+        one(mut c, num.CALLOTHER, sleigh.Var {}, number(u.unlock, 4))
+        return i.to_u32() + x.size
+    }
+    if half {
+        if op == 0x90 { return i.to_u32() }
+        // `movdqa` and `movapd`, as `movaps` below.
+        if op != 0x0f || !(b[i] == 0x6f || b[i] == 0x7f || b[i] == 0x28 || b[i] == 0x29) { return 0 }
+        return own_move(mut c, env, b, i + 1, rex, at)
+    }
+    match op {
+        // The handler's own stack is nobody's business: neither where it is nor what lies there.
+        k if k >= 0x50 && k <= 0x57 => i.to_u32()
+        k if k >= 0x58 && k <= 0x5f => { u.drop(high(op & 7, rex & 1)); i.to_u32() }
+        0x90 => i.to_u32()
+        k if k >= 0xb8 && k <= 0xbf => {
+            if size == 8 { return 0 }
+            let v = number(std.bytes.load_u32_le(b, i).to_u64(), 4)
+            write(mut c, env, high(op & 7, rex & 1), 4, num.COPY, v, v, 1)
+            i.to_u32() + 4
+        }
+        0xc6 | 0xc7 => {
+            let more: u32 = if op == 0xc7 { 4 } else { 1 }
+            let x = operand(mut c, env, b, i, rex, at + more.to_u64())
+            if x.size == 0 || (b[i] >> 3) & 7 != 0 || !x.memory || x.fixed || i + (x.size + more).to_u64() > 16 { return 0 }
+            let n = i + x.size.to_u64()
+            let v = if op == 0xc7 { std.bytes.load_u32_le(b, n).to_i32().to_i64().to_u64() } else { b[n].to_u64() }
+            store(mut c, env, x.at, number(v, if op == 0xc7 { size } else { 1 }))
+            i.to_u32() + x.size + more
+        }
+        0xc3 => { one(mut c, num.RETURN, sleigh.Var {}, number(0, 8)); i.to_u32() }
+        0xe8 | 0xe9 => {
+            let to = at.wrapping_add(i + 4).wrapping_add(std.bytes.load_u32_le(b, i).to_i32().to_i64().to_u64())
+            one(mut c, if op == 0xe8 { num.CALL } else { num.BRANCH }, sleigh.Var {}, in_code(env, to))
+            i.to_u32() + 4
+        }
+        0xeb => { one(mut c, num.BRANCH, sleigh.Var {}, in_code(env, at.wrapping_add(i + 1).wrapping_add(((b[i] ^ 0x80).to_i64() - 0x80).to_u64()))); i.to_u32() + 1 }
+        0x74 | 0x75 => { jump(mut c, env, at.wrapping_add(i + 1).wrapping_add(((b[i] ^ 0x80).to_i64() - 0x80).to_u64()), op & 1 != 0); i.to_u32() + 1 }
+        0x8b => {
+            let x = operand(mut c, env, b, i, rex, at)
+            if x.size == 0 { return 0 }
+            // Straight into the register, as pkg/sleigh does it.
+            if x.memory && !x.fixed { let r = sleigh.Var { size, ..register(env, reg) }; load(mut c, env, r, x.at); if size == 4 { one(mut c, num.INT_ZEXT, register(env, reg), r) } }
+            else { let v = value(mut c, env, x, size, 1); write(mut c, env, reg, size, num.COPY, v, v, 1) }
+            i.to_u32() + x.size
+        }
+        0x89 => {
+            let x = operand(mut c, env, b, i, rex, at)
+            if x.size == 0 || x.fixed { return 0 }
+            let v = sleigh.Var { size, ..register(env, reg) }
+            if x.memory { store(mut c, env, x.at, v) } else { write(mut c, env, x.reg, size, num.COPY, v, v, 1) }
+            i.to_u32() + x.size
+        }
+        0x8d => {
+            let x = operand(mut c, env, b, i, rex, at)
+            if x.size == 0 || !x.memory || size != 8 { return 0 }
+            let a = if x.fixed { number(x.at.offset, 8) } else { x.at }
+            one(mut c, num.COPY, register(env, reg), a)
+            i.to_u32() + x.size
+        }
+        0x31 | 0x33 => {
+            let x = operand(mut c, env, b, i, rex, at)
+            // Only to make it 0.
+            if x.size == 0 || x.memory || x.reg != reg { return 0 }
+            let v = sleigh.Var { size, ..register(env, reg) }
+            write(mut c, env, reg, size, num.INT_XOR, v, v, 2)
+            i.to_u32() + x.size
+        }
+        0x85 | 0x39 | 0x3b => {
+            let x = operand(mut c, env, b, i, rex, at)
+            if x.size == 0 { return 0 }
+            let v = value(mut c, env, x, size, 1)
+            let r = sleigh.Var { size, ..register(env, reg) }
+            if op == 0x85 { let t = temp(env, 2, size); two(mut c, num.INT_AND, t, v, r); two(mut c, num.INT_EQUAL, equal(env), t, number(0, size)) }
+            else { let t = temp(env, 2, size); if op == 0x3b { two(mut c, num.INT_SUB, t, r, v) } else { two(mut c, num.INT_SUB, t, v, r) }; two(mut c, num.INT_EQUAL, equal(env), t, number(0, size)) }
+            i.to_u32() + x.size
+        }
+        0x80 | 0x81 | 0x83 => {
+            let what = (b[i] >> 3) & 7
+            let more: u32 = if op == 0x81 { 4 } else { 1 }
+            let x = operand(mut c, env, b, i, rex, at + more.to_u64())
+            if x.size == 0 || i + (x.size + more).to_u64() > 16 { return 0 }
+            let n = i + x.size.to_u64()
+            let v = (if op == 0x81 { std.bytes.load_u32_le(b, n).to_i32().to_i64() } else { (b[n] ^ 0x80).to_i64() - 0x80 }).to_u64()
+            // `sub rsp, 28h`.
+            if !x.memory && x.reg == 4 && size == 8 && op != 0x80 && (what == 0 || what == 5) { return i.to_u32() + x.size + more }
+            if what == 0 && !x.memory && op != 0x80 { let r = sleigh.Var { size, ..register(env, x.reg) }; write(mut c, env, x.reg, size, num.INT_ADD, r, number(v, size), 2); return i.to_u32() + x.size + more }
+            if what != 7 { return 0 }
+            let wide = if op == 0x80 { 1u32 } else { size }
+            if wide == 1 && !x.memory && x.reg >= 4 && rex == 0 { return 0 }
+            let y = value(mut c, env, x, wide, 1)
+            let t = temp(env, 2, wide)
+            two(mut c, num.INT_SUB, t, y, number(v, wide))
+            two(mut c, num.INT_EQUAL, equal(env), t, number(0, wide))
+            i.to_u32() + x.size + more
+        }
+        0xff => {
+            if (b[i] >> 3) & 7 != 2 { return 0 }
+            let x = operand(mut c, env, b, i, rex, at)
+            if x.size == 0 { return 0 }
+            let v = value(mut c, env, x, 8, 1)
+            one(mut c, num.CALLIND, sleigh.Var {}, v)
+            i.to_u32() + x.size
+        }
+        0x0f => {
+            let k = b[i]
+            i += 1
+            if k == 0x84 || k == 0x85 { jump(mut c, env, at.wrapping_add(i + 4).wrapping_add(std.bytes.load_u32_le(b, i).to_i32().to_i64().to_u64()), k & 1 != 0); return i.to_u32() + 4 }
+            if k == 0x1f { let x = operand(mut c, env, b, i, rex, at); c.clear(); return if x.size == 0 { nop_size(b, i) } else { i.to_u32() + x.size } }
+            if k == 0x94 || k == 0x95 {
+                let x = operand(mut c, env, b, i, rex, at)
+                if x.size == 0 || x.memory || x.reg >= 4 && rex == 0 { return 0 }
+                one(mut c, if k == 0x94 { num.COPY } else { num.BOOL_NEGATE }, sleigh.Var { size: 1, ..register(env, x.reg) }, equal(env))
+                return i.to_u32() + x.size
+            }
+            // `movaps [rsp+20h], xmm6` and back: registers that it keeps.
+            if k == 0x28 || k == 0x29 || k == 0x10 || k == 0x11 { return own_move(mut c, env, b, i, rex, at) }
+            // `movzx` and `movsx`.
+            if k == 0xb6 || k == 0xb7 || k == 0xbe || k == 0xbf {
+                let x = operand(mut c, env, b, i, rex, at)
+                let from: u32 = if k & 1 != 0 { 2 } else { 1 }
+                if x.size == 0 || !x.memory && x.reg >= 4 && rex == 0 && from == 1 { return 0 }
+                let v = value(mut c, env, x, from, 1)
+                write(mut c, env, high((b[i] >> 3) & 7, rex & 4), size, if k < 0xb8 { num.INT_ZEXT } else { num.INT_SEXT }, v, v, 1)
+                return i.to_u32() + x.size
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+priv fn jump(mut c: sleigh.Pcode, env: ir.Env, to: u64, other: bool) {
+    let e = equal(env)
+    if other { one(mut c, num.BOOL_NEGATE, temp(env, 3, 1), e); e = temp(env, 3, 1) }
+    two(mut c, num.CBRANCH, sleigh.Var {}, in_code(env, to), e)
+}
+/// `movaps [rsp+20h], xmm6` and back.
+priv fn own_move(mut c: sleigh.Pcode, env: ir.Env, b: [u8], i: u64, rex: u8, at: u64) -> u32 {
+    let x = operand(mut c, env, b, i, rex, at)
+    c.clear()
+    if x.size == 0 || !x.memory || x.fixed || x.base != 4 { 0 } else { i.to_u32() + x.size }
+}
+/// `nop` with an index, which `operand` does not read.
+priv fn nop_size(b: [u8], i: u64) -> u32 {
+    if b[i] & 7 != 4 { return 0 }
+    i.to_u32() + 2 + match b[i] >> 6 { 0 => 0u32, 1 => 1, 2 => 4, _ => return 0 }
+}

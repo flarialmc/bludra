@@ -1,0 +1,377 @@
+namespace wide
+
+// A change of data flow that is planned first and made only if the whole plan works. Ported from transform.cc.
+//
+// `Plan` is TransformManager, `PlanVar` TransformVar and `PlanOp` TransformOp: descriptions of varnodes and ops to come. The
+// original links them with pointers; here they are numbers. The pieces of one split varnode are neighbours in `Plan.vars`, so
+// that `lanes + i` means the same as there. Giving up costs only `clear_marks`.
+//
+// Which varnode has a plan already is asked for every op that is looked at. `Fd.temp` of a varnode is its place in
+// `Plan.seen`, if the entry there names it back; so nothing has to be emptied between two plans.
+
+/// Kinds of a PlanVar.
+const PIECE: u8 = 1
+const EXISTING: u8 = 2
+const TEMP: u8 = 3
+const PIECE_TEMP: u8 = 4
+const CONSTANT: u8 = 5
+const IOP: u8 = 6
+
+@derive(Copy)
+struct PlanVar {
+    /// The varnode this is, or is a piece of.
+    vn: u32 = ir.NONE
+    now: u32 = ir.NONE
+    kind: u8 = 0
+    /// The last of a row of pieces.
+    last: bool = false
+    /// Another piece of the same input has been seen.
+    again: bool = false
+    bytes: i32 = 0
+    bits: i32 = 0
+    /// Value of a constant, or how many bits below the piece.
+    val: u64 = 0
+    /// PlanOp that writes this.
+    def: u32 = ir.NONE
+}
+
+const REPLACES: u8 = 1
+const EXISTS: u8 = 2
+const CREATION: u8 = 4
+const CREATION_OUT: u8 = 8
+
+@derive(Copy)
+struct PlanOp {
+    op: u32 = ir.NONE
+    now: u32 = ir.NONE
+    code: u8 = 0
+    special: u8 = 0
+    out: u32 = ir.NONE
+    /// Inputs: `count` entries of `Plan.inputs` from `at`.
+    at: u32 = 0
+    count: u32 = 0
+    /// Goes just before this PlanOp.
+    follow: u32 = ir.NONE
+}
+
+@derive(Default)
+struct Plan {
+    /// `Better.whole_lanes`: see `take_effects`.
+    keep_effects: bool = false
+    /// STOREs that had INDIRECTs, and the first of those in the place of each.
+    effects: Vec<(u32, u32)> = []
+    vars: Vec<PlanVar> = []
+    ops: Vec<PlanOp> = []
+    inputs: Vec<u32> = []
+    /// Varnodes with a plan, and the first of their PlanVars: Ghidra's `pieceMap`.
+    seen: Vec<(u32, u32)> = []
+    /// PlanVars that belong to no varnode: Ghidra's `newVarnodes`.
+    fresh: Vec<u32> = []
+    from_input: Vec<u32> = []
+    /// Only pieces of inputs keep their place: `SubfloatFlow::preserveAddress`.
+    only_inputs: bool = false
+}
+
+fn Plan.start(mut p: Plan, only_inputs: bool) {
+    p.vars.clear()
+    p.ops.clear()
+    p.inputs.clear()
+    p.seen.clear()
+    p.fresh.clear()
+    p.only_inputs = only_inputs
+}
+
+/// The first PlanVar of a varnode, or `NONE`.
+@inline
+fn Plan.find(p: Plan, fd: ir.Traced, vn: u32) -> u32 {
+    let i = fd.temp(vn).to_u64()
+    if i < p.seen.len() && p.seen[i].0 == vn { p.seen[i].1 } else { ir.NONE }
+}
+fn Plan.enter(mut p: Plan, mut fd: ir.Traced, vn: u32, first: u32) {
+    let i = fd.temp(vn).to_u64()
+    if i < p.seen.len() && p.seen[i].0 == vn { p.seen[i] = (vn, first); return }
+    fd.set_temp(vn, p.seen.len().to_u32())
+    p.seen.push((vn, first))
+}
+fn Plan.clear_marks(p: Plan, mut fd: ir.Traced) { for s in p.seen { fd.clear_mark(s.0) } }
+
+/// `preserveAddress`: whether a piece is made where the whole is, and not as a temporary.
+@inline
+priv fn Plan.keeps_place(p: Plan, fd: ir.Traced, vn: u32, low: i32) -> bool {
+    if p.only_inputs { return fd.v(vn).is_input() }
+    low & 7 == 0 && fd.space_kind(fd.v(vn).space) != ir.sk.INTERNAL
+}
+priv fn Plan.add(mut p: Plan, v: PlanVar) -> u32 {
+    let i = p.vars.len().to_u32()
+    p.vars.push(v)
+    i
+}
+priv fn Plan.add_fresh(mut p: Plan, v: PlanVar) -> u32 {
+    let i = p.add(v)
+    p.fresh.push(i)
+    i
+}
+fn Plan.new_existing(mut p: Plan, mut fd: ir.Traced, vn: u32) -> u32 {
+    let size = fd.v(vn).size.to_i32()
+    let i = p.add(PlanVar { kind: EXISTING, vn, bits: size * 8, bytes: size, last: true })
+    p.enter(mut fd, vn, i)
+    i
+}
+fn Plan.new_unique(mut p: Plan, size: i32) -> u32 { p.add_fresh(PlanVar { kind: TEMP, bits: size * 8, bytes: size }) }
+fn Plan.new_constant(mut p: Plan, size: i32, val: u64) -> u32 { p.add_fresh(PlanVar { kind: CONSTANT, bits: size * 8, bytes: size, val: val & num.mask(size.to_u32()) }) }
+fn Plan.new_iop(mut p: Plan, fd: ir.Traced, vn: u32) -> u32 {
+    let v = fd.v(vn)
+    p.add_fresh(PlanVar { kind: IOP, bits: v.size.to_i32() * 8, bytes: v.size.to_i32(), val: v.off(fd.plain()) })
+}
+fn Plan.new_piece(mut p: Plan, mut fd: ir.Traced, vn: u32, bits: i32, low: i32) -> u32 {
+    let kind = if p.keeps_place(fd, vn, low) { PIECE } else { PIECE_TEMP }
+    let i = p.add(PlanVar { kind, vn, bits, bytes: (bits + 7) / 8, val: low.to_u64(), last: true })
+    p.enter(mut fd, vn, i)
+    i
+}
+/// Lanes `skip` to `skip + count` of a description, as pieces of `vn`.
+fn Plan.new_split(mut p: Plan, mut fd: ir.Traced, vn: u32, d: Lanes, count: i32, skip: i32) -> u32 {
+    let first = p.vars.len().to_u32()
+    p.enter(mut fd, vn, first)
+    let base = d.start(skip) * 8
+    let v = fd.v(vn)
+    for i in 0..count {
+        let low = d.start(skip + i) * 8 - base
+        let bytes = d.bytes(skip + i)
+        let last = i == count - 1
+        if v.is_constant() {
+            let val = if low < 64 { (v.off(fd.plain()) >> low.to_u64()) & num.mask(bytes.to_u32()) } else { 0 }
+            let _ = p.add(PlanVar { kind: CONSTANT, vn, bits: bytes * 8, bytes, val, last })
+        } else {
+            let kind = if p.keeps_place(fd, vn, low) { PIECE } else { PIECE_TEMP }
+            let _ = p.add(PlanVar { kind, vn, bits: bytes * 8, bytes, val: low.to_u64(), last })
+        }
+    }
+    first
+}
+fn Plan.get_existing(mut p: Plan, mut fd: ir.Traced, vn: u32) -> u32 {
+    let v = fd.v(vn)
+    if v.is_constant() { return p.new_constant(v.size.to_i32(), v.off(fd.plain())) }
+    let i = p.find(fd, vn)
+    if i != ir.NONE { i } else { p.new_existing(mut fd, vn) }
+}
+fn Plan.get_piece(mut p: Plan, mut fd: ir.Traced, vn: u32, bits: i32, low: i32) -> u32 fails { ir.Lowlevel } {
+    let i = p.find(fd, vn)
+    if i == ir.NONE { return p.new_piece(mut fd, vn, bits, low) }
+    if p.vars[i].bits != bits || p.vars[i].val != low.to_u64() { fail ir.Lowlevel { why: "Cannot create multiple pieces for one Varnode through getPiece" } }
+    i
+}
+fn Plan.get_split(mut p: Plan, mut fd: ir.Traced, vn: u32, d: Lanes, count: i32, skip: i32) -> u32 {
+    let i = p.find(fd, vn)
+    if i != ir.NONE { i } else { p.new_split(mut fd, vn, d, count, skip) }
+}
+
+priv fn Plan.add_op(mut p: Plan, op: u32, inputs: u64, code: u8, special: u8, follow: u32) -> u32 {
+    let at = p.inputs.len().to_u32()
+    for i in 0..inputs { let _ = i; p.inputs.push(ir.NONE) }
+    let n = p.ops.len().to_u32()
+    p.ops.push(PlanOp { op, code, special, at, count: inputs.to_u32(), follow })
+    n
+}
+/// `newOpReplace`: an op that takes the place of `op`, which goes.
+fn Plan.replace_op(mut p: Plan, inputs: u64, code: u8, op: u32) -> u32 { p.add_op(op, inputs, code, REPLACES, ir.NONE) }
+/// `newOp`: an op more, just before another planned one.
+fn Plan.new_op(mut p: Plan, inputs: u64, code: u8, follow: u32) -> u32 { p.add_op(p.ops[follow].op, inputs, code, 0, follow) }
+/// `newPreexistingOp`: `op` stays, with other inputs and maybe another opcode.
+fn Plan.change_op(mut p: Plan, inputs: u64, code: u8, op: u32) -> u32 { p.add_op(op, inputs, code, EXISTS, ir.NONE) }
+@inline
+fn Plan.set_input(mut p: Plan, op: u32, v: u32, slot: u64) { p.inputs[p.ops[op].at.to_u64() + slot] = v }
+@inline
+fn Plan.input(p: Plan, op: u32, slot: u64) -> u32 { p.inputs[p.ops[op].at.to_u64() + slot] }
+@inline
+fn Plan.set_output(mut p: Plan, op: u32, v: u32) { p.ops[op].out = v; p.vars[v].def = op }
+fn Plan.inherit_indirect(mut p: Plan, fd: ir.Traced, n: u32, op: u32) {
+    if fd.o(op).is_indirect_creation() { p.ops[n].special |= if fd.v(fd.arg(op, 0)).is_indirect_zero() { CREATION } else { CREATION_OUT } }
+}
+
+// ---- Making it
+
+/// `TransformVar::createReplacement`.
+priv fn Plan.make_var(mut p: Plan, mut fd: ir.Traced, env: ir.Env, i: u32) fails { ir.Lowlevel } {
+    let v = p.vars[i]
+    if v.now != ir.NONE { return }
+    let size = v.bytes.to_u32()
+    let by = if v.def == ir.NONE { ir.NONE } else { p.ops[v.def].now }
+    let now = v.vn
+    if v.kind == CONSTANT { now = fd.new_constant(size, v.val) }
+    else { if v.kind == TEMP || v.kind == PIECE_TEMP { now = if by == ir.NONE { fd.new_unique(size) } else { fd.new_unique_out(size, by)? } }
+    else { if v.kind == PIECE {
+        let low = v.val.to_u32()
+        if low & 7 != 0 { fail ir.Lowlevel { why: "Varnode piece is not byte aligned" } }
+        low = low >> 3
+        // unrecorded: the rule applies
+        let whole = fd.now.vars[v.vn]
+        let off = if fd.is_big_endian(whole.space) { whole.size.wrapping_sub(low).wrapping_sub(size) } else { low }
+        let addr = fd.renormalize(env, fd.addr_add(whole.at(fd.plain()), off.to_i32().to_i64()), size)?
+        now = if by == ir.NONE { fd.new_varnode(size, addr)? } else { fd.new_varnode_out(size, addr, by)? }
+        fd.transfer_varnode_properties(v.vn, now, low)
+        // unrecorded: the rule applies
+        if p.keep_effects && fd.is_stack_store(v.vn) { fd.set_stack_store(now) }
+    } else { if v.kind == IOP { now = fd.new_varnode_iop(v.val.to_u32()) } } } }
+    p.vars[i].now = now
+}
+/// `TransformOp::createReplacement`.
+priv fn Plan.make_op(mut p: Plan, mut fd: ir.Traced, env: ir.Env, n: u32) fails { ir.Lowlevel } {
+    let x = p.ops[n]
+    let count = x.count.to_u64()
+    if x.special & EXISTS != 0 {
+        p.ops[n].now = x.op
+        fd.op_set_opcode(x.op, x.code)
+        // unrecorded: the rule applies
+        while count < fd.num_input(x.op) { fd.op_remove_input(x.op, fd.num_input(x.op) - 1) }
+        for i in 0..fd.num_input(x.op) { fd.op_unset_input(x.op, i) }
+        while fd.num_input(x.op) < count { fd.op_insert_input(x.op, ir.NONE, fd.num_input(x.op) - 1)? }
+        return
+    }
+    let now = fd.new_op(count, fd.op_addr(x.op))
+    p.ops[n].now = now
+    fd.op_set_opcode(now, x.code)
+    if x.out != ir.NONE { p.make_var(mut fd, env, x.out)? }
+    if x.follow == ir.NONE {
+        let first_effect = false
+        if p.keep_effects && x.code == ir.opc.STORE {
+            let before = fd.prev_in_block(x.op)
+            first_effect = before != ir.NONE && fd.now.ops[before].code == ir.opc.INDIRECT && (p.effects.len() == 0 || p.effects[p.effects.len() - 1].0 != x.op)
+        }
+        if x.code == ir.opc.MULTIEQUAL { fd.op_insert_begin(now, fd.now.ops[x.op].block) } else { fd.op_insert_before(now, x.op) }
+        if first_effect { p.effects.push((x.op, now)) }
+        // Those without an INDIRECT go to the first one too. unrecorded: the rule applies
+        if p.keep_effects && x.code == ir.opc.STORE { fd.now.hand_effects(x.op, now) }
+    }
+}
+/// The INDIRECTs of a STORE that is replaced now name the first of those in its place, and stand before it. The original leaves them with a dead
+/// op, and they go as if the STORE had no effect. Once all planned ops have their inputs, because some of them can be such INDIRECTs.
+priv fn take_effects(mut fd: ir.Traced, old: u32, now: u32) fails { ir.Lowlevel } {
+    let at = fd.next_in_block(now)
+    while at != ir.NONE {
+        let next = fd.next_in_block(at)
+        // unrecorded: only outside of rules
+        if fd.now.ops[at].code == ir.opc.INDIRECT {
+            let by = fd.now.vars[fd.input(at, 1)]
+            if fd.space_kind(by.space) == ir.sk.IOP && by.off(fd.plain()) == old.to_u64() {
+                fd.op_uninsert(at)
+                fd.op_set_input(at, fd.new_varnode_iop(now), 1)?
+                fd.op_insert_before(at, now)
+            }
+        }
+        at = next
+    }
+}
+/// `TransformManager::apply`: change the function as planned.
+fn Plan.apply(mut p: Plan, mut fd: ir.Traced, env: ir.Env) fails { ir.Lowlevel } {
+    let count = p.ops.len().to_u32()
+    p.effects.clear()
+    for n in 0..count { p.make_op(mut fd, env, n)? }
+    // Those that go before another one, once that one is in its block.
+    let left = true
+    while left {
+        left = false
+        for n in 0..count {
+            let f = p.ops[n].follow
+            if f == ir.NONE { continue }
+            if p.ops[f].follow != ir.NONE { left = true; continue }
+            let next = p.ops[f].now
+            // unrecorded: the rule applies
+            if p.ops[n].code == ir.opc.MULTIEQUAL { fd.op_insert_begin(p.ops[n].now, fd.now.ops[next].block) } else { fd.op_insert_before(p.ops[n].now, next) }
+            p.ops[n].follow = ir.NONE
+        }
+    }
+    // The original goes through a map by creation number.
+    proto.sort_exact(mut p.seen, { a, b => a.0 < b.0 })
+    p.from_input.clear()
+    for k in 0..p.seen.len() {
+        let i = p.seen[k].1
+        loop {
+            if p.vars[i].kind == PIECE {
+                let vn = p.vars[i].vn
+                if fd.now.vars[vn].is_input() {
+                    p.from_input.push(i)
+                    if fd.now.vars[vn].is_mark() { p.vars[i].again = true } else { fd.set_mark(vn) }
+                }
+            }
+            p.make_var(mut fd, env, i)?
+            if p.vars[i].last { break }
+            i += 1
+        }
+    }
+    for k in 0..p.fresh.len() { p.make_var(mut fd, env, p.fresh[k])? }
+    for n in 0..count { if p.ops[n].special & REPLACES != 0 && !fd.now.ops[p.ops[n].op].is_dead() { fd.op_destroy(p.ops[n].op) } }
+    for k in 0..p.from_input.len() {
+        let v = p.vars[p.from_input[k]]
+        if !v.again { fd.delete_unused(v.vn)? }
+        p.vars[p.from_input[k]].now = fd.set_input_varnode(v.now)?
+    }
+    for n in 0..count {
+        let x = p.ops[n]
+        for i in 0..x.count.to_u64() {
+            let v = p.input(n, i)
+            if v == ir.NONE || p.vars[v].now == ir.NONE { fail ir.Lowlevel { why: "planned op without an input" } }
+            fd.op_set_input(x.now, p.vars[v].now, i)?
+        }
+        if x.special & CREATION != 0 { fd.mark_indirect_creation(x.now, false)? } else { if x.special & CREATION_OUT != 0 { fd.mark_indirect_creation(x.now, true)? } }
+    }
+    for x in p.effects { take_effects(mut fd, x.0, x.1)? }
+}
+
+// ---- Lanes
+
+/// Ghidra's LaneDescription: how a value is divided, from the least significant part up.
+@derive(Default)
+struct Lanes {
+    whole: i32 = 0
+    size: Vec<i32> = []
+    at: Vec<i32> = []
+}
+/// As many equal lanes as fit.
+fn Lanes.even(mut d: Lanes, whole: i32, each: i32) {
+    d.whole = whole
+    d.size.clear()
+    d.at.clear()
+    for i in 0..whole / each { d.size.push(each); d.at.push(i * each) }
+}
+fn Lanes.two(mut d: Lanes, whole: i32, low: i32, high: i32) {
+    d.whole = whole
+    d.size.clear()
+    d.at.clear()
+    d.size.push(low)
+    d.size.push(high)
+    d.at.push(0)
+    d.at.push(low)
+}
+@inline
+fn Lanes.start(d: Lanes, i: i32) -> i32 { d.at[i.to_u64()] }
+@inline
+fn Lanes.bytes(d: Lanes, i: i32) -> i32 { d.size[i.to_u64()] }
+@inline
+fn Lanes.count(d: Lanes) -> i32 { d.size.len().to_i32() }
+/// `getBoundary`: the lane that starts at a byte, the number of lanes for the end of the last, or -1.
+fn Lanes.boundary(d: Lanes, byte: i32) -> i32 {
+    if byte < 0 || byte > d.whole { return -1 }
+    if byte == d.whole { return d.count() }
+    let lo: i32 = 0
+    let hi = d.count() - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        if d.start(mid) == byte { return mid }
+        if d.start(mid) < byte { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    -1
+}
+/// `restriction`: number and first of the lanes that `size` bytes from `byte` on cover, counted from lane `skip`. `.None` if
+/// they are no whole lanes.
+fn Lanes.restrict(d: Lanes, skip: i32, byte: i32, size: i32) -> Option<(i32, i32)> { d.from(d.start(skip).wrapping_add(byte), size) }
+/// `extension`: the same for a value that has lane `skip` at its byte `byte`.
+fn Lanes.extend(d: Lanes, skip: i32, byte: i32, size: i32) -> Option<(i32, i32)> { d.from(d.start(skip).wrapping_sub(byte), size) }
+priv fn Lanes.from(d: Lanes, start: i32, size: i32) -> Option<(i32, i32)> {
+    let first = d.boundary(start)
+    if first < 0 { return .None }
+    let end = d.boundary(start.wrapping_add(size))
+    // With no lane between, the original gives up; with a negative size it would go on, which no varnode has.
+    if end < 0 || end == first { return .None }
+    .Some((end - first, first))
+}

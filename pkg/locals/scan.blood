@@ -1,0 +1,495 @@
+namespace locals
+
+// Everything on the stack in one walk, for the layout and again to tell the varnodes what came out.
+//
+// The original makes a hint for each varnode, sorts them, and then gives all with the same place and size the best type. Big functions have
+// thousands of varnodes in a hundred places. So here a varnode only finds its place, and is passed over if its type is no better than the
+// best one there so far. Only for the few others is it asked whether anything uses them, which goes through all that reads them.
+//
+// The walk is by number, because that is how they lie in memory, and nothing has to be sorted. Their order of location only matters where two
+// types rank the same. Then `scan_in_order` does it again in that order.
+//
+// From `Work.many` varnodes on, the places are kept for the next run, which looks only at the varnodes that `ir.on.LOCALS` lists: `refresh`. In big
+// functions nearly all varnodes on the stack are only handed on from op to op, thousands of them, and few change between two runs. Below, keeping
+// the list costs more than it saves, and a list that nobody has ever emptied costs nothing.
+
+/// An offset and size where there are varnodes.
+@derive(Copy)
+struct Place {
+    offset: u64 = 0
+    size: u32 = 0
+    /// The best types here so far: of values, and of constants that are only copied; and a varnode for each that has it and is used.
+    plain: u32 = ir.NONE
+    constant: u32 = ir.NONE
+    plain_by: u32 = ir.NONE
+    constant_by: u32 = ir.NONE
+    /// What the symbols say: these bits of a varnode's flags are to be like `flags`.
+    mask: u32 = 0
+    flags: u32 = 0
+    ty: u32 = ir.NONE
+    /// `refresh`: the first of its varnodes; the others follow in `Share.next`. Some may be gone.
+    first: u32 = ir.NONE
+    /// A varnode that its types come from is not what it was. Two of its types rank the same.
+    stale: bool = false
+    tied: bool = false
+}
+/// `refresh`: the place of a varnode, and the next one there.
+@derive(Copy)
+struct Share { place: u32 = ir.NONE, next: u32 = ir.NONE }
+priv const LISTED: u8 = 1
+priv const IS_ODD: u8 = 2
+/// A symbol on the stack, by its first and last byte.
+@derive(Copy)
+struct Span { first: u64 = 0, last: u64 = 0, size: i32 = 0, flags: u32 = 0, entry: u32 = ir.NONE }
+@derive(Copy)
+struct Placed { vn: u32, place: u32 }
+
+@derive(Default)
+struct Scan {
+    /// All varnodes on the stack with a number below `seen`, in order of number, in the function whose `Local.stamp` is `stamp`. Some may be gone.
+    known: Vec<u32> = []
+    seen: u32 = 0
+    stamp: u64 = 0
+    /// Those that are not free.
+    vars: Vec<Placed> = []
+    places: Vec<Place> = []
+    /// Positions in `places`, by offset and size: a hash table, whose length is a power of two.
+    table: Vec<u32> = []
+    /// `places` in order of location, as `sort` left it.
+    order: Vec<(u64, u32, u32)> = []
+    spans: Vec<Span> = []
+    all: Vec<u32> = []
+    /// Two types at one place rank the same, or a varnode gave hints of another kind.
+    tied: bool = false
+    odd: bool = false
+
+    /// `places` are those of the last run and all below is up to date with it.
+    kept: bool = false
+    /// By number, up to `filled`.
+    shares: Vec<Share> = []
+    marks: Vec<u8> = []
+    filled: u64 = 0
+    /// Ops from this number on are new.
+    ops_seen: u32 = 0
+    /// What to look at in this run, and the places to count again.
+    listed: Vec<u32> = []
+    stale: Vec<u32> = []
+    odd_ones: Vec<u32> = []
+    changed: Vec<u32> = []
+    ops: Vec<u32> = []
+}
+
+@inline(always)
+priv fn slot_of(offset: u64, size: u32) -> u64 { let h = (offset ^ (size.to_u64() << 48)).wrapping_mul(0x9e37_79b9_7f4a_7c15); h ^ (h >> 32) }
+/// The place of a varnode, made if there is none.
+@inline(always)
+priv fn Scan.place_of(mut s: Scan, offset: u64, size: u32) -> u32 {
+    let mask = s.table.len() - 1
+    let i = slot_of(offset, size) & mask
+    loop {
+        let k = s.table[i]
+        if k == ir.NONE { return s.new_place(offset, size, i) }
+        if s.places[k].offset == offset && s.places[k].size == size { return k }
+        i = (i + 1) & mask
+    }
+}
+@inline(never)
+priv fn Scan.new_place(mut s: Scan, offset: u64, size: u32, slot: u64) -> u32 {
+    let k = s.places.len().to_u32()
+    s.places.push(Place { offset, size })
+    s.table[slot] = k
+    if s.places.len() * 2 >= s.table.len() {
+        for _ in 0..s.table.len() { s.table.push(ir.NONE) }
+        for i in 0..s.table.len() { s.table[i] = ir.NONE }
+        for j in 0..s.places.len().to_u32() { s.enter(j) }
+    }
+    k
+}
+priv fn Scan.enter(mut s: Scan, k: u32) {
+    let mask = s.table.len() - 1
+    let i = slot_of(s.places[k].offset, s.places[k].size) & mask
+    while s.table[i] != ir.NONE { i = (i + 1) & mask }
+    s.table[i] = k
+}
+/// Take the places out of the table again. It stays as big as for the biggest function so far.
+priv fn Scan.clear(mut s: Scan) {
+    if s.table.len() == 0 { for _ in 0..64u32 { s.table.push(ir.NONE) } }
+    let mask = s.table.len() - 1
+    // The last ones first, because they may stand where others were in the way.
+    for n in 0..s.places.len() {
+        let k = (s.places.len() - 1 - n).to_u32()
+        let i = slot_of(s.places[k].offset, s.places[k].size) & mask
+        while s.table[i] != k { i = (i + 1) & mask }
+        s.table[i] = ir.NONE
+    }
+    s.places.clear()
+    s.order.clear()
+    s.vars.clear()
+}
+
+/// Bring `known` up to date. With `anew` nothing is known yet.
+priv fn Scan.find_new(mut s: Scan, mut fd: ir.Fd, anew: bool) {
+    if anew || s.stamp != fd.syms.local.stamp || s.stamp == 0 {
+        s.known.clear()
+        s.seen = 0
+        s.stamp += 1
+        fd.syms.local.stamp = s.stamp
+    }
+    let space = fd.syms.local.space
+    let n = fd.num_vars()
+    if fd.is_space_empty(space) { s.known.clear(); s.seen = n; return }
+    let vn = s.seen
+    for v in fd.vars.view_of()[s.seen..n] { if v.space == space { s.known.push(vn) }; vn += 1 }
+    s.seen = n
+}
+
+/// `gatherVarnodes`, without the hints that make no difference: with `m` it gets them. Afterwards `s` has all varnodes on the stack that
+/// are not free, and their places.
+fn StackMap.scan(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, mut s: Scan, anew: bool, hints: bool) {
+    if hints && s.kept && !anew && s.stamp == fd.syms.local.stamp && !fd.is_first_look(ir.on.LOCALS) { m.refresh(mut fd, env, mut s); return }
+    s.kept = false
+    s.tied = false
+    s.odd = false
+    s.find_new(mut fd, anew)
+    s.clear()
+    let kept: u64 = 0
+    let space = fd.syms.local.space
+    for i in 0..s.known.len() {
+        let vn = s.known[i]
+        let v = fd.vars[vn]
+        if v.space != space { continue }
+        if kept != i { s.known[kept] = vn }
+        kept += 1
+        if v.is_free() { continue }
+        let k = s.place_of(v.off(fd), v.size)
+        s.vars.push(Placed { vn, place: k })
+        if !hints { continue }
+        let copied = false
+        if v.def != ir.NONE {
+            let o = fd.ops[v.def]
+            if o.code == ir.opc.PIECE { s.odd = true; continue }
+            copied = o.code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant()
+        }
+        let ty = fd.ty(vn)
+        let best = if copied { s.places[k].constant } else { s.places[k].plain }
+        if ty == best { continue }
+        let (size, meta) = { let t = fd.types.at(ty); (t.size, t.meta) }
+        // Parts of something bigger give hints of their own kind.
+        if is_part(size, meta, v.size) { s.odd = true; continue }
+        if best != ir.NONE {
+            let r = fd.types.prefer(ty, best)
+            if r > 0 { continue }
+            if r == 0 { s.tied = true; s.places[k].tied = true }
+        }
+        if !is_used_here(fd, vn, v, space) { continue }
+        if copied { s.places[k].constant = ty; s.places[k].constant_by = vn } else { s.places[k].plain = ty; s.places[k].plain_by = vn }
+    }
+    s.known.truncate(kept)
+    if !hints { return }
+    s.odd_ones.clear()
+    if s.odd { for x in s.vars { if is_odd(fd, x.vn) { s.odd_ones.push(x.vn) } } }
+    m.hint_places(mut fd, env, mut s)
+}
+priv fn Scan.sort(mut s: Scan) {
+    let n = s.places.len()
+    let had = s.order.len()
+    if had == n { return }
+    // The new ones go where they belong, or if there are many, all are sorted.
+    if n - had > 8 { s.order.clear(); had = 0 }
+    for i in had..n { s.order.push((s.places[i].offset, s.places[i].size, i.to_u32())) }
+    if had == 0 { s.order.sort(); return }
+    for i in had..n {
+        let x = s.order[i]
+        let j = i
+        while j > 0 && (s.order[j - 1].0 > x.0 || (s.order[j - 1].0 == x.0 && s.order[j - 1].1 > x.1)) { s.order[j] = s.order[j - 1]; j -= 1 }
+        s.order[j] = x
+    }
+}
+/// Whether a varnode gives hints of another kind: put together from two, or with a type that is a part of something bigger.
+priv fn is_odd(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.def != ir.NONE && fd.ops[v.def].code == ir.opc.PIECE { return true }
+    let t = fd.types.at(fd.ty(vn))
+    is_part(t.size, t.meta, v.size)
+}
+priv fn StackMap.hint_places(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, mut s: Scan) {
+    s.sort()
+    for x in s.order {
+        let p = s.places[x.2]
+        if p.plain != ir.NONE { m.add(mut fd, env, p.offset, p.plain, 0, .Fixed, -1) }
+        if p.constant != ir.NONE { m.add(mut fd, env, p.offset, p.constant, CONSTANT, .Fixed, -1) }
+    }
+    for vn in s.odd_ones { m.gather_varnode(mut fd, env, vn) }
+}
+
+// ---- Only what changed
+
+/// After a run that looked at everything and has told the varnodes: keep it for the next one, if there are many.
+fn Scan.keep(mut s: Scan, fd: ir.Fd, many: u64) {
+    if s.kept { return }
+    if s.vars.len() < many || s.places.len() == 0 { return }
+    s.kept = true
+    s.filled = 0
+    s.listed.clear()
+    s.stale.clear()
+    s.grow(fd)
+    for x in s.vars { s.shares[x.vn] = Share { place: x.place, next: s.places[x.place].first }; s.places[x.place].first = x.vn }
+    for vn in s.odd_ones { s.marks[vn] = IS_ODD }
+}
+priv fn Scan.grow(mut s: Scan, fd: ir.Fd) {
+    let n = fd.num_vars().to_u64()
+    let old = std.num.min(n, s.shares.len())
+    if s.filled < old { std.slice.fill(mut s.shares.items.slice_mut(s.filled, old), Share {}); std.slice.fill(mut s.marks.items.slice_mut(s.filled, old), 0) }
+    while s.shares.len() < n { s.shares.push(Share {}); s.marks.push(0) }
+    s.filled = n
+    s.ops_seen = fd.num_ops()
+}
+
+@inline(always)
+priv fn Scan.list(mut s: Scan, fd: ir.Fd, space: u32, vn: u32) {
+    // Few are on the stack. What is gone was there if it has a place.
+    if (fd.vars[vn].space != space && s.shares[vn].place == ir.NONE) || s.marks[vn] & LISTED != 0 { return }
+    s.marks[vn] |= LISTED
+    s.listed.push(vn)
+}
+
+/// `scan`, from the places of the last run and what has changed since.
+priv fn StackMap.refresh(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, mut s: Scan) {
+    let space = fd.syms.local.space
+    for vn in s.listed { s.marks[vn] &= ~LISTED }
+    s.listed.clear()
+    fd.take_changes(ir.on.LOCALS, mut s.changed, mut s.ops)
+    let new = s.ops_seen
+    s.grow(fd)
+    for i in 0..s.changed.len() { let vn = s.changed[i]; s.list(fd, space, vn) }
+    for i in 0..s.ops.len() {
+        let op = s.ops[i]
+        // What a new op reads and writes is listed anyway.
+        if op >= new || !fd.op_is_live(op) { continue }
+        let out = fd.ops[op].out
+        if out != ir.NONE { s.list(fd, space, out) }
+        for x in fd.inputs_of(op) { if x != ir.NONE { s.list(fd, space, x) } }
+    }
+    for i in 0..s.listed.len() { let vn = s.listed[i]; s.look(mut fd, space, vn) }
+    for i in 0..s.stale.len() { let k = s.stale[i]; s.find_witness(mut fd, k) }
+    s.stale.clear()
+    s.tied = false
+    for p in s.places { if p.tied { s.tied = true } }
+    let n: u64 = 0
+    for i in 0..s.odd_ones.len() { let vn = s.odd_ones[i]; if s.marks[vn] & IS_ODD != 0 { s.odd_ones[n] = vn; n += 1 } }
+    s.odd_ones.truncate(n)
+    s.odd = n > 0
+    m.hint_places(mut fd, env, mut s)
+}
+/// Varnode `vn` no longer stands for a type of its place. Others may still have it.
+priv fn Scan.drop_witness(mut s: Scan, k: u32, vn: u32) {
+    if s.places[k].plain_by == vn { s.places[k].plain_by = ir.NONE }
+    if s.places[k].constant_by == vn { s.places[k].constant_by = ir.NONE }
+    if !s.places[k].stale { s.places[k].stale = true; s.stale.push(k) }
+}
+
+/// Bring the place of a varnode up to date with it.
+priv fn Scan.look(mut s: Scan, mut fd: ir.Fd, space: u32, vn: u32) {
+    let v = fd.vars[vn]
+    let k = s.shares[vn].place
+    let gone = v.space != space
+    let mine = k != ir.NONE && (s.places[k].plain_by == vn || s.places[k].constant_by == vn)
+    if gone || v.is_free() {
+        if mine { s.drop_witness(k, vn) }
+        s.marks[vn] &= ~IS_ODD
+        if gone { s.shares[vn].place = ir.NONE }
+        return
+    }
+    // Mostly it has the type of its place, and somebody else already stands for that.
+    if k != ir.NONE && !mine && s.marks[vn] & IS_ODD == 0 {
+        let p = s.places[k]
+        let ty = fd.ty(vn)
+        if ty == p.plain || ty == p.constant {
+            let code = if v.def == ir.NONE { 0u8 } else { fd.ops[v.def].code }
+            if code != ir.opc.PIECE {
+                let copied = code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant()
+                if (if copied { ty == p.constant && p.constant_by != ir.NONE } else { ty == p.plain && p.plain_by != ir.NONE }) { return }
+            }
+        }
+    }
+    if k == ir.NONE {
+        k = s.place_of(v.off(fd), v.size)
+        s.shares[vn] = Share { place: k, next: s.places[k].first }
+        s.places[k].first = vn
+    }
+    if is_odd(fd, vn) {
+        if s.marks[vn] & IS_ODD == 0 { s.marks[vn] |= IS_ODD; s.odd_ones.push(vn) }
+        if mine { s.drop_witness(k, vn) }
+        return
+    }
+    s.marks[vn] &= ~IS_ODD
+    if mine {
+        // It has to be still what it was.
+        let copied = is_copied(fd, v)
+        if copied != (s.places[k].constant_by == vn) || fd.ty(vn) != (if copied { s.places[k].constant } else { s.places[k].plain }) || !is_used_here(fd, vn, v, space) { s.drop_witness(k, vn) } else { return }
+    }
+    s.count(mut fd, k, vn)
+}
+@inline
+priv fn is_copied(fd: ir.Fd, v: ir.Var) -> bool { v.def != ir.NONE && fd.ops[v.def].code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant() }
+/// See if a varnode has a better type for its place. It is neither free nor odd.
+priv fn Scan.count(mut s: Scan, mut fd: ir.Fd, k: u32, vn: u32) {
+    let v = fd.vars[vn]
+    let copied = is_copied(fd, v)
+    let ty = fd.ty(vn)
+    let best = if copied { s.places[k].constant } else { s.places[k].plain }
+    if ty == best {
+        if (if copied { s.places[k].constant_by } else { s.places[k].plain_by }) == ir.NONE && is_used_here(fd, vn, v, v.space) { if copied { s.places[k].constant_by = vn } else { s.places[k].plain_by = vn } }
+        return
+    }
+    let r: i32 = if best == ir.NONE { -1 } else { fd.types.prefer(ty, best) }
+    if r > 0 || !is_used_here(fd, vn, v, v.space) { return }
+    if r == 0 { s.places[k].tied = true }
+    if copied { s.places[k].constant = ty; s.places[k].constant_by = vn } else { s.places[k].plain = ty; s.places[k].plain_by = vn }
+}
+/// A place has a type whose witness went. If another of its varnodes has the type too, that is as good, because none has a better one: those that
+/// changed have been looked at. Otherwise count all again.
+priv fn Scan.find_witness(mut s: Scan, mut fd: ir.Fd, k: u32) {
+    s.places[k].stale = false
+    let p = s.places[k]
+    let plain = p.plain != ir.NONE && p.plain_by == ir.NONE
+    let constant = p.constant != ir.NONE && p.constant_by == ir.NONE
+    let vn = p.first
+    while vn != ir.NONE && (plain || constant) {
+        let x = s.shares[vn]
+        if x.place == k && s.marks[vn] & IS_ODD == 0 && !fd.vars[vn].is_free() {
+            let ty = fd.ty(vn)
+            if ((plain && ty == p.plain) || (constant && ty == p.constant)) && is_used_here(fd, vn, fd.vars[vn], fd.vars[vn].space) {
+                if is_copied(fd, fd.vars[vn]) { if constant && ty == p.constant { constant = false; s.places[k].constant_by = vn } } else { if plain && ty == p.plain { plain = false; s.places[k].plain_by = vn } }
+            }
+        }
+        vn = x.next
+    }
+    if plain || constant { s.count_again(mut fd, k) }
+}
+/// Find the best types of a place from all its varnodes. Those that are gone leave the list.
+priv fn Scan.count_again(mut s: Scan, mut fd: ir.Fd, k: u32) {
+    s.places[k].tied = false
+    s.places[k].plain = ir.NONE
+    s.places[k].plain_by = ir.NONE
+    s.places[k].constant = ir.NONE
+    s.places[k].constant_by = ir.NONE
+    let last = ir.NONE
+    let vn = s.places[k].first
+    while vn != ir.NONE {
+        let x = s.shares[vn]
+        if x.place != k { if last == ir.NONE { s.places[k].first = x.next } else { s.shares[last].next = x.next } } else {
+            last = vn
+            if !fd.vars[vn].is_free() && s.marks[vn] & IS_ODD == 0 { s.count(mut fd, k, vn) }
+        }
+        vn = x.next
+    }
+}
+
+@inline
+priv fn is_part(size: i32, meta: u8, bytes: u32) -> bool { size != bytes.to_i32() || meta == types.TYPE_PARTIALSTRUCT || meta == types.TYPE_PARTIALUNION }
+
+/// The hints of `scan`, in order of location.
+fn StackMap.scan_in_order(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, mut s: Scan) {
+    fd.list_space(m.space, mut s.all)
+    let here = Place {}
+    for vn in s.all {
+        let v = fd.vars[vn]
+        if v.is_free() { continue }
+        if v.off(fd) != here.offset || v.size != here.size { here = Place { offset: v.off(fd), size: v.size } }
+        let copied = false
+        if v.def != ir.NONE {
+            let code = fd.ops[v.def].code
+            if code == ir.opc.PIECE { m.gather_varnode(mut fd, env, vn); continue }
+            copied = code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant()
+        }
+        let ty = fd.ty(vn)
+        let best = if copied { here.constant } else { here.plain }
+        if ty == best { continue }
+        let (size, meta) = { let t = fd.types.at(ty); (t.size, t.meta) }
+        if is_part(size, meta, v.size) { m.gather_varnode(mut fd, env, vn); continue }
+        // Of equal ones the first counts.
+        if (best != ir.NONE && fd.types.prefer(ty, best) >= 0) || !is_used(fd, vn) { continue }
+        m.add(mut fd, env, v.off(fd), ty, if copied { CONSTANT } else { 0 }, .Fixed, -1)
+        if copied { here.constant = ty } else { here.plain = ty }
+    }
+}
+
+/// Note the symbols on the stack in order. False if some overlap; then only a search tells which one is found.
+priv fn Scan.note_symbols(mut s: Scan, fd: ir.Fd) -> bool {
+    s.spans.clear()
+    let e = fd.syms.first_in(fd.base, fd.syms.local_scope(), fd.syms.local.space)
+    let last: u64 = 0
+    while e != ir.NONE {
+        let x = fd.syms.entry(fd.base, e)
+        let end = x.end()
+        if x.size <= 0 || end < x.offset || (s.spans.len() > 0 && x.offset <= last) { return false }
+        last = end
+        s.spans.push(Span { first: x.offset, last: end, size: x.size, flags: x.flags | fd.syms.symbol(fd.base, x.symbol).flags, entry: e })
+        e = fd.syms.next_in(fd.base, e)
+    }
+    true
+}
+
+/// `syncVarnodesWithSymbols` for the varnodes that `scan` found: true if anything changed. See `sync`.
+fn Scan.sync(mut s: Scan, mut fd: ir.Fd, with_types: bool, reach: bool) -> bool {
+    let n = s.places.len()
+    if n == 0 { return false }
+    // Places side by side with symbols. New types get their numbers in this order, too.
+    s.sort()
+    let apart = s.note_symbols(fd)
+    let k: u64 = 0
+    let typed = false
+    let changed = false
+    for i in 0..n {
+        let at = s.order[i].2
+        let p = s.places[at]
+        let flags: u32 = 0
+        let ty = ir.NONE
+        if apart {
+            while k < s.spans.len() && s.spans[k].last < p.offset { k += 1 }
+            if k < s.spans.len() && s.spans[k].first <= p.offset.wrapping_add(p.size.to_u64() - 1) {
+                let x = s.spans[k]
+                flags = x.flags
+                // A small locked symbol in something bigger. The lock is not for all of it.
+                if x.size < p.size.to_i32() { flags &= ~(ir.vf.TYPELOCK | ir.vf.NAMELOCK) } else { if with_types {
+                    ty = fd.syms.sized_type(fd.base, mut fd.types, x.entry, stack_addr(fd.syms.local.space, p.offset), p.size.to_i32())
+                    if ty != ir.NONE && fd.types.at(ty).meta == types.TYPE_UNKNOWN { ty = ir.NONE }
+                } }
+            } else { flags = unmapped(fd, p.offset, p.size, reach) }
+        } else { let x = verdict(mut fd, p.offset, p.size, with_types, reach); flags = x.0; ty = x.1 }
+        let mask = mask_of(flags)
+        if s.kept {
+            if mask == p.mask && flags & mask == p.flags & mask { continue }
+            // Another verdict than last time is for all of them.
+            let vn = p.first
+            while vn != ir.NONE {
+                let x = s.shares[vn]
+                if x.place == at && !fd.vars[vn].is_free() && settle_flags(mut fd, vn, flags, mask) { changed = true }
+                vn = x.next
+            }
+        }
+        s.places[at].flags = flags
+        s.places[at].mask = mask
+        s.places[at].ty = ty
+        if ty != ir.NONE { typed = true }
+    }
+    if s.kept {
+        for vn in s.listed {
+            let k = s.shares[vn].place
+            if k == ir.NONE || fd.vars[vn].is_free() { continue }
+            let p = s.places[k]
+            if (fd.vars[vn].get_flags() ^ p.flags) & p.mask != 0 && settle_flags(mut fd, vn, p.flags, p.mask) { changed = true }
+        }
+        return changed
+    }
+    for x in s.vars {
+        let p = s.places[x.place]
+        if (fd.vars[x.vn].get_flags() ^ p.flags) & p.mask != 0 && settle_flags(mut fd, x.vn, p.flags, p.mask) { changed = true }
+        if typed && p.ty != ir.NONE && fd.update_type(x.vn, p.ty) { changed = true }
+    }
+    changed
+}
+
+/// Varnodes have new numbers. The next run looks at all of them.
+pub fn Work.follow(mut w: Work, r: ir.Ranks) { r.list_of_vars(mut w.scan.known); w.scan.seen = r.seen_vars(w.scan.seen); w.scan.kept = false }

@@ -1,0 +1,675 @@
+namespace rules
+
+// Pointer arithmetic: AddTreeState, RulePtrArith and RulePushPtr, and LOAD and STORE at a known place. Ported from
+// ruleaction.cc, and from fspec.cc as far as a stack pointer that becomes known concerns a call.
+
+/// Ghidra's AddTreeState: the terms of a sum with a pointer in it, sorted into multiples of the size of what it points to and
+/// the rest. One of them is used again and again.
+@derive(Default)
+pub struct AddTree {
+    base: u32 = 0
+    slot: u32 = 0
+    ptr: u32 = 0
+    /// The pointer's type, and the type it is taken to point to.
+    ct: u32 = 0
+    to: u32 = 0
+    /// `ct` is a relative pointer, read as pointing into its container.
+    rel: bool = false
+    ptr_size: u32 = 0
+    /// Size of `to` in units of the pointer, 0 if it is open.
+    size: i32 = 0
+    /// `biggestNonMultCoeff`.
+    biggest: u32 = 0
+    mask: u64 = 0
+    offset: u64 = 0
+    correct: u64 = 0
+    mult_sum: u64 = 0
+    other_sum: u64 = 0
+    multiple: Vec<(u32, i64)> = []
+    other: Vec<u32> = []
+    distribute: u32 = 0
+    keep_products: bool = false
+    distributed: bool = false
+    is_sub: bool = false
+    valid: bool = false
+    degenerate: bool = false
+    /// The size of `to` if it has no components and is a power of two. Then of a constant only the rest matters, and the index is made of it:
+    /// of `lone`, if there is no other. `ALL` if there are more.
+    unit: u64 = 0
+    lone: u32 = 0
+    /// Any switch of `ir.Better` is on.
+    better: bool = false
+}
+
+@inline
+priv fn types_started(fd: ir.Traced) -> bool { fd.see_state(); (fd.now.flags & ir.ff.TYPERECOVERY_START) != 0 }
+/// The first input that is a pointer, or 2.
+@inline
+priv fn pointer_slot(fd: ir.Traced, op: u32) -> u64 {
+    for i in 0..2u64 { if expr.read_meta(fd, fd.arg(op, i), op) == types.TYPE_PTR { return i } }
+    2
+}
+@inline
+priv fn is_loose(fd: ir.Traced, vn: u32) -> bool { let v = fd.v(vn); v.is_free() && !v.is_constant() }
+
+/// The first input that is a pointer, or 2, and what `evaluate_pointer` says about it. `pushptr` and `ptrarith` ask one after the other.
+priv fn pointer_sum(fd: ir.Traced, mut w: Work, op: u32) -> (u64, i32) {
+    if w.sum.op != op {
+        let slot = pointer_slot(fd, op)
+        w.sum = PointerSum { op, slot, how: if slot == 2 { 0 } else { evaluate_pointer(fd, op, slot) } }
+    }
+    (w.sum.slot, w.sum.how)
+}
+
+/// `evaluatePointerExpression`: 0 to leave a sum with a pointer alone, 1 to push the pointer down first, 2 to convert it.
+fn evaluate_pointer(fd: ir.Traced, op: u32, slot: u64) -> i32 {
+    let base = fd.arg(op, slot)
+    if is_loose(fd, base) { return 0 }
+    let r: i32 = 1
+    if expr.read_meta(fd, fd.arg(op, 1 - slot), op) == types.TYPE_PTR { r = 2 }
+    let out = fd.o(op).out
+    let count: u32 = 0
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let user = fd.reader(it)
+        it = fd.next_descend(it)
+        count += 1
+        let c = fd.o(user).code
+        if c == ir.opc.INT_ADD {
+            let other = fd.arg(user, 1 - fd.get_slot(user, out))
+            if is_loose(fd, other) { return 0 }
+            if expr.read_meta(fd, other, user) == types.TYPE_PTR { r = 2 }
+        } else {
+            if (c == ir.opc.LOAD || c == ir.opc.STORE) && fd.arg(user, 1) == out {
+                let v = fd.v(base)
+                if v.is_spacebase() && (v.is_input() || v.is_constant()) && fd.v(fd.arg(op, 1 - slot)).is_constant() { return 0 }
+            }
+            r = 2
+        }
+    }
+    if count == 0 || (count > 1 && fd.v(out).is_spacebase()) { 0 } else { r }
+}
+/// `verifyPreferredPointer`: whether no pointer further up the sum would be the better base.
+priv fn is_preferred(fd: ir.Traced, op: u32, slot: u64) -> bool {
+    let up = fd.v(fd.arg(op, slot)).def
+    if up == ir.NONE || fd.o(up).code != ir.opc.INT_ADD { return true }
+    let at = pointer_slot(fd, up)
+    at == 2 || evaluate_pointer(fd, up, at) != 1
+}
+
+/// A sum with a pointer of known type to PTRADD and PTRSUB.
+pub fn rule_ptrarith(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !types_started(fd) { return 0 }
+    let (slot, how) = pointer_sum(fd, mut w, op)
+    if how != 2 || !is_preferred(fd, op, slot) { return 0 }
+    if w.undone.len() > 0 && w.is_quarrel(fd.op_addr(op).offset) { return 0 }
+    let t = std.mem.take(mut w.tree)
+    t.better = env.options.better != ir.Better {}
+    t.begin(fd, op, slot)
+    // The original makes a component of a function here, which nobody can print. Worked out types lead to that where a field holds both.
+    if env.options.better.whole_types && fd.now.types.at(t.to).meta == types.TYPE_CODE { w.tree = move t; return 0 }
+    let done = t.apply(mut fd)?
+    if !done && t.rel { t.other_form(fd); done = t.apply(mut fd)? }
+    w.tree = move t
+    if done { 1 } else { 0 }
+}
+
+/// Units of a pointer in `n` bytes.
+@inline
+priv fn units(fd: ir.Traced, ct: u32, n: i64) -> i64 { n / fd.now.types.at(ct).word.to_i64() }
+fn AddTree.begin(mut t: AddTree, fd: ir.Traced, op: u32, slot: u64) {
+    t.base = op
+    t.slot = slot.to_u32()
+    t.ptr = fd.arg(op, slot)
+    t.ct = fd.read_type(t.ptr, op)
+    t.ptr_size = fd.v(t.ptr).size
+    t.mask = num.mask(t.ptr_size)
+    let c = fd.now.types.at(t.ct)
+    // A formal relative pointer: one that is not merely a hint.
+    t.rel = c.flags & (types.T_PTRREL | types.T_HAS_STRIPPED) == types.T_PTRREL
+    t.set_target(fd, if t.rel { c.parent } else { c.elem })
+}
+/// `initAlternateForm`: take a relative pointer for a plain one.
+fn AddTree.other_form(mut t: AddTree, fd: ir.Traced) {
+    t.rel = false
+    t.set_target(fd, fd.now.types.at(t.ct).elem)
+}
+priv fn AddTree.set_target(mut t: AddTree, fd: ir.Traced, to: u32) {
+    t.to = to
+    let b = fd.now.types.at(to)
+    t.size = if b.has(types.T_VARIABLE_LENGTH) { 0 } else { units(fd, t.ct, b.align_size.to_i64()).to_i32() }
+    t.degenerate = b.align_size.to_i64() <= fd.now.types.at(t.ct).word.to_i64() && b.align_size > 0
+    t.keep_products = false
+    t.unit = if fd.now.is_recorded() && !t.rel && !t.degenerate { expr.unit_of(fd.now, t.ct) } else { 0 }
+    t.clear(fd)
+}
+/// `getAddressOffset` of the relative pointer.
+priv fn AddTree.rel_offset(t: AddTree, fd: ir.Traced) -> u64 { units(fd, t.ct, fd.now.types.at(t.ct).offset.to_i64()).to_u64() }
+priv fn AddTree.clear(mut t: AddTree, fd: ir.Traced) {
+    t.mult_sum = 0
+    t.other_sum = if t.rel { t.rel_offset(fd) & t.mask } else { 0 }
+    t.biggest = 0
+    t.multiple.clear()
+    t.other.clear()
+    t.correct = 0
+    t.offset = 0
+    t.valid = true
+    t.distributed = false
+    t.is_sub = false
+    t.distribute = ir.NONE
+    t.lone = ir.NONE
+}
+@inline
+priv fn rest(v: i64, size: i32) -> i64 { if size == 0 { v } else { v % size.to_i64() } }
+
+/// `checkMultTerm`: true if the product, or the sum it multiplies, has no multiple of the size in it.
+priv fn AddTree.product(mut t: AddTree, fd: ir.Traced, vn: u32, op: u32, factor: u64) -> bool {
+    let term = fd.arg(op, 0)
+    let c = fd.v(fd.arg(op, 1))
+    if fd.v(term).is_free() { t.valid = false; return false }
+    if !c.is_constant() {
+        if factor > t.biggest.to_u64() { t.biggest = factor.to_u32() }
+        return true
+    }
+    let val = c.off(fd.plain()).wrapping_mul(factor) & t.mask
+    let sval = num.sext_bit(val, fd.v(vn).size * 8 - 1)
+    if rest(sval, t.size) == 0 {
+        if factor != 1 { t.distributed = true }
+        t.multiple.push((term, sval))
+        return false
+    }
+    if t.size != 0 && val >= t.size.to_u64() { t.valid = false; return false }
+    if !t.keep_products {
+        let sum = fd.v(term).def
+        if sum != ir.NONE && fd.o(sum).code == ir.opc.INT_ADD {
+            if t.distribute == ir.NONE { t.distribute = op }
+            return t.span(fd, sum, val)
+        }
+    }
+    let size = if sval < 0 { 0u64.wrapping_sub(sval.to_u64()).to_u32() } else { sval.to_u32() }
+    if size > t.biggest { t.biggest = size }
+    true
+}
+/// There is more than one constant.
+priv fn AddTree.many(mut t: AddTree, fd: ir.Traced) { if t.lone != ir.NONE { let _ = fd.v(t.lone).off(fd.plain()) }; t.lone = ir.NONE; t.unit = 0 }
+/// `checkTerm` for a constant and a target without components: with a rest nothing comes of it, whatever the value is.
+priv fn AddTree.unit_term(mut t: AddTree, fd: ir.Traced, vn: u32) -> bool {
+    let v = fd.v(vn)
+    if !v.has_none(fd.plain(), t.unit - 1) {
+        t.other_sum = t.other_sum.wrapping_add(v.passed_on()) & t.mask
+        return true
+    }
+    let _ = v.equals(fd.plain(), 0)
+    let first = t.lone == ir.NONE && t.mult_sum == 0
+    t.mult_sum = t.mult_sum.wrapping_add(v.passed_on()) & t.mask
+    if first { t.lone = vn } else { let _ = v.off(fd.plain()); t.many(fd) }
+    false
+}
+/// `checkTerm`: the same for any term.
+priv fn AddTree.term(mut t: AddTree, fd: ir.Traced, vn: u32, factor: u64) -> bool {
+    if vn == t.ptr { return false }
+    let v = fd.v(vn)
+    if v.is_constant() {
+        if t.unit != 0 && factor == 1 { return t.unit_term(fd, vn) }
+        let val = v.off(fd.plain()).wrapping_mul(factor)
+        if t.lone != ir.NONE { t.many(fd) }
+        if rest(num.sext_bit(val, v.size * 8 - 1), t.size) != 0 {
+            if factor != 1 { let m = fd.now.types.at(t.to).meta; if m == types.TYPE_ARRAY || m == types.TYPE_STRUCT { t.distributed = true } }
+            t.other_sum = t.other_sum.wrapping_add(val) & t.mask
+            return true
+        }
+        if factor != 1 { t.distributed = true }
+        t.mult_sum = t.mult_sum.wrapping_add(val) & t.mask
+        return false
+    }
+    if v.is_written() {
+        let c = fd.o(v.def).code
+        if c == ir.opc.INT_ADD { return t.span(fd, v.def, factor) }
+        if c == ir.opc.COPY { t.valid = false; return false }
+        if c == ir.opc.INT_MULT { return t.product(fd, vn, v.def, factor) }
+    } else { if v.is_free() { t.valid = false; return false } }
+    // The original compares all 64 bits and then keeps 32.
+    if factor > t.biggest.to_u64() { t.biggest = factor.to_u32() }
+    true
+}
+/// `spanAddTree`: the same for both terms of a sum.
+priv fn AddTree.span(mut t: AddTree, fd: ir.Traced, op: u32, factor: u64) -> bool {
+    let a = fd.arg(op, 0)
+    let b = fd.arg(op, 1)
+    let one = t.term(fd, a, factor)
+    if !t.valid { return false }
+    let two = t.term(fd, b, factor)
+    if !t.valid { return false }
+    if t.rel && (t.mult_sum != 0 || t.other_sum >= t.size.to_i64().to_u64() || t.multiple.len() > 0) { t.valid = false; return false }
+    if one && two { return true }
+    if one { t.other.push(a) }
+    if two { t.other.push(b) }
+    false
+}
+/// `calcSubtype`: whether the sum points to a component of what the pointer points to, and which.
+priv fn AddTree.find_component(mut t: AddTree, mut fd: ir.Traced) {
+    let sum = t.mult_sum.wrapping_add(t.other_sum) & t.mask
+    let meta = fd.now.types.at(t.to).meta
+    if t.size == 0 || sum < t.size.to_i64().to_u64() { t.offset = sum } else {
+        let s = num.sext_bit(sum, t.ptr_size * 8 - 1) % t.size.to_i64()
+        t.offset = if s >= 0 { s.to_u64() } else { if meta == types.TYPE_STRUCT && t.biggest != 0 && t.mult_sum == 0 { sum } else { (s + t.size.to_i64()).to_u64() } }
+    }
+    t.correct = t.other_sum
+    t.mult_sum = sum.wrapping_sub(t.offset) & t.mask
+    if t.other.len() == 0 {
+        if t.mult_sum == 0 && t.multiple.len() == 0 { t.valid = false; return }
+        t.is_sub = false
+    } else {
+        let word = fd.now.types.at(t.ct).word.to_i64()
+        if meta == types.TYPE_SPACEBASE || meta == types.TYPE_STRUCT {
+            let bytes = (if meta == types.TYPE_STRUCT { num.sext_bit(t.offset, t.ptr_size * 8 - 1) } else { t.offset.to_i64() }).wrapping_mul(word)
+            let extra: Option<i64> = .None
+            if t.biggest != 0 { extra = nearest_array(mut fd, t.to, bytes, t.biggest) }
+            if extra.is_none() { extra = component_offset(mut fd, t.to, bytes) }
+            if extra.is_none() && meta == types.TYPE_SPACEBASE && t.biggest == 0 { extra = nearest_array(mut fd, t.to, bytes, 1) }
+            if extra.is_none() {
+                if meta == types.TYPE_SPACEBASE || bytes < 0 || bytes >= fd.now.types.at(t.to).size.to_i64() { t.valid = false; return }
+                extra = .Some(0)
+            }
+            let more = ((extra ?? 0) / word).to_u64()
+            t.offset = t.offset.wrapping_sub(more) & t.mask
+            t.correct = t.correct.wrapping_sub(more) & t.mask
+            if meta == types.TYPE_STRUCT && t.rel && t.offset == t.rel_offset(fd) && !fd.now.types.through_parent(t.ct, 0) { t.valid = false; return }
+            t.is_sub = true
+        } else { if meta == types.TYPE_ARRAY {
+            t.is_sub = true
+            t.correct = t.correct.wrapping_sub(t.offset) & t.mask
+            t.offset = 0
+        } else { t.valid = false } }
+    }
+    if t.rel {
+        t.offset = t.offset.wrapping_sub(t.rel_offset(fd)) & t.mask
+        t.correct = t.correct.wrapping_sub(t.rel_offset(fd)) & t.mask
+    }
+}
+/// `buildMultiples`: the index of the PTRADD, or `NONE`.
+priv fn AddTree.index(mut t: AddTree, mut fd: ir.Traced) -> u32 fails { ir.Lowlevel } {
+    let c = if t.size == 0 { 0 } else { (num.sext_bit(t.mult_sum, t.ptr_size * 8 - 1) / t.size.to_i64()).to_u64() & t.mask }
+    let r = if c == 0 { ir.NONE } else { fd.new_constant(t.ptr_size, c) }
+    if r != ir.NONE && t.lone != ir.NONE { fd.now.is_quotient(r, t.lone, t.size.to_i64().to_u64()) }
+    for m in t.multiple {
+        let factor = if t.size == 0 { 0 } else { (m.1 / t.size.to_i64()).to_u64() & t.mask }
+        let vn = m.0
+        if factor != 1 {
+            let k = fd.new_constant(t.ptr_size, factor)
+            vn = fd.now.ops[fd.new_op_before(t.base, ir.opc.INT_MULT, vn, k, ir.NONE)?].out  // unrecorded: just made
+        }
+        r = if r == ir.NONE { vn } else { fd.now.ops[fd.new_op_before(t.base, ir.opc.INT_ADD, vn, r, ir.NONE)?].out }  // unrecorded: just made
+    }
+    r
+}
+/// `buildExtra`: the sum of what is left over, or `NONE`.
+priv fn AddTree.left_over(mut t: AddTree, mut fd: ir.Traced) -> u32 fails { ir.Lowlevel } {
+    let r = ir.NONE
+    for vn in t.other {
+        if fd.v(vn).is_constant() { t.correct = t.correct.wrapping_sub(fd.v(vn).off(fd.plain())); continue }
+        r = if r == ir.NONE { vn } else { fd.now.ops[fd.new_op_before(t.base, ir.opc.INT_ADD, vn, r, ir.NONE)?].out }  // unrecorded: just made
+    }
+    t.correct &= t.mask
+    if t.correct != 0 {
+        let c = fd.new_constant(t.ptr_size, 0u64.wrapping_sub(t.correct) & t.mask)
+        r = if r == ir.NONE { c } else { fd.now.ops[fd.new_op_before(t.base, ir.opc.INT_ADD, c, r, ir.NONE)?].out }  // unrecorded: just made
+    }
+    r
+}
+/// `buildDegenerate`: a pointer to single units makes every sum a PTRADD.
+priv fn AddTree.build_flat(t: AddTree, mut fd: ir.Traced, mut list: Vec<u32>) -> bool fails { ir.Lowlevel } {
+    if fd.now.types.at(t.to).align_size.to_i64() < fd.now.types.at(t.ct).word.to_i64() { return false }
+    if fd.now.types.at(expr.def_type(fd, fd.o(t.base).out)).meta != types.TYPE_PTR { return false }
+    let slot = fd.get_slot(t.base, t.ptr)
+    list.clear()
+    list.push(t.ptr)
+    list.push(fd.arg(t.base, 1 - slot))
+    list.push(fd.new_constant(fd.now.types.at(t.ct).size.to_u32(), 1))
+    fd.op_set_all_input(t.base, list)?
+    fd.op_set_opcode(t.base, ir.opc.PTRADD)
+    true
+}
+/// `spanAddTree` from the top, once more without looking into products if that was of no use, and then `calcSubtype`.
+priv fn AddTree.survey(mut t: AddTree, mut fd: ir.Traced, stop: bool) {
+    let _ = t.span(fd, t.base, 1)
+    if stop && !t.valid { return }
+    if t.distribute != ir.NONE && !t.distributed {
+        t.clear(fd)
+        t.keep_products = true
+        let _ = t.span(fd, t.base, 1)
+    }
+    t.find_component(mut fd)
+}
+/// `AddTreeState::apply`: true if something was changed.
+fn AddTree.apply(mut t: AddTree, mut fd: ir.Traced) -> bool fails { ir.Lowlevel } {
+    if t.degenerate { return t.build_flat(mut fd, mut t.other)? }
+    t.survey(mut fd, true)
+    if !t.valid { return false }
+    // Not in the original, where nothing has this size.
+    if t.mult_sum != 0 && fd.now.types.at(t.to).align_size == ir.OPEN_SIZE && num.sext_bit(t.mult_sum, t.ptr_size * 8 - 1) < 0 { return false }
+    while t.valid && t.distribute != ir.NONE {
+        let op = t.distribute
+        if !fd.distribute_int_mult_add(op)? { t.valid = false; break }
+        let _ = fd.collapse_int_mult_mult(fd.arg(op, 0))?
+        let _ = fd.collapse_int_mult_mult(fd.arg(op, 1))?
+        t.clear(fd)
+        t.survey(mut fd, false)
+    }
+    if !t.valid {
+        fd.warning_header("Problems distributing in pointer arithmetic at ${fd.show_addr(fd.op_addr(t.base))}")
+        return true
+    }
+    t.build(mut fd)?
+    true
+}
+/// `((TypePointer *)ptr->getType())->getPtrTo()->getSize()`. The type can be a union that has a pointer in it, or a part of one. The
+/// original takes it for a pointer all the same, and what it reads is no accident: the first thing in a part is the plain type that
+/// stands for it, in an array its element, and in a union or structure the list of members, where the length of the first one's name
+/// lies in the place of the size.
+priv fn pointee_size(fd: ir.Traced, ty: u32) -> i32 {
+    let t = fd.now.types.at(ty)
+    match t.kind {
+        .Union | .Struct => if t.fields.is_empty() { -1 } else { t.fields[0].name.len().to_i64().to_i32() },
+        .PartialUnion | .PartialStruct => fd.now.types.at(t.stripped).size,
+        _ => if t.elem == types.NONE { -1 } else { fd.now.types.at(t.elem).size },
+    }
+}
+/// `buildTree`: the PTRADD, the PTRSUB and what is added to them, in place of the sum.
+priv fn AddTree.build(mut t: AddTree, mut fd: ir.Traced) fails { ir.Lowlevel } {
+    let index = t.index(mut fd)?
+    let extra = t.left_over(mut fd)?
+    let last = ir.NONE
+    let at = t.ptr
+    fd.see_state()
+    let spread = (fd.now.flags & ir.ff.TYPERECOVERY_EXCEEDED) != 0
+    if index != ir.NONE {
+        last = fd.new_op_before(t.base, ir.opc.PTRADD, t.ptr, index, fd.new_constant(t.ptr_size, t.size.to_i64().to_u64()))?
+        let ty = fd.ty(t.ptr)
+        if fd.now.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+            if pointee_size(fd, ty) == fd.now.types.at(t.to).size { expr.force_union_choice(mut fd.now, ty, -1, last, 0) }
+            else { let _ = expr.inherit_union_choice(mut fd.now, ty, last, 0, t.base, t.slot.to_i32()) }
+        }
+        if spread { spread_type(mut fd, last, t.better)? }
+        at = fd.o(last).out
+    }
+    if t.is_sub {
+        last = fd.new_op_before(t.base, ir.opc.PTRSUB, at, fd.new_constant(t.ptr_size, t.offset), ir.NONE)?
+        let ty = fd.ty(at)
+        if fd.now.types.at(ty).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd.now, ty, last, 0, t.base, t.slot.to_i32()) }
+        if spread { spread_type(mut fd, last, t.better)? }
+        if t.size != 0 { fd.op_set_stop_type_propagation(last) }
+        at = fd.o(last).out
+    }
+    if extra != ir.NONE { last = fd.new_op_before(t.base, ir.opc.INT_ADD, at, extra, ir.NONE)? }
+    if last == ir.NONE { fd.warning("ptrarith problems", fd.op_addr(t.base)); return }
+    fd.op_set_output(last, fd.o(t.base).out)?
+    fd.op_destroy(t.base)
+}
+/// `assignPropagatedType`: give the output of a new PTRADD or PTRSUB the type that follows from its pointer.
+priv fn spread_type(mut fd: ir.Traced, op: u32, better: bool) fails { ir.Lowlevel } {
+    let ty = fd.read_type(fd.arg(op, 0), op)
+    let now = pointer_after(mut fd, ty, op)
+    if now == ir.NONE && better { now = beyond_container(fd, ty, op) }
+    if now != ir.NONE { let _ = fd.update_type(fd.o(op).out, now) }
+}
+/// A pointer to a member of a structure, whole members further on and so outside of the structure: a plain pointer to such a member, or `NONE` if `op` is
+/// something else. The original gives it no type. Then the PTRSUB behind it is wrong whatever it says, `ptrsubundo` takes it back, and `ptrarith` makes it again.
+priv fn beyond_container(fd: ir.Traced, ty: u32, op: u32) -> u32 {
+    let t = fd.now.types.at(ty)
+    if !(t.kind is .PointerRel) || t.stripped == ir.NONE || fd.o(op).code != ir.opc.PTRADD || !fd.v(fd.arg(op, 1)).is_constant() { return ir.NONE }
+    let size = fd.now.types.at(t.elem).align_size
+    if size > 0 && fd.v(fd.arg(op, 2)).off(fd.plain()) == size.to_i64().to_u64() / t.word.to_u64() { t.stripped } else { ir.NONE }
+}
+/// `propagateType` of PTRADD and PTRSUB from input 0 to the output: the type of the pointer after the op, or `NONE`.
+@overflow(wrap)
+fn pointer_after(mut fd: ir.Traced, ty: u32, op: u32) -> u32 {
+    if fd.now.types.at(ty).meta != types.TYPE_PTR { return ir.NONE }
+    let sub = fd.o(op).code == ir.opc.PTRSUB
+    let c = fd.v(fd.arg(op, 1))
+    let at = ty
+    let parent = types.NONE
+    let parent_off: i64 = 0
+    // 0 for adding nothing, 1 for a constant, 3 for an index.
+    let how: u32 = 3
+    if fd.now.is_recorded() && !sub && c.is_constant() && !fd.v(fd.arg(op, 0)).is_spacebase() {
+        // Whole elements further on is a pointer of the same type.
+        let unit = expr.unit_of(fd.now, ty)
+        if unit != 0 && fd.v(fd.arg(op, 2)).has_none(fd.plain(), unit - 1) { return ty }
+    }
+    if sub || c.is_constant() {
+        let off = if sub { c.off(fd.plain()) } else { (c.off(fd.plain()) * fd.v(fd.arg(op, 2)).off(fd.plain())) & num.mask(c.size) }
+        how = if off == 0 { 0 } else { 1 }
+        let left = off.to_i64() * fd.now.types.at(ty).word.to_i64()
+        loop {
+            let s = step_down(mut fd, at, left, !sub)
+            at = s.ty
+            left = s.off
+            if s.parent != types.NONE { parent = s.parent; parent_off = s.parent_off }
+            if at == types.NONE || left == 0 { break }
+        }
+    } else {
+        let size = fd.now.types.at(fd.now.types.at(ty).elem).align_size
+        if size != 0 && fd.v(fd.arg(op, 2)).off(fd.plain()) % size.to_i64().to_u64() != 0 { return ir.NONE }
+    }
+    if parent != types.NONE {
+        let to = if at == types.NONE { fd.now.types.base(1, types.TYPE_UNKNOWN) } else { fd.now.types.at(at).elem }
+        at = fd.now.types.pointer_relative(parent, to, parent_off.to_i32())
+    }
+    if at == types.NONE { return if how == 0 { ty } else { ir.NONE } }
+    if fd.v(fd.arg(op, 0)).is_spacebase() && fd.now.types.at(fd.now.types.at(at).elem).meta == types.TYPE_SPACEBASE {
+        let size = fd.now.types.at(at).size
+        let word = fd.now.types.at(at).word
+        let to = fd.now.types.base(1, types.TYPE_UNKNOWN)
+        at = fd.now.types.pointer(size, to, word)
+    }
+    at
+}
+
+// ---- What a pointer points to, also into a scope
+
+/// `Datatype::nearestArrayedComponent`: how far into an array that is near `off` the offset is.
+priv fn nearest_array(mut fd: ir.Traced, ty: u32, off: i64, hint: u32) -> Option<i64> {
+    if fd.now.types.at(ty).kind is .Spacebase { return scope_array(mut fd, ty, off, hint) }
+    fd.now.types.nearest_array(ty, off, hint)
+}
+/// `getSubType`: how far into a component `off` is.
+priv fn component_offset(mut fd: ir.Traced, ty: u32, off: i64) -> Option<i64> {
+    let s = if fd.now.types.at(ty).kind is .Spacebase { scope_component(mut fd, ty, off) } else { fd.now.types.sub_type(ty, off) }
+    if s.ty == types.NONE { .None } else { .Some(s.off) }
+}
+/// `TypePointer::downChain`.
+priv fn step_down(mut fd: ir.Traced, ty: u32, off: i64, wrap: bool) -> types.Step {
+    let p = fd.now.types.at(ty)
+    if !(fd.now.types.at(p.elem).kind is .Spacebase) { return fd.now.types.down_chain(ty, off, wrap) }
+    let size = p.size
+    let word = p.word
+    let to = p.elem
+    // A scope has no size, so an offset into it never wraps.
+    let s = scope_component(mut fd, to, off)
+    if s.ty == types.NONE { return types.Step { ty: types.NONE, off } }
+    types.Step { ty: fd.now.types.pointer_strip_array(size, s.ty, word), off: s.off }
+}
+
+// ---- Pushing a pointer down
+
+/// `collectDuplicateNeeds`: ops that compute `vn` alone and have to be made anew for each reader.
+priv fn collect_duplicates(fd: ir.Traced, start: u32, mut list: Vec<u32>) {
+    let vn = start
+    loop {
+        let v = fd.v(vn)
+        if !v.is_written() || v.is_auto_live() || fd.lone_descend(vn) == ir.NONE { return }
+        let c = fd.o(v.def).code
+        if c == ir.opc.INT_ZEXT || c == ir.opc.INT_SEXT || c == ir.opc.INT_2COMP { list.push(v.def) }
+        else { if c != ir.opc.INT_MULT { return }; if fd.v(fd.arg(v.def, 1)).is_constant() { list.push(v.def) } }
+        vn = fd.arg(v.def, 0)
+    }
+}
+/// `duplicateNeed`: a copy of an op for each reader of its output.
+fn duplicate(mut fd: ir.Traced, op: u32) fails { ir.Lowlevel } {
+    let out = fd.o(op).out
+    let from = fd.arg(op, 0)
+    let n = fd.o(op).num_input()
+    let code = fd.o(op).code
+    loop {
+        let it = fd.begin_descend(out)
+        let user = fd.reader(it)
+        let slot = fd.get_slot(user, out)
+        let now = fd.new_op(n, fd.op_addr(op))
+        let v = fd.v(out)
+        let made = if v.is_addr_tied() || fd.space_kind(v.space) == ir.sk.INTERNAL { fd.new_unique_out(v.size, now)? } else { fd.new_varnode_out(v.size, v.at(fd.plain()), now)? }
+        let _ = fd.update_type(made, fd.ty(out))
+        fd.op_set_opcode(now, code)
+        fd.op_set_input(now, from, 0)?
+        if n > 1 { fd.op_set_input(now, fd.arg(op, 1), 1)? }
+        fd.op_set_input(user, made, slot)?
+        fd.op_insert_before(now, user)
+        if fd.no_descend(out) { break }
+    }
+    fd.op_destroy(op)
+}
+/// `(p + a) + b` to `p + (a + b)`, for every sum that reads `p + a`.
+pub fn rule_pushptr(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !types_started(fd) { return 0 }
+    let (slot, how) = pointer_sum(fd, mut w, op)
+    if how != 1 { return 0 }
+    let ptr = fd.arg(op, slot)
+    let out = fd.o(op).out
+    let other = fd.arg(op, 1 - slot)
+    let list = std.mem.take(mut w.a)
+    list.clear()
+    if fd.lone_descend(out) == ir.NONE { collect_duplicates(fd, other, mut list) }
+    while !fd.no_descend(out) {
+        let user = fd.reader(fd.begin_descend(out))
+        let rest = fd.arg(user, 1 - fd.get_slot(user, out))
+        let sum = fd.new_op(2, fd.op_addr(user))
+        fd.op_set_opcode(sum, ir.opc.INT_ADD)
+        let now = fd.new_unique_out(fd.v(rest).size, sum)?
+        fd.op_set_input(user, ptr, 0)?
+        fd.op_set_input(user, now, 1)?
+        fd.op_set_input(sum, rest, 0)?
+        fd.op_set_input(sum, other, 1)?
+        fd.op_insert_before(sum, user)
+    }
+    if !fd.v(out).is_auto_live() { fd.op_destroy(op) }
+    for x in list { duplicate(mut fd, x)? }
+    w.a = move list
+    1
+}
+
+// ---- LOAD and STORE at a known place
+
+/// `correctSpacebase`: the space `vn` is the base of, if it lives in `space`, or `NONE`.
+priv fn base_of(fd: ir.Traced, vn: u32, space: u32) -> u32 fails { ir.Lowlevel } {
+    let v = fd.v(vn)
+    if !v.is_spacebase() { return ir.NONE }
+    if v.is_constant() { return space }
+    if !v.is_input() { return ir.NONE }
+    for i in 0..fd.now.spaces.len() {
+        for p in fd.now.spaces[i].bases { if p.size == v.size && p.space == v.space && p.offset == v.off(fd.plain()) { return if fd.now.spaces[i].contain == space { i.to_u32() } else { ir.NONE } } }
+    }
+    fail ir.Lowlevel { why: "Unable to find entry for spacebase register" }
+}
+/// `checkSpacebase`: the space and offset that a LOAD or STORE reaches, in units of the space; the space is `NONE` if unknown.
+priv fn known_place(fd: ir.Traced, op: u32) -> ir.Addr fails { ir.Lowlevel } {
+    let space = fd.v(fd.arg(op, 0)).off(fd.plain()).to_u32()
+    let at = fd.arg(op, 1)
+    let v = fd.v(at)
+    if v.is_written() && !v.is_spacebase() && fd.o(v.def).code == ir.opc.INT_ADD && !fd.v(fd.arg(v.def, 0)).is_spacebase() && !fd.v(fd.arg(v.def, 1)).is_spacebase() {
+        // By far the most frequent: a sum that has nothing to do with the stack.
+        return ir.Addr {}
+    }
+    if v.is_written() && fd.o(v.def).code == ir.opc.SEGMENTOP {
+        at = fd.arg(v.def, 2)
+        if fd.v(at).is_constant() { return ir.Addr {} }
+    } else { if v.is_constant() { return ir.Addr { space, offset: v.off(fd.plain()) } } }
+    let base = base_of(fd, at, space)?
+    if base != ir.NONE { return ir.Addr { space: base, offset: 0 } }
+    let add = fd.v(at).def
+    if add == ir.NONE || fd.o(add).code != ir.opc.INT_ADD { return ir.Addr {} }
+    for i in 0..2u64 {
+        base = base_of(fd, fd.arg(add, i), space)?
+        if base == ir.NONE { continue }
+        let c = fd.v(fd.arg(add, 1 - i))
+        if c.is_constant() { return ir.Addr { space: base, offset: c.off(fd.plain()) } }
+        // The original gives up here if input 0 is a base, and tries input 1 only if not.
+        if i == 0 { return ir.Addr {} }
+    }
+    ir.Addr {}
+}
+/// A LOAD from a known place is a COPY.
+pub fn rule_loadvarnode(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let at = known_place(fd, op)?
+    if at.is_invalid() { return 0 }
+    let out = fd.o(op).out
+    at.offset = at.offset.wrapping_mul(fd.now.spaces[at.space].word_size.to_u64())
+    let now = fd.new_varnode(fd.v(out).size, at)?
+    fd.op_set_input(op, now, 0)?
+    fd.op_remove_input(op, 1)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    if fd.is_spacebase_placeholder(out) {
+        fd.clear_spacebase_placeholder(out)
+        let user = fd.lone_descend(out)
+        if user != ir.NONE {
+            let call = fd.get_call_specs(user)
+            if call != ir.NONE { resolve_stack_offset(mut fd, call, out)? }
+        }
+    }
+    1
+}
+/// `FuncCallSpecs::resolveSpacebaseRelative`: the stack pointer at a call is known now.
+priv fn resolve_stack_offset(mut fd: ir.Traced, call: u32, vn: u32) fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let from = fd.v(fd.arg(fd.v(vn).def, 0))
+    let on_stack = fd.space_kind(from.space) == ir.sk.SPACEBASE
+    if !on_stack { fd.warning_header("This function may have set the stack pointer") }
+    fd.now.calls[call].stack_offset = from.off(fd.plain())
+    let op = fd.now.calls[call].op
+    let slot = fd.now.calls[call].placeholder
+    if slot >= 0 && fd.arg(op, slot.to_u64()) == vn {
+        fd.op_remove_input(op, slot.to_u64())
+        fd.now.calls[call].placeholder = -1
+        if fd.now.calls[call].input_active { fd.now.calls[call].input.free_placeholder() }
+        if fd.no_descend(vn) && fd.space_kind(fd.v(vn).space) == ir.sk.INTERNAL && fd.v(vn).is_written() { fd.op_destroy(fd.v(vn).def) }
+        fd.note_symbols()
+        return
+    }
+    if !fd.now.calls[call].proto.input_locked() { fail ir.Lowlevel { why: "Unresolved stack placeholder" } }
+    let i = fd.get_slot(op, vn) - 1
+    if i >= fd.now.calls[call].proto.ins.len() { fail ir.Lowlevel { why: "Stack placeholder does not line up with locked parameter" } }
+    let a = fd.now.calls[call].proto.ins[i].at
+    if a.space != from.space && on_stack { fail ir.Lowlevel { why: "Stack placeholder does not match locked space" } }
+    fd.now.calls[call].stack_offset = fd.wrap(from.space, from.off(fd.plain()).wrapping_sub(a.offset))
+    fd.note_symbols()
+}
+/// A STORE to a known place is a COPY to that place.
+pub fn rule_storevarnode(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let at = known_place(fd, op)?
+    if at.is_invalid() { return 0 }
+    let size = fd.v(fd.arg(op, 2)).size
+    at.offset = at.offset.wrapping_mul(fd.now.spaces[at.space].word_size.to_u64())
+    let _ = fd.new_varnode_out(size, at, op)?
+    fd.set_stack_store(fd.o(op).out)
+    // Heritage says in its next pass whether somebody else may read it.
+    if env.options.better.quiet_calls && fd.space_kind(at.space) == ir.sk.SPACEBASE && fd.v(fd.o(op).out).is_addr_tied() { fd.set_addr_force(fd.o(op).out) }
+    fd.op_remove_input(op, 1)
+    fd.op_remove_input(op, 0)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    if fd.op_is_store_unmapped(op) { fd.mark_not_mapped(at.space, at.offset, size.to_i32(), false) }
+    fd.op_collapse_indirects_for_copy(op, env.options.better.corrections)?
+    1
+}
+/// Where a variable of up to 16 bytes may begin that a write of `size` bytes, which begins between `min` and `max`, has a byte of. The original asks only where the write begins:
+/// four bytes from -0x1c on reach a variable at -0x1a too (88dc90 and 18077c0 of node.exe).
+fn reached(min: u64, max: u64, size: u32) -> (u64, u64) { let end = max.wrapping_add((size - 1).to_u64()); (if min > 15 { min - 15 } else { 0 }, if end < max { std.u64.MAX } else { end }) }
+/// Remove INDIRECTs around an op that turned out not to reach their place.
+@inline
+pub fn rule_aliasupdate(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.op_has_alias_update(op) { return 0 }
+    // unrecorded: the rule applies
+    let guard = ir.StackGuard {}
+    for g in fd.now.heritage.store_guards { if g.op == op { guard = g; break } }
+    if env.options.better.corrections && guard.op != ir.NONE { let r = reached(guard.min, guard.max, fd.v(fd.arg(op, 2)).size); guard.min = r.0; guard.max = r.1 }
+    fd.now.op_collapse_indirects_for_alias(op, { a => guard.op == ir.NONE || (a.space == guard.space && a.offset >= guard.min && a.offset <= guard.max) })?
+    1
+}

@@ -1,0 +1,161 @@
+namespace pdb
+
+// What a PDB says about one address: names, the function that starts there and its type, or the data. Several symbols can name
+// one address, and which name wins depends on the order in which Ghidra takes them up: global data, public symbols, then the
+// symbols of each module. Ported from the symbol appliers and DefaultPdbApplicator.createSymbol.
+
+pub struct Name {
+    /// With its scopes: `Foo::bar`.
+    pub text: str
+    pub scoped: bool = false
+}
+
+/// Everything known about an address.
+pub struct About {
+    pub rva: u32 = 0
+    /// All its names, and which of them is the one to show. `NONE` without any.
+    pub names: Vec<Name> = []
+    pub primary: u32 = NONE
+    /// A function starts here.
+    pub is_function: bool = false
+    /// Its type's record, or 0; and the record of its symbol.
+    pub type_index: u32 = 0
+    pub symbol: Place = Place {}
+    pub size: u32 = 0
+    /// It never returns.
+    pub no_return: bool = false
+    /// It only jumps to the function at this address.
+    pub thunk_of: u32 = 0
+    /// The record of the type of the data here, or 0.
+    pub data_type: u32 = 0
+    /// Where each name is in `names`, once there are many: linkers put functions with the same code at one address, thousands of them.
+    places: Map<str, u32> = Map.new()
+    /// Names with a longer part than this are left out.
+    longest: u64 = std.u64.MAX
+    /// Names and types were set from a function's symbol.
+    settled: bool = false
+}
+
+pub fn About.name(a: About) -> str { if a.primary == NONE { "" } else { a.names[a.primary].text.clone() } }
+/// The name that the compiler gave, which says more than the plain one: parameters, for functions of one name.
+pub fn About.mangled(a: About) -> str { for n in a.names { if n.text.starts_with("?") { return n.text.clone() } }; "" }
+
+const MANY: u32 = 16
+/// Give the address another name. `types` says that a function's type was just set, whose name then counts more than any other.
+priv fn About.call(mut a: About, path: Vec<str>, types: bool) {
+    for q in path { if q.len() > a.longest { return () } }
+    let text = std.text.join(path, "::")
+    let i: u32 = 0
+    let len = a.names.len().to_u32()
+    if len <= MANY { while i < len && a.names[i].text != text { i += 1 } } else {
+        if a.places.len() == 0 { for k in 0..len { a.places.insert(a.names[k].text.clone(), k) } }
+        i = a.places.lookup(text) ?? len
+        if i == len { a.places.insert(text.clone(), len) }
+    }
+    let first = if a.primary == NONE || types { true } else if a.is_function && a.settled { false } else {
+        let old = a.names[a.primary]
+        let last = path[path.len() - 1]
+        // A name with scopes, or a mangled one, stays; but a mangled one replaces a plain one.
+        if old.scoped && !(last.starts_with("??_7") || last.starts_with("??_8")) { false } else if old.text.starts_with("?") { false } else { path.len() > 1 || last.starts_with("?") }
+    }
+    if i == len { a.names.push(Name { text: move text, scoped: path.len() > 1 }) }
+    if first { a.primary = i }
+}
+
+priv fn clean_path(name: str) -> Vec<str> { let n = if name.starts_with("[thunk]:") { name[8..].clone() } else { name.clone() }; if n.len() == 0 { return [""] }; [clean_name(q) for q in split_name(n)] }
+
+/// A function's name. Where it only says that the namespace has no name, its class knows which one it is.
+priv fn Pdb.function_path(p: Pdb, d: [u8], mut m: dmang.Symbol, name: str, class: u32) -> Vec<str> fails { Bad } {
+    let path = split_name(name)
+    if class != 0 && !is_simple(class) && (name.starts_with("`anonymous namespace'") || name.starts_with("anonymous-namespace")) {
+        let buf = std.bytes.Bytes.new()
+        let r = p.types.record(p.msf, d, class, mut buf)?
+        if is_tag(u16_at(r, 0)?) {
+            let g = read_tag(r)?
+            // Ghidra compares cleaned names with others as they are, so a space in a scope keeps the name from being mended.
+            let inside = [clean_name(q) for q in type_path(mut m, tame(g.name.of(r)), g.unique.of(r))]
+            if inside.len() + 1 == path.len() {
+                let same = true
+                for i in 1..inside.len() { if inside[i] != path[i] { same = false } }
+                if same { path[0] = inside[0].clone() }
+            }
+        }
+    }
+    [clean_name(underscores(q)) for q in path]
+}
+
+/// Take in one symbol of the global records or a module.
+priv fn Pdb.note(p: Pdb, d: [u8], mut m: dmang.Symbol, x: Place, mut a: About, mut buf: std.bytes.Bytes) fails { Bad } {
+    let r = p.symbol(d, x.module, x.at, mut buf)?
+    let s = read_symbol(r)?
+    let name = tame(s.name.of(r))
+    match s.kind {
+        S_GPROC32 | S_LPROC32 => {
+            let class: u32 = 0
+            let new = false
+            let is_type = false
+            if !is_simple(s.ty) {
+                let more = std.bytes.Bytes.new()
+                let t = p.types.record(p.msf, d, s.ty, mut more)?
+                let kind = u16_at(t, 0)?
+                is_type = kind == LF_PROCEDURE || kind == LF_MFUNCTION
+                if kind == LF_MFUNCTION { class = read_signature(t)?.class }
+            }
+            if !a.settled {
+                a.no_return = s.flags & 8 != 0
+                a.thunk_of = 0
+                if is_type { new = true; a.type_index = s.ty }
+            }
+            if a.symbol.at == 0 || !a.settled { a.symbol = x; a.size = s.size }
+            a.is_function = true
+            let path = p.function_path(d, mut m, name, class)?
+            if new { a.settled = true }
+            a.call(path, new)
+        }
+        S_THUNK32 => { a.is_function = true; if a.symbol.at == 0 { a.symbol = x; a.size = s.size }; a.call([clean_name(underscores(q)) for q in split_name(name)], false) }
+        S_LABEL32 => {
+            a.call(clean_path(name), false)
+            // Any flag says that this is code to be called.
+            if s.flags != 0 { a.is_function = true; if !a.settled { a.no_return = s.flags & 8 != 0 } }
+        }
+        S_TRAMPOLINE => {
+            let t = read_trampoline(r)?
+            a.is_function = true
+            if p.rva(d, t.to_section, t.to_offset) is .Some(to) { a.thunk_of = to }
+        }
+        S_COFFGROUP | S_PUB32 => a.call(clean_path(name), false),
+        _ => {
+            if !is_data(s.kind) { return () }
+            if x.inside && name.trim().len() == 0 { return () }
+            if a.data_type == 0 && !name.contains("`vftable'") { a.data_type = s.ty }
+            a.call(clean_path(name), false)
+        }
+    }
+}
+
+/// Reads addresses. One for each thread.
+/// `longest` is for comparing with Ghidra, which cannot hold a name longer than 2,000 characters; scopes count each on their own.
+pub struct Reader { pub longest: u64 = std.u64.MAX, demangler: dmang.Symbol, buf: std.bytes.Bytes = std.bytes.Bytes.new() }
+pub fn Reader.new() -> Reader { Reader { demangler: dmang.Symbol.new(dmang.Options {}) } }
+
+/// What is at `rva`. `known` are names it has already, such as that of an export, with the one to show first.
+pub fn Reader.about(mut q: Reader, p: Pdb, d: [u8], rva: u32, known: Vec<str>) -> About fails { Bad } {
+    let a = About { rva, longest: q.longest }
+    for k in known { a.call(clean_path(k), false) }
+    let mine: Vec<Place> = []
+    if p.places.len() > 0 {
+        let i = p.first_place(rva)
+        while i < p.places.len() && p.places[i].rva == rva { mine.push(p.places[i]); i += 1 }
+    } else if p.section_of(rva) is .Some((section, offset)) {
+        // Without the index only the module that the address came from is searched, and global data has to be public too.
+        if p.module_of(d, section, offset)? is .Some(m) {
+            let w = p.walk(m)
+            while p.next_symbol(d, mut w, mut q.buf)? is .Some((at, s)) { if names_address(s.kind) && s.section == section && s.offset == offset { mine.push(Place { rva, module: m, at }) } }
+        }
+    }
+    let i: u64 = 0
+    while i < mine.len() && mine[i].module == 0 { p.note(d, mut q.demangler, mine[i], mut a, mut q.buf)?; i += 1 }
+    if p.moved.size == 0 { if p.section_of(rva) is .Some((section, offset)) { for at in p.publics_at(d, section, offset)? { p.note(d, mut q.demangler, Place { rva, module: 0, at }, mut a, mut q.buf)? } } }
+    while i < mine.len() { p.note(d, mut q.demangler, mine[i], mut a, mut q.buf)?; i += 1 }
+    move a
+}

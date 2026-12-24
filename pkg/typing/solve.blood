@@ -1,0 +1,656 @@
+namespace typing
+
+// Which families of different functions are one, over the whole program.
+//
+// What counts as evidence: a value that is given to a parameter, or comes back as a result, is the same value on both sides. That says
+// that both sides mean the same type only if the function works with one type. Functions for any type (they free, copy, compare, fill)
+// and functions that the linker keeps once for several types do not, and one join over such an edge spreads to everything. So a
+// parameter is joined with what it is given only if all that it is given agrees, and nothing is joined that contradicts: see `agrees`.
+
+/// How bold to be, for measuring.
+@derive(Copy)
+pub struct Policy {
+    /// 0: nothing over calls. 1: all of it. 2: where all callers agree. 3: and where families that have nothing to do with each other yet
+    /// share `share` places with the function, if there are several.
+    pub calls: u32 = 3
+    pub share: u32 = 2
+    pub results: bool = true
+    /// Join the `this` of functions that only one table has.
+    pub tables: bool = true
+    pub globals: bool = true
+    /// Take the sizes that who frees and allocates says.
+    pub sizes: bool = true
+    /// Do not join the classes that call a function of their common base.
+    pub bases: bool = true
+    /// Join what comes out of calls through one slot of one family, and with the function that is there if the table is known.
+    pub virtuals: bool = true
+    pub rounds: u32 = 3
+    /// Remember why: `Solver.because`.
+    pub watch: bool = false
+}
+
+@derive(Copy)
+struct Span { at: u32 = 0, len: u32 = 0 }
+
+@derive(std.Default)
+pub struct Solver {
+    up: Vec<u32> = []
+    spans: Vec<Span> = []
+    /// What is at which place, by family. `Field.family` is not that here, but how many families of functions show it.
+    pool: Vec<Field> = []
+    /// What makes a family a class: the table at its start, or `NONE`; and the distance between two of them, or 0.
+    pub table: Vec<u32> = []
+    pub stride: Vec<u32> = []
+    /// How large it is, as whoever frees or allocates it says, or 0.
+    pub size: Vec<u32> = []
+    /// Known to be a mixture: it is joined with nothing and has no members.
+    bad: Vec<bool> = []
+    marks: Vec<u16> = []
+    /// Steps of 1, 2, 4 and 8 bytes from one to the next, as bits 1, 2, 4 and 8.
+    units: Vec<u8> = []
+    todo: Vec<(u32, u32)> = []
+    spare: Vec<Field> = []
+    /// With `watch`: joins of two families that both show 3 places or more, the two as they were, and why: 1 one place, 2 paths that meet, 3 one table, 4
+    /// one global, 5 a call, 6 a call through a table, and 10 more for what followed from another join.
+    pub watch: bool = false
+    pub because: Vec<(u32, u32, u32)> = []
+    why: u32 = 0
+    /// Joins refused inside of what was joined.
+    pub refused: u64 = 0
+    pub joined: u64 = 0
+    /// The number of the last join of each family, while calls are joined.
+    when: Vec<u64> = []
+    /// Parameters whose callers do not agree, by `slot_of`.
+    pub open: Set<u64> = Set.new()
+    /// The family of a parameter or result as the function itself sees it, `WAYS` for each function: ask `own_of`; and who is given to whom, in order.
+    own: Vec<u32> = []
+    pub edges: Vec<(u64, u32)> = []
+    /// Functions that free (even) and allocate (odd), as twice their position: in how many calls, how many of them can be checked, and how many of
+    /// these contradict.
+    pub sizers: Vec<(u64, u64, u64, u64)> = []
+    /// Families that go on behind the size they are freed with: a mistake inside of one function. With the size, and how far they go.
+    pub mixed: Vec<(u32, u32, u32)> = []
+}
+pub fn Solver.top(mut s: Solver, n: u32) -> u32 {
+    let x = n
+    while s.up[x] != x { s.up[x] = s.up[s.up[x]]; x = s.up[x] }
+    x
+}
+/// The same where nothing may be changed.
+@inline
+fn Solver.root(s: Solver, n: u32) -> u32 { let x = n; while s.up[x] != x { x = s.up[x] }; x }
+/// Of a parameter or result, by `slot_of`, or `NONE`.
+@inline
+fn Solver.own_of(s: Solver, slot: u64) -> u32 { let k = way_of(slot); if k < s.own.len() { s.own[k] } else { NONE } }
+/// Results stand behind the parameters.
+const WAYS: u64 = ARGUMENTS + 1
+@inline
+fn way_of(slot: u64) -> u64 { let n = slot & 0xff; if n < ARGUMENTS { (slot >> 8) * WAYS + n } else if n == RESULT.to_u64() { (slot >> 8) * WAYS + ARGUMENTS } else { 0xffff_ffff_ffff } }
+pub fn Solver.fields_of(s: Solver, root: u32) -> [Field] from { s } { let p = s.spans[root]; s.pool[p.at..p.at + p.len] }
+
+/// Something that is followed as a pointer.
+@inline
+fn is_pointer(f: Field) -> bool { f.size == 8 && f.marks & (FOLLOWED | CALLED) != 0 }
+/// Something that no pointer is.
+@inline
+fn is_plain(f: Field) -> bool { f.marks & (FLOAT | DOUBLE | COUNTED | NUMBERED) != 0 && f.marks & (FOLLOWED | CALLED) == 0 }
+
+/// Nobody follows it here, and it is only asked whether it is 0. Where another family has a pointer at this place, the two are more often two things than one: with
+/// this, of what pointers lead to in node.exe 518 are wrong in place of 565, and 65 in place of 176 are lost.
+@inline
+fn is_only_tested(f: Field) -> bool { f.marks & TESTED != 0 && f.marks & (FOLLOWED | CALLED) == 0 }
+
+/// Whether two families can be one: nothing that is a pointer in one is a number in the other, pointers do not overlap with something
+/// smaller, and they have the same table and size.
+fn Solver.agrees(s: Solver, a: u32, b: u32) -> bool {
+    if s.bad[a] || s.bad[b] || s.table[a] != NONE && s.table[b] != NONE && s.table[a] != s.table[b] || clash(s.marks[a], s.marks[b]) { return false }
+    if s.stride[a] > 8 && s.stride[b] > 8 && s.stride[a] != s.stride[b] { return false }
+    if s.size[a] != 0 && s.size[b] != 0 && s.size[a] != s.size[b] { return false }
+    for q in [(a, b), (b, a)] {
+        if s.size[q.0] != 0 && !s.fits_in(q.1, s.size[q.0]) { return false }
+        // A table is a pointer, whether somebody follows it here or not.
+        if s.table[q.0] != NONE && !s.may_have_table(q.1) { return false }
+    }
+    for q in [(a, b), (b, a)] { let n = s.stride[q.0]; let p = s.spans[q.1]; if n > 8 && p.len > 0 { let l = s.pool[p.at + p.len - 1]; if l.off >= n.to_i32() { return false } } }
+    let x = s.spans[a]
+    let y = s.spans[b]
+    let i: u32 = 0
+    let from: u32 = 0
+    while i < x.len {
+        let f = s.pool[x.at + i]
+        i += 1
+        if f.size > 8 { continue }
+        while from < y.len && s.pool[y.at + from].off + 16 <= f.off { from += 1 }
+        let j = from
+        while j < y.len {
+            let g = s.pool[y.at + j]
+            if g.off >= f.off + f.size.to_i32() { break }
+            j += 1
+            if g.off + g.size.to_i32() <= f.off || g.size > 8 { continue }
+            if is_pointer(f) && (g.off != f.off || g.size != 8 || is_plain(g) || is_only_tested(g)) && g.size <= 8 { return false }
+            if is_pointer(g) && (g.off != f.off || f.size != 8 || is_plain(f) || is_only_tested(f)) && f.size <= 8 { return false }
+            if g.size == f.size && g.off == f.off && g.size == 4 && (f.marks & FLOAT != 0 && g.marks & COUNTED != 0 || g.marks & FLOAT != 0 && f.marks & COUNTED != 0) { return false }
+        }
+    }
+    true
+}
+/// Whether nothing of a family lies behind `size`.
+fn Solver.fits_in(s: Solver, a: u32, size: u32) -> bool { let p = s.spans[a]; if p.len == 0 { return true }; let l = s.pool[p.at + p.len - 1]; l.off + l.size.to_i32() <= size.to_i32() }
+/// Whether what is at the start of a family can be a table: nothing but a pointer, as a whole, to something that nobody writes and that has nothing
+/// but pointers, and not the beginning of a list, whose end comes next.
+fn Solver.may_have_table(s: Solver, a: u32) -> bool {
+    let p = s.spans[a]
+    let table: u32 = NONE
+    for k in p.at..p.at + p.len {
+        let f = s.pool[k]
+        if f.off > 8 { break }
+        if f.off == 0 && f.size == 8 && f.value != NONE {
+            table = s.root(f.value)
+            if s.spans[table].len > 0 { let q = s.spans[table]; for i in q.at..q.at + q.len { let g = s.pool[i]; if g.how & WRITE != 0 || g.size != 8 { return false } } }
+        }
+        if f.off == 8 { if f.size == 8 && f.value != NONE && table != NONE && s.root(f.value) == table { return false }; continue }
+        if f.off + f.size.to_i32() <= 0 { continue }
+        // Two pointers are copied at once, and a byte of 0 is written by those who fill.
+        if f.off == 0 && f.size > 8 && f.size != TEXT_SIZE || f.how == (WRITE | PUT_NUMBER | PUT_ZERO) { continue }
+        if f.off != 0 || f.size != 8 || is_plain(f) { return false }
+    }
+    true
+}
+/// At how many places, not counting the first, both have something of the same size. The two counters of a `std::shared_ptr`, 4 bytes each behind a
+/// table, are the same for every type and say nothing, and what lies in front of an object belongs to the memory it is in.
+fn Solver.common(s: Solver, a: u32, b: u32) -> u32 { s.common_of(s.spans[a], s.spans[b]) }
+fn Solver.common_of(s: Solver, x: Span, y: Span) -> u32 {
+    let i: u32 = 0
+    let j: u32 = 0
+    let n: u32 = 0
+    let counters: u32 = 0
+    while i < x.len && j < y.len {
+        let f = s.pool[x.at + i]
+        let g = s.pool[y.at + j]
+        if f.off < g.off || (f.off == g.off && f.size < g.size) { i += 1; continue }
+        if f.off == g.off && f.size == g.size { if f.off > 0 { n += 1; if f.size == 4 && (f.off == 8 || f.off == 12) { counters += 1 } }; i += 1; j += 1; continue }
+        j += 1
+    }
+    if counters == 2 { n - 2 } else { n }
+}
+/// How far somebody goes, and at how many places from `from` on two have something of the same size.
+fn Solver.reach_of(s: Solver, x: Span) -> i32 { if x.len == 0 { 0 } else { let l = s.pool[x.at + x.len - 1]; l.off + l.size.to_i32() } }
+fn Solver.common_from(s: Solver, x: Span, y: Span, from: i32) -> u32 {
+    let i = x.len
+    let j = y.len
+    let n: u32 = 0
+    while i > 0 && j > 0 {
+        let f = s.pool[x.at + i - 1]
+        let g = s.pool[y.at + j - 1]
+        if f.off < from || g.off < from { break }
+        if f.off == g.off && f.size == g.size { n += 1; i -= 1; j -= 1; continue }
+        if f.off > g.off || f.off == g.off && f.size > g.size { i -= 1 } else { j -= 1 }
+    }
+    n
+}
+/// Whether a function sees only what different classes have in common, their base: behind it, those that are given to it do not look alike. `list` are
+/// families, `mine` what the function shows itself.
+fn Solver.is_base(mut s: Solver, list: [(u64, u32)], mine: Span) -> bool {
+    let end = s.reach_of(mine)
+    let best: u32 = NONE
+    for e in list { let a = s.top(e.1); if s.reach_of(s.spans[a]) > end && (best == NONE || s.spans[a].len > s.spans[best].len) { best = a } }
+    if best == NONE { return false }
+    for e in list {
+        let a = s.top(e.1)
+        if a == best || s.reach_of(s.spans[a]) <= end { continue }
+        if s.common_from(s.spans[a], s.spans[best], end) == 0 { return true }
+    }
+    false
+}
+/// Whether nothing is known but what is at the start.
+fn Solver.only_start(s: Solver, a: u32) -> bool { let p = s.spans[a]; p.len == 0 || p.len == 1 && s.pool[p.at].off == 0 }
+/// Make two families one, and with them what lies at the same place of both.
+fn Solver.join(mut s: Solver, a: u32, b: u32) {
+    s.todo.push((a, b))
+    let first = true
+    while s.todo.try_pop() is .Some((p, q)) {
+        let x = s.top(p)
+        let y = s.top(q)
+        if x == y { continue }
+        if !first && !s.agrees(x, y) { s.refused += 1; continue }
+        if s.watch && s.spans[x].len > 2 && s.spans[y].len > 2 { s.because.push((x, y, if first { s.why } else { s.why + 10 })) }
+        first = false
+        s.joined += 1
+        if s.spans[x].len < s.spans[y].len { let t = x; x = y; y = t }
+        s.up[y] = x
+        if x.to_u64() < s.when.len() { s.when[x] = s.joined }
+        if s.table[x] == NONE { s.table[x] = s.table[y] }
+        if s.stride[x] == 0 { s.stride[x] = s.stride[y] }
+        if s.size[x] == 0 { s.size[x] = s.size[y] }
+        s.marks[x] |= s.marks[y]
+        s.units[x] |= s.units[y]
+        let u = s.spans[x]
+        let v = s.spans[y]
+        if v.len == 0 { continue }
+        s.spare.clear()
+        let i: u32 = 0
+        let j: u32 = 0
+        while i < u.len || j < v.len {
+            let c: i32 = if i == u.len { 1 } else if j == v.len { -1 } else {
+                let f = s.pool[u.at + i]
+                let g = s.pool[v.at + j]
+                if f.off != g.off { if f.off < g.off { -1 } else { 1 } } else if f.size != g.size { if f.size < g.size { -1 } else { 1 } } else { 0 }
+            }
+            if c < 0 { s.spare.push(s.pool[u.at + i]); i += 1; continue }
+            if c > 0 { s.spare.push(s.pool[v.at + j]); j += 1; continue }
+            let f = s.pool[u.at + i]
+            let g = s.pool[v.at + j]
+            i += 1
+            j += 1
+            if f.value != NONE && g.value != NONE { s.todo.push((f.value, g.value)) }
+            s.spare.push(Field { value: if f.value == NONE { g.value } else { f.value }, marks: f.marks | g.marks, how: f.how | g.how, family: std.num.min(f.family.to_u64() + g.family.to_u64(), 0xffff_ffff).to_u32(), ..f })
+        }
+        if s.spare.len() == u.len.to_u64() { for k in 0..s.spare.len() { let f = s.spare[k]; s.pool[u.at + k.to_u32()] = f } } else {
+            s.spans[x] = Span { at: s.pool.len().to_u32(), len: s.spare.len().to_u32() }
+            for k in 0..s.spare.len() { let f = s.spare[k]; s.pool.push(f) }
+        }
+    }
+}
+
+/// Parameters and results over the program as one number.
+@inline
+pub fn slot_of(function: u32, number: u32) -> u64 { (function.to_u64() << 8) | number.to_u64() }
+
+/// The functions of a table, as long as code addresses follow each other and nothing else begins.
+fn slots_of(db: program.Db, table: u32, stop: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let at = table
+    while at < stop {
+        let b = db.image.bytes(db.exe, at)
+        if b.len() < 8 { break }
+        let t = std.bytes.load_u64_le(b, 0).wrapping_sub(db.image.base)
+        if t >= db.image.end.to_u64() || !db.image.is_code(t.to_u32()) { break }
+        let f = db.at(t.to_u32())
+        if f == NONE || db.function(f.to_u64()).rva != t.to_u32() { break }
+        v.push(f)
+        at += 8
+    }
+    v
+}
+
+/// The function in one slot of a table, or `NONE`.
+fn slot_at(db: program.Db, table: u32, slot: u32) -> u32 {
+    if slot > 4096 { return NONE }
+    let b = db.image.bytes(db.exe, table + 8 * slot)
+    if b.len() < 8 { return NONE }
+    let t = std.bytes.load_u64_le(b, 0).wrapping_sub(db.image.base)
+    if t >= db.image.end.to_u64() { return NONE }
+    let f = db.at(t.to_u32())
+    if f == NONE || db.function(f.to_u64()).rva != t.to_u32() { NONE } else { f }
+}
+
+/// Which functions free or allocate, and what they say. No name tells: it is one that many call with many different numbers, nearly all of them
+/// multiples of 8, where hardly anything that the caller itself does with the object lies behind this number, and often something right before it.
+priv fn Solver.find_sizes(mut s: Solver, mut parts: Vec<Part>) {
+    let said: Vec<(u64, u32, u32)> = []
+    for p in parts { said.append_copy(p.said) }
+    said.sort_unstable()
+    let from: u64 = 0
+    while from < said.len() {
+        let to = from
+        let seen: u64 = 0
+        let behind: u64 = 0
+        let tight: u64 = 0
+        let round: u64 = 0
+        let sizes: Set<u32> = Set.new()
+        while to < said.len() && said[to].0 == said[from].0 {
+            let x = said[to]
+            to += 1
+            if x.2 & 7 == 0 { round += 1 }
+            let _ = sizes.insert(x.2)
+            let q = part_of(parts, x.1)
+            let k = x.1 - parts[q].base
+            let p = parts[q].s.spans[k]
+            if p.len < 2 { continue }
+            seen += 1
+            let l = parts[q].s.pool[p.at + p.len - 1]
+            let end = (l.off + l.size.to_i32()).to_i64()
+            if end > x.2.to_i64() { behind += 1 } else if end + 16 >= x.2.to_i64() { tight += 1 }
+        }
+        let n = to - from
+        if n >= 40 && sizes.len() >= 8 && seen >= 20 && round * 20 >= n * 19 && behind * 10 <= seen && tight * 5 >= seen {
+            s.sizers.push((said[from].0, n, seen, behind))
+            for i in from..to {
+                let x = said[i]
+                let q = part_of(parts, x.1)
+                let k = x.1 - parts[q].base
+                // One that is freed with two sizes has none.
+                if parts[q].s.size[k] == 0 { if parts[q].s.fits_in(k, x.2) { parts[q].s.size[k] = x.2 } else { let y = parts[q].s.spans[k]; let l = parts[q].s.pool[y.at + y.len - 1]; s.mixed.push((x.1, x.2, (l.off + l.size.to_i32()).to_u32())) } } else if parts[q].s.size[k] != x.2 { parts[q].s.size[k] = 0xffff_ffff }
+            }
+        }
+        from = to
+    }
+    for x in said { let q = part_of(parts, x.1); let k = x.1 - parts[q].base; if parts[q].s.size[k] == 0xffff_ffff { parts[q].s.size[k] = 0 } }
+    // Several things that became one: nobody can say which member is whose, so none is.
+    for m in s.mixed { let q = part_of(parts, m.0); let k = m.0 - parts[q].base; parts[q].s.spans[k].len = 0; parts[q].s.table[k] = NONE; parts[q].s.stride[k] = 0; parts[q].s.bad[k] = true }
+}
+
+/// The families of some functions. What is said within a function is about these alone, so each part is a solver for itself at first, with numbers from 0,
+/// and all of them become one when the calls come.
+struct Part {
+    s: Solver
+    base: u32
+    /// Families that are at one place of another.
+    places: Vec<(u32, u32)> = []
+    /// Tables: constant data that begins with the address of a function.
+    tables: Vec<u32> = []
+    /// The rest has the numbers of the whole program. Who is given to whom, and the functions' own.
+    own: Vec<(u64, u32)> = []
+    edges: Vec<(u64, u32)> = []
+    globals: Vec<(u64, u32)> = []
+    through: Vec<(u64, u32, u32)> = []
+    said: Vec<(u64, u32, u32)> = []
+}
+/// Whose family it is.
+@inline
+priv fn part_of(parts: Vec<Part>, x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = parts.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if parts[mid].base <= x { lo = mid } else { hi = mid } }
+    lo
+}
+priv fn Part.of(db: program.Db, f: Facts, base: u32, watch: bool) -> Part {
+    let q = Part { s: Solver { watch }, base }
+    // As many as there are: growing step by step, all of them together had half as much again.
+    let n = f.families.to_u64()
+    q.s.up.reserve(n)
+    q.s.spans.reserve(n)
+    q.s.table.reserve(n)
+    q.s.stride.reserve(n)
+    q.s.size.reserve(n)
+    q.s.bad.reserve(n)
+    q.s.units.reserve(n)
+    q.s.pool.reserve(f.fields.len())
+    q.s.marks.append_copy(f.marks)
+    for i in 0..f.families { q.s.up.push(i); q.s.spans.push(Span {}); q.s.table.push(NONE); q.s.stride.push(0); q.s.size.push(0); q.s.bad.push(false); q.s.units.push(0) }
+    for x in f.fields {
+        let k = x.family
+        let n = q.s.spans[k]
+        if n.len > 0 {
+            let l = q.s.pool.len() - 1
+            // Two values at one place are of one type, if nothing speaks against it: see `settle`.
+            if q.s.pool[l].off == x.off && q.s.pool[l].size == x.size {
+                q.s.pool[l].marks |= x.marks
+                q.s.pool[l].how |= x.how
+                if x.value != NONE { if q.s.pool[l].value == NONE { q.s.pool[l].value = x.value } else { q.places.push((q.s.pool[l].value, x.value)) } }
+                continue
+            }
+        }
+        if n.len == 0 { q.s.spans[k] = Span { at: q.s.pool.len().to_u32(), len: 1 } } else { q.s.spans[k].len = n.len + 1 }
+        q.s.pool.push(Field { family: 1, ..x })
+    }
+    for x in f.puts { if x.off == 0 && slots_of(db, x.table, x.table + 8).len() == 1 { q.tables.push(x.table) } }
+    q.tables.sort_unstable()
+    q.tables.dedup()
+    for x in f.named { q.s.table[x.family] = x.table }
+    for x in f.inners {
+        if x.stride > 8 && x.family == x.inner { q.s.stride[x.family] = x.stride }
+        if x.stride > 0 && x.stride <= 8 && x.off == 0 && x.stride & (x.stride - 1) == 0 { q.s.units[x.family] |= x.stride.to_u8(); q.s.units[x.inner] |= x.stride.to_u8() }
+    }
+    for x in f.anchors {
+        match x.kind {
+            .Parameter => q.own.push((slot_of(x.at, x.number), base + x.family)),
+            // What a function gives back it says once for each return, one after the other: the first counts.
+            .Returned => { let k = slot_of(x.at, RESULT); let had = false; let i = q.own.len(); while i > 0 && q.own[i - 1].0 >> 8 == k >> 8 { i -= 1; if q.own[i].0 == k { had = true; break } }; if had { q.edges.push((k, base + x.family)) } else { q.own.push((k, base + x.family)) } }
+            .Global => q.globals.push((x.at.to_u64(), base + x.family)),
+            .Object => {}
+        }
+    }
+    for x in f.edges { if x.off == 0 { q.edges.push((slot_of(x.callee, x.number), base + x.family)) } }
+    q.edges.sort_unstable()
+    q.edges.dedup()
+    q.globals.sort_unstable()
+    q.globals.dedup()
+    for v in f.virtuals { q.through.push((((base + v.family).to_u64() << 32) | v.slot.to_u64(), if v.off < 0 { 0xffff_ffff } else { v.off.to_u32() }, if v.result == NONE { NONE } else { base + v.result })) }
+    for x in f.sized { q.said.push(((x.callee.to_u64() << 1) | (if x.result { 1 } else { 0 }), base + x.family, x.size)) }
+    for k in 0..q.s.up.len() { if q.s.table[k] != NONE && !q.s.may_have_table(k.to_u32()) { q.s.table[k] = NONE } }
+    move q
+}
+/// Within functions. What lies at one place of a family is of one type, and so is what meets on two paths, but only if both look alike or what
+/// comes in shows nothing: first those that say most.
+priv fn Part.settle(mut q: Part, f: Facts) {
+    q.s.why = 1
+    for x in q.places { let a = q.s.top(x.0); let b = q.s.top(x.1); if a != b && q.s.agrees(a, b) { q.s.join(a, b) } }
+    q.s.why = 2
+    for need in [2u32, 1, 0] {
+        for m in f.meets {
+            let a = q.s.top(m.0)
+            let b = q.s.top(m.1)
+            if a == b || !q.s.agrees(a, b) { continue }
+            // What comes in and shows nothing is what the meeting is used as. Not the other way round: a meeting that shows nothing may be anything.
+            if need == 0 && (q.s.only_start(a) || !q.s.only_start(b)) { continue }
+            if need == 0 || q.s.common(a, b) >= need { q.s.join(a, b) }
+        }
+    }
+}
+/// Put another solver behind this one.
+priv fn Solver.take(mut s: Solver, o: Solver, base: u32) {
+    let at = s.pool.len().to_u32()
+    for x in o.up { s.up.push(base + x) }
+    for x in o.spans { s.spans.push(Span { at: at + x.at, len: x.len }) }
+    for x in o.pool { s.pool.push(Field { value: if x.value == NONE { NONE } else { base + x.value }, ..x }) }
+    s.table.append_copy(o.table)
+    s.stride.append_copy(o.stride)
+    s.size.append_copy(o.size)
+    s.bad.append_copy(o.bad)
+    s.marks.append_copy(o.marks)
+    s.units.append_copy(o.units)
+    for x in o.because { s.because.push((base + x.0, base + x.1, x.2)) }
+    s.refused += o.refused
+    s.joined += o.joined
+}
+
+/// Of what the functions say only what `bind` and the calls through tables ask for is left in `all` afterwards: the rest is in here, and to have it twice took a third of all memory.
+pub fn solve(db: program.Db, mut all: Vec<Facts>, p: Policy) -> Solver needs { std.tasks.Tasks } {
+    let s = Solver { watch: p.watch }
+    let bases: Vec<u32> = []
+    let total: u32 = 0
+    for q in 0..all.len() { bases.push(total); total += all[q].families }
+    let parts: Vec<Part> = Vec.with_capacity(all.len())
+    let from: u64 = 0
+    while from < all.len() {
+        let to = std.num.min(from + 32, all.len())
+        let done = std.tasks.par_map_dynamic([q for q in from..to], 1) { q => Part.of(db, all[q], bases[q], p.watch) }
+        parts.append_move(move done)
+        for q in from..to { all[q].said_all() }
+        from = to
+    }
+    if p.sizes { s.find_sizes(mut parts) }
+    std.tasks.par_for_chunks_mut(mut parts, 1) { q, mut c => c[0].settle(all[q]) }
+    for f in mut all { f.meets = [] }
+    let size: u64 = 0
+    for q in parts { size += q.s.pool.len() }
+    // Joins over calls put longer lists behind.
+    s.pool.reserve(size + size / 4)
+    // Each is given up as soon as it is in the whole.
+    for k in 0..parts.len() { let o = std.mem.take(mut parts[k].s); s.take(o, parts[k].base) }
+    let tables: Vec<u32> = joined([q.tables.clone() for q in parts])
+    tables.sort_unstable()
+    tables.dedup()
+    s.own = Vec.filled(db.functions() * WAYS, NONE)
+    for q in parts { for x in q.own { s.own[way_of(x.0)] = x.1 } }
+    let lists: Vec<Vec<(u64, u32)>> = []
+    for q in mut parts { lists.push(std.mem.take(mut q.edges)) }
+    let edges = together(lists)
+    lists.clear()
+    for q in mut parts { lists.push(std.mem.take(mut q.globals)) }
+    let globals = together(lists)
+    lists.clear()
+
+    // Functions that one table alone has work on its objects.
+    s.why = 3
+    if p.tables {
+        let of: Map<u32, u32> = Map.new()
+        for k in 0..tables.len() { for f in slots_of(db, tables[k], if k + 1 < tables.len() { tables[k + 1] } else { NONE }) { let had = of.lookup(f) ?? tables[k]; of.insert(f, if had == tables[k] { had } else { NONE }) } }
+        // That says more than a table that is written, which may be that of a base.
+        for f in of.keys() {
+            let t = of.lookup(f) ?? NONE
+            if t == NONE { continue }
+            let me = s.own_of(slot_of(f, 0))
+            if me != NONE && s.may_have_table(me) { s.table[me] = t }
+        }
+        // What goes on behind the size of a class is not of this class: it has one as its first member, or as a base.
+        let sizes: Map<u32, u32> = Map.new()
+        for k in 0..s.up.len() { let t = s.table[k]; if t != NONE && s.size[k] != 0 { let had = sizes.lookup(t) ?? s.size[k]; sizes.insert(t, if had == s.size[k] { had } else { NONE }) } }
+        for k in 0..s.up.len() { let t = s.table[k]; if t != NONE && s.size[k] == 0 { let z = sizes.lookup(t) ?? NONE; if z != NONE { if s.fits_in(k.to_u32(), z) { s.size[k] = z } else { s.table[k] = NONE } } } }
+        let object: Map<u32, u32> = Map.new()
+        for k in 0..s.up.len() { let t = s.table[k]; if t != NONE { if object.lookup(t) is .Some(o) { if s.agrees(s.top(o), s.top(k.to_u32())) { s.join(o, k.to_u32()) } } else { object.insert(t, k.to_u32()) } } }
+        for f in of.keys() {
+            let t = of.lookup(f) ?? NONE
+            if t == NONE { continue }
+            let me = s.own_of(slot_of(f, 0))
+            if me == NONE { continue }
+            let r = s.top(me)
+            if s.table[r] != t { continue }
+            if object.lookup(t) is .Some(o) { let q = s.top(o); if q != r && s.agrees(q, r) { s.join(q, r) } } else { object.insert(t, r) }
+        }
+    }
+    s.why = 4
+    if p.globals {
+        let i: u64 = 0
+        while i < globals.len() {
+            let j = i + 1
+            while j < globals.len() && globals[j].0 == globals[i].0 { let a = s.top(globals[i].1); let b = s.top(globals[j].1); if a != b && s.agrees(a, b) { s.join(a, b) }; j += 1 }
+            i = j
+        }
+    }
+    if p.calls == 0 { s.edges = move edges; return move s }
+    let through: Vec<(u64, u32, u32)> = []
+    if p.virtuals {
+        for q in parts { through.append_copy(q.through) }
+        // Where the table is known, a call through it is a call of the function.
+        let base: u32 = 0
+        let more: Vec<(u64, u32)> = []
+        for f in all {
+            for v in f.virtuals {
+                let t = if v.off == 0 { s.table[s.top(base + v.family)] } else { NONE }
+                if t == NONE { continue }
+                let g = slot_at(db, t, v.slot)
+                if g == NONE { continue }
+                if v.result != NONE { more.push((slot_of(g, RESULT), base + v.result)) }
+                for j in 0..3u64 { if v.args[j] != NONE && s.own_of(slot_of(g, j.to_u32() + 1)) != NONE { more.push((slot_of(g, j.to_u32() + 1), base + v.args[j])) } }
+            }
+            base += f.families
+        }
+        more.sort_unstable()
+        edges = merged(edges, more)
+    }
+    // What functions show of their parameters before anything is joined over calls. If similar meant similar to what has been joined already, each
+    // join would make the next one easier, until all is one.
+    let shown: Vec<Span> = Vec.filled(s.spans.len(), Span {})
+    std.tasks.par_for_chunks_mut(mut shown, 1 << 16) { k, mut c => for i in 0..c.len() { c[i] = s.spans[s.root((k * (1 << 16) + i).to_u32())] } }
+    // Parameters and results that still have something to join: who gives them, in `edges`, and the family of the function itself.
+    let rest: Vec<(u64, u64, u32)> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i
+        while j < edges.len() && edges[j].0 == edges[i].0 { j += 1 }
+        let slot = edges[i].0
+        let from = i
+        i = j
+        if !p.results && slot & 0xff == RESULT.to_u64() { continue }
+        let me = s.own_of(slot)
+        if me == NONE { if slot & 0xff >= 4 && slot & 0xff != RESULT.to_u64() { continue }; me = edges[from].1 }
+        rest.push((from, j, me))
+    }
+    s.when = Vec.filled(s.up.len(), 0u64)
+    // How many joins there were when each of `rest` was last looked at. If none of its families has changed since, it would all come out as it did then,
+    // when nothing was joined.
+    let looked: Vec<u64> = Vec.filled(rest.len(), 0u64)
+    for round in 0..p.rounds {
+        let before = s.joined
+        s.why = 5
+        let kept: u64 = 0
+        for n in 0..rest.len() {
+            let (from, j, me) = rest[n]
+            // Those that are one already stay so.
+            let one = s.top(me)
+            let k = from
+            while k < j && s.top(edges[k].1) == one { k += 1 }
+            if k == j { continue }
+            if round > 0 {
+                let news = s.when[one] > looked[n]
+                for q in from..j { if news { break }; news = s.when[s.top(edges[q].1)] > looked[n] }
+                if !news { rest[kept] = rest[n]; looked[kept] = looked[n]; kept += 1; continue }
+            }
+            rest[kept] = rest[n]
+            looked[kept] = s.joined
+            kept += 1
+            let slot = edges[from].0
+            if p.calls >= 2 {
+                let good = true
+                for k in from..j { let a = s.top(edges[k].1); let b = s.top(me); if a != b && !s.agrees(a, b) { good = false; break } }
+                // Each agrees with the function, but do they with each other?
+                let step = (j - from) / 64 + 1
+                let k = from + step
+                while good && k < j { let l = from; while l < k { let a = s.top(edges[k].1); let b = s.top(edges[l].1); if a != b && !s.agrees(a, b) { good = false; break }; l += step }; k += step }
+                if !good { let _ = s.open.insert(slot); kept -= 1; continue }
+            }
+            // How many families there are on the other side.
+            let several = false
+            if p.calls == 3 { let one = NONE; for k in from..j { let a = s.top(edges[k].1); if a == s.top(me) || a == one { continue }; if one != NONE { several = true; break }; one = a } }
+            if several {
+                if p.bases && s.is_base(edges[from..j], shown[me]) { continue }
+                // Each on its own: a family that has the same places as the function has the same type.
+                for k in from..j { let a = s.top(edges[k].1); let b = s.top(me); if a != b && s.agrees(a, b) && s.common_of(s.spans[a], shown[me]) >= p.share { s.join(a, b) } }
+                continue
+            }
+            for k in from..j { let a = s.top(edges[k].1); let b = s.top(me); if a != b && (p.calls == 1 || s.agrees(a, b)) { s.join(a, b) } }
+        }
+        rest.truncate(kept)
+        // Calls through one slot of one family.
+        s.why = 6
+        let now: Vec<(u32, u64, u32)> = []
+        for v in through { if v.2 != NONE { now.push((s.top((v.0 >> 32).to_u32()), (v.1.to_u64() << 32) | (v.0 & 0xffff_ffff), v.2)) } }
+        now.sort_unstable()
+        let from: u64 = 0
+        while from < now.len() {
+            let to = from + 1
+            while to < now.len() && now[to].0 == now[from].0 && now[to].1 == now[from].1 { to += 1 }
+            {
+                // As with calls: one who gives anything, such as an allocator, gives no type.
+                let good = true
+                let step = (to - from) / 48 + 1
+                let k = from
+                while good && k < to { let l = from; while l < k { let a = s.top(now[k].2); let b = s.top(now[l].2); if a != b && !s.agrees(a, b) { good = false; break }; l += step }; k += step }
+                if good {
+                    // The fullest is the measure for all others.
+                    let best = s.top(now[from].2)
+                    for k in from + 1..to { let a = s.top(now[k].2); if s.spans[a].len > s.spans[best].len { best = a } }
+                    let some: u64 = 0
+                    let last = best
+                    for k in from..to { let a = s.top(now[k].2); if a != best && a != last { some += 1; last = a } }
+                    for k in from..to { let a = s.top(now[k].2); let b = s.top(best); if a != b && s.agrees(a, b) && (some <= 1 || s.common(a, b) >= p.share) { s.join(a, b) } }
+                }
+            }
+            from = to
+        }
+        if s.joined == before || round + 1 == p.rounds { break }
+    }
+    s.when = []
+    s.edges = move edges
+    s.close_up()
+    move s
+}
+/// Each join has put a longer list behind the others and left two that nobody has any more. What is left moves together.
+priv fn Solver.close_up(mut s: Solver) {
+    let live: Vec<(u32, u32)> = []
+    for r in 0..s.up.len() { if s.up[r] == r.to_u32() && s.spans[r].len > 0 { live.push((s.spans[r].at, r.to_u32())) } else { s.spans[r] = Span {} } }
+    live.sort_unstable()
+    let to: u32 = 0
+    for x in live {
+        let n = s.spans[x.1].len
+        if x.0 != to { for k in 0..n { let f = s.pool[x.0 + k]; s.pool[to + k] = f } }
+        s.spans[x.1].at = to
+        to += n
+    }
+    // Nothing gives back what a list has too much, but a new one.
+    let pool: Vec<Field> = Vec.with_capacity(to.to_u64())
+    for i in 0..to { let f = s.pool[i]; pool.push(f) }
+    s.pool = move pool
+}

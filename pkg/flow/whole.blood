@@ -1,0 +1,548 @@
+namespace flow
+
+// Instructions that Ghidra's description takes apart although the processor does not: improvements 3 and 4 of docs/QUALITY.md. This works
+// on the raw p-code of one instruction, right after it was lifted and before anything else has seen it, and only if `Better.wide_moves`
+// or `Better.atomics` is on.
+//
+// - A plain vector move, which is written as two or four moves of its lanes, becomes one of the full width. So does `x ^ x`.
+// - A locked instruction, which is written as a LOAD for each time its description names the operand, a STORE, and LOADs again for the
+//   flags, becomes one CALLOTHER that gives the old value. The other ops stay as they are, with the old value or the new one in place of
+//   what they had read. So flags are right because they are computed as before; see tools/oracle/wide16 for the proof.
+//
+// What does not look exactly as expected stays as it is.
+
+pub struct Whole {
+    /// What to do; all off until `learn`.
+    moves: bool = false
+    atomics: bool = false
+    /// The user operations LOCK and UNLOCK.
+    lock: u64 = NOTHING
+    unlock: u64 = NOTHING
+    unique: u32 = 0
+    /// The space of code and data.
+    memory: u32 = 0
+    /// The ops of a locked instruction between LOCK and UNLOCK, with each temporary written once, and those behind UNLOCK. `early`: which of
+    /// them have to come before the operation.
+    body: sleigh.Pcode
+    early: Vec<bool> = []
+    /// Locations whose value now has another name.
+    names: Vec<(sleigh.Var, sleigh.Var)> = []
+    /// What `learn` was last called with.
+    language: str = ""
+    /// Locked instructions that stayed as they were.
+    pub missed: u64 = 0
+}
+/// Temporaries of our own. No description uses temporaries up here, and Ghidra's own start at 0x1000_0000.
+priv const TEMP: u64 = 0xf00_0000
+priv const OWN: u64 = TEMP + 0x100
+/// No user operation has this number.
+priv const NOTHING: u64 = 0xffff_ffff_ffff_ffff
+/// A wide 0 is one of 8 bytes, extended: there are rules for that already, and constants have no more than 8 bytes.
+priv const ZERO: sleigh.Var = sleigh.Var { offset: 0, space: 0, size: 8 }
+/// Bytes in a vector register.
+priv const WIDE: u32 = 16
+
+pub fn Whole.new() -> Whole { Whole { body: sleigh.Pcode.new() } }
+/// Get ready for a program.
+pub fn Whole.learn(mut w: Whole, env: ir.Env, moves: bool, atomics: bool) {
+    if w.moves == moves && w.atomics == atomics && (!moves && !atomics || w.language == env.arch.id) { return }
+    w.moves = moves
+    w.atomics = atomics
+    w.language = env.arch.id.clone()
+    w.unique = env.arch.machine.unique
+    w.memory = env.arch.machine.code
+    w.lock = NOTHING
+    w.unlock = NOTHING
+    if !moves && !atomics { return }
+    for i in 0..env.arch.userops.len() {
+        match env.arch.userops[i].name {
+            "LOCK" => w.lock = i,
+            "UNLOCK" => w.unlock = i,
+            _ => {}
+        }
+    }
+    if w.lock == NOTHING || w.unlock == NOTHING { w.atomics = false }
+}
+
+@inline
+priv fn zero(v: sleigh.Var) -> bool { v.space == 0 && v.offset == 0 }
+@inline
+priv fn after(a: sleigh.Var, b: sleigh.Var) -> bool { b.space == a.space && b.size == a.size && b.offset == a.offset + a.size.to_u64() }
+@inline
+priv fn overlap(a: sleigh.Var, b: sleigh.Var) -> bool { a.space == b.space && a.space != 0 && a.offset < b.offset + b.size.to_u64() && b.offset < a.offset + a.size.to_u64() }
+
+/// Whether there is anything to do at all.
+@inline
+pub fn Whole.on(w: Whole) -> bool { w.moves || w.atomics }
+/// Rewrite the ops from `first` to the end, which are those of one instruction. True if anything changed.
+@inline
+pub fn Whole.rewrite(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let n = code.ops.len()
+    if n < first.to_u64() + 2 { return false }
+    // The last op tells enough: a lane, the end of the lock, or the rest of a 32-bit register after it.
+    match code.ops[n - 1].code {
+        num.COPY => w.moves && (w.join_copies(mut code, first) || w.load_direct(mut code, first)),
+        num.STORE => w.moves && w.store_direct(mut code, first),
+        num.INT_XOR => w.moves && w.join_xor(mut code, first),
+        num.CALLOTHER | num.INT_ZEXT => (w.atomics || w.moves) && w.ends_with_call(mut code, first),
+        _ => false,
+    }
+}
+@inline(never)
+priv fn Whole.ends_with_call(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let i = code.ops.len()
+    let least = if i > first.to_u64() + 3 { i - 3 } else { first.to_u64() }
+    while i > least {
+        i -= 1
+        let o = code.ops[i]
+        if o.code != num.CALLOTHER { continue }
+        let id = code.vars[o.first + o.outs.to_u32()].offset
+        if id == w.unlock { return w.atomics && w.atomic(mut code, first, i.to_u32()) }
+        break
+    }
+    w.moves && code.ops[code.ops.len() - 1].code == num.INT_ZEXT && w.end_of_vex(mut code, first)
+}
+
+// ---- Vector moves
+
+/// How many ops at the end write neighbouring lanes in rising order that make up a whole register: 2, 4 or 0. `code` is their opcode.
+priv fn lanes(code: sleigh.Pcode, first: u32, op: u8) -> u64 {
+    let n = code.ops.len()
+    let o = code.ops[n - 1]
+    if o.outs == 0 { return 0 }
+    let last = code.vars[o.first]
+    if last.space == 0 || last.size != 4 && last.size != 8 { return 0 }
+    let count = (WIDE / last.size).to_u64()
+    if n < first.to_u64() + count || last.offset % WIDE.to_u64() != (WIDE - last.size).to_u64() { return 0 }
+    for i in n - count..n {
+        if code.ops[i].code != op || code.ops[i].outs == 0 { return 0 }
+        if i > n - count && !after(code.vars[code.ops[i - 1].first], code.vars[code.ops[i].first]) { return 0 }
+    }
+    count
+}
+/// Drop the ops from `keep` on and what they use.
+priv fn cut(mut code: sleigh.Pcode, keep: u64) { code.vars.truncate(code.ops[keep].first.to_u64()); code.ops.truncate(keep) }
+priv fn push1(mut code: sleigh.Pcode, op: u8, out: sleigh.Var, a: sleigh.Var) {
+    let first = code.vars.len().to_u32()
+    code.vars.push(out)
+    code.vars.push(a)
+    code.ops.push(sleigh.Op { first, ins: 1, outs: 1, code: op })
+}
+@inline
+priv fn next_of(v: sleigh.Var) -> u64 { v.offset + v.size.to_u64() }
+@inline(never)
+priv fn Whole.join_copies(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let count = lanes(code, first, num.COPY)
+    if count == 0 { return false }
+    let from = code.ops.len() - count
+    let out = code.vars[code.ops[from].first]
+    let low = code.vars[code.ops[from].first + 1]
+    let next = code.vars[code.ops[from + 1].first + 1]
+    let whole = sleigh.Var { offset: out.offset, space: out.space, size: WIDE }
+    if zero(next) {
+        // One lane and zeros: MOVSS from memory. The number and the zeros above it stay two values, so that a function in which nobody takes more
+        // than the number has a register of 4 bytes, as before. MOVSD is in two parts already.
+        for i in from + 1..from + count { if !zero(code.vars[code.ops[i].first + 1]) { return false } }
+        if low.space == 0 || count == 2 { return false }
+        cut(mut code, from + 1)
+        push1(mut code, num.COPY, sleigh.Var { offset: next_of(out), space: out.space, size: WIDE - out.size }, sleigh.Var { offset: 0, space: 0, size: WIDE - out.size })
+        return true
+    }
+    if low.space == 0 { return false }
+    for i in from + 1..from + count { if !after(code.vars[code.ops[i - 1].first + 1], code.vars[code.ops[i].first + 1]) { return false } }
+    let source = sleigh.Var { offset: low.offset, space: low.space, size: WIDE }
+    // Lane by lane is the same as all at once only if no lane is written before it is read.
+    if overlap(source, whole) && source != whole { return false }
+    cut(mut code, from)
+    // What was read from memory goes straight to its place.
+    if source.space == w.unique && from > first.to_u64() {
+        let o = code.ops[from - 1]
+        if o.outs != 0 && code.vars[o.first] == source { code.vars[o.first] = whole; return true }
+    }
+    push1(mut code, num.COPY, whole, source)
+    true
+}
+/// `t = LOAD p; reg = t`: load the register.
+priv fn Whole.load_direct(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let n = code.ops.len()
+    let o = code.ops[n - 1]
+    let out = code.vars[o.first]
+    let t = code.vars[o.first + 1]
+    let l = code.ops[n - 2]
+    if out.size < WIDE || t.space != w.unique || n < first.to_u64() + 2 || l.code != num.LOAD || code.vars[l.first] != t { return false }
+    code.vars[l.first] = out
+    cut(mut code, n - 1)
+    true
+}
+/// `t = reg; STORE p, t`: store the register.
+priv fn Whole.store_direct(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let n = code.ops.len()
+    let o = code.ops[n - 1]
+    let t = code.vars[o.first + 2]
+    let c = code.ops[n - 2]
+    if t.size < WIDE || t.space != w.unique || n < first.to_u64() + 2 || c.code != num.COPY || code.vars[c.first] != t { return false }
+    // The COPY stands directly before the STORE.
+    let space = code.vars[o.first]
+    let at = code.vars[o.first + 1]
+    let from = code.vars[c.first + 1]
+    cut(mut code, n - 2)
+    let k = code.vars.len().to_u32()
+    code.vars.push(space)
+    code.vars.push(at)
+    code.vars.push(from)
+    code.ops.push(sleigh.Op { first: k, ins: 3, outs: 0, code: num.STORE })
+    true
+}
+@inline(never)
+priv fn Whole.join_xor(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let _ = w.moves
+    let n = code.ops.len()
+    let last = code.ops[n - 1]
+    let count: u64 = 1
+    if last.outs == 0 { return false }
+    if code.vars[last.first].size != WIDE { count = lanes(code, first, num.INT_XOR) }
+    if count == 0 { return false }
+    for i in n - count..n { let a = code.ops[i].first; if code.vars[a + 1] != code.vars[a + 2] { return false } }
+    let out = code.vars[code.ops[n - count].first]
+    cut(mut code, n - count)
+    push1(mut code, num.INT_ZEXT, sleigh.Var { offset: out.offset, space: out.space, size: WIDE }, ZERO)
+    true
+}
+/// The end of an instruction with a VEX prefix: `x = s; z = zext(x)` is `z = zext(s)`, where `x` is the lower part of `z`. If `s` is `a ^ a`, it
+/// is 0.
+priv fn Whole.end_of_vex(mut w: Whole, mut code: sleigh.Pcode, first: u32) -> bool {
+    let n = code.ops.len()
+    let z = output(code, (n - 1).to_u32())
+    let x = input(code, (n - 1).to_u32(), 0)
+    if z.size <= WIDE || x.size >= z.size { return false }
+    // Lane by lane, `x ^= copy of x`, or in one.
+    let k = n - 1
+    while k > first.to_u64() && code.ops[k - 1].code == num.INT_XOR { k -= 1 }
+    if k < n - 1 && k > first.to_u64() && code.ops[k - 1].code == num.COPY {
+        let t = output(code, (k - 1).to_u32())
+        let from = input(code, (k - 1).to_u32(), 0)
+        let done: u64 = 0
+        for i in k.to_u32()..(n - 1).to_u32() {
+            let o = output(code, i)
+            let a = input(code, i, 0)
+            let b = input(code, i, 1)
+            if o != (sleigh.Var { offset: x.offset + done, space: x.space, size: o.size }) || a != (sleigh.Var { offset: from.offset + done, space: from.space, size: o.size }) || b != (sleigh.Var { offset: t.offset + done, space: t.space, size: o.size }) { return false }
+            done += o.size.to_u64()
+        }
+        if done != x.size.to_u64() || t.space != w.unique || t.size != x.size { return false }
+        cut(mut code, k - 1)
+        push1(mut code, num.INT_ZEXT, z, ZERO)
+        return true
+    }
+    if n < first.to_u64() + 2 { return false }
+    // Lanes of `x` are put together as without the prefix.
+    if x.space == z.space && x.offset == z.offset && x.size == WIDE && code.ops[n - 2].code == num.COPY && output(code, (n - 2).to_u32()).size < WIDE {
+        cut(mut code, n - 1)
+        let _ = w.join_copies(mut code, first)
+        push1(mut code, num.INT_ZEXT, z, x)
+        n = code.ops.len()
+        if n < first.to_u64() + 2 { return true }
+    }
+    let before = code.ops[n - 2].code
+    let made = output(code, (n - 2).to_u32())
+    let from = input(code, (n - 2).to_u32(), 0)
+    if before != num.COPY && before != num.INT_ZEXT || from.space == 0 { return false }
+    // Nothing else may see `x`: it is a part of `z`, or a temporary.
+    if !(made == x && x.space == z.space && x.offset == z.offset) && !(made.space == w.unique && made.offset == x.offset && x.space == w.unique && from.size <= x.size) { return false }
+    cut(mut code, n - 2)
+    push1(mut code, num.INT_ZEXT, z, from)
+    true
+}
+
+// ---- Locked operations
+
+/// What one of them does.
+@derive(Copy)
+struct Locked {
+    id: u64 = 0
+    /// The memory operand: a pointer, or if `direct` the place itself.
+    at: sleigh.Var = sleigh.Var {}
+    size: u32 = 0
+    direct: bool = false
+    /// The op that writes `value` to it.
+    store: u32 = ir.NONE
+    value: sleigh.Var = sleigh.Var {}
+    /// Operands and the ops that use them. `b` is for `COMPARE_EXCHANGE`, or with `sum` the operand is `a + b`.
+    a: sleigh.Var = sleigh.Var {}
+    a_use: u32 = 0
+    b: sleigh.Var = sleigh.Var {}
+    b_use: u32 = 0
+    sum: bool = false
+    /// The branch of a compare-and-exchange that is taken if it succeeds, and the op it goes to. Those between run if it fails.
+    branch: u32 = ir.NONE
+    equal: u32 = 0
+}
+@inline
+priv fn Locked.skips(x: Locked, i: u32) -> bool { x.branch != ir.NONE && i > x.branch && i < x.equal }
+@inline
+priv fn input(code: sleigh.Pcode, i: u32, k: u32) -> sleigh.Var { let o = code.ops[i]; code.vars[o.first + o.outs.to_u32() + k] }
+@inline
+priv fn output(code: sleigh.Pcode, i: u32) -> sleigh.Var { let o = code.ops[i]; if o.outs == 0 { sleigh.Var {} } else { code.vars[o.first] } }
+
+/// The last op in `from..to` that writes exactly `v`, or `NONE`; `PART` if one writes only a part of it or more. Leaves out what runs if a
+/// compare-and-exchange fails.
+priv const PART: u32 = 0xffff_fffe
+priv fn writer(code: sleigh.Pcode, from: u32, to: u32, v: sleigh.Var, x: Locked) -> u32 {
+    let i = to
+    while i > from {
+        i -= 1
+        if x.skips(i) || !overlap(output(code, i), v) { continue }
+        return if output(code, i) == v { i } else { PART }
+    }
+    ir.NONE
+}
+/// Whether op `i` only fetches the memory operand.
+priv fn fetches(code: sleigh.Pcode, i: u32, x: Locked) -> bool {
+    let c = code.ops[i].code
+    if x.direct { c == num.COPY && input(code, i, 0) == x.at } else { c == num.LOAD && input(code, i, 1) == x.at && output(code, i).size == x.size }
+}
+/// Whether input `k` of op `i` is the value that memory had.
+priv fn is_old(code: sleigh.Pcode, i: u32, k: u32, x: Locked) -> bool {
+    let v = input(code, i, k)
+    if x.direct && v == x.at { return true }
+    let d = writer(code, 0, i, v, x)
+    if d >= PART { return false }
+    // It may have been copied first.
+    fetches(code, d, x) || code.ops[d].code == num.COPY && is_old(code, d, 0, x)
+}
+/// What a locked instruction does, from the first `to` ops of `code`.
+priv fn Whole.recognize(w: Whole, code: sleigh.Pcode, to: u32) -> Option<Locked> {
+    let x = Locked {}
+    for i in 0..to {
+        let o = code.ops[i]
+        match o.code {
+            num.STORE => { if x.store != ir.NONE { return .None }; x.store = i; x.at = input(code, i, 1); x.value = input(code, i, 2); x.size = x.value.size }
+            num.CBRANCH => { if x.branch != ir.NONE { return .None }; x.branch = i; x.equal = i.wrapping_add(input(code, i, 0).offset.to_u32()) }
+            num.CALLOTHER | num.CALL | num.CALLIND | num.RETURN | num.BRANCHIND => return .None,
+            num.BRANCH => if x.branch == ir.NONE { return .None },
+            _ => {}
+        }
+        if output(code, i).space == w.memory && o.outs != 0 {
+            if x.store != ir.NONE { return .None }
+            x.store = i
+            x.at = output(code, i)
+            x.size = x.at.size
+            x.direct = true
+            if o.code != num.COPY { return .None }
+            x.value = input(code, i, 0)
+        }
+    }
+    if x.store == ir.NONE || x.size == 0 { return .None }
+    // The place is one and the same all the time, and nothing else in memory is touched.
+    for i in 0..to {
+        let o = code.ops[i]
+        if o.code == num.LOAD && !fetches(code, i, x) { return .None }
+        if !x.direct && i > x.store && overlap(output(code, i), x.at) { return .None }
+        for k in 0..o.ins.to_u32() { let v = input(code, i, k); if v.space == w.memory && (!x.direct || v != x.at) { return .None } }
+        // What is read after the write is what was written.
+        if i > x.store && (fetches(code, i, x) || x.direct && reads(code, i, x.at)) && writer(code, x.store, i, x.value, Locked {}) != ir.NONE { return .None }
+    }
+    if x.branch != ir.NONE { return if compares(code, to, mut x) { .Some(x) } else { .None } }
+    // The op that makes the new value.
+    let d = if x.value.space == 0 { ir.NONE } else { writer(code, 0, x.store, x.value, x) }
+    while d < PART && code.ops[d].code == num.COPY { let v = input(code, d, 0); d = if v.space == w.unique { writer(code, 0, d, v, x) } else { ir.NONE } }
+    if d == PART { return .None }
+    if d == ir.NONE { x.id = ir.EXCHANGE; x.a = x.value; x.a_use = x.store; return .Some(x) }
+    let c = code.ops[d].code
+    x.a_use = d
+    x.id = match c {
+        num.INT_ADD => ir.FETCH_ADD,
+        num.INT_SUB => ir.FETCH_SUB,
+        num.INT_AND => ir.FETCH_AND,
+        num.INT_OR => ir.FETCH_OR,
+        num.INT_XOR | num.INT_NEGATE => ir.FETCH_XOR,
+        num.INT_2COMP => ir.FETCH_RSUB,
+        _ => return .None,
+    }
+    if c == num.INT_NEGATE || c == num.INT_2COMP {
+        x.a = sleigh.Var { offset: if c == num.INT_NEGATE { num.mask(x.size) } else { 0 }, space: 0, size: x.size }
+        return if is_old(code, d, 0, x) { .Some(x) } else { .None }
+    }
+    let l = is_old(code, d, 0, x)
+    let r = is_old(code, d, 1, x)
+    if l && r { return .None }
+    if l { x.a = input(code, d, 1) } else if r && c != num.INT_SUB { x.a = input(code, d, 0) } else {
+        // With carry: (old + a) + b.
+        let e = writer(code, 0, d, input(code, d, 0), x)
+        if e >= PART || code.ops[e].code != c || c != num.INT_ADD && c != num.INT_SUB || !is_old(code, e, 0, x) || is_old(code, e, 1, x) { return .None }
+        x.a = input(code, e, 1)
+        x.a_use = e
+        x.b = input(code, d, 1)
+        x.b_use = d
+        x.sum = true
+        if x.b.size != x.size { return .None }
+    }
+    if x.a.size != x.size { return .None }
+    // Subtracting a number is adding its negative.
+    if x.id == ir.FETCH_SUB && !x.sum && x.a.space == 0 { x.id = ir.FETCH_ADD; x.a.offset = 0u64.wrapping_sub(x.a.offset) & num.mask(x.size) }
+    .Some(x)
+}
+priv fn reads(code: sleigh.Pcode, i: u32, v: sleigh.Var) -> bool { for k in 0..code.ops[i].ins.to_u32() { if input(code, i, k) == v { return true } }; false }
+/// The compare-and-exchange: memory is compared with `a`, and if it is the same `b` is stored. Otherwise `a` gets the old value, and the
+/// registers around it zeros in their upper halves.
+priv fn compares(code: sleigh.Pcode, to: u32, mut x: Locked) -> bool {
+    x.id = ir.COMPARE_EXCHANGE
+    if x.equal <= x.branch + 1 || x.equal > x.store || x.store >= to || input(code, x.branch, 0).space != 0 { return false }
+    // A failure jumps over the STORE to the end, and does nothing but set registers from the old value.
+    if code.ops[x.equal - 1].code != num.BRANCH || x.equal - 1 + input(code, x.equal - 1, 0).offset.to_u32() < x.store + 1 { return false }
+    for i in x.branch + 1..x.equal - 1 {
+        let o = code.ops[i]
+        let v = output(code, i)
+        if o.outs == 0 || overlap(v, input(code, x.branch, 1)) { return false }
+        if o.code == num.INT_ZEXT { let a = input(code, i, 0); if v.size != 8 || a.size != 4 || a.space != v.space || a.offset != v.offset { return false } }
+        else if o.code != num.COPY && o.code != num.SUBPIECE { return false }
+    }
+    for i in 0..x.branch {
+        let c = code.ops[i].code
+        if (c == num.INT_EQUAL || c == num.INT_SUB) && is_old(code, i, 1, x) && !is_old(code, i, 0, x) { x.a = input(code, i, 0); x.a_use = i }
+    }
+    x.b = x.value
+    x.b_use = x.store
+    x.a.size == x.size && x.b.size == x.size
+}
+/// Mark the ops that make `v`, as op `at` reads it, to come before the operation. False if that cannot be: they need the old value, or
+/// something that an op before them has changed.
+priv fn Whole.need(mut w: Whole, at: u32, v: sleigh.Var, x: Locked) -> bool {
+    if v.space == 0 { return true }
+    if v.space == w.memory { return false }
+    let d = writer(w.body, 0, at, v, x)
+    if d == ir.NONE { return true }
+    if d == PART || v.space != w.unique || w.body.ops[d].code == num.LOAD { return false }
+    if w.early[d] { return true }
+    w.early[d] = true
+    for k in 0..w.body.ops[d].ins.to_u32() { let y = input(w.body, d, k); if !w.need(d, y, x) { return false } }
+    true
+}
+/// The name that a value has now. A part of something that was renamed is the same part of the other.
+priv fn Whole.named(w: Whole, v: sleigh.Var) -> sleigh.Var {
+    for n in w.names { if v.space == n.0.space && v.offset >= n.0.offset && v.offset + v.size.to_u64() <= n.0.offset + n.0.size.to_u64() {
+        return sleigh.Var { offset: n.1.offset + (v.offset - n.0.offset), space: n.1.space, size: v.size }
+    } }
+    v
+}
+priv fn Whole.rename(mut w: Whole, v: sleigh.Var, now: sleigh.Var) { w.forget(v); w.names.push((v, now)) }
+/// `v` is written, so its old name is no more.
+priv fn Whole.forget(mut w: Whole, v: sleigh.Var) {
+    let i: u64 = 0
+    while i < w.names.len() { if overlap(w.names[i].0, v) { let last = w.names.len() - 1; w.names[i] = w.names[last]; w.names.truncate(last) } else { i += 1 } }
+}
+/// Append op `i` of `body`, with names as they are now.
+priv fn Whole.put(mut w: Whole, mut code: sleigh.Pcode, i: u32) {
+    let o = w.body.ops[i]
+    let first = code.vars.len().to_u32()
+    if o.outs != 0 { let v = w.body.vars[o.first]; code.vars.push(v) }
+    for k in 0..o.ins.to_u32() { let v = w.named(input(w.body, i, k)); code.vars.push(v) }
+    if o.outs != 0 { w.forget(w.body.vars[o.first]) }
+    code.ops.push(sleigh.Op { first, ..o })
+}
+/// Copy the ops from `from` on to `body`, giving each value in a temporary a temporary of its own.
+priv fn Whole.take(mut w: Whole, code: sleigh.Pcode, from: u32) {
+    let b = std.mem.replace(mut w.body, sleigh.Pcode.new())
+    b.clear()
+    w.names.clear()
+    let split = ir.NONE
+    for i in from.to_u64()..code.ops.len() {
+        let o = code.ops[i]
+        let first = b.vars.len().to_u32()
+        for k in 0..(o.outs.to_u32() + o.ins.to_u32()) {
+            let v = code.vars[o.first + k]
+            let own = v.space == w.unique
+            if own && k == 0 && o.outs != 0 { v.offset = OWN + (i - from.to_u64()) * 0x10 } else if own { v = w.named(v) }
+            b.vars.push(v)
+        }
+        b.ops.push(sleigh.Op { first, ..o })
+        if o.outs == 0 { continue }
+        let v = b.vars[first]
+        if v.space == w.unique { w.rename(code.vars[o.first], v) }
+        // An op that computes a value and writes it to memory at once is two.
+        if v.space == w.memory && o.code != num.COPY { split = i.to_u32() }
+    }
+    w.names.clear()
+    if split != ir.NONE && split + 1 < code.ops.len() {
+        let at = split - from
+        let first = b.ops[at].first
+        let t = sleigh.Var { offset: OWN + at.to_u64() * 0x10, space: w.unique, size: b.vars[first].size }
+        let v = b.vars[first]
+        b.vars[first] = t
+        let k = b.vars.len().to_u32()
+        b.vars.push(v)
+        b.vars.push(t)
+        let _ = try b.ops.insert_copy(at.to_u64() + 1, sleigh.Op { first: k, ins: 1, outs: 1, code: num.COPY })
+    }
+    w.body = move b
+}
+priv fn push2(mut code: sleigh.Pcode, op: u8, out: sleigh.Var, a: sleigh.Var, b: sleigh.Var) {
+    let first = code.vars.len().to_u32()
+    code.vars.push(out)
+    code.vars.push(a)
+    code.vars.push(b)
+    code.ops.push(sleigh.Op { first, ins: 2, outs: 1, code: op })
+}
+
+/// Make the ops up to UNLOCK at `unlock` one operation and what follows from its result.
+@inline(never)
+priv fn Whole.atomic(mut w: Whole, mut code: sleigh.Pcode, first: u32, unlock: u32) -> bool {
+    let lock = first
+    while lock < unlock && !(code.ops[lock].code == num.CALLOTHER && input(code, lock, 0).offset == w.lock) { lock += 1 }
+    if lock == unlock { w.missed += 1; return false }
+    // Ops that jump over others count them, so nothing may be put between.
+    w.take(code, lock + 1)
+    let end = (unlock - lock - 1) + (w.body.ops.len() - (code.ops.len() - lock.to_u64() - 1)).to_u32()
+    let .Some(x) = w.recognize(w.body, end) else { w.missed += 1; return false }
+    w.early.clear()
+    for i in 0..end { let _ = i; w.early.push(false) }
+    let two = x.sum || x.branch != ir.NONE
+    if !w.need(x.a_use, x.a, x) || two && !w.need(x.b_use, x.b, x) || !x.direct && !w.need(x.store, x.at, x) { w.missed += 1; return false }
+    // On success nothing but the STORE and what it needs may run.
+    if x.branch != ir.NONE { for i in x.equal..end { if i != x.store && !w.early[i] { w.missed += 1; return false } } }
+    // Put the ops back in the new order.
+    cut(mut code, lock.to_u64())
+    for i in 0..end { if w.early[i] { w.put(mut code, i) } }
+    let a = x.a
+    if x.sum { a = sleigh.Var { offset: TEMP + 0x20, space: w.unique, size: x.size }; push2(mut code, num.INT_ADD, a, x.a, x.b) }
+    let old = sleigh.Var { offset: TEMP, space: w.unique, size: x.size }
+    let at = code.vars.len().to_u32()
+    code.vars.push(old)
+    code.vars.push(sleigh.Var { offset: x.id, space: 0, size: 4 })
+    // An address that is known is a number here; the passes for pointers find out what is there.
+    code.vars.push(if x.direct { sleigh.Var { offset: x.at.offset, space: 0, size: 8 } } else { x.at })
+    code.vars.push(a)
+    let ins: u16 = 3
+    if x.id == ir.COMPARE_EXCHANGE { code.vars.push(x.b); ins += 1 }
+    code.ops.push(sleigh.Op { first: at, ins, outs: 1, code: num.CALLOTHER })
+    // The others, with the old value for what was read before the write, and the new one for what is read after it.
+    if x.direct { w.rename(x.at, old) }
+    for i in 0..(if x.branch != ir.NONE { x.branch } else { end }) {
+        if w.early[i] { continue }
+        if i == x.store {
+            if x.direct { w.rename(x.at, x.value) }
+            continue
+        }
+        let o = w.body.ops[i]
+        // A temporary that only takes the value over is another name for it.
+        if o.code == num.LOAD { let v = w.body.vars[o.first]; w.rename(v, if i < x.store { old } else { x.value }) }
+        else if o.code == num.COPY && output(w.body, i).space == w.unique && w.named(input(w.body, i, 0)).space == w.unique { let v = w.named(input(w.body, i, 0)); w.rename(w.body.vars[o.first], v) }
+        else { w.put(mut code, i) }
+    }
+    if x.branch != ir.NONE {
+        // Where it succeeds the register holds the old value already, so it can be set in any case. Not so the zeros above it.
+        let yes = w.named(input(w.body, x.branch, 1))
+        for i in x.branch + 1..x.equal - 1 {
+            let o = w.body.ops[i]
+            if o.code != num.INT_ZEXT { w.put(mut code, i); continue }
+            let v = w.body.vars[o.first]
+            let half = sleigh.Var { offset: v.offset + 4, space: v.space, size: 4 }
+            let t = sleigh.Var { offset: TEMP + 0x30, space: w.unique, size: 4 }
+            push1(mut code, num.INT_ZEXT, t, yes)
+            push2(mut code, num.INT_MULT, half, half, t)
+        }
+    }
+    // What follows UNLOCK is about registers.
+    for i in end + 1..w.body.ops.len().to_u32() { w.put(mut code, i) }
+    true
+}

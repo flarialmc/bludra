@@ -1,0 +1,1133 @@
+namespace ir
+
+// Creating, linking and moving ops, and questions about them. Ported from op.cc, funcdata_op.cc and block.cc.
+
+// ---- Linked lists of ops. An iterator is the op, `NONE` is the end.
+
+/// Put `x` before `at` in a list, at the end if `at` is `NONE`.
+@inline(always)
+fn list_insert(mut links: Vec<Link>, ends: Ends, at: u32, x: u32) -> Ends {
+    let e = ends
+    let prev = if at == NONE { e.last } else { links[at].prev }
+    links[x] = Link { prev, next: at }
+    if prev == NONE { e.first = x } else { links[prev].next = x }
+    if at == NONE { e.last = x } else { links[at].prev = x }
+    e
+}
+@inline(always)
+fn list_remove(mut links: Vec<Link>, ends: Ends, x: u32) -> Ends {
+    let e = ends
+    let l = links[x]
+    if l.prev == NONE { e.first = l.next } else { links[l.prev].next = l.next }
+    if l.next == NONE { e.last = l.prev } else { links[l.next].prev = l.prev }
+    links[x] = Link {}
+    e
+}
+
+
+/// Ops in blocks, in the order they were inserted.
+@inline
+pub fn Fd.begin_op_alive(fd: Fd) -> u32 { fd.alive.first }
+/// Ops not in a block, in the order they were made or removed.
+@inline
+pub fn Fd.begin_op_dead(fd: Fd) -> u32 { fd.dead.first }
+/// Next op in the dead or alive list, whichever `op` is in.
+@inline
+pub fn Fd.next_in_state(fd: Fd, op: u32) -> u32 { fd.in_state[op].next }
+@inline
+pub fn Fd.prev_in_state(fd: Fd, op: u32) -> u32 { fd.in_state[op].prev }
+
+@inline(always)
+fn code_slot(code: u8) -> u64 {
+    if code > opc.RETURN { return 4 }
+    if code == opc.STORE { return 0 }
+    if code == opc.LOAD { return 1 }
+    if code == opc.RETURN { return 2 }
+    if code == opc.CALLOTHER { 3 } else { 4 }
+}
+/// All STORE, LOAD, RETURN or CALLOTHER ops, alive or dead, in the order they got that opcode. Empty for other opcodes.
+pub fn Fd.begin_op_code(fd: Fd, code: u8) -> u32 {
+    let s = code_slot(code)
+    if s == 4 { NONE } else { fd.by_code[s].first }  // unrecorded: a rule calls `see_flow`
+}
+@inline
+pub fn Fd.next_op_code(fd: Fd, op: u32) -> u32 { fd.in_code[op].next }  // unrecorded, as before
+
+// ---- The bank
+
+/// A new dead op with empty inputs and no opcode yet.
+pub fn Fd.new_op(mut fd: Fd, inputs: u64, addr: Addr) -> u32 {
+    let op = fd.ops.len().to_u32()
+    fd.grow_ops()
+    fd.start_op(op, inputs, addr)
+    op
+}
+/// A new op with a given time, for copying ops between functions. The time must not have been used here.
+pub fn Fd.new_op_at(mut fd: Fd, inputs: u64, addr: Addr, time: u32) -> u32 {
+    while fd.ops.len() <= time { fd.grow_ops() }
+    fd.start_op(time, inputs, addr)
+    time
+}
+fn Fd.grow_ops(mut fd: Fd) {
+    fd.ops.push(Op {})
+    fd.op_more.push(OpMore {})
+    fd.by_seq.push(Link {})
+    fd.pc_of.push(NONE)
+    fd.in_block.push(Link {})
+    fd.in_state.push(Link {})
+    fd.in_code.push(Link {})
+}
+priv fn Fd.start_op(mut fd: Fd, op: u32, inputs: u64, addr: Addr) {
+    fd.ops[op] = Op { flags: of.DEAD }
+    fd.op_more[op] = OpMore { space: addr.space, offset: addr.offset }
+    fd.set_num_inputs(op, inputs)
+    fd.seq_insert(op)
+    fd.dead = list_insert(mut fd.in_state, fd.dead, NONE, op)
+    fd.note_op(op, ch.NEW)
+}
+
+/// Every change of an input goes through here.
+@inline(always)
+fn Fd.put_input(mut fd: Fd, op: u32, i: u64, vn: u32) {
+    fd.hold_input(op, i, vn)
+    fd.note_op(op, ch.INPUTS)
+}
+/// The same for callers that report it themselves.
+@inline(always)
+fn Fd.hold_input(mut fd: Fd, op: u32, i: u64, vn: u32) { if fd.ops[op].count <= 3 { fd.ops[op].near[i] = vn } else { fd.slots[fd.ops[op].near[0].to_u64() + i] = vn } }
+/// Every change of an output goes through here.
+@inline(always)
+fn Fd.put_out(mut fd: Fd, op: u32, vn: u32) {
+    fd.ops[op].out = vn
+    fd.note_op(op, ch.OUTPUT)
+}
+/// Room for `count` inputs somewhere in `slots`.
+fn Fd.new_run(mut fd: Fd, count: u64) -> u32 {
+    let at = fd.slots.len().to_u32()
+    for i in 0..count { let _ = i; fd.slots.push(NONE) }
+    at
+}
+/// `PcodeOp::setNumInputs`: this many empty inputs. Nothing is unlinked.
+pub fn Fd.set_num_inputs(mut fd: Fd, op: u32, count: u64) {
+    if count > 3 {
+        let near = fd.ops[op].near
+        if fd.ops[op].count <= 3 || near[1] < count { near = [fd.new_run(count), count.to_u32(), NONE] }
+        for i in 0..count { fd.slots[near[0].to_u64() + i] = NONE }
+        fd.ops[op].near = near
+    } else { fd.ops[op].near = [NONE, NONE, NONE] }
+    fd.ops[op].count = count.to_u16()
+    fd.note_op(op, ch.INPUTS | ch.CODE)
+}
+/// Close the gap at an empty input. Reported once, not for each input that moves.
+priv fn Fd.drop_input(mut fd: Fd, op: u32, slot: u64) {
+    let n = fd.num_input(op) - 1
+    if n >= 3 {
+        let at = fd.ops[op].near[0].to_u64()
+        for i in at + slot..at + n { fd.slots[i] = fd.slots[i + 1] }
+        fd.slots[at + n] = NONE
+        if n == 3 { fd.ops[op].near = [fd.slots[at], fd.slots[at + 1], fd.slots[at + 2]] }
+    } else {
+        for i in slot..n { fd.ops[op].near[i] = fd.ops[op].near[i + 1] }
+        fd.ops[op].near[n] = NONE
+    }
+    fd.ops[op].count = n.to_u16()
+    fd.note_op(op, ch.INPUTS | ch.CODE)
+}
+/// Make room for an input before `slot`.
+priv fn Fd.open_input(mut fd: Fd, op: u32, slot: u64) {
+    let n = fd.num_input(op)
+    if n >= 3 && (n == 3 || fd.ops[op].near[1] == n) {
+        let at = fd.new_run(2 * n + 2)
+        for i in 0..n { fd.slots[at.to_u64() + i] = fd.input(op, i) }
+        fd.ops[op].near = [at, (2 * n + 2).to_u32(), NONE]
+    }
+    fd.ops[op].count = (n + 1).to_u16()
+    let i = n
+    while i > slot { fd.hold_input(op, i, fd.input(op, i - 1)); i -= 1 }
+    fd.hold_input(op, slot, NONE)
+    fd.note_op(op, ch.INPUTS | ch.CODE)
+}
+
+/// `Funcdata::opDeadAndGone`: forget a dead op for good. Its index is not used again.
+pub fn Fd.op_dead_and_gone(mut fd: Fd, op: u32) fails { Lowlevel } {
+    if !fd.ops[op].is_dead() { fail Lowlevel { why: "Deleting integrated op" } }
+    fd.delete_op(op)
+}
+fn Fd.delete_op(mut fd: Fd, op: u32) {
+    fd.note_op(op, ch.GONE)
+    fd.seq_remove(op)
+    fd.dead = list_remove(mut fd.in_state, fd.dead, op)
+    fd.leave_code_list(op)
+    fd.op_more[op].space = SPACE_GONE
+}
+pub fn Fd.clear_dead_ops(mut fd: Fd) { while fd.dead.first != NONE { fd.delete_op(fd.dead.first) } }
+@inline(always)
+fn Fd.leave_code_list(mut fd: Fd, op: u32) {
+    let s = code_slot(fd.ops[op].code)
+    if s != 4 { fd.by_code[s] = list_remove(mut fd.in_code, fd.by_code[s], op) }
+}
+/// Bits `PcodeOp::setOpcode` clears before setting those of the new opcode.
+priv const OPCODE_BITS: u32 = 0x200f_c8de
+pub fn Fd.op_set_opcode(mut fd: Fd, op: u32, code: u8) {
+    fd.leave_code_list(op)
+    let flags = (fd.ops[op].flags & ~OPCODE_BITS) | opc.FLAGS[code]
+    if fd.ops[op].code != code || fd.ops[op].flags != flags {
+        // An INDIRECT is where its cause is.
+        if fd.ops[op].code == opc.INDIRECT && fd.ops[op].out != NONE { fd.var_more[fd.ops[op].out].addl |= va.STRANGE }
+        fd.ops[op].code = code
+        fd.ops[op].flags = flags
+        fd.note_op(op, ch.CODE)
+    }
+    let s = code_slot(code)
+    if s != 4 { fd.by_code[s] = list_insert(mut fd.in_code, fd.by_code[s], NONE, op) }
+}
+priv fn Fd.mark_alive(mut fd: Fd, op: u32) {
+    fd.dead = list_remove(mut fd.in_state, fd.dead, op)
+    fd.ops[op].flags &= ~of.DEAD
+    fd.alive = list_insert(mut fd.in_state, fd.alive, NONE, op)
+}
+priv fn Fd.mark_dead(mut fd: Fd, op: u32) {
+    fd.alive = list_remove(mut fd.in_state, fd.alive, op)
+    fd.ops[op].flags |= of.DEAD
+    fd.dead = list_insert(mut fd.in_state, fd.dead, NONE, op)
+}
+/// Move a dead op to just after another.
+pub fn Fd.op_dead_insert_after(mut fd: Fd, op: u32, prev: u32) fails { Lowlevel } {
+    if !fd.ops[op].is_dead() || !fd.ops[prev].is_dead() { fail Lowlevel { why: "Dead move called on ops which aren't dead" } }
+    fd.dead = list_remove(mut fd.in_state, fd.dead, op)
+    fd.dead = list_insert(mut fd.in_state, fd.dead, fd.in_state[prev].next, op)
+}
+/// Move a run of dead ops to just after `prev`, which must not be one of them.
+pub fn Fd.move_sequence_dead(mut fd: Fd, first: u32, last: u32, prev: u32) {
+    if fd.in_state[prev].next == first { return }
+    let before = fd.in_state[first].prev
+    let after = fd.in_state[last].next
+    if before == NONE { fd.dead.first = after } else { fd.in_state[before].next = after }
+    if after == NONE { fd.dead.last = before } else { fd.in_state[after].prev = before }
+    let next = fd.in_state[prev].next
+    fd.in_state[prev].next = first
+    fd.in_state[first].prev = prev
+    fd.in_state[last].next = next
+    if next == NONE { fd.dead.last = last } else { fd.in_state[next].prev = last }
+}
+/// Mark the COPYs in a run of dead ops as a side effect of something else.
+pub fn Fd.mark_incidental_copy(mut fd: Fd, first: u32, last: u32) {
+    let stop = fd.in_state[last].next
+    let it = first
+    while it != stop {
+        if fd.ops[it].code == opc.COPY { fd.put_op_addl(it, fd.op_more[it].addl | oa.INCIDENTAL_COPY) }
+        it = fd.in_state[it].next
+    }
+}
+/// First op of the instruction `op` belongs to. `PcodeOp::target`.
+pub fn Fd.op_target(fd: Fd, op: u32) -> u32 {
+    let it = op
+    let dead = fd.ops[op].is_dead()
+    while !fd.ops[it].is_instruction_start() { it = if dead { fd.in_state[it].prev } else { fd.in_block[it].prev } }
+    it
+}
+/// First op of the instruction at `addr`, or of the next one that has any.
+pub fn Fd.target(fd: Fd, addr: Addr) -> u32 {
+    let at = fd.begin_op_addr(addr)
+    if at == NONE { NONE } else { fd.op_target(at) }
+}
+/// The op that runs after `op` if it does not branch. `PcodeOpBank::fallthru`.
+pub fn Fd.fallthru(fd: Fd, op: u32) -> u32 {
+    if !fd.ops[op].is_dead() { return fd.next_op(op) }
+    let next = fd.in_state[op].next
+    if next != NONE && !fd.ops[next].is_instruction_start() { return next }
+    let it = op
+    let max = op
+    while !fd.ops[it].is_instruction_start() { it = fd.in_state[it].prev }
+    while it != NONE && it != op {
+        if fd.op_addr(max).lt(fd.op_addr(it)) || (fd.op_addr(max) == fd.op_addr(it) && max < it) { max = it }
+        it = fd.in_state[it].next
+    }
+    fd.next_op_all(max)
+}
+
+// ---- Inputs and outputs
+
+pub fn Fd.op_unset_output(mut fd: Fd, op: u32) {
+    let vn = fd.ops[op].out
+    if vn == NONE { return }
+    fd.put_out(op, NONE)
+    fd.make_free(vn)
+    fd.clear_cover(vn)
+}
+/// Make `vn` the output of `op`. If a varnode for the same place and op exists, that one is used and `vn` is deleted,
+/// so read `fd.ops[op].out` afterwards.
+pub fn Fd.op_set_output(mut fd: Fd, op: u32, vn: u32) fails { Lowlevel } {
+    if vn == fd.ops[op].out { return }
+    if fd.ops[op].out != NONE { fd.op_unset_output(op) }
+    if fd.vars[vn].def != NONE { fd.op_unset_output(fd.vars[vn].def) }
+    let now = fd.bank_set_def(vn, op)?
+    fd.set_varnode_properties(now)
+    fd.put_out(op, now)
+    fd.note_made(now)
+}
+pub fn Fd.op_unset_input(mut fd: Fd, op: u32, slot: u64) {
+    fd.erase_descend(fd.input(op, slot), op)
+    fd.put_input(op, slot, NONE)
+}
+/// Make `vn` an input. A constant that already has a reader is duplicated, so read `fd.input(op, slot)` afterwards.
+pub fn Fd.op_set_input(mut fd: Fd, op: u32, vn: u32, slot: u64) fails { Lowlevel } {
+    let old = fd.input(op, slot)
+    if vn == old { return }
+    // First, so that nothing has to be kept over the calls.
+    if fd.counts_as_moved(vn, op) { fd.note_read_moved(vn, op) }
+    let now = fd.own_input(vn)
+    if old == NONE { fd.add_descend(now, op)? } else { fd.swap_descend(old, now, op)? }
+    fd.put_input(op, slot, now)
+}
+/// The same for a varnode of which is known that this version is current there.
+fn Fd.op_link_known(mut fd: Fd, op: u32, vn: u32, slot: u64) fails { Lowlevel } {
+    let old = fd.input(op, slot)
+    if vn == old { return }
+    if old == NONE { fd.add_descend(vn, op)? } else { fd.swap_descend(old, vn, op)? }
+    fd.put_input(op, slot, vn)
+}
+/// What a new reader of `vn` gets: another constant if this one is read already.
+@inline
+priv fn Fd.own_input(mut fd: Fd, vn: u32) -> u32 {
+    if !fd.vars[vn].is_constant() || fd.vars[vn].has_no_descend() || fd.vars[vn].is_spacebase() { return vn }
+    let now = fd.same_constant(fd.vars[vn])
+    fd.copy_symbol(now, vn)
+    now
+}
+/// `V - c` to `V + -c` in one, for four rules that always follow each other: a product by -1, its value, that value in place of the product,
+/// and the product goes. The op and the four varnodes of the original use up their numbers, and the constants that nobody reads any more are there.
+pub fn Fd.sub_to_sum(mut fd: Fd, op: u32) fails { Lowlevel } {
+    let c = fd.input(op, 1)
+    let size = fd.vars[c].size
+    let gone = fd.ops.len().to_u32()
+    let addr = fd.op_addr(op)
+    fd.grow_ops()
+    fd.ops[gone].flags = of.DEAD
+    fd.op_more[gone] = OpMore { space: SPACE_GONE, offset: addr.offset }
+    let _ = fd.next_unique(size)
+    fd.skip_varnode()
+    let ones = fd.new_constant(size, num.mask(size))
+    let now = fd.new_constant(size, 0u64.wrapping_sub(fd.vars[c].passed_on()) & num.mask(size))
+    fd.is_folded_pair(now, opc.INT_MULT, c, ones)
+    fd.set_flags(ones, vf.COVERDIRTY)
+    fd.set_flags(now, vf.COVERDIRTY)
+    // `now` has had a reader, so the op gets another one.
+    fd.op_set_input(op, fd.same_constant(fd.vars[now]), 1)?
+    fd.op_set_opcode(op, opc.INT_ADD)
+    fd.seen_dead_code(fd.unique_space)
+}
+pub fn Fd.op_swap_input(mut fd: Fd, op: u32, a: u64, b: u64) {
+    let x = fd.input(op, a)
+    fd.put_input(op, a, fd.input(op, b))
+    fd.put_input(op, b, x)
+}
+pub fn Fd.op_set_all_input(mut fd: Fd, op: u32, list: Vec<u32>) fails { Lowlevel } {
+    for i in 0..fd.num_input(op) { if fd.input(op, i) != NONE { fd.op_unset_input(op, i) } }
+    fd.set_num_inputs(op, list.len())
+    for i in 0..list.len() { fd.op_set_input(op, list[i], i)? }
+}
+/// Remove an input and close the gap.
+pub fn Fd.op_remove_input(mut fd: Fd, op: u32, slot: u64) {
+    fd.erase_descend(fd.input(op, slot), op)
+    fd.drop_input(op, slot)
+}
+/// Remove an input and add others at the end instead, in one go: the inputs of the MULTIEQUAL `merge`, or `count` times the same value if that
+/// is `NONE`. As `op_remove_input` and then `op_insert_input` for each.
+fn Fd.spread_input(mut fd: Fd, op: u32, slot: u64, merge: u32, count: u64) fails { Lowlevel } {
+    let vn = fd.input(op, slot)
+    let n = fd.num_input(op)
+    let list = std.mem.take(mut fd.work.merged)
+    list.clear()
+    for i in 0..n { if i != slot { list.push(fd.input(op, i)) } }
+    fd.erase_descend(vn, op)
+    // What was noted of a value that goes away counts for those in its place, and for who reads them now.
+    let marks = if merge == NONE { 0u32 } else { fd.var_more[fd.ops[merge].out].addl & va.OURS }
+    if marks != 0 && fd.ops[op].out != NONE { fd.var_more[fd.ops[op].out].addl |= marks }
+    let r = try { for j in 0..count { let x = fd.own_input(if merge == NONE { vn } else { fd.input(merge, j) }); fd.add_descend(x, op)?; if marks != 0 { fd.var_more[x].addl |= marks }; list.push(x) } }
+    fd.hold_inputs(op, list)
+    fd.work.merged = move list
+    fd.note_op(op, ch.INPUTS | ch.CODE)
+    r?
+}
+/// Give an op these inputs. Readers are the caller's business, and so is the report.
+priv fn Fd.hold_inputs(mut fd: Fd, op: u32, list: Vec<u32>) {
+    let n = list.len()
+    let near = [NONE, NONE, NONE]
+    if n > 3 {
+        near = fd.ops[op].near
+        if fd.ops[op].count <= 3 || near[1] < n { let room = 2 * n + 2; near = [fd.new_run(room), room.to_u32(), NONE] }
+        for i in 0..n { fd.slots[near[0].to_u64() + i] = list[i] }
+    } else { for i in 0..n { near[i] = list[i] } }
+    fd.ops[op].near = near
+    fd.ops[op].count = n.to_u16()
+}
+/// Insert an input, moving later ones up.
+pub fn Fd.op_insert_input(mut fd: Fd, op: u32, vn: u32, slot: u64) fails { Lowlevel } {
+    fd.open_input(op, slot)
+    fd.op_set_input(op, vn, slot)?
+}
+
+// ---- Ops in blocks
+
+/// Give ops evenly spaced order values. `BlockBasic::setOrder`.
+fn Fd.set_order(mut fd: Fd, bl: u32) {
+    let count: u32 = 0
+    let it = fd.begin_op(bl)
+    while it != NONE { count += 1; it = fd.in_block[it].next }
+    if count == 0 { return }
+    fd.renumbered = fd.renumbered.wrapping_add(1)
+    let step = 0xffff_ffff / count - 1
+    let at: u32 = 0
+    it = fd.begin_op(bl)
+    while it != NONE {
+        at += step
+        fd.ops[it].order = at
+        it = fd.in_block[it].next
+    }
+}
+/// Put a dead op in a block before `at`, or at the end if `at` is `NONE`.
+pub fn Fd.op_insert(mut fd: Fd, op: u32, bl: u32, at: u32) {
+    fd.mark_alive(op)
+    fd.ops[op].block = bl
+    fd.blocks[bl].ops = list_insert(mut fd.in_block, fd.blocks[bl].ops, at, op)
+    let prev = fd.in_block[op].prev
+    let before = if prev == NONE { 2 } else { fd.ops[prev].order }
+    let after = if at != NONE { fd.ops[at].order } else { let x = before.wrapping_add(0x100_0000); if x <= before { NONE } else { x } }
+    if after.wrapping_sub(before) <= 1 { if fd.roomy { fd.make_room(bl, op) } else { fd.set_order(bl) } } else { fd.ops[op].order = after / 2 + before / 2 }
+    if fd.ops[op].code == opc.BRANCHIND { fd.put_block_flags(bl, fd.blocks[bl].flags | bf.SWITCH_OUT) }
+    fd.note_op(op, ch.PLACE)
+    if prev != NONE { fd.note_op(prev, ch.BESIDE) }
+    if at != NONE { fd.note_op(at, ch.BESIDE) }
+    fd.note_block(bl, ch.PLACE)
+}
+/// Take an op out of its block. It keeps its inputs and output.
+pub fn Fd.op_uninsert(mut fd: Fd, op: u32) {
+    fd.note_taken_out(op)
+    fd.uninsert(op)
+}
+@inline
+priv fn Fd.uninsert(mut fd: Fd, op: u32) {
+    fd.mark_dead(op)
+    fd.remove_op(op)
+}
+priv fn Fd.remove_op(mut fd: Fd, op: u32) {
+    let bl = fd.ops[op].block
+    let l = fd.in_block[op]
+    if l.prev != NONE { fd.note_op(l.prev, ch.BESIDE) }
+    if l.next != NONE { fd.note_op(l.next, ch.BESIDE) }
+    fd.ops[op].block = NONE
+    fd.blocks[bl].ops = list_remove(mut fd.in_block, fd.blocks[bl].ops, op)
+    fd.note_op(op, ch.PLACE)
+    fd.note_block(bl, ch.PLACE)
+}
+/// Cut an op's inputs and output and take it out of its block. The output becomes free.
+pub fn Fd.op_unlink(mut fd: Fd, op: u32) {
+    fd.op_unset_output(op)
+    for i in 0..fd.num_input(op) { fd.op_unset_input(op, i) }
+    if fd.ops[op].block != NONE { fd.op_uninsert(op) }
+}
+/// Like `op_unlink`, but the output is destroyed and empty inputs are allowed. The op stays in the dead list.
+pub fn Fd.op_destroy(mut fd: Fd, op: u32) {
+    if fd.tries.weak.on { fd.note_going(op) }
+    if fd.ops[op].out != NONE { fd.destroy_varnode(fd.ops[op].out) }
+    // As `op_unset_input` for each, but the op is reported once.
+    let n = fd.num_input(op)
+    let any = false
+    for i in 0..n {
+        let vn = fd.input(op, i)
+        if vn == NONE { continue }
+        fd.erase_descend(vn, op)
+        fd.hold_input(op, i, NONE)
+        any = true
+    }
+    if any { fd.note_op(op, ch.INPUTS) }
+    if fd.ops[op].block != NONE { fd.uninsert(op) }
+}
+/// `op_destroy` of an op in a block whose output nobody reads, which is how nearly all of them go. Reported in one.
+pub fn Fd.op_destroy_unread(mut fd: Fd, op: u32) {
+    if fd.tries.weak.on { fd.note_going(op) }
+    let out = fd.ops[op].out
+    fd.erase_varnode(out)
+    fd.ops[op].out = NONE
+    fd.note_op(op, ch.OUTPUT | ch.INPUTS | ch.PLACE)
+    fd.delete_varnode(out)
+    for i in 0..fd.num_input(op) {
+        let vn = fd.input(op, i)
+        if vn == NONE { continue }
+        fd.erase_descend(vn, op)
+        fd.hold_input(op, i, NONE)
+    }
+    fd.mark_dead(op)
+    let bl = fd.ops[op].block
+    let l = fd.in_block[op]
+    if l.prev != NONE { fd.note_op(l.prev, ch.BESIDE) }
+    if l.next != NONE { fd.note_op(l.next, ch.BESIDE) }
+    fd.ops[op].block = NONE
+    fd.blocks[bl].ops = list_remove(mut fd.in_block, fd.blocks[bl].ops, op)
+    fd.note_block(bl, ch.PLACE)
+}
+/// Destroy an op and the ops that compute its inputs, as far as nothing else needs them.
+pub fn Fd.op_destroy_recursive(mut fd: Fd, op: u32) {
+    let list = std.mem.take(mut fd.work.a)
+    list.clear()
+    list.push(op)
+    let at: u64 = 0
+    while at < list.len() {
+        let x = list[at]
+        at += 1
+        for i in 0..fd.num_input(x) {
+            let vn = fd.input(x, i)
+            if !fd.vars[vn].is_written() || fd.vars[vn].is_auto_live() || fd.lone_descend(vn) == NONE { continue }
+            let def = fd.vars[vn].def
+            if fd.ops[def].is_call() || fd.ops[def].is_indirect_source() { continue }
+            list.push(def)
+        }
+        fd.op_destroy(x)
+    }
+    fd.work.a = move list
+}
+/// Destroy a dead op with all its varnodes, before data flow is built.
+pub fn Fd.op_destroy_raw(mut fd: Fd, op: u32) fails { Lowlevel } {
+    for i in 0..fd.num_input(op) { fd.destroy_varnode(fd.input(op, i)) }
+    if fd.ops[op].out != NONE { fd.destroy_varnode(fd.ops[op].out) }
+    fd.op_dead_and_gone(op)?
+}
+/// Insert before `follow`, and before any INDIRECTs that belong to it.
+pub fn Fd.op_insert_before(mut fd: Fd, op: u32, follow: u32) {
+    let at = follow
+    if fd.ops[op].code != opc.INDIRECT {
+        while fd.in_block[at].prev != NONE && fd.ops[fd.in_block[at].prev].code == opc.INDIRECT { at = fd.in_block[at].prev }
+    }
+    fd.op_insert(op, fd.ops[follow].block, at)
+}
+/// Insert after `prev`. After an INDIRECT, that means after the op it belongs to; MULTIEQUALs stay first in the block.
+pub fn Fd.op_insert_after(mut fd: Fd, op: u32, prev: u32) {
+    let from = prev
+    if fd.ops[prev].code == opc.INDIRECT {
+        let v = fd.vars[fd.input(prev, 1)]
+        if fd.space_kind(v.space) == sk.IOP && !fd.ops[v.off(fd)].is_dead() { from = v.off(fd).to_u32() }
+    }
+    let at = fd.in_block[from].next
+    if fd.ops[op].code != opc.MULTIEQUAL {
+        while at != NONE && fd.ops[at].code == opc.MULTIEQUAL { at = fd.in_block[at].next }
+    }
+    fd.op_insert(op, fd.ops[from].block, at)
+}
+/// Insert at the start of a block, after its MULTIEQUALs unless `op` is one.
+pub fn Fd.op_insert_begin(mut fd: Fd, op: u32, bl: u32) {
+    let at = fd.begin_op(bl)
+    if fd.ops[op].code != opc.MULTIEQUAL {
+        while at != NONE && fd.ops[at].code == opc.MULTIEQUAL { at = fd.in_block[at].next }
+    }
+    fd.op_insert(op, bl, at)
+}
+/// Insert at the end of a block, before its branch.
+pub fn Fd.op_insert_end(mut fd: Fd, op: u32, bl: u32) {
+    let last = fd.blocks[bl].ops.last
+    fd.op_insert(op, bl, if last != NONE && fd.ops[last].is_flow_break() { last } else { NONE })
+}
+
+// ---- Marks
+
+pub fn Fd.op_mark_halt(mut fd: Fd, op: u32, flag: u32) fails { Lowlevel } {
+    if fd.ops[op].code != opc.RETURN { fail Lowlevel { why: "Only RETURN pcode ops can be marked as halt" } }
+    let fl = flag & (of.HALT | of.BADINSTRUCTION | of.UNIMPLEMENTED | of.NORETURN | of.MISSING)
+    if fl == 0 { fail Lowlevel { why: "Bad halt flag" } }
+    fd.put_op_flags(op, fd.ops[op].flags | fl)
+}
+pub fn Fd.op_mark_start_basic(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.STARTBASIC) }
+pub fn Fd.op_mark_start_instruction(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.STARTMARK) }
+pub fn Fd.op_mark_non_printing(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.NONPRINTING) }
+pub fn Fd.op_mark_special_print(mut fd: Fd, op: u32) { fd.put_op_addl(op, fd.op_more[op].addl | oa.SPECIAL_PRINT) }
+pub fn Fd.op_mark_special_prop(mut fd: Fd, op: u32) { fd.put_op_addl(op, fd.op_more[op].addl | oa.SPECIAL_PROP) }
+/// A warning was given about this op.
+pub fn Fd.op_mark_warning(mut fd: Fd, op: u32) { fd.put_op_addl(op, fd.op_more[op].addl | oa.WARNING) }
+pub fn Fd.op_mark_no_collapse(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.NOCOLLAPSE) }
+pub fn Fd.op_mark_cpool_transformed(mut fd: Fd, op: u32) { fd.put_op_addl(op, fd.op_more[op].addl | oa.IS_CPOOL_TRANSFORMED) }
+pub fn Fd.op_mark_calculated_bool(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.CALCULATED_BOOL) }
+pub fn Fd.op_mark_spacebase_ptr(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.SPACEBASE_PTR) }
+/// For a CALLOTHER that is no call at all, such as one that gives a string.
+pub fn Fd.op_clear_call(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags & ~of.CALL) }
+pub fn Fd.op_clear_spacebase_ptr(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags & ~of.SPACEBASE_PTR) }
+pub fn Fd.op_flip_condition(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags ^ of.BOOLEAN_FLIP) }
+pub fn Fd.mark_return_copy(mut fd: Fd, op: u32) { fd.put_op_flags(op, fd.ops[op].flags | of.RETURN_COPY) }
+/// Mark the edge into a MULTIEQUAL's block as one that needs a COPY right before it.
+pub fn Fd.set_copy_immed(mut fd: Fd, op: u32, slot: u64) {
+    let e = fd.blocks[fd.ops[op].block].ins[slot]
+    fd.set_out_edge_flag(e.block, e.reverse.to_u64(), ef.IMMED_COPY)
+    fd.put_op_addl(op, fd.op_more[op].addl | oa.IMMED_COPY)
+}
+
+// ---- Building ops
+
+/// A copy of an op from this or another function, with the given time. `Funcdata::cloneOp`.
+pub fn Fd.clone_op(mut fd: Fd, from: Fd, op: u32, addr: Addr, time: u32) -> u32 fails { Lowlevel } {
+    let o = from.ops[op]
+    let now = fd.new_op_at(from.num_input(op), addr, time)
+    fd.op_set_opcode(now, o.code)
+    fd.ops[now].flags |= o.flags & (of.STARTMARK | of.STARTBASIC)
+    if o.out != NONE { fd.op_set_output(now, fd.copy_varnode(from.vars[o.out], from.ty(o.out)))? }
+    for i in 0..from.num_input(op) { fd.op_set_input(now, fd.copy_varnode(from.vars[from.input(op, i)], from.ty(from.input(op, i))), i)? }
+    now
+}
+priv fn Fd.copy_varnode(mut fd: Fd, v: Var, ty: u32) -> u32 {
+    let now = fd.create_varnode(v.size, v.at(fd), ty)
+    fd.set_flags(now, v.flags & CLONED)
+    now
+}
+/// The first RETURN that is alive and is not a halt.
+pub fn Fd.get_first_return_op(fd: Fd) -> u32 {
+    let it = fd.begin_op_code(opc.RETURN)
+    while it != NONE {
+        if !fd.ops[it].is_dead() && fd.ops[it].get_halt_type() == 0 { return it }
+        it = fd.next_op_code(it)
+    }
+    NONE
+}
+/// An op with two or three inputs (`c` may be `NONE`) and a new temporary as output, just before `follow`.
+pub fn Fd.new_op_before(mut fd: Fd, follow: u32, code: u8, a: u32, b: u32, c: u32) -> u32 fails { Lowlevel } {
+    let op = fd.new_op(if c == NONE { 2 } else { 3 }, fd.op_addr(follow))
+    fd.op_set_opcode(op, code)
+    let _ = fd.new_unique_out(fd.vars[a].size, op)?
+    fd.op_set_input(op, a, 0)?
+    fd.op_set_input(op, b, 1)?
+    if c != NONE { fd.op_set_input(op, c, 2)? }
+    fd.op_insert_before(op, follow)
+    op
+}
+/// An INDIRECT: `effect` may change this place.
+pub fn Fd.new_indirect_op(mut fd: Fd, by: u32, addr: Addr, size: u32, extra: u32) -> u32 fails { Lowlevel } {
+    let input = fd.new_varnode(size, addr)?
+    let op = fd.new_op(2, fd.op_addr(by))
+    fd.ops[op].flags |= extra
+    let _ = fd.new_varnode_out(size, addr, op)?
+    fd.op_set_opcode(op, opc.INDIRECT)
+    fd.op_set_input(op, input, 0)?
+    fd.op_set_input(op, fd.new_varnode_iop(by), 1)?
+    fd.op_insert_before(op, by)
+    op
+}
+/// An INDIRECT whose output is made by the op itself and has nothing to do with what was there before.
+pub fn Fd.new_indirect_creation(mut fd: Fd, by: u32, addr: Addr, size: u32, possible_out: bool) -> u32 fails { Lowlevel } {
+    let input = fd.new_constant(size, 0)
+    let op = fd.new_op(2, fd.op_addr(by))
+    fd.ops[op].flags |= of.INDIRECT_CREATION
+    let out = fd.new_varnode_out(size, addr, op)?
+    if !possible_out { fd.vars[input].flags |= vf.INDIRECT_CREATION }
+    fd.vars[out].flags |= vf.INDIRECT_CREATION
+    fd.op_set_opcode(op, opc.INDIRECT)
+    fd.op_set_input(op, input, 0)?
+    fd.op_set_input(op, fd.new_varnode_iop(by), 1)?
+    fd.op_insert_before(op, by)
+    op
+}
+pub fn Fd.mark_indirect_creation(mut fd: Fd, op: u32, possible_out: bool) fails { Lowlevel } {
+    let input = fd.input(op, 0)
+    fd.put_op_flags(op, fd.ops[op].flags | of.INDIRECT_CREATION)
+    if !fd.vars[input].is_constant() { fail Lowlevel { why: "Indirect creation not properly formed" } }
+    if !possible_out { fd.put_flags(input, fd.vars[input].flags | vf.INDIRECT_CREATION) }
+    let out = fd.ops[op].out
+    fd.put_flags(out, fd.vars[out].flags | vf.INDIRECT_CREATION)
+}
+/// `!vn`, computed beside `op`.
+pub fn Fd.op_bool_negate(mut fd: Fd, vn: u32, op: u32, after: bool) -> u32 fails { Lowlevel } {
+    let now = fd.new_op(1, fd.op_addr(op))
+    fd.op_set_opcode(now, opc.BOOL_NEGATE)
+    let out = fd.new_unique_out(1, now)?
+    fd.op_set_input(now, vn, 0)?
+    if after { fd.op_insert_after(now, op) } else { fd.op_insert_before(now, op) }
+    out
+}
+/// `x <= c` to `x < c + 1`, and `c <= x` to `c - 1 < x`, unless that overflows.
+pub fn Fd.replace_lessequal(mut fd: Fd, op: u32) -> bool fails { Lowlevel } {
+    let slot: u64 = if fd.v(fd.arg(op, 0)).is_constant() { 0 } else { 1 }
+    let vn = fd.arg(op, slot)
+    if !fd.v(vn).is_constant() { return false }
+    let size = fd.v(vn).size
+    let mask = mask_of(size)
+    let val = fd.v(vn).passed_on()
+    let sign = 1u64 << ((size.to_u64() * 8).wrapping_sub(1) & 63)
+    let signed = fd.o(op).code == opc.INT_SLESSEQUAL
+    let limit = if slot == 0 { if signed { sign } else { 0 } } else { if signed { mask >> 1 } else { mask } }
+    if fd.v(vn).equals(fd, limit) { return false }
+    fd.op_set_opcode(op, if signed { opc.INT_SLESS } else { opc.INT_LESS })
+    let now = fd.new_constant(size, (if slot == 0 { val.wrapping_sub(1) } else { val.wrapping_add(1) }) & mask)
+    fd.is_moved(now, vn, if slot == 0 { mask } else { 1 })
+    fd.copy_symbol(now, vn)
+    fd.op_set_input(op, now, slot)?
+    true
+}
+/// `(a + b) * c` to `a*c + b*c`.
+pub fn Fd.distribute_int_mult_add(mut fd: Fd, op: u32) -> bool fails { Lowlevel } {
+    let add = fd.v(fd.arg(op, 0)).def
+    let a = fd.arg(add, 0)
+    let b = fd.arg(add, 1)
+    if (fd.v(a).is_free() && !fd.v(a).is_constant()) || (fd.v(b).is_free() && !fd.v(b).is_constant()) { return false }
+    let coeff = fd.v(fd.arg(op, 1)).off(fd)
+    let size = fd.v(fd.o(op).out).size
+    let x = fd.scaled(op, a, coeff, size)?
+    let y = fd.scaled(op, b, coeff, size)?
+    fd.op_set_input(op, x, 0)?
+    fd.op_set_input(op, y, 1)?
+    fd.op_set_opcode(op, opc.INT_ADD)
+    true
+}
+priv fn Fd.scaled(mut fd: Fd, op: u32, vn: u32, coeff: u64, size: u32) -> u32 fails { Lowlevel } {
+    if fd.vars[vn].is_constant() { return fd.new_constant(size, coeff.wrapping_mul(fd.vars[vn].off(fd)) & mask_of(size)) }
+    let mult = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(mult, opc.INT_MULT)
+    let out = fd.new_unique_out(size, mult)?
+    fd.op_set_input(mult, vn, 0)?
+    fd.op_set_input(mult, fd.new_constant(size, coeff), 1)?
+    fd.op_insert_before(mult, op)
+    out
+}
+/// `(x * c) * d` to `x * (c*d)`.
+pub fn Fd.collapse_int_mult_mult(mut fd: Fd, vn: u32) -> bool fails { Lowlevel } {
+    if fd.def_code(vn) != opc.INT_MULT { return false }
+    let op = fd.v(vn).def
+    let c = fd.arg(op, 1)
+    if !fd.v(c).is_constant() || fd.def_code(fd.arg(op, 0)) != opc.INT_MULT { return false }
+    let inner = fd.v(fd.arg(op, 0)).def
+    let d = fd.arg(inner, 1)
+    let x = fd.arg(inner, 0)
+    if !fd.v(d).is_constant() || fd.v(x).is_free() { return false }
+    let size = fd.v(x).size
+    let val = fd.v(c).off(fd).wrapping_mul(fd.v(d).off(fd)) & mask_of(size)
+    fd.op_set_input(op, fd.new_constant(size, val), 1)?
+    fd.op_set_input(op, x, 0)?
+    true
+}
+/// A COPY of `vn` to a temporary that `point` can read, reusing or moving one that exists. A copy whose output has a locked
+/// type is not reused.
+pub fn Fd.build_copy_temp(mut fd: Fd, vn: u32, point: u32) -> u32 fails { Lowlevel } {
+    let other = NONE
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        if fd.ops[op].code != opc.COPY { continue }
+        let out = fd.ops[op].out
+        if fd.space_kind(fd.vars[out].space) != sk.INTERNAL || fd.vars[out].is_type_lock() { continue }
+        other = op
+        break
+    }
+    let used = NONE
+    let size = fd.vars[vn].size
+    if other != NONE {
+        let here = fd.ops[point].block
+        let there = fd.ops[other].block
+        if here == there { if fd.ops[point].order >= fd.ops[other].order { used = other } }
+        else {
+            let common = fd.find_common_block(here, there)
+            if common != here {
+                if common == there { used = other } else {
+                    used = fd.new_op(1, fd.get_stop(common))
+                    fd.op_set_opcode(used, opc.COPY)
+                    let _ = fd.new_unique_out(size, used)?
+                    fd.op_set_input(used, vn, 0)?
+                    fd.op_insert_end(used, common)
+                }
+            }
+        }
+    }
+    if used == NONE {
+        used = fd.new_op(1, fd.op_addr(point))
+        fd.op_set_opcode(used, opc.COPY)
+        let _ = fd.new_unique_out(size, used)?
+        fd.op_set_input(used, vn, 0)?
+        fd.op_insert_before(used, point)
+    }
+    if other != NONE && other != used {
+        fd.total_replace(fd.ops[other].out, fd.ops[used].out)?
+        fd.op_destroy(other)
+    }
+    fd.ops[used].out
+}
+/// Turn a PTRADD back into arithmetic. Types for the final phase are left to the caller, which owns them: `finalize` only
+/// marks the new product implied and copies the multiplier's type.
+pub fn Fd.op_undo_ptradd(mut fd: Fd, op: u32, finalize: bool) fails { Lowlevel } {
+    let mult = fd.input(op, 2)
+    let scale = fd.vars[mult].off(fd).to_i32()
+    fd.op_remove_input(op, 2)
+    fd.op_set_opcode(op, opc.INT_ADD)
+    if scale == 1 { return }
+    let off = fd.input(op, 1)
+    let size = fd.vars[off].size
+    if fd.vars[off].is_constant() {
+        let now = fd.new_constant(size, scale.to_i64().to_u64().wrapping_mul(fd.vars[off].off(fd)) & mask_of(size))
+        if finalize { let ty = fd.read_type(off, op); let _ = fd.update_type(now, ty) }
+        fd.op_set_input(op, now, 1)?
+        return
+    }
+    let m = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(m, opc.INT_MULT)
+    let out = fd.new_unique_out(size, m)?
+    if finalize { let _ = fd.update_type(out, fd.ty(mult)); fd.set_implied(out) }
+    fd.op_set_input(m, off, 0)?
+    fd.op_set_input(m, mult, 1)?
+    fd.op_set_input(op, out, 1)?
+    fd.op_insert_before(m, op)
+}
+
+// ---- Flipping conditions
+
+pub fn Fd.op_flip_in_place_execute(mut fd: Fd, list: Vec<u32>) fails { Lowlevel } {
+    for op in list {
+        let code = fd.ops[op].code
+        let f = fd.opposite(code)
+        if f.0 == opc.COPY {
+            let vn = fd.input(op, 0)
+            let out = fd.ops[op].out
+            let user = fd.lone_descend(out)
+            fd.op_set_input(user, vn, fd.get_slot(user, out))?
+            fd.op_destroy(op)
+        } else { if f.0 == opc.MAX {
+            if code == opc.BOOL_AND { fd.op_set_opcode(op, opc.BOOL_OR) }
+            else { if code == opc.BOOL_OR { fd.op_set_opcode(op, opc.BOOL_AND) } else { fail Lowlevel { why: "Bad flipInPlace op" } } }
+        } else {
+            fd.op_set_opcode(op, f.0)
+            if f.1 {
+                fd.op_swap_input(op, 0, 1)
+                if f.0 == opc.INT_LESSEQUAL || f.0 == opc.INT_SLESSEQUAL { let _ = fd.replace_lessequal(op)? }
+            }
+        } }
+    }
+}
+/// Clear a branch's `BOOLEAN_FLIP` by negating the condition itself. `Funcdata::opNormalizeFlip`.
+pub fn Fd.op_normalize_flip(mut fd: Fd, branch: u32) -> bool fails { Lowlevel } {
+    let vn = fd.arg(branch, 1)
+    if !fd.v(vn).is_written() || fd.lone_descend(vn) != branch { return false }
+    let cond = fd.v(vn).def
+    let f = fd.opposite(fd.o(cond).code)
+    if f.0 == opc.MAX { return false }
+    fd.op_set_opcode(cond, f.0)
+    if f.1 { fd.op_swap_input(cond, 0, 1) }
+    fd.op_flip_condition(branch)
+    if f.0 == opc.INT_LESSEQUAL || f.0 == opc.INT_SLESSEQUAL { let _ = fd.replace_lessequal(cond)? }
+    true
+}
+
+// ---- Common subexpressions
+
+/// Replace two ops that compute the same thing by one: the earlier, or a new one where their paths part.
+pub fn Fd.cse_elimination(mut fd: Fd, a: u32, b: u32) -> u32 fails { Lowlevel } {
+    let ba = fd.ops[a].block
+    let bb = fd.ops[b].block
+    let now = NONE
+    if ba == bb { now = if fd.ops[a].order < fd.ops[b].order { a } else { b } }
+    else {
+        let common = fd.find_common_block(ba, bb)
+        if common == ba { now = a } else { if common == bb { now = b } else {
+            now = fd.new_op(fd.num_input(a), fd.get_stop(common))
+            fd.op_set_opcode(now, fd.ops[a].code)
+            let out = fd.ops[a].out
+            let _ = fd.new_varnode_out(fd.vars[out].size, fd.vars[out].at(fd), now)?
+            for i in 0..fd.num_input(a) {
+                let vn = fd.input(a, i)
+                fd.op_set_input(now, if fd.vars[vn].is_constant() { fd.same_constant(fd.vars[vn]) } else { vn }, i)?
+            }
+            fd.op_insert_end(now, common)
+        } }
+    }
+    for x in [a, b] {
+        if now != x {
+            let (out, same) = (fd.ops[x].out, fd.ops[now].out)
+            fd.total_replace(out, same)?
+            // With `Better.quiet_calls` a write that only a called function reads has no reader, but stays.
+            if fd.vars[out].is_addr_force() && fd.heritage.quiet.len() > 0 { fd.op_set_all_input(x, [same])?; fd.op_set_opcode(x, opc.COPY); continue }
+            fd.op_destroy(x)
+        }
+    }
+    now
+}
+
+// ---- Questions about ops
+
+/// The op that runs next, following flow into the next block while that is certain to begin with it.
+pub fn Fd.next_op(fd: Fd, op: u32) -> u32 {
+    let it = fd.next_in_block(op)
+    let bl = fd.o(op).block
+    while it == NONE {
+        let n = fd.b(bl).outs.len()
+        if n != 1 && n != 2 { return NONE }
+        bl = fd.b(bl).outs[0].block
+        it = fd.begin_op(bl)
+    }
+    it
+}
+/// The op before this one in its block.
+@inline
+pub fn Fd.previous_op(fd: Fd, op: u32) -> u32 { fd.prev_in_block(op) }
+/// The branch, call or return that an instruction is mainly about.
+pub fn Fd.find_primary_branch(fd: Fd, addr: Addr, branch: bool, call: bool, callother: bool, ret: bool) -> u32 {
+    let it = fd.begin_op_addr(addr)
+    let stop = fd.end_op_addr(addr)
+    while it != stop {
+        let o = fd.o(it)
+        let c = o.code
+        if o.is_call_or_branch() || o.is_flow_break() {
+            if branch && (c == opc.BRANCH || c == opc.CBRANCH) && !fd.v(fd.arg(it, 0)).is_constant() { return it }
+            if branch && c == opc.BRANCHIND { return it }
+            if call && (c == opc.CALL || c == opc.CALLIND) { return it }
+            if ret && c == opc.RETURN { return it }
+            if callother && c == opc.CALLOTHER { return it }
+        }
+        it = fd.next_op_all(it)
+    }
+    NONE
+}
+
+// ---- Bits known to be zero
+
+@inline
+priv fn top_bit(v: u64) -> i32 { 63 - v.leading_zeros().to_i32() }
+/// Ones from bit 0 up to the highest one in `v`.
+priv fn covering(v: u64) -> u64 { if v == 0 { 0 } else { 0xffff_ffff_ffff_ffff >> v.leading_zeros() } }
+/// `sign_extend` of address.cc: from `from` bytes to `to`, both at most eight.
+@overflow(wrap)
+fn extend_sign(v: u64, from: u32, to: u32) -> u64 {
+    let a = if from > 8 { 8 } else { from }
+    let b = if to > 8 { 8 } else { to }
+    let s = (v << (8 * (8 - a)).to_u64()).to_i64() >> ((b - a) * 8).to_i64()
+    s.to_u64() >> (8 * (8 - b)).to_u64()
+}
+@inline
+priv fn shl(v: u64, n: i32) -> u64 { if n.to_i64().to_u64() >= 64 { 0 } else { v << (n.to_u64() & 63) } }
+@inline
+priv fn shr(v: u64, n: i32) -> u64 { if n.to_i64().to_u64() >= 64 { 0 } else { v >> (n.to_u64() & 63) } }
+
+/// Bits of the output that may be one, given those of the inputs. `clip_loops` ignores MULTIEQUAL inputs along loop edges.
+pub fn Fd.get_nz_mask_local(fd: Fd, op: u32, clip_loops: bool) -> u64 {
+    let o = fd.o(op)
+    let c = o.code
+    if c == opc.MULTIEQUAL {
+        if fd.num_input(op) == 0 { return mask_of(fd.v(o.out).size) }
+        let m: u64 = 0
+        for i in 0..fd.num_input(op) {
+            if clip_loops && fd.b(o.block).is_loop_in(i) { continue }
+            m |= fd.nzm(fd.arg(op, i))
+        }
+        return m
+    }
+    if !nz_known(c) { return fd.nz_mask_of(op, 0, 0) }
+    fd.nz_mask_of(op, fd.nzm(fd.arg(op, 0)), if o.count > 1 { fd.nzm(fd.arg(op, 1)) } else { 0 })
+}
+/// The same for any op but a MULTIEQUAL, when input 0 can have the bits `x` and input 1 the bits `y`.
+pub fn Fd.nz_mask_of(fd: Fd, op: u32, x: u64, y: u64) -> u64 {
+    let o = fd.o(op)
+    let c = o.code
+    let size = fd.v(o.out).size
+    let full = mask_of(size)
+    if (opc.FLAGS[c] & of.BOOLOUTPUT) != 0 { return 1 }
+    if c == opc.CALL || c == opc.CALLIND || c == opc.CPOOLREF { return if o.is_calculated_bool() { 1 } else { full } }
+    if !nz_known(c) { return full }
+    let a = fd.v(fd.arg(op, 0))
+    if c == opc.COPY || c == opc.INT_ZEXT { return x }
+    if c == opc.INT_SEXT { return extend_sign(x, a.size, size) }
+    if c == opc.POPCOUNT { return covering(x.popcount()) & full }
+    if c == opc.LZCOUNT { return covering(a.size.to_u64() * 8) & full }
+    let b = fd.v(fd.arg(op, 1))
+    if c == opc.INT_XOR || c == opc.INT_OR { return if x != full { x | y } else { x } }
+    if c == opc.INT_AND { return if x != 0 { x & y } else { x } }
+    if c == opc.INT_LEFT { return if b.is_constant() { shl(x, b.off(fd).to_i32()) & full } else { full } }
+    if c == opc.INT_RIGHT {
+        if !b.is_constant() { return full }
+        let sa = b.off(fd).to_i32()
+        let m = shr(x, sa)
+        if a.size > 8 {
+            if sa >= 8 * a.size.to_i32() { m = 0 }
+            else { if sa.to_i64().to_u64() >= 64 { m = mask_of(a.size - 8) >> (sa.to_u64() & 63) } else { m |= 0xffff_ffff_ffff_ffff << (0u64.wrapping_sub(sa.to_u64()) & 63) } }
+        }
+        return m
+    }
+    if c == opc.INT_SRIGHT {
+        if !b.is_constant() || size > 8 { return full }
+        let sa = b.off(fd).to_i32()
+        let m = shr(x, sa)
+        return if (x & (full ^ (full >> 1))) == 0 { m } else { m | ((full >> (sa.to_u64() & 63)) ^ full) }
+    }
+    if c == opc.INT_DIV {
+        let m = covering(x)
+        return if b.is_constant() && y != 0 { m >> top_bit(y).to_u64() } else { m }
+    }
+    if c == opc.INT_REM { return covering(y.wrapping_sub(1)) }
+    if c == opc.SUBPIECE {
+        // C++ compares the byte count with `sizeof`, so a negative one is huge.
+        let n = b.off(fd).to_i32().to_i64().to_u64()
+        let sh = 8u64.wrapping_mul(n) & 63
+        if a.size <= 8 { return if n < 8 { (x >> sh) & full } else { 0 } }
+        if n >= 8 { return full }
+        let m = x >> sh
+        if n > 0 { m |= full << (0u64.wrapping_sub(sh) & 63) }
+        return m & full
+    }
+    if c == opc.PIECE { return (if b.size < 8 { x << (8 * b.size).to_u64() } else { 0 }) | y }
+    if c == opc.INT_MULT {
+        if size > 8 { return full }
+        if x == 0 || y == 0 { return 0 }
+        let l1 = x.trailing_zeros().to_i32()
+        let l2 = y.trailing_zeros().to_i32()
+        let bits = 8 * size.to_i32()
+        if l1 + l2 >= bits { return 0 }
+        let s1 = top_bit(x) - l1 + 1
+        let s2 = top_bit(y) - l2 + 1
+        let total = if s1 == 1 || s2 == 1 { s1 + s2 - 1 } else { s1 + s2 }
+        let m = if total < bits { full >> (bits - total).to_u64() } else { full }
+        return (m << (l1 + l2).to_u64()) & full
+    }
+    // INT_ADD
+    if x == full { return x }
+    let m = x | y
+    if (x & y) != 0 { m |= m << 1 }
+    m & full
+}
+/// Bits of a varnode that no op writes.
+pub fn Fd.nz_mask_unwritten(fd: Fd, vn: u32) -> u64 {
+    let v = fd.vars[vn]
+    if v.is_constant() { return v.passed_on() }
+    if v.is_type_lock() && fd.types.at(fd.var_more[vn].ty).meta == types.TYPE_BOOL { return 1 }
+    if v.is_spacebase() { mask_of(v.size) & ~0xff } else { mask_of(v.size) }
+}
+/// Whether the bits of the output depend on those of the inputs.
+@inline
+pub fn nz_known(c: u8) -> bool {
+    c == opc.COPY || c == opc.INT_ZEXT || c == opc.INT_SEXT || c == opc.POPCOUNT || c == opc.LZCOUNT || c == opc.SUBPIECE || c == opc.PIECE
+        || (c >= opc.INT_XOR && c <= opc.INT_DIV) || c == opc.INT_REM || c == opc.INT_ADD
+}
+
+/// Compute `Var.nzm` for the whole function.
+pub fn Fd.calc_nz_mask(mut fd: Fd) {
+    let stack = std.mem.take(mut fd.work.pairs)
+    stack.clear()
+    fd.begin_nzm()
+    let it = fd.alive.first
+    while it != NONE {
+        let start = it
+        it = fd.in_state[it].next
+        if fd.ops[start].is_mark() { continue }
+        stack.push((start, 0))
+        fd.op_set_mark(start)
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let op = stack[top].0
+            let slot = stack[top].1
+            if slot.to_u64() >= fd.num_input(op) {
+                let out = fd.ops[op].out
+                if out != NONE { fd.nzm[out] = fd.get_nz_mask_local(op, true) }
+                stack.truncate(top)
+                continue
+            }
+            stack[top].1 = slot + 1
+            if fd.ops[op].code == opc.MULTIEQUAL && fd.blocks[fd.ops[op].block].is_loop_in(slot.to_u64()) { continue }
+            let vn = fd.input(op, slot.to_u64())
+            if !fd.vars[vn].is_written() {
+                fd.nzm[vn] = fd.nz_mask_unwritten(vn)
+            } else {
+                let def = fd.vars[vn].def
+                if !fd.ops[def].is_mark() { fd.op_set_mark(def); stack.push((def, 0)) }
+            }
+        }
+    }
+    fd.work.pairs = move stack
+    let work = std.mem.take(mut fd.work.a)
+    work.clear()
+    it = fd.alive.first
+    while it != NONE {
+        fd.op_clear_mark(it)
+        if fd.ops[it].code == opc.MULTIEQUAL { work.push(it) }
+        it = fd.in_state[it].next
+    }
+    while work.try_pop() is .Some(op) {
+        let vn = fd.ops[op].out
+        if vn == NONE { continue }
+        let m = fd.get_nz_mask_local(op, false)
+        if m == fd.nzm(vn) { continue }
+        fd.nzm[vn] = m
+        let r = fd.begin_descend(vn)
+        while r != NONE { work.push(fd.reads[r].op); r = fd.reads[r].next }
+    }
+    fd.work.a = move work
+    fd.end_nzm()
+    fd.pin_masks()
+}
+
+// ---- Pointers relative to a stack-like space
+
+/// A free varnode for the base register of a space, `Funcdata::newSpacebasePtr`.
+pub fn Fd.new_spacebase_ptr(mut fd: Fd, space: u32) -> u32 fails { Lowlevel } {
+    let p = fd.spaces[space].bases[0]
+    fd.new_varnode(p.size, Addr { space: p.space, offset: p.offset })?
+}
+/// The input varnode that holds the base register, or `NONE`.
+pub fn Fd.find_spacebase_input(fd: Fd, space: u32) -> u32 {
+    let p = fd.spaces[space].bases[0]
+    fd.find_input(p.size, Addr { space: p.space, offset: p.offset })
+}
+/// Compute the address `off` bytes into a stack-like space, beside `op`. `base` is a varnode to use for the register, or
+/// `NONE`. Spaces that need a segment op are not supported: `Funcdata::createStackRef` asks the user-op manager for one.
+pub fn Fd.create_stack_ref(mut fd: Fd, space: u32, off: u64, op: u32, base: u32, after: bool) -> u32 fails { Lowlevel } {
+    let ptr = if base == NONE { fd.new_spacebase_ptr(space)? } else { base }
+    let size = fd.vars[ptr].size
+    let add = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(add, opc.INT_ADD)
+    let out = fd.new_unique_out(size, add)?
+    fd.op_set_input(add, ptr, 0)?
+    fd.op_set_input(add, fd.new_constant(size, off / fd.spaces[space].word_size.to_u64()), 1)?
+    if after { fd.op_insert_after(add, op) } else { fd.op_insert_before(add, op) }
+    out
+}
+/// A LOAD from a stack-like space beside `op`. Returns the value.
+pub fn Fd.op_stack_load(mut fd: Fd, space: u32, off: u64, size: u32, op: u32, base: u32, after: bool) -> u32 fails { Lowlevel } {
+    let addr = fd.create_stack_ref(space, off, op, base, after)?
+    let load = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(load, opc.LOAD)
+    fd.op_set_input(load, fd.new_varnode_space(fd.spaces[space].contain), 0)?
+    fd.op_set_input(load, addr, 1)?
+    let out = fd.new_unique_out(size, load)?
+    fd.op_insert_after(load, fd.vars[fd.input(load, 1)].def)
+    out
+}
+/// A STORE to a stack-like space beside `op`. Its value, input 2, is still empty.
+pub fn Fd.op_stack_store(mut fd: Fd, space: u32, off: u64, op: u32, after: bool) -> u32 fails { Lowlevel } {
+    let addr = fd.create_stack_ref(space, off, op, NONE, after)?
+    let store = fd.new_op(3, fd.op_addr(op))
+    fd.op_set_opcode(store, opc.STORE)
+    fd.op_set_input(store, fd.new_varnode_space(fd.spaces[space].contain), 0)?
+    fd.op_set_input(store, addr, 1)?
+    fd.op_insert_after(store, fd.vars[addr].def)
+    store
+}
+
+// ---- Trees of PIECE ops that build one value
+
+/// One input of a tree of PIECEs: Ghidra's PieceNode. The varnode is `fd.input(p.op, p.slot)`.
+@derive(Copy)
+pub struct Piece { pub op: u32 = NONE, pub slot: u32 = 0, pub offset: i32 = 0, pub leaf: bool = false }
+
+/// The varnode at the root of the tree `vn` belongs to. Join addresses are not renormalized.
+pub fn Fd.find_piece_root(fd: Fd, vn: u32) -> u32 {
+    let at = vn
+    while fd.v(at).is_proto_partial() || fd.v(at).is_addr_tied() {
+        let piece = NONE
+        let it = fd.begin_descend(at)
+        while it != NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.o(op).code != opc.PIECE { continue }
+            let slot = fd.get_slot(op, at)
+            let addr = fd.v(fd.o(op).out).at(fd)
+            if fd.is_big_endian(addr.space) == (slot == 1) { addr = fd.addr_add(addr, fd.v(fd.arg(op, 1 - slot)).size.to_i64()) }
+            // The original means to keep the earliest, but takes any nonzero order as yes.
+            if addr == fd.v(at).at(fd) && (piece == NONE || fd.compare_order(op, piece) != 0) { piece = op }
+        }
+        if piece == NONE { break }
+        at = fd.o(piece).out
+    }
+    at
+}
+/// The upper bit of each of the four lower bytes that is no letter, that is not from 0x20 to 0x7e.
+@inline
+@overflow(wrap)
+pub fn not_letters(v: u64) -> u64 { let low = v & 0x7f7f_7f7f; (v | ((low + 0x6060_6060) ^ 0x8080_8080) | (low + 0x0101_0101)) & 0x8080_8080 }

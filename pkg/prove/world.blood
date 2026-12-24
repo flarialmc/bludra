@@ -1,0 +1,351 @@
+namespace prove
+
+// Everything a run can see, made up from one number: registers, memory, and what called functions leave behind. The machine code and what
+// is compared with it ask the same questions and get the same answers, without sharing anything.
+
+/// What a made-up word is: kind in the top 4 bits, then what tells it from the others of its kind.
+pub const REGISTER: u64 = 1u64 << 60
+pub const MEMORY: u64 = 2u64 << 60
+pub const LEFT_BEHIND: u64 = 3u64 << 60
+
+@overflow(wrap)
+pub fn mix(a: u64, b: u64) -> u64 {
+    let h = (a ^ (b * 0x9e37_79b9_7f4a_7c15)) * 0xbf58_476d_1ce4_e5b9
+    h = h ^ (h >> 29)
+    h = (h + b) * 0x94d0_49bb_1331_11eb
+    h ^ (h >> 32)
+}
+
+/// Where the stack pointer is when the function begins, and what is on top of the stack: the address to return to.
+pub const STACK: u64 = 0x7ffd_0000_f008
+pub const BACK: u64 = 0x7ff6_1234_5678
+/// Around `STACK`: the function's own frame, and what its caller put there.
+priv const FRAME_LOW: u64 = 0x7ffc_ff00_0000
+priv const FRAME_HIGH: u64 = 0x7ffd_0010_0000
+@inline
+pub fn in_frame(at: u64) -> bool { at >= FRAME_LOW && at < FRAME_HIGH }
+/// Where the text lies that the C has as literals. It never changes.
+/// What GS_OFFSET is: the environment block of the thread.
+const GS_BASE: u64 = 0x7ff5_5555_0000
+const TEXTS: u64 = 0x7ffe_0000_0000
+/// Below and above these the processor refuses an address.
+pub const LEAST: u64 = 0x1_0000
+pub const LIMIT: u64 = 0x8000_0000_0000
+
+/// Read-only parts of the program, and the table with the addresses of imports, whose content is made up but does not change.
+pub struct Ground {
+    /// Read-only parts: where they are, and where their bytes are in `exe`. `len` counts what the file has, `size` all of it.
+    pub zones: Vec<Zone> = []
+    pub exe: [u8]
+    pub imports: Span = Span {}
+    /// The cell with the number of the program's storage for each thread, or 0.
+    pub tls_index: u64 = 0
+    /// It is a program and no library: the loader gives it slot 0, and the linker writes that into the code.
+    pub first_slot: bool = false
+    pub facts: ir.Facts = ir.Facts {}
+    /// Functions of the C library that write only as many bytes as their third argument says, and those that write nothing. Sorted.
+    pub copies: Vec<u64> = []
+    pub readers: Vec<u64> = []
+    /// Spaces of the processor.
+    pub code: u32 = 0
+    pub stack: u32 = 0
+    pub register: u32 = 0
+    pub shape: Shape = Shape {}
+    /// How many arguments a call of an import must have: wants.blood. By address.
+    pub wants: Vec<Want> = []
+}
+@derive(Copy)
+pub struct Zone { pub first: u64 = 0, pub size: u64 = 0, pub at: u64 = 0, pub len: u64 = 0 }
+/// From, and the first that is not in it.
+@derive(Copy, Eq)
+pub struct Span { pub from: u64 = 0, pub to: u64 = 0 }
+pub fn Ground.has(g: Ground, at: u64) -> bool { for z in g.zones { if at >= z.first && at - z.first < z.size { return true } }; false }
+/// Eight bytes of the program that never change.
+fn Ground.word(g: Ground, at: u64) -> u64 {
+    for z in g.zones {
+        if at < z.first || at - z.first >= z.size { continue }
+        let off = at - z.first
+        if off + 8 <= z.len { return std.bytes.load_u64_le(g.exe, z.at + off) }
+        let v: u64 = 0
+        for i in 0..8u64 { if off + i < z.len { v = v | (g.exe[z.at + off + i].to_u64() << (8 * i)) } }
+        return v
+    }
+    0
+}
+pub fn Ground.byte(g: Ground, at: u64) -> u8 { (g.word(at & ~7u64) >> (8 * (at & 7))).to_u8() }
+
+pub struct World {
+    pub seed: u64 = 0
+    /// Words that are not left to chance: the key and the word.
+    pub given: Vec<(u64, u64)> = []
+    /// If not 0, every second word that is no address is made of numbers at a limit: with the highest bit set, or next to that. And some addresses have it.
+    pub edge: u64 = 0
+    /// If not 0, what nobody has set is made from this and not from `seed`. See junk.blood.
+    pub junk: u64 = 0
+    /// If not 0, only some of it, one in four: the rest stays as it is.
+    pub some: u64 = 0
+    /// Some of `given` is what a call puts into memory: then it does so in any case.
+    late: bool = false
+    /// Junk that was used as an address, and which one it is now. See junk.blood.
+    pub firm: Vec<(u64, u64)> = []
+    /// The same as in `Ground`.
+    pub shape: Shape = Shape {}
+}
+pub fn World.clear(mut w: World, seed: u64) { w.seed = seed; w.edge = 0; w.junk = 0; w.some = 0; w.late = false; w.firm.clear(); w.given.clear() }
+pub fn World.assign_from(mut w: World, o: World) { w.seed = o.seed; w.edge = o.edge; w.junk = o.junk; w.some = o.some; w.late = o.late; w.firm.clear(); w.firm.append_copy(o.firm); w.shape = o.shape; w.given.clear(); w.given.append_copy(o.given) }
+pub fn World.give(mut w: World, key: u64, v: u64) { if key >> 60 == MEMORY >> 60 && (key & ~(15u64 << 60)) >> 47 != 0 { w.late = true }; for i in 0..w.given.len() { if w.given[i].0 == key { w.given[i] = (key, v); return } }; w.given.push((key, v)) }
+
+priv const BASE: u64 = 0x7000_0000_8000
+/// Some object. Different ones never touch.
+@inline
+fn object(r: u64) -> u64 { BASE + (if r & 3 == 0 { (r >> 2) % 6 } else { 16 + (r >> 2) % 60000 }) * 0x10_0000 }
+fn is_object(v: u64) -> bool { v >= BASE && v < BASE + 0x1000_0000_0000 }
+/// A word like those that programs keep: pointers, small counts, flags, zeros, limits.
+@overflow(wrap)
+priv fn plausible(h: u64) -> u64 {
+    let k = h & 63
+    let r = h >> 8
+    if k < 22 { return object(r) }
+    if k < 30 { return 0 }
+    if k < 37 { return r % 9 }
+    if k < 39 { return ~0u64 }
+    if k < 42 { return ((r & 7) << 32) | ((r >> 8) & 15) }
+    if k < 45 { return [15u64, 16, 7, 8, 0x1f, 0x20, 0xfff, 0x1000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x100, 0xff, 0x80, 0x7f, 0x3f][r % 16] }
+    // Eight bytes, most of them 0 or 1.
+    if k < 51 { let v: u64 = 0; for i in 0..8u64 { let b = (r >> (4 * i)) & 15; v = v | ((if b < 7 { 0 } else if b < 13 { 1 } else { (h >> (i * 5)) & 0xff }) << (8 * i)) }; return v }
+    if k < 54 { return fraction(r).to_bits().to_u64() | (fraction(r >> 20).to_bits().to_u64() << 32) }
+    if k < 56 { return fraction(r).to_f64().to_bits() }
+    if k < 59 { return r % 0x3000 }
+    mix(h, 77)
+}
+priv fn fraction(r: u64) -> f32 { let n = ((r >> 3) & 0xff).to_f32(); match r & 7 { 0 => 0.0, 1 => 1.0, 2 => -1.0, 3 => 0.5, 4 => n, 5 => n / 16.0, 6 => 0.0 - n / 7.0, _ => n * 1000.0 } }
+/// Half of a vector register: numbers first of all.
+priv fn numeric(h: u64) -> u64 {
+    let r = h >> 8
+    let k = h & 7
+    if k < 3 { fraction(r).to_bits().to_u64() | (fraction(r >> 20).to_bits().to_u64() << 32) } else if k < 5 { fraction(r).to_f64().to_bits() } else { plausible(r) }
+}
+/// Numbers where a sign or a width shows: `size` bytes, from the bits of `r`.
+priv fn at_edge(r: u64, size: u32) -> u64 {
+    let top = 1u64 << (8 * size - 1).to_u64()
+    let v = match r & 15 { 0 | 1 | 2 => top, 3 => top - 1, 4 | 5 => top | ((r >> 8) & 0xff), 6 => top | (top >> 1), 7 | 8 | 9 => ones(size), 10 => ones(size) - 1, 11 => ones(size) - ((r >> 8) & 0xff), 12 => top - 1 - ((r >> 8) & 15), 13 => top | (r >> 8), 14 => 1, _ => 0 }
+    v & ones(size)
+}
+/// The last one is no number: neither less nor more than anything.
+priv const FLOATS: [f64; 13] = [-1.5, -0.0, 3.0e9, -3.0e9, 1.0e10, 1.0e19, -1.0e19, 300.7, -129.5, 70000.5, 2147483648.0, 0.75, std.f64.NAN]
+fn at_limits(h: u64, real: bool) -> u64 {
+    let r = h >> 8
+    let k = h & 15
+    if real || k == 15 { return if k & 1 == 0 { let a = FLOATS[r % 13].to_f32().to_bits().to_u64(); a | (FLOATS[(r >> 8) % 13].to_f32().to_bits().to_u64() << 32) } else { FLOATS[r % 13].to_bits() } }
+    if k < 5 { return at_edge(r, 8) }
+    if k < 10 { return at_edge(r, 4) | (at_edge(mix(r, 5), 4) << 32) }
+    let size: u32 = if k < 12 { 2 } else { 1 }
+    let v: u64 = 0
+    for i in 0..8 / size { v = v | (at_edge(mix(r, i.to_u64()), size) << (8 * size * i).to_u64()) }
+    v
+}
+pub fn World.made(w: World, key: u64) -> u64 {
+    for g in w.given { if g.0 == key { return g.1 } }
+    if w.edge != 0 {
+        let h = mix(w.edge, key)
+        if h & 0x100 != 0 {
+            let v = w.usual(key)
+            let real = key >> 60 != MEMORY >> 60 && w.shape.is_real(key & 0xffff)
+            if real || v < BASE || v >= BASE + 0x1000_0000_0000 { return at_limits(h >> 9, real) }
+            // The difference of two addresses is negative only if one of them is very large. If it is used as an address, `mend` makes it one again.
+            if h & 0x600 == 0 { return v ^ (1u64 << 63) }
+            // An end a few elements in front of the begin that the word before it holds: then a count is a small negative number.
+            if h & 0x600 == 0x200 && key >> 60 == MEMORY >> 60 { let before = w.made(key - 8); if is_object(before) { return before - 8 * (1 + (h >> 20) % 24) } }
+            return v
+        }
+    }
+    w.usual(key)
+}
+priv fn World.usual(w: World, key: u64) -> u64 {
+    let h = mix(w.seed, key)
+    let kind = key >> 60
+    // What the thread keeps for the program are addresses.
+    if kind == MEMORY >> 60 && (key & 0x7fff_ffff_ffff) >> 16 == 0x7ff5_5555 { return object(h | 1) }
+    if kind == REGISTER >> 60 { return if w.shape.is_real(key & 0xffff) { numeric(h) } else { plausible(h) } }
+    if kind == LEFT_BEHIND >> 60 { return if w.shape.is_real(key & 0xffff) { numeric(h) } else { plausible(h) } }
+    // The word behind a pointer is often a little further on in the same object: begin and end.
+    if (h >> 50) & 7 == 0 { let before = w.made(key - 8); if before >= BASE && before < BASE + 0x10_0000_0000 { return before + 8 * ((h >> 20) % 6) } }
+    plausible(h)
+}
+/// Whether something else changes the memory word at `at` while function number `epoch` runs.
+@inline
+pub fn World.changes(w: World, at: u64, epoch: u32) -> bool { mix(w.seed ^ 0x5555, at ^ (epoch.to_u64() << 48)) & 7 == 0 || w.late && w.has(memory_key(at, epoch)) }
+@inline(never)
+priv fn World.has(w: World, key: u64) -> bool { for x in w.given { if x.0 == key { return true } }; false }
+@inline
+pub fn memory_key(at: u64, epoch: u32) -> u64 { MEMORY | (epoch.to_u64() << 47) | (at & 0x7fff_ffff_ffff) }
+/// A register after the call that is event number `event`.
+@inline
+pub fn left_key(event: u64, word: u64) -> u64 { LEFT_BEHIND | (event << 16) | word }
+
+// ---- Memory of one run
+
+@derive(Copy)
+struct Cell {
+    at: u64 = 0
+    /// In use if this is the number of the run.
+    run: u32 = 0
+    epoch: u32 = 0
+    value: u64 = 0
+    /// What it held at the last meeting, and which bits were written since.
+    before: u64 = 0
+    dirty: u64 = 0
+    /// Bits that were written with what had no value itself: a copy of a variable that is not set.
+    blank: u64 = 0
+}
+pub struct Mem {
+    cells: Vec<Cell> = []
+    run: u32 = 0
+    used: u64 = 0
+    /// How many calls there have been.
+    pub epoch: u32 = 0
+    /// Words outside of the frame that were written since the last meeting.
+    pub dirty: Vec<u64> = []
+    /// For each word that was made up here: its key and what it was. Only if `noting`.
+    pub noting: bool = false
+    pub notes: Vec<(u64, u64)> = []
+}
+pub fn Mem.reset(mut m: Mem) {
+    if m.cells.len() == 0 || m.run == 0xffff_ffff { m.cells.clear(); for i in 0..1024u64 { let _ = i; m.cells.push(Cell {}) }; m.run = 0 }
+    m.run += 1
+    m.used = 0
+    m.epoch = 0
+    m.dirty.clear()
+    m.notes.clear()
+}
+@inline
+@overflow(wrap)
+priv fn place(at: u64, n: u64) -> u64 { (((at >> 3) * 0x9e37_79b9_7f4a_7c15) >> 32) & (n - 1) }
+priv fn Mem.grow(mut m: Mem) {
+    let old = std.mem.take(mut m.cells)
+    let n = old.len() * 2
+    m.cells.reserve(n)
+    for i in 0..n { let _ = i; m.cells.push(Cell {}) }
+    for c in old { if c.run == m.run { let k = place(c.at, n); while m.cells[k].run == m.run { k = (k + 1) & (n - 1) }; m.cells[k] = c } }
+}
+/// The cell of the word at `at`, which is a multiple of 8, brought up to now.
+priv fn Mem.cell(mut m: Mem, w: World, g: Ground, at: u64) -> u64 {
+    let n = m.cells.len()
+    let k = place(at, n)
+    while m.cells[k].run == m.run && m.cells[k].at != at { k = (k + 1) & (n - 1) }
+    if m.cells[k].run != m.run {
+        if 2 * m.used >= n { m.grow(); return m.cell(w, g, at) }
+        m.used += 1
+        let v = m.first_value(w, g, at)
+        m.cells[k] = Cell { at, run: m.run, epoch: 0, value: v, before: v }
+    }
+    if m.cells[k].epoch != m.epoch { m.advance(w, g, k) }
+    k
+}
+@inline(never)
+priv fn Mem.first_value(mut m: Mem, w: World, g: Ground, at: u64) -> u64 {
+    if at == STACK && !g.shape.arm { return BACK }
+    if g.has(at) && !(at >= g.imports.from && at < g.imports.to) {
+        return g.word(at)
+    }
+    if g.first_slot && at == g.tls_index & ~7u64 { return w.made(memory_key(at, 0)) & ~(0xffff_ffffu64 << (8 * (g.tls_index & 7))) }
+    let key = memory_key(at, 0)
+    let v = if w.junk != 0 && in_frame(at) && at < g.shape.stack + g.shape.stacked { w.unset(key) } else { w.made(key) }
+    if m.noting { m.notes.push((key, v)) }
+    v
+}
+/// What the loader sets once for each thread, and no function changes: which slot the program's own storage has, where the table of the slots is, and the slot. A text that reads
+/// `tls` again behind a call gets what the machine has kept in a register: 54670 of python313.dll.
+@inline(never)
+@overflow(wrap)
+priv fn Ground.is_loaders(g: Ground, w: World, at: u64) -> bool {
+    if g.shape.thread != 0 || g.tls_index == 0 { return false }
+    if at == GS_BASE + 0x58 || at == g.tls_index & ~7u64 { return true }
+    let index = if g.first_slot { 0 } else { (w.made(memory_key(g.tls_index & ~7u64, 0)) >> (8 * (g.tls_index & 7))) & 0xffff_ffff }
+    at == w.made(memory_key(GS_BASE + 0x58, 0)) + 8 * index
+}
+priv fn Mem.advance(mut m: Mem, w: World, g: Ground, k: u64) {
+    let c = m.cells[k]
+    let from = c.epoch
+    c.epoch = m.epoch
+    // The number that guards the stack of a thread stays what it is.
+    if g.shape.thread != 0 && c.at == GS_BASE + 0x28 { m.cells[k] = c; return }
+    // The cookie of the stack is set once, before anything else.
+    if !in_frame(c.at) && !g.has(c.at) && c.at != g.facts.cookie & ~7u64 && c.at >> 32 != TEXTS >> 32 {
+        for e in from + 1..m.epoch + 1 {
+            if w.changes(c.at, e) && !g.is_loaders(w, c.at) { let key = memory_key(c.at, e); c.value = w.made(key); if m.noting { m.notes.push((key, c.value)) } }
+        }
+        c.before = c.value
+    }
+    m.cells[k] = c
+}
+/// Up to 8 bytes.
+@overflow(wrap)
+pub fn Mem.read(mut m: Mem, w: World, g: Ground, at: u64, size: u32) -> u64 {
+    let k = m.cell(w, g, at & ~7u64)
+    let sh = 8 * (at & 7)
+    let v = m.cells[k].value >> sh
+    if (at & 7) + size.to_u64() > 8 { let j = m.cell(w, g, (at & ~7u64) + 8); v = v | (m.cells[j].value << (64 - sh)) }
+    v & ones(size)
+}
+@overflow(wrap)
+priv fn Mem.put(mut m: Mem, w: World, g: Ground, at: u64, bits: u64, v: u64) {
+    let k = m.cell(w, g, at)
+    let c = m.cells[k]
+    if c.dirty == 0 && !in_frame(at) { m.dirty.push(at) }
+    c.dirty = c.dirty | bits
+    c.blank = c.blank & ~bits
+    c.value = (c.value & ~bits) | (v & bits)
+    m.cells[k] = c
+}
+@overflow(wrap)
+pub fn Mem.write(mut m: Mem, w: World, g: Ground, at: u64, size: u32, v: u64) {
+    let sh = 8 * (at & 7)
+    let bits = ones(size)
+    m.put(w, g, at & ~7u64, bits << sh, v << sh)
+    if (at & 7) + size.to_u64() > 8 { m.put(w, g, (at & ~7u64) + 8, bits >> (64 - sh), v >> (64 - sh)) }
+}
+pub fn Mem.read_wide(mut m: Mem, w: World, g: Ground, at: u64, size: u32) -> Value {
+    let r = Value {}
+    let i: u32 = 0
+    while 8 * i < size { r.w[i] = m.read(w, g, at.wrapping_add((8 * i).to_u64()), std.num.min(8, size - 8 * i)); i += 1 }
+    r
+}
+pub fn Mem.write_wide(mut m: Mem, w: World, g: Ground, at: u64, size: u32, v: Value) {
+    let i: u32 = 0
+    while 8 * i < size { m.write(w, g, at.wrapping_add((8 * i).to_u64()), std.num.min(8, size - 8 * i), v.w[i]); i += 1 }
+}
+/// The whole word, what it was at the last meeting, and which bits were written since.
+pub fn Mem.word(mut m: Mem, w: World, g: Ground, at: u64) -> (u64, u64, u64) { let k = m.cell(w, g, at); let c = m.cells[k]; (c.value, c.before, c.dirty) }
+/// Whether none of these bits of up to 8 bytes has a value.
+pub fn Mem.is_unwritten(mut m: Mem, w: World, g: Ground, at: u64, size: u32, bits: u64) -> bool {
+    let sh = 8 * (at & 7)
+    if ~m.blanks(w, g, at & ~7u64) >> sh & bits != 0 { return false }
+    (at & 7) + size.to_u64() <= 8 || ~m.blanks(w, g, (at & ~7u64) + 8) << (64 - sh) & bits == 0
+}
+/// The bits of a whole word that have no value: written with something that had none; and in the own frame, below what the caller passes, never written.
+pub fn Mem.blanks(mut m: Mem, w: World, g: Ground, at: u64) -> u64 { let k = m.cell(w, g, at); let c = m.cells[k]; if in_frame(at) && at < g.shape.stack + g.shape.stacked { ~c.dirty | c.blank } else { c.blank } }
+pub fn Mem.make_blank(mut m: Mem, w: World, g: Ground, at: u64, bits: u64) { let k = m.cell(w, g, at); m.cells[k].blank = m.cells[k].blank | bits }
+/// A called function was given this part of the frame: what nobody has written there is no longer what nobody has set.
+pub fn Mem.hand_over(mut m: Mem, w: World, g: Ground, at: u64, size: u32) {
+    let k = m.cell(w, g, at & ~7u64)
+    let c = m.cells[k]
+    let bits = (ones(size) << (8 * (at & 7))) & ~c.dirty
+    c.value = (c.value & ~bits) | (w.made(memory_key(at & ~7u64, 0)) & bits)
+    c.dirty = c.dirty | bits
+    m.cells[k] = c
+}
+/// Something else writes a word: not a change of the function.
+pub fn Mem.set(mut m: Mem, w: World, g: Ground, at: u64, v: u64) { let k = m.cell(w, g, at); m.cells[k].value = v; m.cells[k].before = v }
+/// After a meeting: what was written so far is known to be the same on both sides.
+pub fn Mem.settle(mut m: Mem, w: World, g: Ground) {
+    for i in 0..m.dirty.len() { let k = m.cell(w, g, m.dirty[i]); m.cells[k].before = m.cells[k].value; m.cells[k].dirty = 0 }
+    m.dirty.clear()
+}
+
+/// Whether a file of Windows is a program, and not a library: a bit in its header.
+pub fn is_program(exe: [u8]) -> bool {
+    if exe.len() < 0x40 { return false }
+    let at = std.bytes.load_u32_le(exe, 0x3c).to_u64()
+    at + 24 <= exe.len() && exe[at] == 'P' && exe[at + 1] == 'E' && std.bytes.load_u16_le(exe, at + 22) & 0x2000 == 0
+}

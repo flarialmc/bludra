@@ -1,0 +1,136 @@
+namespace pdb
+
+// What a PDB says of names that stand in C, as text: to find C by the offset, the address or the number where it says `this->health`. `pkg/ask`
+// reads it (layout.blood). A line each, with tabs between:
+//
+//   members 1 HEX                       the heading: version, and what it was made from
+//   Actor	0x10	health	int            a member, those of base classes in place. The type is called as the C calls it, without namespaces
+//   Actor	0x40		                 the size of a type, enums too
+//   Actor	0x0	vfptr	Actor::vftable *   tables of virtual functions go by their class
+//   	0x0	gTable	Actor *[16]           a global and what it is
+//   	0x5	GREEN	=                      a constant of an enum; negative ones as 32 bits
+//
+// Of several types with one name a member stands here if all that have it agree where it is, and its type if they agree in that; the size if it is
+// the same for all. Constants and globals likewise. Lines are in order of type, place and name, the same for one PDB each time.
+
+struct Row { of: str, name: str, at: u32, what: str }
+
+/// The name of a type as the C has it.
+priv fn Types.spell(t: Types, i: u32, depth: u32, mut out: str) {
+    if i == NONE || depth > 32 { out.push("undefined"); return () }
+    let d = t.dts[i]
+    match d.kind {
+        .Pointer => { t.spell(d.of, depth + 1, mut out); if !out.ends_with("*") { out.push(" ") }; out.push("*") }
+        .Array => {
+            // The outer count stands first.
+            let of = i
+            let counts = ""
+            let n: u32 = 0
+            while t.dts[of].kind == .Array && n < 32 { counts.push("[${t.dts[of].count}]"); of = t.dts[of].of; n += 1; if of == NONE { break } }
+            t.spell(of, depth + 1, mut out)
+            out.push(counts)
+        }
+        .Bits => t.spell(d.of, depth + 1, mut out),
+        .Function => out.push("code"),
+        _ => { if d.name == TABLE_TYPE && d.space.len() > 0 { out.push(last_scope(d.space)); out.push("::") }; out.push(type_word(d.name)) }
+    }
+}
+const TABLE_TYPE: str = "vftable"
+/// The innermost of the scopes in `a/b<c\/d>/e`: a `/` in a name has a `\` in front.
+priv fn last_scope(s: str) -> str { let d: [u8] = s; let i = d.len(); while i > 0 { if d[i - 1] == '/' && (i < 2 || d[i - 2] != 92) { break }; i -= 1 }; let q: str = s[i..].clone(); q.replace("\\/", "/") }
+
+/// What stands in the types that this one has made: each class, union and enum among them whose members are there.
+priv fn Types.rows(t: Types, mut out: Vec<Row>) {
+    for i in 0..t.len() {
+        let d = t.dts[i]
+        if d.kind == .Enum {
+            for v in d.values { if v.value >= -0x8000_0000 && v.value < 0x1_0000_0000 { out.push(Row { of: "", name: v.name.clone(), at: (v.value.to_u64() & 0xffff_ffff).to_u32(), what: "=" }) } }
+            let of = ""
+            t.spell(i, 0, mut of)
+            if d.len > 0 && of.len() > 0 { out.push(Row { of, name: "", at: d.len.to_u32(), what: "" }) }
+            continue
+        }
+        if d.kind != .Struct && d.kind != .Union || d.comp == NONE || d.state != DONE || t.is_undefined(i) { continue }
+        let of = ""
+        t.spell(i, 0, mut of)
+        // One without members has a byte too.
+        if d.len >= 0 && of.len() > 0 { out.push(Row { of: of.clone(), name: "", at: std.num.max(d.len, 1).to_u32(), what: "" }) }
+        for x in t.comps[d.comp].parts {
+            // As `Maker.fill` leaves them out, they are in no C.
+            if x.len <= 0 || x.offset < 0 || x.name == PADDING { continue }
+            let what = ""
+            t.spell(x.ty, 0, mut what)
+            out.push(Row { of: of.clone(), name: part_name(x, d.kind == .Union), at: x.offset.to_u32(), what: move what })
+        }
+    }
+}
+/// A constant and a global of one name are two things.
+priv fn row_order(a: Row, b: Row) -> Ordering { let x = a.of.cmp(b.of); if x != .Equal { return x }; let y = a.name.cmp(b.name); if y != .Equal { return y }; let (c, d) = (a.what == "=", b.what == "="); if c != d { return if d { .Less } else { .Greater } }; if a.at != b.at { a.at.cmp(b.at) } else { a.what.cmp(b.what) } }
+/// Put in order, and each only once.
+priv fn thin(mut v: Vec<Row>) { v.sort_by { x, y => row_order(x, y) }; v.dedup_by { x, y => row_order(x, y) == .Equal } }
+
+@derive(Copy)
+priv struct Task { types: bool, from: u64, to: u64 }
+
+/// The whole text. `from` is noted in its heading. Needs `index` and `index_places`, and `read_tables` for virtual bases.
+pub fn Pdb.members_file(p: Pdb, d: [u8], from: u64, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
+    let addresses = p.addresses(d)?
+    let tasks: Vec<Task> = []
+    let at = p.types.first.to_u64()
+    while at < p.types.end { let to = std.num.min(p.types.end.to_u64(), at + 8192); tasks.push(Task { types: true, from: at, to }); at = to }
+    at = 0
+    while at < addresses.len() { let to = std.num.min(addresses.len(), at + 8192); tasks.push(Task { types: false, from: at, to }); at = to }
+    let made = std.tasks.par_map_dynamic(tasks, 1) { x =>
+        let v: Vec<Row> = []
+        let t = Types.new(Options { bases: true })
+        let buf = std.bytes.Bytes.new()
+        if x.types {
+            for i in x.from.to_u32()..x.to.to_u32() {
+                // What cannot be read says nothing.
+                let _: Option<()> = try {
+                    let kind = u16_at(p.types.record(p.msf, d, i, mut buf)?, 0)?
+                    if is_tag(kind) { let k = t.of(p, d, i)?; t.complete(p, d, k)? }
+                }
+            }
+            t.rows(mut v)
+        } else {
+            let f = Finder.new(true)
+            for i in x.from..x.to {
+                let _: Option<()> = try {
+                    let s = f.exactly(p, d, addresses[i])?
+                    if s.kind == DATA && s.record != 0 { let k = t.of(p, d, s.record)?; let what = ""; t.spell(k, 0, mut what); v.push(Row { of: "", name: s.name.clone(), at: 0, what: move what }) }
+                }
+            }
+        }
+        thin(mut v)
+        move v
+    }
+    let all: Vec<Row> = []
+    for v in move made { all.append_move(move v) }
+    thin(mut all)
+    let keep: Vec<Row> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let to = i + 1
+        let same = true
+        let alike = true
+        while to < all.len() && all[to].of == all[i].of && all[to].name == all[i].name && (all[to].what == "=") == (all[i].what == "=") { if all[to].at != all[i].at { same = false }; if all[to].what != all[i].what { alike = false }; to += 1 }
+        let x = all[i]
+        if same && (alike || !x.of.is_empty()) && is_line(x.of) && is_line(x.name) && !(x.of.is_empty() && x.name.is_empty()) { keep.push(Row { of: x.of.clone(), name: x.name.clone(), at: x.at, what: if alike && is_line(x.what) { x.what.clone() } else { "" } }) }
+        i = to
+    }
+    keep.sort_by { x, y => let a = x.of.cmp(y.of); if a != .Equal { a } else if x.at != y.at { x.at.cmp(y.at) } else { x.name.cmp(y.name) } }
+    out.clear()
+    out.push_str("members 1 ")
+    out.push_hex(from, 16, .Lower)
+    out.push_byte('\n')
+    for x in keep { out.push_str(x.of); out.push_str("\t0x"); out.push_hex(x.at.to_u64(), 1, .Lower); out.push_byte('\t'); out.push_str(x.name); out.push_byte('\t'); out.push_str(x.what); out.push_byte('\n') }
+}
+priv fn is_line(s: str) -> bool { let d: [u8] = s; for c in d { if c == '\t' || c == '\n' || c == '\r' { return false } }; true }
+/// What such a text was made from, or nothing if it is of another version.
+pub fn members_from(d: [u8]) -> Option<u64> {
+    if d.len() < 27 || d[0..10] != b"members 1 " || d[26] != '\n' { return .None }
+    let v: u64 = 0
+    for c in d[10..26] { let k: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }; v = (v << 4) | k.to_u64() }
+    .Some(v)
+}

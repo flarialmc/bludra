@@ -1,0 +1,1094 @@
+namespace proto
+
+// Reads the processor (.pspec) and compiler (.cspec) specifications into plain data.
+// Ported from the decode methods of architecture.cc, userop.cc, pcodeinject.cc, inject_sleigh.cc,
+// globalcontext.cc and prefersplit.cc, and the size settings of type.cc.
+//
+// P-code snippets are kept as text. The original compiles them while reading, so it also refuses a
+// specification whose snippets do not compile; this does not.
+
+/// What a p-code snippet is for. Numbered as in InjectPayload.
+@derive(Copy, Eq)
+pub enum InjectKind { None, CallFixup, CallOtherFixup, CallMechanism, Script }
+
+@derive(Eq)
+pub struct InjectParam { pub name: str, pub size: u32 }
+
+/// P-code that replaces an operation or is added around a call.
+@derive(Eq)
+pub struct Inject {
+    pub kind: InjectKind
+    pub name: str
+    pub source: str
+    /// Parameters to add in front of those of a call.
+    pub shift: i32 = 0
+    /// The snippet depends on the place and comes from outside.
+    pub dynamic: bool = false
+    pub incidental: bool = false
+    pub ins: Vec<InjectParam>
+    pub outs: Vec<InjectParam>
+    pub body: str = ""
+    /// `body` once `pkg/langs` has compiled it.
+    pub code: Snippet = Snippet {}
+    /// Functions a call fixup is for.
+    pub targets: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum UserOpKind { Missing, Plain, Injected, Segment, JumpAssist }
+
+/// A user-defined p-code operation, by its index.
+@derive(Eq)
+pub struct UserOp {
+    pub kind: UserOpKind = .Missing
+    pub name: str
+    /// The snippet for `Injected` and `Segment`.
+    pub inject: i32 = -1
+    /// `Segment`: the space it gives addresses in, sizes of the two inputs, and where the segment is kept.
+    pub space: u32 = NONE
+    pub base_size: i32 = 0
+    pub inner_size: i32 = 0
+    pub far: bool = false
+    pub resolve: Loc
+    /// `JumpAssist`: snippets for a case label, an address, the default address and the table size, or -1.
+    pub scripts: [i32; 4] = [-1, -1, -1, -1]
+}
+
+/// Values of context variables over a range of addresses.
+@derive(Eq)
+pub struct ContextWords { pub vals: Vec<u32>, pub mask: Vec<u32> }
+
+@derive(Copy, Eq)
+pub struct Tracked { pub at: Loc, pub val: u64 }
+
+/// A name for an address, from the processor specification.
+@derive(Eq)
+pub struct SpecSymbol { pub name: str, pub at: Addr, pub size: i32 }
+
+// Varnode flags that belong to addresses.
+pub const VOLATILE: u32 = 0x800
+pub const READ_ONLY: u32 = 0x2000
+pub const INCIDENTAL_COPY: u32 = 0x2000_0000
+
+/// Everything that a processor and a compiler specification say. Read only once it is loaded, apart from `joins`.
+@derive(Eq)
+pub struct Arch {
+    /// Language and compiler, such as `x86:LE:64:default:windows`.
+    pub id: str
+    pub machine: Machine
+    /// Join records the specifications made. Each analysis goes on from a copy.
+    pub joins: Joins
+    /// Sizes and alignment of basic types.
+    pub sizes: types.Sizes
+    pub models: Vec<Model>
+    pub default_model: u32 = NONE
+    /// Models to assume for the function itself and for the functions it calls.
+    pub eval_current: u32 = NONE
+    pub eval_called: u32 = NONE
+    pub return_address: Loc
+    pub injects: Vec<Inject>
+    pub userops: Vec<UserOp>
+    /// Which of them make segmented pointers. Few processors have any, and passes ask often.
+    pub segments: Vec<u32> = []
+    /// Names of the operations that stand for reading and writing volatile memory, and whether to print them as calls.
+    pub volatile_read: str = ""
+    pub volatile_write: str = ""
+    pub volatile_calls: bool = false
+    pub context: Zones<ContextWords>
+    pub tracked: Zones<Vec<Tracked>>
+    pub flags: Zones<u32>
+    pub global: Ranges
+    /// Spaces that constants may point into, the default one first.
+    pub pointer_spaces: Vec<u32>
+    /// Vector registers: a size, and a bit for each size its lanes may have.
+    pub lanes: Vec<(i32, u32)>
+    /// Locations to treat as two halves.
+    pub splits: Vec<Loc>
+    pub trim_extensions: bool = false
+    /// Low bits of a function pointer that do not count.
+    pub function_align: i32 = 0
+    /// Smallest size of a function symbol.
+    pub min_function: i32 = 1
+    pub symbols: Vec<SpecSymbol>
+}
+
+/// Read the attributes of the open element as a location. No attributes mean "none".
+@overflow(wrap)
+fn read_loc_attrs(mut w: Walk, m: Machine, mut j: Joins) -> Loc fails { Bad } {
+    loop {
+        match w.next_attr() {
+            "" => return Loc {},
+            "name" => return m.register(w.text())?,
+            "space" => {
+                let s = m.want_space(w.text())?
+                w.rewind()
+                if m.kind(s) is .Join { return read_join(mut w, m, mut j)? }
+                let at = Loc { space: s }
+                let found = false
+                loop {
+                    match w.next_attr() { "" => break, "offset" => { at.offset = w.uint(); found = true }, "size" => at.size = w.int().to_u32(), _ => {} }
+                }
+                if !found { fail Bad { why: "Address is missing offset" } }
+                return at
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read piece1, piece2 and so on, most significant first.
+@overflow(wrap)
+priv fn read_join(mut w: Walk, m: Machine, mut j: Joins) -> Loc fails { Bad } {
+    let pieces: Vec<Loc> = []
+    let logical: u32 = 0
+    loop {
+        let name = w.next_attr()
+        if name.is_empty() { break }
+        if name == "logicalsize" { logical = w.uint().to_u32() }
+        if !name.starts_with("piece") { continue }
+        let at: u64 = 0
+        let digits: [u8] = name
+        let n = if name == "piece" { 1u32 } else { read_i32(digits[5..], mut at, 10, 0).to_u32() }
+        if n == 0 { fail Bad { why: "Bad indexed attribute: piece" } }
+        if n > 65 { continue }
+        while pieces.len() < n { pieces.push(Loc {}) }
+        let text = w.text()
+        let a = text.find(":") ?? text.len()
+        if a == text.len() { pieces[n - 1] = m.register(text)?; continue }
+        let b = text.find_from(":", a + 1) catch { NotFound { .. } => fail Bad { why: "join address piece attribute is malformed" } }
+        let v: [u8] = text
+        pieces[n - 1] = Loc { space: m.space_named(text[..a]), offset: read_u64(v[a + 1..b]), size: read_u32(v[b + 1..], pieces[n - 1].size) }
+    }
+    j.add(m, pieces, logical)?
+}
+
+fn read_loc(mut w: Walk, m: Machine, mut j: Joins) -> Loc fails { Bad } {
+    let _ = w.enter()
+    let at = read_loc_attrs(mut w, m, mut j)?
+    w.leave()
+    at
+}
+
+/// The original takes a location without a space, and crashes when it first has to compare it with another.
+priv fn check_sortable(v: Vec<Loc>) fails { Bad } {
+    if v.len() < 2 { return }
+    for x in v { if x.space == NONE { fail Bad { why: "the original crashes: a location without a space" } } }
+}
+
+@overflow(wrap)
+priv fn register_range(at: Loc) -> Range { Range { space: at.space, first: at.offset, last: at.offset - 1 + at.size.to_u64() } }
+
+priv fn check_range(m: Machine, x: Range, whole: bool) -> Range fails { Bad } {
+    let r = x
+    let top = m.spaces[r.space].highest
+    if whole { r.last = top }
+    if r.first > top || r.last > top || r.last < r.first { fail Bad { why: "Illegal range tag" } }
+    r
+}
+
+priv fn read_range_attrs(mut w: Walk, m: Machine) -> Range fails { Bad } {
+    let r = Range {}
+    let whole = true
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "space" => r.space = m.want_space(w.text())?,
+            "first" => r.first = w.uint(),
+            "last" => { r.last = w.uint(); whole = false }
+            "name" => return register_range(m.register(w.text())?),
+            _ => {}
+        }
+    }
+    if r.space == NONE { fail Bad { why: "No address space indicated in range tag" } }
+    check_range(m, r, whole)?
+}
+
+priv fn enter_range(mut w: Walk) fails { Bad } {
+    let name = w.enter()
+    if name != "range" && name != "register" { fail Bad { why: "Expecting <range> or <register> element" } }
+}
+
+priv fn read_range(mut w: Walk, m: Machine) -> Range fails { Bad } {
+    enter_range(mut w)?
+    let r = read_range_attrs(mut w, m)?
+    w.leave()
+    r
+}
+
+/// A range of a <global> element, whose space may not exist yet.
+priv struct LateRange { name: str = "", first: u64 = 0, last: u64 = 0, register: bool = false, whole: bool = true }
+
+priv fn read_late_range(mut w: Walk) -> LateRange fails { Bad } {
+    enter_range(mut w)?
+    let r = LateRange {}
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "space" => r.name = w.text(),
+            "first" => r.first = w.uint(),
+            "last" => { r.last = w.uint(); r.whole = false }
+            "name" => { r.name = w.text(); r.register = true }
+            _ => {}
+        }
+    }
+    w.leave()
+    r
+}
+
+priv fn LateRange.settle(r: LateRange, m: Machine) -> Range fails { Bad } {
+    if r.register { return register_range(m.register(r.name)?) }
+    let s = m.space_named(r.name)
+    if s == NONE { let n = r.name; fail Bad { why: "Undefined space: $n" } }
+    check_range(m, Range { space: s, first: r.first, last: r.last }, r.whole)?
+}
+
+pub fn Arch.model(a: Arch, name: str) -> u32 {
+    for i in 0..a.models.len() { if a.models[i].name == name { return i.to_u32() } }
+    NONE
+}
+
+pub fn Arch.segment_op(a: Arch, space: u32) -> u32 {
+    for i in a.segments { if a.userops[i].space == space { return i } }
+    NONE
+}
+
+/// The position of a snippet, or -1.
+pub fn Arch.inject_named(a: Arch, kind: InjectKind, name: str) -> i32 {
+    for i in 0..a.injects.len() { if a.injects[i].kind == kind && a.injects[i].name == name { return i.to_i32() } }
+    -1
+}
+
+/// Set (or clear) flags for a range of addresses.
+priv fn Arch.mark(mut a: Arch, r: Range, flag: u32, on: bool) {
+    let i = a.flags.split(Addr { space: r.space, offset: r.first })
+    let end = a.flags.split(a.machine.after(r))
+    for k in i..end { a.flags.points[k].1 = if on { a.flags.points[k].1 | flag } else { a.flags.points[k].1 & ~flag } }
+}
+
+// Snippets.
+
+priv fn read_inject_attrs(mut w: Walk, mut x: Inject) {
+    x.shift = 0
+    x.dynamic = false
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "paramshift" => x.shift = w.int().to_i32(),
+            "dynamic" => x.dynamic = w.flag(),
+            "incidentalcopy" => x.incidental = w.flag(),
+            "inject" => x.name.push(if w.text() == "uponentry" { "@@inject_uponentry" } else { "@@inject_uponreturn" }),
+            _ => {}
+        }
+    }
+}
+
+priv fn read_inject_params(mut w: Walk, mut x: Inject) fails { Bad } {
+    while w.peek() == "input" || w.peek() == "output" {
+        let input = w.enter() == "input"
+        let p = InjectParam { name: "", size: 0 }
+        loop { match w.next_attr() { "" => break, "name" => p.name = w.text(), "size" => p.size = w.uint().to_u32(), _ => {} } }
+        w.leave()
+        if p.name.is_empty() { fail Bad { why: "Missing inject parameter name" } }
+        if input { x.ins.push(move p) } else { x.outs.push(move p) }
+    }
+}
+
+priv fn read_body(mut w: Walk, mut x: Inject) fails { Bad } {
+    // Another element here is left open, as in the original.
+    if w.enter() == "body" { x.body = w.content(); w.leave() }
+    if x.body.is_empty() && !x.dynamic { let s = x.source; fail Bad { why: "Missing <body> subtag in <pcode>: $s" } }
+}
+
+/// Read a snippet of the given kind and return its position.
+fn Arch.read_inject(mut a: Arch, mut w: Walk, kind: InjectKind, source: str, name: str) -> i32 fails { Bad } {
+    let x = Inject { kind, name: name.clone(), source: source.clone(), ins: [], outs: [], targets: [] }
+    match kind {
+        .CallFixup => {
+            w.expect("callfixup")?
+            x.name = w.get_text("name")?
+            let found = false
+            loop {
+                match w.enter() {
+                    "" => break,
+                    "pcode" => { read_inject_attrs(mut w, mut x); read_inject_params(mut w, mut x)?; read_body(mut w, mut x)?; found = true }
+                    "target" => x.targets.push(w.get_text("name")?),
+                    _ => {}
+                }
+                w.leave()
+            }
+            if !found { let n = x.name; fail Bad { why: "<callfixup> is missing <pcode> subtag: $n" } }
+        }
+        .CallOtherFixup => {
+            w.expect("callotherfixup")?
+            x.name = w.get_text("targetop")?
+            if w.enter() != "pcode" { fail Bad { why: "<callotherfixup> does not contain a <pcode> tag" } }
+            read_inject_attrs(mut w, mut x)
+            read_inject_params(mut w, mut x)?
+            read_body(mut w, mut x)?
+            w.leave()
+        }
+        .Script => {
+            match w.enter() {
+                "pcode" | "case_pcode" | "addr_pcode" | "default_pcode" | "size_pcode" => {}
+                _ => fail Bad { why: "Expecting <pcode>, <case_pcode>, <addr_pcode>, <default_pcode>, or <size_pcode>" },
+            }
+            read_inject_attrs(mut w, mut x)
+            read_inject_params(mut w, mut x)?
+            w.expect("body")?
+            x.body = w.content()
+            w.leave()
+        }
+        _ => {
+            w.expect("pcode")?
+            read_inject_attrs(mut w, mut x)
+            read_inject_params(mut w, mut x)?
+            read_body(mut w, mut x)?
+        }
+    }
+    w.leave()
+    if a.inject_named(kind, x.name) >= 0 {
+        let n = x.name
+        let what = match kind { .CallFixup => "callfixup", .CallOtherFixup => "callotherfixup", .CallMechanism => "callmechanism", _ => "script" }
+        fail Bad { why: "Duplicate <$what>: $n" }
+    }
+    a.injects.push(move x)
+    (a.injects.len() - 1).to_i32()
+}
+
+/// The plain operation of this name. Fails if there is none or it was already given a special meaning.
+priv fn Arch.plain_op(a: Arch, name: str, missing: str, taken: str) -> u64 fails { Bad } {
+    for i in 0..a.userops.len() {
+        if a.userops[i].kind is .Missing || a.userops[i].name != name { continue }
+        if !(a.userops[i].kind is .Plain) { fail Bad { why: "$taken$name" } }
+        return i
+    }
+    fail Bad { why: "$missing$name" }
+}
+
+priv fn Arch.read_callother(mut a: Arch, mut w: Walk) fails { Bad } {
+    let k = a.read_inject(mut w, .CallOtherFixup, "userop", "")?
+    let name = a.injects[k.to_u64()].name.clone()
+    let i = a.plain_op(name, "Unknown userop name in <callotherfixup>: ", "<callotherfixup> overloads userop with another purpose: ")?
+    a.userops[i].kind = .Injected
+    a.userops[i].inject = k
+}
+
+priv fn Arch.read_segment(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("segmentop")?
+    let op = UserOp { kind: .Segment, name: "segment", resolve: Loc {} }
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "space" => op.space = a.machine.want_space(w.text())?,
+            "farpointer" => op.far = true,
+            "userop" => op.name = w.text(),
+            _ => {}
+        }
+    }
+    if op.space == NONE { fail Bad { why: "<segmentop> expecting space attribute" } }
+    let i = a.plain_op(op.name, "<segmentop> unknown userop ", "Redefining userop ")?
+    loop {
+        match w.peek() {
+            "" => break,
+            "constresolve" => {
+                let _ = w.enter()
+                if !w.peek().is_empty() { op.resolve = read_loc(mut w, a.machine, mut a.joins)? }
+                w.leave()
+            }
+            "pcode" => { let n = op.name; op.inject = a.read_inject(mut w, .Script, "cspec", "${n}_pcode")? }
+            _ => fail Bad { why: "the original never returns: unknown element in <segmentop>" },
+        }
+    }
+    w.leave()
+    if op.inject < 0 { fail Bad { why: "Missing <pcode> child in <segmentop> tag" } }
+    let x = a.injects[op.inject.to_u64()]
+    if x.outs.len() != 1 { fail Bad { why: "<pcode> child of <segmentop> tag must declare one <output>" } }
+    match x.ins.len() {
+        1 => op.inner_size = x.ins[0].size.to_i32(),
+        2 => { op.base_size = x.ins[0].size.to_i32(); op.inner_size = x.ins[1].size.to_i32() }
+        _ => fail Bad { why: "<pcode> child of <segmentop> tag must declare one or two <input> tags" },
+    }
+    if a.segment_op(op.space) != NONE { fail Bad { why: "Multiple segmentops defined for same space" } }
+    a.userops[i] = move op
+    a.segments.push(i.to_u32())
+}
+
+priv fn Arch.read_jump_assist(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("jumpassist")?
+    let name = w.get_text("name")?
+    let scripts: [i32; 4] = [-1, -1, -1, -1]
+    loop {
+        let tag = w.peek()
+        let (i, part) = match tag {
+            "" => break,
+            "case_pcode" => (0u64, "_index2case"),
+            "addr_pcode" => (1u64, "_index2addr"),
+            "default_pcode" => (2u64, "_defaultaddr"),
+            "size_pcode" => (3u64, "_calcsize"),
+            _ => fail Bad { why: "the original never returns: unknown element in <jumpassist>" },
+        }
+        if scripts[i] != -1 { fail Bad { why: "Too many <$tag> tags" } }
+        scripts[i] = a.read_inject(mut w, .Script, "jumpassistop", "$name$part")?
+    }
+    w.leave()
+    if scripts[1] == -1 { fail Bad { why: "userop: $name is missing <addr_pcode>" } }
+    if scripts[2] == -1 { fail Bad { why: "userop: $name is missing <default_pcode>" } }
+    let i = a.plain_op(name, "Unknown userop name in <jumpassist>: ", "<jumpassist> overloads userop with another purpose: ")?
+    a.userops[i].kind = .JumpAssist
+    a.userops[i].scripts = scripts
+}
+
+// Context.
+
+@overflow(wrap)
+priv fn Arch.read_context(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("context_data")?
+    loop {
+        let tag = w.enter()
+        if tag.is_empty() { break }
+        let r = read_range_attrs(mut w, a.machine)?
+        let from = Addr { space: r.space, offset: r.first }
+        let to = a.machine.after(r)
+        if tag == "context_set" {
+            // Another element here is left open, as in the original.
+            while w.enter() == "set" {
+                let val = w.get_uint("val")?.to_u32()
+                a.set_context(w.get_text("name")?, from, to, val)?
+                w.leave()
+            }
+        } else {
+            if tag != "tracked_set" { fail Bad { why: "Bad <context_data> tag" } }
+            let i = a.tracked.split(from)
+            let end = a.tracked.split(to)
+            for k in i + 1..end { let _ = k; let _ = try a.tracked.points.remove(i + 1) }
+            a.tracked.points[i].1 = []
+            while !w.peek().is_empty() {
+                w.expect("set")?
+                let at = read_loc_attrs(mut w, a.machine, mut a.joins)?
+                a.tracked.points[i].1.push(Tracked { at, val: w.get_uint("val")? })
+                w.leave()
+            }
+        }
+        w.leave()
+    }
+    w.leave()
+}
+
+/// The bits in `mask` of word `word` are `val` from `from` up to `to`. If `to` is invalid, up to where these bits were set before.
+pub fn paint_context(mut z: Zones<ContextWords>, from: Addr, to: Addr, word: u32, mask: u32, val: u32) {
+    let open = to.space == NONE
+    let i = split_context(mut z, from)
+    let end = if open { z.points.len() } else { split_context(mut z, to) }
+    for k in i..end {
+        if open && k > i && z.points[k].1.mask[word] & mask != 0 { break }
+        z.points[k].1.vals[word] = (z.points[k].1.vals[word] & ~mask) | val
+        // The points after an open change get its value, but it does not count as set there.
+        if !open || k == i { z.points[k].1.mask[word] |= mask }
+    }
+}
+/// A new point starts with the values before it, but none of them count as set there.
+priv fn split_context(mut z: Zones<ContextWords>, at: Addr) -> u64 {
+    let had = z.points.len()
+    let i = z.split(at)
+    if z.points.len() != had { for w in mut z.points[i].1.mask { w = 0 } }
+    i
+}
+
+/// Give a context variable a value from `from` up to `to`, or for an invalid `to` up to where it was set before.
+@overflow(wrap)
+pub fn Arch.set_context(mut a: Arch, name: str, from: Addr, to: Addr, val: u32) fails { Bad } {
+    for (n, first, last) in a.machine.context {
+        if n != name { continue }
+        let word = first / 32
+        let shift = 31 - last % 32
+        let mask = 0xffff_ffffu32 >> (first % 32 + shift)
+        paint_context(mut a.context, from, to, word, mask << shift, (val & mask) << shift)
+        return
+    }
+    fail Bad { why: "Non-existent context variable: $name" }
+}
+
+// The processor specification.
+
+@overflow(wrap)
+priv fn read_lanes(size: i32, s: [u8]) -> u32 fails { Bad } {
+    let mask: u32 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let end = from
+        while end < s.len() && s[end] != ',' { end += 1 }
+        let at: u64 = 0
+        let n = read_i32(s[from..end], mut at, 0, -1)
+        if n <= 0 || n >= size || n > 16 { let v = std.text.from_utf8_lossy(s[from..end]); fail Bad { why: "Bad lane size: $v" } }
+        mask |= 1u32 << n.to_u32()
+        from = end + 1
+    }
+    mask
+}
+
+priv fn Arch.read_registers(mut a: Arch, mut w: Walk) fails { Bad } {
+    let masks: Map<i32, u32> = Map.new()
+    w.expect("register_data")?
+    while !w.peek().is_empty() {
+        w.expect("register")?
+        let lanes: Vec<u8> = []
+        let changes = false
+        loop { match w.next_attr() { "" => break, "vector_lane_sizes" => lanes = w.bytes().to_vec(), "volatile" => changes = w.flag(), _ => {} } }
+        if !lanes.is_empty() || changes {
+            w.rewind()
+            let at = read_loc_attrs(mut w, a.machine, mut a.joins)?
+            if !lanes.is_empty() {
+                let size = at.size.to_i32()
+                let mask = read_lanes(size, lanes)?
+                masks.insert(size, (masks.lookup(size) ?? 0) | mask)
+            }
+            if changes {
+                if at.space == NONE { fail Bad { why: "the original crashes: a volatile register without a name" } }
+                a.mark(register_range(at), VOLATILE, true)
+            }
+        }
+        w.leave()
+    }
+    w.leave()
+    a.lanes = []
+    let sizes = masks.keys()
+    sizes.sort()
+    for n in sizes { a.lanes.push((n, masks.lookup(n) ?? 0)) }
+}
+
+priv fn Arch.read_volatile(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("volatile")?
+    let read = ""
+    let write = ""
+    let calls = false
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "inputop" => read = w.text(),
+            "outputop" => write = w.text(),
+            "format" => if w.text() == "functional" { calls = true },
+            _ => {}
+        }
+    }
+    if read.is_empty() || write.is_empty() { fail Bad { why: "Missing inputop/outputop attributes in <volatile> element" } }
+    if !a.volatile_read.is_empty() { fail Bad { why: "read_volatile user-op registered more than once" } }
+    a.volatile_read = move read
+    a.volatile_write = move write
+    a.volatile_calls = calls
+    a.read_marks(mut w, VOLATILE)?
+}
+
+/// Read the ranges inside an open element, give them a flag, and leave.
+priv fn Arch.read_marks(mut a: Arch, mut w: Walk, flag: u32) fails { Bad } {
+    while !w.peek().is_empty() { a.mark(read_range(mut w, a.machine)?, flag, true) }
+    w.leave()
+}
+
+priv fn Arch.read_pointer_bounds(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("inferptrbounds")?
+    while !w.peek().is_empty() {
+        let r = read_range(mut w, a.machine)?
+        a.machine.spaces[r.space].pointer_low = r.first
+        a.machine.spaces[r.space].pointer_high = r.last
+    }
+    w.leave()
+}
+
+priv fn Machine.parse_address(m: Machine, text: str) -> Addr fails { Bad } {
+    let colon = text.find(":") ?? text.len()
+    let space = m.data
+    let rest: view str = text
+    if colon < text.len() {
+        let name = text[..colon]
+        space = m.space_named(name)
+        if space == NONE { fail Bad { why: "Unknown address space: $name" } }
+        rest = text[colon + 1..]
+    }
+    Addr { space, offset: read_hex(if rest.starts_with("0x") { rest[2..] } else { rest }).wrapping_mul(m.spaces[space].word_size.to_u64()) }
+}
+
+/// Names for addresses. The original reads these last, once every space exists.
+priv fn Arch.read_symbols(mut a: Arch, mut w: Walk) fails { Bad } {
+    let last = Addr {}
+    let last_size: i32 = -1
+    while !w.peek().is_empty() {
+        w.expect("symbol")?
+        let s = SpecSymbol { name: "", at: Addr {}, size: 0 }
+        let changes: i32 = -1
+        loop {
+            match w.next_attr() {
+                "" => break,
+                "name" => s.name = w.text(),
+                "address" => s.at = if w.text() == "next" && last_size != -1 { a.machine.plus(last, last_size.to_i64()) } else { a.machine.parse_address(w.text())? },
+                "volatile" => changes = if w.flag() { 1 } else { 0 },
+                "size" => s.size = w.int().to_i32(),
+                _ => {}
+            }
+        }
+        w.leave()
+        if s.name.is_empty() { fail Bad { why: "Missing name attribute in <symbol> element" } }
+        if !s.at.valid() { fail Bad { why: "Missing address attribute in <symbol> element" } }
+        if s.size == 0 { s.size = a.machine.spaces[s.at.space].word_size.to_i32() }
+        if changes >= 0 { a.mark(register_range(s.at.sized(s.size.to_u32())), VOLATILE, changes == 1) }
+        last = s.at
+        last_size = s.size
+        a.symbols.push(move s)
+    }
+}
+
+/// Read a .pspec file. Returns the element with symbols, for later.
+priv fn Arch.read_processor(mut a: Arch, mut w: Walk) -> u32 fails { Bad } {
+    let symbols = NONE
+    if w.peek() != "processor_spec" { fail Bad { why: "No processor configuration tag found" } }
+    let _ = w.enter()
+    loop {
+        match w.peek() {
+            "" => break,
+            "volatile" => a.read_volatile(mut w)?,
+            "incidentalcopy" => {
+                let _ = w.enter()
+                while !w.peek().is_empty() { let at = read_loc(mut w, a.machine, mut a.joins)?; if at.space == NONE { fail Bad { why: "the original crashes: a location without a space" } }; a.mark(register_range(at), INCIDENTAL_COPY, true) }
+                w.leave()
+            }
+            "context_data" => a.read_context(mut w)?,
+            "jumpassist" => a.read_jump_assist(mut w)?,
+            "segmentop" => a.read_segment(mut w)?,
+            "register_data" => a.read_registers(mut w)?,
+            "data_space" => { let _ = w.enter(); a.machine.data = a.machine.want_space(w.get_text("space")?)?; w.leave() }
+            "inferptrbounds" => a.read_pointer_bounds(mut w)?,
+            "default_symbols" => { let _ = w.enter(); symbols = w.here(); w.leave() }
+            "programcounter" | "segmented_address" | "default_memory_blocks" | "address_shift_amount" | "properties" => { let _ = w.enter(); w.leave() }
+            _ => fail Bad { why: "Unknown element in <processor_spec>" },
+        }
+    }
+    w.leave()
+    symbols
+}
+
+// The compiler specification.
+
+/// Read the locations inside an element.
+priv fn Arch.read_locs(mut a: Arch, mut w: Walk) -> Vec<Loc> fails { Bad } {
+    let out: Vec<Loc> = []
+    let _ = w.enter()
+    while !w.peek().is_empty() { out.push(read_loc(mut w, a.machine, mut a.joins)?) }
+    w.leave()
+    out
+}
+
+priv fn Arch.read_effects(mut a: Arch, mut w: Walk, mut p: Model, kind: u8) fails { Bad } {
+    for at in a.read_locs(mut w)? { p.effects.push(Effect { at, kind }) }
+}
+
+priv fn Arch.read_ranges(a: Arch, mut w: Walk, mut to: Ranges) fails { Bad } {
+    let _ = w.enter()
+    while !w.peek().is_empty() { to.insert(read_range(mut w, a.machine)?) }
+    w.leave()
+}
+
+@overflow(wrap)
+priv fn Arch.read_model(mut a: Arch, mut w: Walk) -> Model fails { Bad } {
+    let stack = a.machine.stack
+    if stack == NONE { fail Bad { why: "the original crashes: <prototype> before <stackpointer>" } }
+    let p = Model.empty()
+    p.grows_negative = a.machine.spaces[stack].grows_negative
+    p.extrapop = -300
+    let strategy = ""
+    w.expect("prototype")?
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "name" => p.name = w.text(),
+            "extrapop" => p.extrapop = if w.text() == "unknown" { EXTRAPOP_UNKNOWN } else { w.int().to_i32() },
+            "stackshift" => {}
+            "strategy" => strategy = w.text(),
+            "hasthis" => p.has_this = w.flag(),
+            "constructor" => p.constructor = w.flag(),
+            _ => fail Bad { why: "Unknown prototype attribute" },
+        }
+    }
+    if p.name == "__thiscall" { p.has_this = true }
+    if p.extrapop == -300 { fail Bad { why: "Missing prototype attributes" } }
+    if strategy == "register" { p.input.kind = .Register; p.output.kind = .RegisterOut } else {
+        if !strategy.is_empty() && strategy != "standard" { fail Bad { why: "Unknown strategy type: $strategy" } }
+    }
+    let saw_locals = false
+    let saw_params = false
+    let saw_return = false
+    loop {
+        match w.peek() {
+            "" => break,
+            "input" => {
+                p.input.read(mut w, a.machine, mut a.joins, mut p.effects, p.grows_negative)?
+                p.input.ranges_in(stack, mut p.params)
+                if !p.params.list.is_empty() { saw_params = true }
+            }
+            "output" => p.output.read(mut w, a.machine, mut a.joins, mut p.effects, p.grows_negative)?,
+            "unaffected" => a.read_effects(mut w, mut p, UNAFFECTED)?,
+            "killedbycall" => a.read_effects(mut w, mut p, KILLED)?,
+            "returnaddress" => { a.read_effects(mut w, mut p, RETURN_ADDRESS)?; saw_return = true }
+            "localrange" => { a.read_ranges(mut w, mut p.locals)?; saw_locals = true }
+            "paramrange" => { a.read_ranges(mut w, mut p.params)?; saw_params = true }
+            "likelytrash" => for at in a.read_locs(mut w)? { p.trash.push(at) },
+            "internal_storage" => for at in a.read_locs(mut w)? { p.internal.push(at) },
+            "pcode" => {
+                let n = p.name
+                let i = a.read_inject(mut w, .CallMechanism, "Protomodel : $n", n)?
+                if a.injects[i.to_u64()].name.contains("uponentry") { p.upon_entry = i } else { p.upon_return = i }
+            }
+            _ => fail Bad { why: "Unknown element in prototype" },
+        }
+    }
+    w.leave()
+    if !saw_return && a.return_address.space != NONE { p.effects.push(Effect { at: a.return_address, kind: RETURN_ADDRESS }) }
+    check_sortable([e.at for e in p.effects])?
+    check_sortable(p.trash)?
+    check_sortable(p.internal)?
+    sort_effects(mut p.effects)
+    sort_locs(mut p.trash)
+    sort_locs(mut p.internal)
+    p.index_effects(a.machine.spaces.len())
+    if !saw_locals { p.default_locals(a.machine)? }
+    if !saw_params { p.default_params(a.machine)? }
+    p
+}
+
+priv fn Arch.read_merged(mut a: Arch, mut w: Walk) -> Model fails { Bad } {
+    if a.machine.stack == NONE { fail Bad { why: "the original crashes: <prototype> before <stackpointer>" } }
+    w.expect("resolveprototype")?
+    let p = Model.empty()
+    p.merged = true
+    p.name = w.get_text("name")?
+    // Another element here is left open, as in the original.
+    while w.enter() == "model" {
+        let n = w.get_text("name")?
+        let i = a.model(n)
+        if i == NONE { fail Bad { why: "Missing prototype model: $n" } }
+        w.leave()
+        p.fold(a.models[i])?
+        p.parts.push(i)
+    }
+    w.leave()
+    if p.parts.is_empty() { fail Bad { why: "the original crashes: <resolveprototype> without models" } }
+    p.input.index()
+    p.index_effects(a.machine.spaces.len())
+    p
+}
+
+priv fn Arch.read_proto(mut a: Arch, mut w: Walk) -> u32 fails { Bad } {
+    let p = match w.peek() {
+        "prototype" => a.read_model(mut w)?,
+        "resolveprototype" => a.read_merged(mut w)?,
+        _ => fail Bad { why: "Expecting <prototype> or <resolveprototype> tag" },
+    }
+    if a.model(p.name) != NONE { let n = p.name; fail Bad { why: "Duplicate ProtoModel name: $n" } }
+    a.models.push(move p)
+    (a.models.len() - 1).to_u32()
+}
+
+pub fn Arch.set_default(mut a: Arch, model: u32) {
+    if a.default_model != NONE { a.models[a.default_model].printed = true }
+    a.models[model].printed = false
+    a.default_model = model
+}
+
+/// Give a model another name.
+pub fn Arch.add_alias(mut a: Arch, name: str, parent: str) fails { Bad } {
+    let i = a.model(parent)
+    if i == NONE { fail Bad { why: "Requesting non-existent prototype model: $parent" } }
+    if a.models[i].merged { fail Bad { why: "Cannot make alias of merged model: $parent" } }
+    if a.models[i].alias_of != NONE { fail Bad { why: "Cannot make alias of an alias: $parent" } }
+    if a.model(name) != NONE { fail Bad { why: "Duplicate ProtoModel name: $name" } }
+    a.models.push(a.models[i].alias(i, name))
+}
+
+/// A stand-in for a model that no specification defines. It behaves like the default.
+pub fn Arch.add_unknown(mut a: Arch, name: str) -> u32 {
+    let p = a.models[a.default_model].alias(a.default_model, name)
+    p.unknown = true
+    p.merged = false
+    p.parts = []
+    if name == "unknown" { p.printed = false }
+    a.models.push(move p)
+    (a.models.len() - 1).to_u32()
+}
+
+priv fn Arch.read_eval(mut a: Arch, mut w: Walk) fails { Bad } {
+    let tag = w.enter()
+    let n = w.get_text("name")?
+    let i = a.model(n)
+    if i == NONE { fail Bad { why: "Unknown prototype model name: $n" } }
+    if (if tag == "eval_called_prototype" { a.eval_called } else { a.eval_current }) != NONE { fail Bad { why: "Duplicate <$tag> tag" } }
+    if tag == "eval_called_prototype" { a.eval_called = i } else { a.eval_current = i }
+    w.leave()
+}
+
+priv fn Arch.read_stack_pointer(mut a: Arch, mut w: Walk) fails { Bad } {
+    w.expect("stackpointer")?
+    let register = ""
+    let negative = true
+    let reversed = false
+    let space = NONE
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "reversejustify" => reversed = w.flag(),
+            "growth" => negative = w.text() == "negative",
+            "space" => space = a.machine.want_space(w.text())?,
+            "register" => register = w.text(),
+            _ => {}
+        }
+    }
+    if space == NONE { fail Bad { why: "stackpointer element missing \"space\" attribute" } }
+    let at = a.machine.register(register)?
+    w.leave()
+    let size = at.size
+    // Pointers into a cut-down space are cut down too.
+    if a.machine.spaces[space].flags & TRUNCATED != 0 && size > a.machine.spaces[space].addr_size { size = a.machine.spaces[space].addr_size }
+    a.machine.add_stack("stack", space, at, size, reversed, negative, true)?
+}
+
+@overflow(wrap)
+priv fn read_sizes_of(mut d: types.Sizes, mut w: Walk) fails { Bad } {
+    w.expect("data_organization")?
+    loop {
+        match w.enter() {
+            "" => break,
+            "integer_size" => d.int = w.get_int("value")?.to_i32(),
+            "long_size" => d.long = w.get_int("value")?.to_i32(),
+            "pointer_size" => d.pointer = w.get_int("value")?.to_i32(),
+            "char_size" => d.char = w.get_int("value")?.to_i32(),
+            "wchar_size" => d.wchar = w.get_int("value")?.to_i32(),
+            "size_alignment_map" => {
+                d.align = []
+                // Another element here is left open, as in the original.
+                while w.enter() == "entry" {
+                    let size = w.get_int("size")?.to_i32()
+                    let align = w.get_int("alignment")?.to_i32()
+                    if size < 0 || size > 0x10_0000 { fail Bad { why: "the original never returns: it fills memory for a size in <size_alignment_map>" } }
+                    while d.align.len() <= size.to_u64() { d.align.push(-1) }
+                    d.align[size.to_u64()] = align
+                    w.leave()
+                }
+                if d.align.is_empty() { fail Bad { why: "Alignment map empty" } }
+                d.align[0] = 1
+                for i in 1..d.align.len() { if d.align[i] == -1 { d.align[i] = d.align[i - 1] } }
+            }
+            _ => {}
+        }
+        w.leave()
+    }
+    w.leave()
+}
+
+/// Fill in what the specification leaves open.
+priv fn Arch.finish_sizes(mut a: Arch) fails { Bad } {
+    let m = a.machine
+    if a.sizes.int == 0 {
+        a.sizes.int = 1
+        if m.stack != NONE { let n = m.spaces[m.stack].base.size.to_i32(); a.sizes.int = if n > 4 { 4 } else { n } }
+    }
+    if a.sizes.long == 0 { a.sizes.long = if a.sizes.int == 4 { 8 } else { a.sizes.int } }
+    if a.sizes.char == 0 { a.sizes.char = 1 }
+    if a.sizes.wchar == 0 { a.sizes.wchar = 2 }
+    if a.sizes.pointer == 0 { a.sizes.pointer = m.spaces[m.data].addr_size.to_i32() }
+    let s = a.segment_op(m.data)
+    if s != NONE && a.userops[s].far {
+        a.sizes.pointer = a.userops[s].inner_size
+        a.sizes.alt_pointer = a.sizes.pointer + a.userops[s].base_size
+    }
+    if a.sizes.align.is_empty() { a.sizes.align = [1, 1, 2, 2, 4, 4, 4, 4, 8] }
+    // Sizes of the core types, which it makes next.
+    for n in [1u64, 2u64, 4u64, 8u64, 10u64, 16u64] {
+        let top = a.sizes.align.len() - 1
+        if a.sizes.align[if n > top { top } else { n }] == 0 { fail Bad { why: "the original crashes: it divides by an alignment of 0" } }
+    }
+    if a.sizes.enum_size == 0 { a.sizes.enum_size = m.spaces[m.code].addr_size.to_i32(); a.sizes.enum_meta = 6 }
+}
+
+@overflow(wrap)
+priv fn Arch.read_compiler(mut a: Arch, mut w: Walk, extra: Option<Doc>) fails { Bad } {
+    let globals: Vec<LateRange> = []
+    if w.peek() != "compiler_spec" { fail Bad { why: "No compiler configuration tag found" } }
+    let _ = w.enter()
+    loop {
+        match w.peek() {
+            "" => break,
+            "default_proto" => {
+                let _ = w.enter()
+                while !w.peek().is_empty() {
+                    if a.default_model != NONE { fail Bad { why: "More than one default prototype model" } }
+                    let i = a.read_proto(mut w)?
+                    a.set_default(i)
+                }
+                w.leave()
+            }
+            "prototype" | "resolveprototype" => { let _ = a.read_proto(mut w)? }
+            "stackpointer" => a.read_stack_pointer(mut w)?,
+            "returnaddress" => {
+                let _ = w.enter()
+                if !w.peek().is_empty() {
+                    if a.return_address.space != NONE { fail Bad { why: "Multiple <returnaddress> tags in .cspec" } }
+                    a.return_address = read_loc(mut w, a.machine, mut a.joins)?
+                }
+                w.leave()
+            }
+            "spacebase" => {
+                let _ = w.enter()
+                let name = w.get_text("name")?
+                let register = w.get_text("register")?
+                let space = a.machine.want_space(w.get_text("space")?)?
+                w.leave()
+                let at = a.machine.register(register)?
+                a.machine.add_stack(name, space, at, at.size, false, false, false)?
+            }
+            "nohighptr" => {
+                let _ = w.enter()
+                while !w.peek().is_empty() { let r = read_range(mut w, a.machine)?; a.machine.no_pointers_in(r) }
+                w.leave()
+            }
+            "prefersplit" => {
+                let _ = w.enter()
+                let style = w.get_text("style")?
+                if style != "inhalf" { fail Bad { why: "Unknown prefersplit style: $style" } }
+                while !w.peek().is_empty() { a.splits.push(read_loc(mut w, a.machine, mut a.joins)?) }
+                w.leave()
+            }
+            "aggressivetrim" => {
+                let _ = w.enter()
+                loop { match w.next_attr() { "" => break, "signext" => a.trim_extensions = w.flag(), _ => {} } }
+                w.leave()
+            }
+            "data_organization" => read_sizes_of(mut a.sizes, mut w)?,
+            "enum" => {
+                let _ = w.enter()
+                a.sizes.enum_size = w.get_int("size")?.to_i32()
+                a.sizes.enum_meta = if w.get_flag("signed")? { 5 } else { 6 }
+                w.leave()
+            }
+            "global" => {
+                let _ = w.enter()
+                while !w.peek().is_empty() { globals.push(read_late_range(mut w)?) }
+                w.leave()
+            }
+            "segmentop" => a.read_segment(mut w)?,
+            "readonly" => { let _ = w.enter(); a.read_marks(mut w, READ_ONLY)? }
+            "context_data" => a.read_context(mut w)?,
+            "eval_called_prototype" | "eval_current_prototype" => a.read_eval(mut w)?,
+            "callfixup" => { let id = a.id; let _ = a.read_inject(mut w, .CallFixup, "$id : compiler spec", "")? }
+            "callotherfixup" => a.read_callother(mut w)?,
+            "funcptr" => {
+                let _ = w.enter()
+                let align = w.get_int("align")?.to_i32()
+                w.leave()
+                a.function_align = 0
+                while align != 0 && align & 1 == 0 { a.function_align += 1; align = align >> 1 }
+            }
+            "deadcodedelay" => {
+                let _ = w.enter()
+                let space = a.machine.want_space(w.get_text("space")?)?
+                let delay = w.get_int("delay")?.to_i32()
+                if delay < 0 { fail Bad { why: "Bad <deadcodedelay> tag" } }
+                a.machine.spaces[space].deadcode_delay = delay
+                w.leave()
+            }
+            "inferptrbounds" => a.read_pointer_bounds(mut w)?,
+            "modelalias" => {
+                let _ = w.enter()
+                let name = w.get_text("name")?
+                let parent = w.get_text("parent")?
+                w.leave()
+                a.add_alias(name, parent)?
+            }
+            _ => { let t = w.peek(); fail Bad { why: "the original never returns: unknown element <$t> in <compiler_spec>" } }
+        }
+    }
+    w.leave()
+    if extra is .Some(doc) { a.read_extensions(doc)? }
+    for g in globals { let r = g.settle(a.machine)?; a.pointer_spaces.push(r.space); a.global.insert(r) }
+    let other = a.machine.space_named("OTHER")
+    if other == NONE { fail Bad { why: "the original crashes: no OTHER space" } }
+    a.global.insert(Range { space: other, first: 0, last: a.machine.spaces[other].highest })
+    if a.default_model == NONE {
+        if a.models.is_empty() { fail Bad { why: "No default prototype specified" } }
+        let first: u64 = 0
+        for i in 1..a.models.len() { if a.models[i].name < a.models[first].name { first = i } }
+        a.set_default(first.to_u32())
+    }
+    if a.model("__thiscall") == NONE { let n = a.models[a.default_model].name.clone(); a.add_alias("__thiscall", n)? }
+    check_sortable(a.splits)?
+    sort_exact(mut a.splits, { x, y => split_before(x, y) })
+    a.finish_sizes()?
+}
+
+/// A user's additions. The original reads anything but a prototype from the wrong document, and so fails.
+priv fn Arch.read_extensions(mut a: Arch, doc: Doc) fails { Bad } {
+    let w = Walk.new(doc.clone())
+    w.expect("specextensions")?
+    loop {
+        match w.peek() {
+            "" => break,
+            "prototype" => { let _ = a.read_proto(mut w)? }
+            "callfixup" | "callotherfixup" | "global" => { let t = w.peek(); fail Bad { why: "Expecting <$t> but reached end of document" } }
+            _ => fail Bad { why: "the original never returns: unknown element in <specextensions>" },
+        }
+    }
+}
+
+/// Bigger locations come first within a space.
+priv fn split_before(a: Loc, b: Loc) -> bool {
+    if a.space != b.space { return a.space < b.space }
+    if a.size != b.size { return a.size > b.size }
+    a.offset < b.offset
+}
+
+/// Settle which spaces constants may point into.
+priv fn Arch.finish_spaces(mut a: Arch) {
+    a.pointer_spaces.push(a.machine.code)
+    a.pointer_spaces.push(a.machine.data)
+    a.pointer_spaces.sort()
+    let out: Vec<u32> = []
+    for s in a.pointer_spaces {
+        let f = a.machine.spaces[s].flags
+        if out.contains(s) || f & ADDRESSABLE_NONE != 0 || f & (IS_OTHER | OVERLAY) != 0 || a.machine.spaces[s].kind is .Stack { continue }
+        out.push(s)
+    }
+    for i in 0..out.len() {
+        let s = out[i]
+        let op = a.segment_op(s)
+        if op != NONE {
+            let size = a.userops[op].inner_size.to_u32()
+            a.machine.spaces[s].flags |= NEAR_POINTERS
+            if a.machine.spaces[s].min_pointer == 0 && a.machine.spaces[s].addr_size != size { a.machine.spaces[s].min_pointer = size }
+        }
+    }
+    for i in 1..out.len() { if out[i] == a.machine.data { out[i] = out[0]; out[0] = a.machine.data } }
+    a.pointer_spaces = move out
+}
+
+/// Combine a processor with its specifications. `cuts` are the spaces that the language shortens.
+/// `extra` is an optional document of additions by a user.
+pub fn Arch.load(id: str, move machine: Machine, cuts: Vec<(str, u32)>, processor: [u8], compiler: [u8], extra: Option<Doc>) -> Arch fails { Bad } {
+    let words: u64 = 0
+    for (n, first, last) in machine.context { let _ = n; let _ = last; if first / 32 + 1 > words { words = (first / 32 + 1).to_u64() } }
+    let zero: Vec<u32> = []
+    for i in 0..words { let _ = i; zero.push(0) }
+    let a = Arch {
+        id: id.clone(), machine: move machine, joins: Joins.new(), sizes: types.Sizes {}, models: [], return_address: Loc {}, injects: [],
+        userops: [], context: Zones { points: [], start: ContextWords { vals: zero.clone(), mask: move zero } }, tracked: Zones { points: [], start: [] },
+        flags: Zones { points: [], start: 0 }, global: Ranges { list: [] }, pointer_spaces: [], lanes: [], splits: [], symbols: [],
+    }
+    let pdoc = Doc.parse(processor)?
+    let cdoc = Doc.parse(compiler)?
+    for (name, size) in cuts { a.machine.truncate(name, size)? }
+    a.machine.add_internal()?
+    for n in a.machine.userops { a.userops.push(UserOp { kind: if n.is_empty() { .Missing } else { .Plain }, name: n.clone(), resolve: Loc {} }) }
+    if a.machine.align <= 8 { a.min_function = a.machine.align.to_i32() }
+    let w = Walk.new(move pdoc)
+    let symbols = a.read_processor(mut w)?
+    let c = Walk.new(move cdoc)
+    a.read_compiler(mut c, extra)?
+    if symbols != NONE { w.go(symbols); a.read_symbols(mut w)? }
+    a.finish_spaces()
+    a
+}

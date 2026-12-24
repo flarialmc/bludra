@@ -1,0 +1,94 @@
+namespace pdb
+
+// One pass over all types, in parallel, that notes where each record starts and which record describes a class, union or enum
+// that others only refer to. Ported from Ghidra's ComplexTypeMapper.
+//
+// Ghidra pairs references and descriptions of one name in the order they come: the first waiting one of the other sort is
+// taken. So a second reference with no description left stays a type of its own, without members.
+
+@derive(Copy)
+priv struct TagRef { key: u64, index: u32, forward: bool }
+
+priv const LANES: u64 = 16
+priv struct Scan { offsets: Vec<u32> = [], lanes: Vec<Vec<TagRef>> = [], end: u32 = 0 }
+
+/// Where record `m.index` starts, up to `end`.
+@derive(Copy)
+priv struct Stretch { index: u32, from: u32, last: u32, end: u32 }
+
+/// Read all of the types once. Without this, references are not resolved. The Pdb can be shared afterwards.
+pub fn Pdb.index(mut p: Pdb, d: [u8]) needs { std.tasks.Tasks } fails { Bad } {
+    let t = p.types
+    let work: Vec<Stretch> = []
+    // Some 64 stretches between marks at a time make half a megabyte.
+    let i: u64 = 0
+    while i < t.marks.len() {
+        let j = std.num.min(i + 64, t.marks.len())
+        work.push(Stretch { index: t.marks[i].index, from: t.from + t.marks[i].at, last: if j < t.marks.len() { t.marks[j].index } else { t.end }, end: if j < t.marks.len() { t.from + t.marks[j].at } else { t.to } })
+        i = j
+    }
+    if t.end == t.first { return () }
+    let done = std.tasks.par_map_dynamic(work, 1) { w => try scan(p.msf, p.types, d, w) }
+    let offsets: Vec<u32> = Vec.with_capacity((t.end - t.first).to_u64())
+    let parts: Vec<Scan> = []
+    for r in move done { match move r { .Ok(s) => { offsets.append_copy(s.offsets); parts.push(move s) }, .Err(e) => fail Bad { why: e.why.clone() } } }
+    let links = std.Vec.filled<u32>((t.end - t.first).to_u64(), 0)
+    let lanes: Vec<u64> = [l for l in 0..LANES]
+    let pairs = std.tasks.par_map_dynamic(lanes, 1) { l => pair(parts, l) }
+    for list in pairs { for x in list { links[x.0 - t.first] = x.1 } }
+    p.types.offsets = move offsets
+    p.links = move links
+}
+
+priv fn scan(m: Msf, t: Table, d: [u8], w: Stretch) -> Scan fails { Bad } {
+    let out = Scan { offsets: Vec.with_capacity((w.last - w.index).to_u64()) }
+    for _ in 0..LANES { out.lanes.push([]) }
+    let near = Near {}
+    let buf = std.bytes.Bytes.new()
+    let at = w.from
+    for i in w.index..w.last {
+        out.offsets.push(at)
+        let r = t.at(m, d, at, mut near, mut buf)?
+        at += 2 + r.len().to_u32()
+        let kind = u16_at(r, 0)?
+        if !is_tag(kind) { continue }
+        let g = read_tag(r)?
+        let key = std.hash.wyhash(g.name.of(r), if is_enum(kind) { 1 } else { 0 })
+        out.lanes[key % LANES].push(TagRef { key, index: i, forward: g.is_forward() })
+    }
+    // A mark that does not fit the records would give wrong numbers to all that follow.
+    if at != w.end { return bad("the index of types does not fit the types")? }
+    move out
+}
+
+/// Those of one name that wait behind the first, from `next` on.
+@derive(Default)
+priv struct Queue { list: Vec<TagRef> = [], next: u64 = 0 }
+
+/// Pairs of reference and description among the names of one lane.
+priv fn pair(parts: Vec<Scan>, lane: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    // For each name, those that wait: the first here, the rest, which are rare, in `more`.
+    let first: Map<u64, TagRef> = Map.new()
+    let more: Map<u64, Queue> = Map.new()
+    for s in parts {
+        for x in s.lanes[lane] {
+            let .Some(w) = first.lookup(x.key) else { first.insert(x.key, x); continue }
+            if w.forward == x.forward {
+                let v = more.remove(x.key) ?? Queue {}
+                v.list.push(x)
+                more.insert(x.key, move v)
+                continue
+            }
+            out.push(if x.forward { (x.index, w.index) } else { (w.index, x.index) })
+            let _ = first.remove(x.key)
+            if more.contains(x.key) {
+                let v = more.remove(x.key) ?? Queue {}
+                first.insert(x.key, v.list[v.next])
+                v.next += 1
+                if v.next < v.list.len() { more.insert(x.key, move v) }
+            }
+        }
+    }
+    move out
+}

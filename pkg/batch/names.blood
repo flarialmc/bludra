@@ -1,0 +1,437 @@
+namespace batch
+
+// What a user's Ghidra knows about any program before anybody has looked at it: where functions start, that code and data are referred
+// to, and what the file itself names. So C has `FUN_140001000`, `DAT_1538c5000`, `LAB_140001010` and `Sleep`, not `func_0x000140001000`.
+//
+// Only what the function's own code refers to gets a name. Ghidra also gives one to a place that the decompiler calculates when some
+// other function refers to it; then the same code would have different C in two places, and could not be shared.
+
+/// What stands at an address: the numbers go into the key of `pkg/share`.
+const NOTHING: u8 = 0
+const FUNCTION: u8 = 1
+const DATA: u8 = 2
+/// A slot in the import table.
+const IMPORT: u8 = 3
+
+/// `cells` has the functions that constants there point to, and their names. Two are read at once at most.
+struct Named { kind: u8, name: str, cells: Vec<(u32, str)> = [] }
+
+/// A function in another library has no address. This and that of its slot stand for one; the printer's marks are turned back.
+const OUTSIDE: u64 = 0x100_0000_0000
+
+/// Names that the headers of the program give, by address.
+pub struct Headers { guard: u32 = 0, check: u32 = 0, tls: u32 = 0 }
+
+fn Headers.of(db: program.Db) -> Headers {
+    let h = Headers {}
+    // GuardCFCheckFunctionPointer and GuardCFDispatchFunctionPointer of the load configuration: cells that hold a function's address.
+    let load = db.image.dirs[10].rva
+    if load != 0 && db.image.u32(db.exe, load) >= 0x80 { h.check = pointed(db, pointed(db, load + 0x70)); h.guard = pointed(db, pointed(db, load + 0x78)) }
+    let tls = db.image.dirs[9].rva
+    if tls != 0 { h.tls = pointed(db, tls.wrapping_add(16)) }
+    h
+}
+/// The address that 8 bytes of the file hold, from the image base. 0 if they are not there.
+fn pointed(db: program.Db, cell: u32) -> u32 {
+    let b = db.image.bytes(db.exe, cell)
+    if cell == 0 || b.len() < 8 { return 0 }
+    let v = std.bytes.load_u64_le(b, 0).wrapping_sub(db.image.base)
+    if v < db.image.end { v.to_u32() } else { 0 }
+}
+
+/// The part of `DLL!name` behind the library, as Ghidra shows it: a `_` for each character that cannot be in a name of C.
+fn bare_name(s: [u8]) -> str {
+    let i = s.len()
+    while i > 0 && s[i - 1] != '!' { i -= 1 }
+    let b = std.bytes.Bytes.new()
+    if i < s.len() && s[i] == '#' { b.push_str("Ordinal_"); i += 1 }
+    for c in s[i..] { b.push_byte(if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { c } else { '_' }) }
+    b.to_str() ?? "_"
+}
+
+/// Where a function that is nothing but a jump goes, or `NONE`.
+fn thunk_of(db: program.Db, rva: u32) -> u32 {
+    if db.image.format is .Elf {
+        let to = db.image.jump_of(db.exe, rva)
+        if to == program.NONE && db.image.is_x86() { return jump_target(db, rva) }
+        if to == program.NONE || to == rva || outside_at(db, to) != program.NONE { return to }
+        let i = db.at(to)
+        return if i != program.NONE && db.function(i.to_u64()).rva == to { to } else { program.NONE }
+    }
+    jump_target(db, rva)
+}
+/// The same for the jumps of x86.
+fn jump_target(db: program.Db, rva: u32) -> u32 {
+    let b = db.image.bytes(db.exe, rva)
+    if b.len() < 6 { return program.NONE }
+    let to = if b[0] == 0xe9 { rva.wrapping_add(5).wrapping_add(std.bytes.load_u32_le(b, 1)) }
+        else if b[0] == 0xeb { rva.wrapping_add(2).wrapping_add(b[1].to_i8().to_i32().to_u32()) }
+        else if b[0] == 0xff && b[1] == 0x25 { constant(db, rva.wrapping_add(6).wrapping_add(std.bytes.load_u32_le(b, 2))) }
+        else { return program.NONE }
+    let i = db.at(to)
+    if i != program.NONE && db.function(i.to_u64()).rva == to { to } else { program.NONE }
+}
+
+/// The address in a cell that nothing can change, or 0.
+fn constant(db: program.Db, cell: u32) -> u32 {
+    let k = db.image.section(cell)
+    if k == program.NONE || db.image.sections[k].flags & program.WRITE != 0 { 0 } else { pointed(db, cell) }
+}
+
+/// Which function outside of the program has this made-up address, or `NONE`.
+fn outside_at(db: program.Db, rva: u32) -> u32 {
+    let v: [program.Outside] = db.image.outside
+    if v.len() == 0 || rva < v[0].rva { return program.NONE }
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid].rva < rva { lo = mid + 1 } else { hi = mid } }
+    if lo < v.len() && v[lo].rva == rva { lo.to_u32() } else { program.NONE }
+}
+
+fn function_name(db: program.Db, h: Headers, k: Known, rva: u32, depth: u32) -> str {
+    let given = k.name(db, rva)
+    if !given.is_empty() { return given }
+    let away = outside_at(db, rva)
+    if away != program.NONE { return bare_name(db.image.outside_name(db.exe, away.to_u64())) }
+    if rva == h.guard { return "_guard_dispatch_icall" }
+    if rva == h.check { return "_guard_check_icall" }
+    let n = db.own_name_at(rva)
+    if n != program.NONE { return bare_name(db.name(n.to_u64()).2) }
+    let to = if depth < 8 { thunk_of(db, rva) } else { program.NONE }
+    if to != program.NONE {
+        // Only a name that was made from the address gets longer.
+        let name = function_name(db, h, k, to, depth + 1)
+        return if name.starts_with("FUN_") { "thunk_$name" } else { name }
+    }
+    "FUN_${query.hex(db.image.base + rva.to_u64())}"
+}
+
+fn named(db: program.Db, h: Headers, known: Known, rva: u32) -> Named {
+    let i = db.at(rva)
+    if i != program.NONE { return if db.function(i.to_u64()).rva == rva { Named { kind: FUNCTION, name: function_name(db, h, known, rva, 0) } } else { Named { kind: NOTHING, name: "" } } }
+    if db.image.section(rva) == program.NONE || db.image.is_code(rva) { return Named { kind: NOTHING, name: "" } }
+    if h.tls != 0 && rva == h.tls { return Named { kind: DATA, name: "_tls_index" } }
+    let n = db.own_name_at(rva)
+    // In an ELF file the cell is constant once the program runs: what counts is where it points.
+    if n != program.NONE && !(db.image.format is .Elf && db.name(n.to_u64()).1 is .Import) { let x = db.name(n.to_u64()); return Named { kind: if x.1 is .Export { DATA } else { IMPORT }, name: bare_name(x.2) } }
+    let x = Named { kind: DATA, name: "DAT_${query.hex(db.image.base + rva.to_u64())}" }
+    // The decompiler reads constant cells, and calls the function that one holds.
+    if db.image.sections[db.image.section(rva)].flags & program.WRITE == 0 {
+        for at in [rva, rva + 8] {
+            let to = pointed(db, at)
+            if to != 0 && outside_at(db, to) != program.NONE { x.cells.push((to, function_name(db, h, known, to, 0))); continue }
+            let k = if to == 0 { program.NONE } else { db.at(to) }
+            if k != program.NONE && db.function(k.to_u64()).rva == to { x.cells.push((to, function_name(db, h, known, to, 0))) }
+        }
+    }
+    x
+}
+
+/// The names around the function last scanned, one for each of its references and then its own, and what they mean for the key.
+///
+/// When `Scan` can read the function, `places` are its references. When not, nothing is shared, and they come from `pkg/program`.
+pub struct Around { places: Vec<u32>, reader: Vec<program.Reader>, pub names: Vec<str>, pub env: Vec<u64>, kinds: Vec<u8>, cells: Vec<(u32, str)>, targets: Vec<u32>, taken: Vec<u32>, told: Vec<u32>, spare: Vec<ir.KnownFunction>, guids: Vec<(u32, u32)> = [], procs: Vec<u32> = [], maker: Vec<winapi.Maker> = [], made: Vec<u32> = [], scans: Vec<share.Scan> = [], speaker: Vec<Speaker> = [], also: Vec<u32> = [] }
+
+pub fn Around.new() -> Around { Around { places: [], reader: [], names: [], env: [], kinds: [], cells: [], targets: [], taken: [], told: [], spare: [] } }
+
+fn Around.look(mut a: Around, db: program.Db, w: World, s: share.Scan, known: bool, rva: u32) {
+    a.places.clear()
+    a.taken.clear()
+    if known { for r in s.refs { a.places.push(r.rva); if r.uses & share.ADDRESS != 0 { a.taken.push(r.rva) } } } else if !w.bare { a.walk(db, w, rva) }
+    a.names.clear()
+    a.env.clear()
+    a.kinds.clear()
+    a.cells.clear()
+    a.told.clear()
+    if w.facts.len() > 0 {
+        // What the improvements know about each function around it, and about cells whose value is a function that never returns.
+        for r in a.places { a.env.push(w.facts_at(db, r)) }
+        a.env.push(w.facts_at(db, rva))
+        // What signatures say of its own calls through pointers.
+        if w.site_keys.len() > 0 { let i = db.at(rva); a.env.push(if i == program.NONE { 0 } else { w.site_keys[i] }) }
+    }
+    a.look_derived(db, w, rva)
+    // Whether a text begins there, which `addresses` writes in place of the address. What it says, the C of a function that shows it depends on by itself.
+    if w.env.options.better.addresses {
+        let h: u64 = 1
+        for r in a.taken { h = std.hash.mix64(h ^ (if w.env.letters_at(ir.Addr { space: w.env.arch.machine.data, offset: w.env.facts.base + r.to_u64() }).count > 0 { 1 } else { 2 })) }
+        a.env.push(h)
+    }
+    // The key says nothing of exception data, which `try_blocks` and `unwinding` put into the C: whoever has some is like nobody else.
+    if w.env.options.better.try_blocks || w.env.options.better.unwinding { a.env.push(if eh.has_handler(w.env, w.env.facts.base + rva.to_u64()) { rva.to_u64() } else { 0 }) }
+    if w.bare && w.known.is_none() && w.symbols.is_none() { return }
+    // The decompiler by itself gives nothing a name; then only what is known is laid down.
+    for r in a.places { a.take(if w.bare { Named { kind: if starts(db, r) { FUNCTION } else { NOTHING }, name: w.known.name(db, r) } } else { named(db, w.headers, w.known, r) }) }
+    if !w.known.is_none() {
+        for i in 0..a.places.len() {
+            let r = a.places[i]
+            a.env.push(if a.kinds[i] == IMPORT { 0 } else { w.known.about(r, 8) })
+            // `know.Giver` lays down what is said about the place itself.
+            if a.kinds[i] != IMPORT && (w.known.is_at(r) || w.known.span_at(r) != program.NONE) { a.kinds[i] = NOTHING; a.told.push(r) }
+        }
+        for c in a.cells { a.env.push(w.known.about(c.0, 1)) }
+        a.env.push(if w.known.is_at(rva) || w.known.is_in(db, rva) { rva.to_u64() | (1 << 40) } else { 0 })
+    }
+    a.take(Named { kind: FUNCTION, name: function_name(db, w.headers, w.known, rva, 0) })
+    a.look_symbols(db, w, rva)
+    a.find_guids(db, w)
+}
+
+/// Does a function begin there?
+fn starts(db: program.Db, rva: u32) -> bool { let i = db.at(rva); i != program.NONE && db.function(i.to_u64()).rva == rva }
+
+/// The place with this name, among those around the function at `rva` and itself. `NONE` if there is none, or more than one.
+fn Around.only_place(a: Around, name: [u8], rva: u32) -> u32 {
+    let r = program.NONE
+    for i in 0..a.names.len() {
+        let have: [u8] = a.names[i]
+        if have != name { continue }
+        let at = if i < a.places.len() { a.places[i] } else { rva }
+        if r != program.NONE && r != at { return program.NONE }
+        r = at
+    }
+    r
+}
+
+/// A number for what is known about a place: equal only if the improvements would treat both alike.
+fn World.facts_at(w: World, db: program.Db, rva: u32) -> u64 {
+    let i = db.at(rva)
+    if w.given_at(rva) != 0 { return std.hash.mix64(w.given_at(rva) << 32 ^ w.known_facts(db, rva)) }
+    w.known_facts(db, rva)
+}
+fn World.known_facts(w: World, db: program.Db, rva: u32) -> u64 {
+    let i = db.at(rva)
+    let at = w.zones.base + rva.to_u64()
+    let cell: u64 = if ir.has_address(w.env.facts.dead, at) { 1 } else { 0 }
+    if w.is_known_import(rva) { cell = cell | 64 }
+    // At its calls the C says that a claim does not hold.
+    if w.env.facts.denied_at(at) != ir.NONE { cell = cell | 128 }
+    for k in 0..4u64 { if w.env.facts.dispatch[k] == at { cell = cell | 2 }; if w.env.facts.check[k] == at { cell = cell | 4 } }
+    if i == program.NONE { return cell | 8 }
+    // The start of a function, a place inside it, or in a part of it that lies elsewhere.
+    let f = db.function(i.to_u64())
+    let where_: u64 = if f.rva == rva { 16 } else if rva - std.num.min(f.rva, rva) < f.size && rva > f.rva { 0 } else { 32 }
+    let k = std.hash.mix64(cell | where_ | (w.facts[i].to_u64() << 8) | (w.takes[i].to_u64() << 16))
+    // Its signature, with `better.signatures`.
+    if f.rva == rva && i.to_u64() < w.env.facts.signs.len() { std.hash.mix64(k ^ w.env.facts.signs[i]) } else { k }
+}
+
+/// A number for what signatures say of the calls through pointers in each function: equal only if the same is known of the same places. A place
+/// is counted from the start of the function, or of the part of it that it lies in.
+fn site_keys(env: ir.Env, db: program.Db) -> Vec<u64> {
+    if env.facts.site_at.is_empty() { return [] }
+    let keys: Vec<u64> = Vec.filled(db.functions(), 0)
+    let i: u64 = 0
+    for k in 0..env.facts.site_at.len() {
+        let at = env.facts.site_at[k]
+        while i + 1 < db.functions() && db.function(i + 1).rva <= at { i += 1 }
+        let f = db.function(i)
+        let of = i.to_u32()
+        let from = f.rva
+        // Not inside of it: in a part of another one.
+        if at < f.rva || at - f.rva >= f.size {
+            of = db.at(at)
+            if of == program.NONE { continue }
+            let lo: u64 = 0
+            let hi = db.pieces()
+            while lo < hi { let mid = (lo + hi) / 2; if db.piece(mid).rva <= at { lo = mid + 1 } else { hi = mid } }
+            from = if lo > 0 { db.piece(lo - 1).rva } else { 0 }
+        }
+        keys[of] = std.hash.mix64(keys[of] ^ env.facts.sites[k]) ^ std.hash.mix64((at - from).to_u64() | (if from == f.rva { 0 } else { 1u64 << 40 }))
+    }
+    move keys
+}
+
+fn Around.take(mut a: Around, n: Named) {
+    // Names of one length lie alike in the C, whether they are made from the address or not; but other functions may do other things
+    // with a name, such as leaving out what is no letter, so only made-up ones and equal ones are alike.
+    let e = n.kind.to_u64() | (alike(n.name) << 4)
+    for c in n.cells { e = std.hash.mix64(e) ^ alike(c.1) }
+    a.env.push(e)
+    for c in n.cells { a.cells.push(c.clone()) }
+    a.kinds.push(n.kind)
+    a.names.push(n.name.clone())
+}
+
+/// A number that is the same for names which may stand in place of each other.
+fn alike(name: str) -> u64 {
+    let made = name.starts_with("FUN_") || name.starts_with("DAT_") || name.starts_with("thunk_FUN_")
+    if made { name.len() } else { std.hash.xxh64(name, 0) | 256 }
+}
+
+/// Lay the names over a function that `Decompiler.begin` has made.
+fn Around.lay(mut a: Around, mut w: World, mut fd: ir.Fd, d: [u8], s: share.Scan, known: bool) fails { ir.Lowlevel } {
+    // What is known was laid before, and has begun this list.
+    if w.known.is_none() && w.symbols.is_none() { while w.env.functions.try_pop() is .Some(k) { a.spare.push(move k) } }
+    if w.bare { return }
+    let top = fd.syms.global_scope()
+    for i in 0..a.places.len() {
+        let kind = a.kinds[i]
+        if kind == NOTHING { continue }
+        let at = proto.Addr { space: fd.addr.space, offset: w.zones.base + a.places[i].to_u64() }
+        let r = try {
+            if a.guids.len() > 0 && a.is_guid(i) { a.lay_guid(w, mut fd, top, at, i.to_u32())? } else if kind == FUNCTION {
+                a.function(mut w, mut fd, top, at, a.names[i].clone())?
+            } else if kind == IMPORT {
+                let y = fd.syms.add_external(fd.base, w.env.arch, fd.storage.joins, mut fd.types, top, at, proto.Addr { space: at.space, offset: at.offset + OUTSIDE }, "${a.names[i]}_exref")?
+                let cell = w.env.cell_at(at.offset)
+                if cell != ir.NONE {
+                    // The cell has the address of a variable.
+                    let to = fd.types.pointer(8, w.env.cells[cell].ty, 1)
+                    fd.syms.retype(fd.base, w.env.arch, fd.storage.joins, fd.types, y, to)?
+                } else { a.function(mut w, mut fd, top, proto.Addr { space: at.space, offset: at.offset + OUTSIDE }, a.names[i].clone())? }
+            } else { lay_data(w, mut fd, top, at, a.names[i])? }
+        }
+        if r is .Err(e) { fail ir.Lowlevel { why: e.why.clone() } }
+    }
+    a.lay_procs(w, mut fd)?
+    for x in a.made {
+        let at = proto.Addr { space: fd.addr.space, offset: w.zones.base + x.to_u64() }
+        let r = try lay_data(w, mut fd, top, at, "DAT_${query.hex(at.offset)}")
+        if r is .Err(e) { fail ir.Lowlevel { why: e.why.clone() } }
+    }
+    for c in a.cells.clone() {
+        let r = try a.function(mut w, mut fd, top, proto.Addr { space: fd.addr.space, offset: w.zones.base + c.0.to_u64() }, c.1.clone())
+        if r is .Err(e) { fail ir.Lowlevel { why: e.why.clone() } }
+    }
+    // Its own name, if it is not the one that `begin` gave it.
+    let mine = a.names[a.places.len()].clone()
+    if mine != fd.name {
+        let y = fd.syms.query_function(fd.base, top, fd.addr.to_proto())
+        if y != ir.NONE { fd.syms.rename(fd.base, y, mine); fd.name = move mine }
+    }
+    a.labels(w, mut fd, d, s, known)?
+    w.env.functions.sort_by { x, y => x.entry.offset.cmp(y.entry.offset) }
+}
+
+/// Data with a name. It has a type of its own, for what Ghidra knows nothing about.
+fn lay_data(w: World, mut fd: ir.Fd, top: u32, at: proto.Addr, name: str) fails { symbols.Bad } {
+    let ty = fd.types.base_named(1, types.TYPE_UNKNOWN, "undefined") catch { types.Bad { why } => fail symbols.Bad { why } }
+    let e = fd.syms.add_symbol(fd.base, w.env.arch, fd.storage.joins, fd.types, top, name, ty, at, proto.Addr {})?
+    fd.syms.set_attribute(fd.base, fd.types, fd.syms.entry(fd.base, e).symbol, symbols.flag.NAMELOCK | fd.syms.property(fd.base, at))
+}
+
+/// Data that the C shows as a number, because no instruction has its address: `table + 8` for the upper half of what is read at a table,
+/// or a member of an array of structures. Ghidra names it when any other function refers to it. Here it is named always, but only near
+/// something that this function refers to itself: other numbers can be numbers. So whoever shares the C has the same names, and the
+/// key needs no more; that is also why such a place never has another name than this, even if the program exports it.
+/// True if there is something new.
+fn Around.find_made(mut a: Around, db: program.Db, marks: [share.Mark]) -> bool {
+    let had = a.made.len()
+    for m in marks {
+        if m.kind is .Name { continue }
+        let x = m.value.wrapping_sub(db.image.base)
+        if m.value < share.SMALL || x >= db.image.end.to_u64() { continue }
+        let rva = x.to_u32()
+        if a.made.contains(rva) || a.places.contains(rva) || db.image.section(rva) == program.NONE || db.image.is_code(rva) || db.at(rva) != program.NONE { continue }
+        for p in a.places { if rva.wrapping_sub(p).wrapping_add(NEAR) <= 2 * NEAR { a.made.push(rva); break } }
+    }
+    a.made.len() > had
+}
+const NEAR: u32 = 0x10000
+
+/// A function that can be called, with nothing said about its parameters.
+fn Around.function(mut a: Around, mut w: World, mut fd: ir.Fd, top: u32, at: proto.Addr, name: str) fails { symbols.Bad } {
+    if fd.syms.query_function(fd.base, top, at) != ir.NONE { return }
+    if w.env.imports.len() > 0 && w.env.function_at(ir.Addr { space: at.space, offset: at.offset }) != ir.NONE {
+        // It has a prototype already, for every function: `Env.imports`.
+        let _ = fd.syms.add_function(fd.base, w.env.arch, fd.storage.joins, mut fd.types, top, at, name)?
+        return
+    }
+    let k = a.spare.try_pop() ?? ir.KnownFunction { proto: proto.Func.new(w.env.arch, mut fd.types, w.env.arch.default_model) }
+    k.proto.reset(w.env.arch, mut fd.types, w.env.arch.default_model)
+    let y = fd.syms.add_function(fd.base, w.env.arch, fd.storage.joins, mut fd.types, top, at, name)?
+    k.entry = ir.Addr { space: at.space, offset: at.offset }
+    k.name = name.clone()
+    k.store.kind = .Symbols
+    k.store.scope = fd.syms.symbol(fd.base, y).id
+    w.env.functions.push(move k)
+}
+
+/// `LAB_` for every place in the function's code that one of its jumps goes to.
+fn Around.labels(mut a: Around, w: World, mut fd: ir.Fd, d: [u8], s: share.Scan, known: bool) fails { ir.Lowlevel } {
+    // Of a function that could not be scanned, `walk` has left them there.
+    if known { a.targets.clear(); s.jumps(d, w.zones, mut a.targets) }
+    a.targets.sort()
+    let last = share.NONE
+    let local = fd.syms.local_scope()
+    for t in a.targets {
+        if t == last { continue }
+        last = t
+        let at = proto.Addr { space: fd.addr.space, offset: w.zones.base + t.to_u64() }
+        // The start of a function has the function's name, and is in the same scope.
+        let f = fd.syms.query_function(fd.base, fd.syms.global_scope(), at)
+        // Ghidra's decompiler asks for the name of a label only when it prints one. Here it is in the table, where it would hide a
+        // function whose address is taken.
+        if f != ir.NONE && a.taken.contains(t) { continue }
+        let name = "LAB_${query.hex(at.offset)}"
+        let scope = local
+        if f != ir.NONE { name = fd.syms.name(fd.base, f).to_owned(); scope = fd.syms.global_scope() }
+        let y = fd.syms.add_label(fd.base, w.env.arch, fd.storage.joins, mut fd.types, scope, at, name) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+        // What is not locked is forgotten when the analysis starts.
+        fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NAMELOCK | symbols.flag.TYPELOCK)
+    }
+}
+
+/// The references of a function and the places in it that it jumps to, from all its instructions, and those of functions that it jumps
+/// to: the decompiler goes on there.
+fn Around.walk(mut a: Around, db: program.Db, w: World, rva: u32) {
+    if a.reader.is_empty() { a.reader.push(program.Reader.new(w.env.code[0])) }
+    a.targets.clear()
+    let all: Vec<u32> = [db.at(rva)]
+    let next: u64 = 0
+    while next < all.len() && next < MOST_FOLLOWED {
+        let k = all[next]
+        next += 1
+        if k == program.NONE { continue }
+        let f = db.function(k.to_u64())
+        // An address of ARM64 takes two instructions, which `Scan` puts together. What it jumps to, it reads itself.
+        if db.image.unit() == 4 {
+            if a.scans.is_empty() { a.scans.push(share.Scan.new()) }
+            if a.scans[0].run(w.zones, db.exe, f.rva, f.rva + f.size) {
+                for r in a.scans[0].refs {
+                    a.places.push(r.rva)
+                    if r.uses & share.ADDRESS != 0 { a.taken.push(r.rva) }
+                    if r.uses & share.CALL != 0 && w.is_piece(db, r.rva) && !all.contains(db.at(r.rva)) { all.push(db.at(r.rva)) }
+                }
+                a.scans[0].jumps(db.exe, w.zones, mut a.targets)
+                continue
+            }
+        }
+        let parts: Vec<(u32, u32)> = [(f.rva, f.size)]
+        for i in 0..db.pieces() { let p = db.piece(i); if p.of == k { parts.push((p.rva, p.size)) } }
+        for (from, size) in parts {
+            let b = db.image.bytes(db.exe, from)
+            let at: u64 = 0
+            while at < size && at < b.len() {
+                let _ = a.reader[0].step(w.env.code[0], db.image, b, at, from + at.to_u32())
+                for x in a.reader[0].found {
+                    if x.kind == program.JUMP && db.at(x.to) != program.NONE { a.targets.push(x.to); if !all.contains(db.at(x.to)) { all.push(db.at(x.to)) } }
+                    if db.at(x.to) != k || db.function(k.to_u64()).rva == x.to { a.places.push(x.to) }
+                    if x.kind == program.ADDRESS { a.taken.push(x.to) }
+                }
+                at += a.reader[0].len.to_u64()
+            }
+        }
+    }
+    a.places.sort()
+    a.places.dedup()
+}
+const MOST_FOLLOWED: u64 = 64
+/// Whether a call of this place is replaced by the code there: `better.outlined`.
+fn World.is_piece(w: World, db: program.Db, rva: u32) -> bool {
+    if !w.env.options.better.outlined { return false }
+    let i = db.at(rva)
+    i != program.NONE && i.to_u64() < w.facts.len() && w.facts[i] & program.OUTLINED != 0 && db.function(i.to_u64()).rva == rva
+}
+
+/// Scan a function. False if it cannot be shared: also when a jump table is in code that it only jumps to, because `Scan` does not see where
+/// that leads.
+fn read_function(mut s: share.Scan, db: program.Db, w: World, f: program.Function) -> bool {
+    // It knows x86-64 and ARM64.
+    if !db.image.is_x86() && db.image.unit() != 4 { return false }
+    if !s.run(w.zones, db.exe, f.rva, f.rva + f.size) || s.tables && s.blocks.len() > 1 { return false }
+    // What is in a piece that is put into this function is not in the key.
+    if w.env.options.better.outlined { for r in s.refs { if r.uses & share.CALL != 0 && w.is_piece(db, r.rva) { return false } } }
+    true
+}

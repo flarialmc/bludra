@@ -1,0 +1,576 @@
+namespace print
+
+// The variables of a function: which there are, where each is declared, and what it is called. `split_variables`, `late_declarations` and
+// `local_names` of `ir.Better`. This runs once over the finished tree.
+//
+// Ghidra gives one name to every value that is kept in one place or has one type and does not live at the same time. Here a variable is a
+// *web*: values that flow into each other through the points where paths meet, or that are counted up in place. No value of one web is ever
+// read as one of another, so giving each its own name changes nothing. Memory (whatever has an address or is global) is never split.
+
+/// Where a statement stands: the statement that its list belongs to, the list, how deep it is, and the outermost loop around it. Then its number in
+/// reading order, and the first variable declared before it + 1.
+@derive(Copy)
+struct Place { up: u32 = ir.NONE, list: u32 = 0, depth: u32 = 0, loop_: u32 = ir.NONE, order: u32 = 0, before: u32 = 0 }
+
+struct Var {
+    symbol: u32
+    /// A value of it, and the first of its web; `NONE` for memory.
+    web: u32 = ir.NONE
+    /// The list where it lives: the statements in it that have its first and last use inside them.
+    list: u32 = 0
+    first: u32 = ir.NONE
+    last: u32 = ir.NONE
+    /// The statement of its very first use, and whether that is `v = ...` with nothing of `v` on the right.
+    start: u32 = ir.NONE
+    set_first: bool = false
+    seen: bool = false
+    param: bool = false
+    counter: bool = false
+    /// Several short values have it.
+    shares: bool = false
+    /// Distance of the first instruction that sets it from the start of the function.
+    at: i64 = 0
+    /// Its name in `words`, and the next one declared at the same place.
+    name_at: u32 = 0
+    name_len: u32 = 0
+    next: u32 = ir.NONE
+    /// Another variable of the same symbol.
+    sibling: u32 = ir.NONE
+    /// A name that something suggests, in `words`; better the lower `rank`.
+    hint_at: u32 = 0
+    hint_len: u32 = 0
+    rank: u8 = 255
+    /// Whoever wanted its name got one with a number behind it: the next to try.
+    tries: u32 = 1
+    /// How often it stands in the tree, at most; and the variable it is a copy of. See spell_once.blood.
+    uses: u32 = 0
+    same_as: u32 = ir.NONE
+    /// It lives longer in the tree than in the graph, so it cannot share a name with another value any more.
+    moved: bool = false
+    /// Declared already.
+    told: bool = false
+}
+
+/// A value that is a copy: of which varnode, or of a constant with this value.
+@derive(Copy)
+struct Copied { what: u64, value: u64 = 0, vn: u32, hidden: bool }
+const ONE_CONSTANT: u64 = 0x1_0000_0000
+
+@derive(Default)
+struct Vars {
+    all: Vec<Var> = []
+    /// By symbol of the function: its first variable + 1, and by varnode: the first of its web + 1. Good with the stamp in the upper half.
+    of_symbol: Vec<u64> = []
+    root: Vec<u64> = []
+    /// By varnode: another value of its web, from the first one on to `NONE`; and by the first of a web: its variable + 1, with the stamp.
+    link: Vec<u32> = []
+    of_web: Vec<u64> = []
+    /// By HighVariable, once its webs are found: 1 if something can reach it otherwise than by its name, or else 2. With the stamp.
+    reached: Vec<u64> = []
+    /// While webs are found: the copies among the values of a variable.
+    copies: Vec<Copied> = []
+    /// The names given so far, as a hash table: variable + 1 with the stamp. Its size is a power of 2.
+    names: Vec<u64> = []
+    /// By statement.
+    places: Vec<Place> = []
+    /// By list: the statement before which variables without a value are declared.
+    tops: Vec<u32> = []
+    lists: u32 = 0
+    count: u32 = 0
+    /// Labels with their number in reading order, and jumps: the block jumped to and the number.
+    labels: Vec<(u32, u32)> = []
+    jumps: Vec<(u32, u32)> = []
+    /// The variable of every `return`, if it is always the same.
+    result: u32 = ir.NONE
+    many_results: bool = false
+}
+fn Vars.clear(mut v: Vars) {
+    v.all.clear()
+    v.places.clear()
+    v.tops.clear()
+    v.lists = 0
+    v.count = 0
+    v.labels.clear()
+    v.jumps.clear()
+    v.result = ir.NONE
+    v.many_results = false
+}
+
+/// Before the tree is made: names get their variables as they come.
+fn Printer.v_begin(mut p: Printer, fd: ir.Fd) {
+    p.vars.clear()
+    // Parameters first, so that they are found also where nothing uses them.
+    if fd.store.kind is .Symbols {
+        for i in 0..fd.num_param_symbols() {
+            let s = fd.param_symbol(i)
+            if s == ir.NONE || is_shared(fd, s) { continue }
+            let v = p.v_new(fd, s, ir.NONE)
+            p.vars.all[v].param = true
+        }
+    }
+}
+/// When the tree is finished.
+fn Printer.v_all(mut p: Printer, fd: ir.Fd) fails { ir.Lowlevel } {
+    let n = p.tree.stmts.len()
+    for i in 0..n { let _ = i; p.vars.places.push(Place {}) }
+    p.v_list(fd, p.tree.body, Place {})?
+    if p.tree.better.split_variables { p.v_gather(fd) }
+    if p.tree.better.late_declarations { p.v_declare(fd) }
+    if p.tree.better.local_names || p.tree.better.split_variables { p.v_names(fd) }
+}
+
+/// The variable that a parameter is.
+fn Printer.v_param(p: Printer, fd: ir.Fd, s: u32) -> u32 {
+    if s == ir.NONE || is_shared(fd, s) { return ir.NONE }
+    for v in 0..p.vars.all.len().to_u32() { if p.vars.all[v].param && p.vars.all[v].symbol == s { return v } }
+    ir.NONE
+}
+/// How many variables the function has beside its parameters, after it was printed by way of the tree.
+pub fn Printer.variables(p: Printer) -> u32 { let k: u32 = 0; for x in p.vars.all { if x.seen && !x.param && x.same_as == ir.NONE { k += 1 } }; k }
+
+/// Belongs to the program, not to the function.
+fn is_shared(fd: ir.Fd, s: u32) -> bool { s < fd.syms.first_symbol || is_global(fd, symbol(fd, s).scope) }
+
+// ---- Webs
+
+@inline
+fn stamped(p: Printer, v: u64) -> u32 { if v & 0xffff_ffff_0000_0000 == p.stamp { v.to_u32() } else { 0 } }
+
+fn Printer.v_new(mut p: Printer, fd: ir.Fd, s: u32, web: u32) -> u32 {
+    let v = p.vars.all.len().to_u32()
+    let i = (s - fd.syms.first_symbol).to_u64()
+    while p.vars.of_symbol.len() <= i { p.vars.of_symbol.push(0) }
+    let old = stamped(p, p.vars.of_symbol[i])
+    p.vars.all.push(Var { symbol: s, web, sibling: if old == 0 { ir.NONE } else { old - 1 } })
+    p.vars.of_symbol[i] = p.stamp | (v + 1).to_u64()
+    v
+}
+
+/// The variable that a name in the tree stands for, or `NONE` for one of the program.
+fn Printer.v_of(mut p: Printer, fd: ir.Fd, s: u32, vn: u32) -> u32 {
+    if s == ir.NONE || is_shared(fd, s) { return ir.NONE }
+    let c = symbol(fd, s).category
+    if c != symbols.cat.NO && c != symbols.cat.PARAMETER { return ir.NONE }
+    let web = if vn == ir.NONE { ir.NONE } else { p.v_web(fd, vn) }
+    if web != ir.NONE { let v = stamped(p, p.vars.of_web[web]); if v != 0 && p.vars.all[v - 1].symbol == s { return v - 1 } }
+    let v = p.v_look(fd, s, web)
+    if web != ir.NONE { p.vars.of_web[web] = p.stamp | (v + 1).to_u64() }
+    v
+}
+/// The same without what is remembered for the web.
+priv fn Printer.v_look(mut p: Printer, fd: ir.Fd, s: u32, web: u32) -> u32 {
+    let i = (s - fd.syms.first_symbol).to_u64()
+    let first = if i < p.vars.of_symbol.len() { stamped(p, p.vars.of_symbol[i]) } else { 0 }
+    let v = if first == 0 { ir.NONE } else { first - 1 }
+    while v != ir.NONE {
+        let x = p.vars.all[v]
+        if x.web == web { return v }
+        // The parameter itself is the web that begins with the value passed in.
+        if x.param && x.web == ir.NONE && (web == ir.NONE || p.v_has_input(fd, web)) { p.vars.all[v].web = web; return v }
+        v = x.sibling
+    }
+    p.v_new(fd, s, web)
+}
+fn Printer.v_has_input(mut p: Printer, fd: ir.Fd, web: u32) -> bool {
+    let m = web
+    while m != ir.NONE { if fd.vars[m].is_input() { return true }; m = p.vars.link[m] }
+    false
+}
+
+/// The value that stands for the web of `vn`, or `NONE` if its variable is not split.
+fn Printer.v_web(mut p: Printer, fd: ir.Fd, vn: u32) -> u32 {
+    if !p.tree.better.split_variables { return ir.NONE }
+    let h = fd.high(vn)
+    if h == ir.NONE { return ir.NONE }
+    while p.vars.root.len() < fd.vars.len() { p.vars.root.push(0); p.vars.link.push(ir.NONE); p.vars.of_web.push(0) }
+    let r = stamped(p, p.vars.root[vn])
+    if r == 0 { p.v_split(fd, h); r = stamped(p, p.vars.root[vn]) }
+    if r == NOT_SPLIT { ir.NONE } else { r - 1 }
+}
+const NOT_SPLIT: u32 = 0xffff_ffff
+
+/// Find the webs of a variable.
+fn Printer.v_split(mut p: Printer, fd: ir.Fd, h: u32) {
+    let n = fd.highs[h].vars.len()
+    let whole = fd.highs[h].piece != ir.NONE
+    let tied = false
+    for i in 0..n {
+        let v = fd.vars[fd.highs[h].vars[i]]
+        if v.flags & (ir.vf.ADDRTIED | ir.vf.PERSIST | ir.vf.PROTO_PARTIAL | ir.vf.TYPELOCK | ir.vf.NAMELOCK) != 0 && !v.is_input() { whole = true }
+        if v.is_addr_tied() || v.is_persist() { whole = true; tied = true }
+    }
+    while p.vars.reached.len() < fd.highs.len() { p.vars.reached.push(0) }
+    p.vars.reached[h] = p.stamp | (if tied { 1u64 } else { 2u64 })
+    for i in 0..n { let m = fd.highs[h].vars[i]; p.vars.root[m] = p.stamp | (if whole { NOT_SPLIT } else { m + 1 }).to_u64(); p.vars.link[m] = ir.NONE }
+    if whole || n < 2 { return }
+    p.vars.copies.clear()
+    let hidden = false
+    for i in 0..n {
+        let m = fd.highs[h].vars[i]
+        if !fd.vars[m].is_written() { continue }
+        let op = fd.vars[m].def
+        let c = fd.ops[op].code
+        // Values that meet, copies that are not shown, and counting in place.
+        let marker = fd.ops[op].flags & (ir.of.MARKER | ir.of.NONPRINTING) != 0
+        if c == ir.opc.COPY || c == ir.opc.CAST {
+            let from = fd.input(op, 0)
+            // Casts are put in after copies were left out: the copy that is shown can have become `v = (T)w`, with the copy in front of it.
+            while fd.vars[from].is_implied() && fd.vars[from].is_written() && (fd.ops[fd.vars[from].def].code == ir.opc.COPY || fd.ops[fd.vars[from].def].code == ir.opc.CAST) { from = fd.input(fd.vars[from].def, 0) }
+            let v = fd.vars[from]
+            p.vars.copies.push(if v.is_constant() { Copied { what: ONE_CONSTANT, value: v.off(fd), vn: m, hidden: marker } } else { Copied { what: from.to_u64(), vn: m, hidden: marker } })
+            if marker { hidden = true }
+        }
+        if !marker && !(c >= ir.opc.INT_ADD && c <= ir.opc.INT_SREM) && c != ir.opc.PTRADD && c != ir.opc.PTRSUB && !(c >= ir.opc.FLOAT_ADD && c <= ir.opc.FLOAT_SUB) { continue }
+        for k in 0..fd.num_input(op) {
+            let a = fd.input(op, k)
+            if a != ir.NONE && !fd.vars[a].is_constant() && !fd.vars[a].is_annotation() && fd.high(a) == h { p.v_join(a, m) }
+        }
+    }
+    if hidden && p.vars.copies.len() > 1 { p.v_join_copies() }
+    // Every value points at the first of its web, and at another one of it.
+    for i in 0..n {
+        let m = fd.highs[h].vars[i]
+        let r = p.v_find(m)
+        p.vars.root[m] = p.stamp | (r + 1).to_u64()
+        if r != m { p.vars.link[m] = p.vars.link[r]; p.vars.link[r] = m }
+    }
+}
+/// Copies that are not shown were left out because the same value was put into this variable before: that one and this one are the same. So all
+/// copies of one value belong together if one of them is not shown.
+priv fn Printer.v_join_copies(mut p: Printer) {
+    p.vars.copies.sort_by { a, b => if a.what != b.what { a.what.cmp(b.what) } else { a.value.cmp(b.value) } }
+    let n = p.vars.copies.len()
+    let from: u64 = 0
+    while from < n {
+        let x = p.vars.copies[from]
+        let any = x.hidden
+        let end = from + 1
+        while end < n && p.vars.copies[end].what == x.what && p.vars.copies[end].value == x.value { any = any || p.vars.copies[end].hidden; end += 1 }
+        if any { for k in from + 1..end { p.v_join(x.vn, p.vars.copies[k].vn) } }
+        from = end
+    }
+}
+/// The first of the web that `m` belongs to so far. The way there is made shorter for the next time.
+fn Printer.v_find(mut p: Printer, m: u32) -> u32 {
+    let at = m
+    loop {
+        let r = stamped(p, p.vars.root[at]) - 1
+        if r == at { return at }
+        let up = p.vars.root[r]
+        p.vars.root[at] = up
+        at = up.to_u32() - 1
+    }
+}
+fn Printer.v_join(mut p: Printer, a: u32, b: u32) {
+    let x = p.v_find(a)
+    let y = p.v_find(b)
+    if x < y { p.vars.root[y] = p.stamp | (x + 1).to_u64() } else { p.vars.root[x] = p.stamp | (y + 1).to_u64() }
+}
+
+// ---- Uses
+
+fn Printer.v_list(mut p: Printer, fd: ir.Fd, first: u32, at: Place) fails { ir.Lowlevel } {
+    let s = first
+    while s != ir.NONE {
+        p.vars.count += 1
+        p.vars.places[s] = Place { order: p.vars.count, ..at }
+        let x = p.tree.stmts[s]
+        if x.kind == S_LABEL { p.vars.labels.push((x.d, p.vars.count)) }
+        else if x.kind == S_GOTO { p.vars.jumps.push((x.d, p.vars.count)) }
+        else if x.kind == S_COMMENT {}
+        else {
+            if x.d != ir.NONE && x.kind == S_FOR { p.v_node(fd, x.d, s) }
+            if x.a != ir.NONE && x.kind != S_CASE { p.v_node(fd, x.a, s) }
+            if x.kind == S_RETURN && x.a != ir.NONE { p.v_result(fd, x.a) }
+            let loops = x.kind == S_WHILE || x.kind == S_UNTIL || x.kind == S_EVER || x.kind == S_LOOP || x.kind == S_FOR
+            let around = if at.loop_ != ir.NONE { at.loop_ } else if loops { s } else { ir.NONE }
+            if x.b != ir.NONE { p.vars.lists += 1; p.v_list(fd, x.b, Place { up: s, list: p.vars.lists, depth: at.depth + 1, loop_: around })? }
+            if x.kind == S_FOR && x.c != ir.NONE { p.v_node(fd, x.c, s); p.v_counts(fd, x.c, x.a) }
+            if second_list(x) != ir.NONE { p.vars.lists += 1; p.v_list(fd, second_list(x), Place { up: s, list: p.vars.lists, depth: at.depth + 1, loop_: around })? }
+            if x.kind == S_UNTIL || x.kind == S_WHILE {
+                let k = x.b
+                while k != ir.NONE { if p.tree.stmts[k].kind == S_DO { p.v_counts(fd, p.tree.stmts[k].a, x.a) }; k = p.tree.stmts[k].next }
+            }
+        }
+        s = x.next
+    }
+}
+/// `step` counts a variable that `asked` asks about: `v += 1`.
+fn Printer.v_counts(mut p: Printer, fd: ir.Fd, step: u32, asked: u32) {
+    let x = p.tree.nodes[step]
+    if x.kind != K_TWO || p.tree.nodes[x.a].kind != K_NAME || !is_whole(x.ct) { return }
+    let by = x.b
+    if x.oper == ASSIGNMENT {
+        let y = p.tree.nodes[x.b]
+        if y.kind != K_TWO || (y.oper != PLUS && y.oper != MINUS) || !p.same_tree(fd, x.a, y.a) { return }
+        by = y.b
+    } else if x.oper != INPLACE + 3 && x.oper != INPLACE + 4 { return }
+    let v = p.tree.nodes[x.a].c
+    if v == ir.NONE || p.tree.nodes[by].kind != K_NUMBER || p.tree.values[p.tree.nodes[by].a] > 8 { return }
+    if p.count(fd, asked, x.a) > 0 { p.vars.all[v].counter = true }
+}
+fn Printer.v_result(mut p: Printer, fd: ir.Fd, n: u32) {
+    let _ = fd.flags
+    let x = p.tree.nodes[n]
+    if x.kind == K_CAST { p.v_result(fd, x.a); return }
+    if x.kind == K_NUMBER { return }
+    if x.kind != K_NAME || x.c == ir.NONE || (p.vars.result != ir.NONE && p.vars.result != x.c) { p.vars.many_results = true; return }
+    p.vars.result = x.c
+}
+
+/// Every name in an expression, in the order in which C works it out where that matters: what is assigned before what it is assigned to.
+fn Printer.v_node(mut p: Printer, fd: ir.Fd, n: u32, s: u32) {
+    let x = p.tree.nodes[n]
+    if x.kind == K_NUMBER || x.kind == K_TEXT { return }
+    if x.kind == K_NAME { p.v_use(fd, n, s, false); return }
+    if x.kind == K_TWO {
+        if x.oper == ASSIGNMENT {
+            p.v_node(fd, x.b, s)
+            if p.tree.nodes[x.a].kind == K_NAME { p.v_use(fd, x.a, s, true); p.h_assigned(fd, p.tree.nodes[x.a].c, x.b) } else { p.v_node(fd, x.a, s) }
+            return
+        }
+        p.v_node(fd, x.a, s)
+        if x.oper != MEMBER && x.oper != POINTER_MEMBER { p.v_node(fd, x.b, s) }
+        return
+    }
+    if x.kind == K_LOGIC { p.v_node(fd, x.a, s); p.v_node(fd, x.b, s); return }
+    if x.kind == K_CALL || x.kind == K_COMMA || x.kind == K_CHOICE {
+        if x.kind != K_COMMA { p.v_node(fd, x.a, s) }
+        let a = if x.kind == K_COMMA { x.a } else { x.b }
+        while a != ir.NONE { p.v_node(fd, a, s); a = p.tree.nodes[a].next }
+        if x.kind == K_CALL { p.h_passed(fd, x) }
+        return
+    }
+    p.v_node(fd, x.a, s)
+}
+fn Printer.v_use(mut p: Printer, fd: ir.Fd, n: u32, s: u32, sets: bool) {
+    let _ = fd.flags
+    let v = p.tree.nodes[n].c
+    if v == ir.NONE { return }
+    while p.vars.all[v].same_as != ir.NONE { v = p.vars.all[v].same_as }
+    p.tree.nodes[n].c = v
+    let here = p.vars.places[s]
+    if !p.vars.all[v].seen {
+        p.vars.all[v].seen = true
+        p.vars.all[v].start = s
+        p.vars.all[v].first = s
+        p.vars.all[v].last = s
+        p.vars.all[v].list = here.list
+        p.vars.all[v].set_first = sets
+        return
+    }
+    // The innermost list that has all uses.
+    let a = p.vars.all[v].first
+    let b = s
+    let pa = p.vars.places[a]
+    let pb = here
+    while pa.list != pb.list {
+        if pa.depth >= pb.depth { a = pa.up; pa = p.vars.places[a] } else { b = pb.up; pb = p.vars.places[b] }
+    }
+    p.v_lives(v, a, b)
+}
+
+// ---- Sharing a name
+
+/// How many statements a value may live to share its variable with others.
+const SHORT: u32 = 16
+
+/// Values that live for a few statements only share one variable again, as in Ghidra: `v = f(); g(v); v = h(); g(v);` is no clearer with two. Whatever
+/// lives longer, counts, or is the parameter itself keeps its own. They had one name in the graph, so they never live at the same time.
+fn Printer.v_gather(mut p: Printer, fd: ir.Fd) {
+    let _ = fd.flags
+    let n = p.vars.all.len().to_u32()
+    for v in 0..n {
+        let x = p.vars.all[v]
+        if x.sibling == ir.NONE || !p.v_is_short(v) { continue }
+        // The one of this symbol that comes first in the text, among the short ones.
+        let to = ir.NONE
+        let w = x.sibling
+        while w != ir.NONE { if p.v_is_short(w) { to = w }; w = p.vars.all[w].sibling }
+        if to == ir.NONE { continue }
+        let a = to
+        let b = v
+        if p.vars.places[p.vars.all[b].start].order < p.vars.places[p.vars.all[a].start].order { a = v; b = to }
+        p.v_unite(a, b)
+    }
+    if !p.tree.better.every_split { p.v_alike(fd) }
+}
+/// Values of one variable that mean the same: the same expression sets them, or one of the same form with other variables. `n = *(a + 0x68) - b`, and
+/// thirty lines later the same again, is one `n`. Two that something gives different names stay two.
+fn Printer.v_alike(mut p: Printer, fd: ir.Fd) {
+    for v in 0..p.vars.all.len().to_u32() {
+        if !p.v_can_join(v) { continue }
+        let w = p.vars.all[v].sibling
+        let tries: u32 = 0
+        while w != ir.NONE && tries < 32 {
+            tries += 1
+            let u = p.v_real(w)
+            w = p.vars.all[w].sibling
+            if u == v || !p.v_can_join(u) { continue }
+            let x = p.vars.all[v]
+            let y = p.vars.all[u]
+            if x.rank < 255 && y.rank < 255 && !std.bytes.eq(p.tree.words.view_range(x.hint_at.to_u64(), (x.hint_at + x.hint_len).to_u64()), p.tree.words.view_range(y.hint_at.to_u64(), (y.hint_at + y.hint_len).to_u64())) { continue }
+            if !p.same_form(fd, p.tree.nodes[p.tree.stmts[x.start].a].b, p.tree.nodes[p.tree.stmts[y.start].a].b) { continue }
+            let early = p.vars.places[x.start].order < p.vars.places[y.start].order
+            // What suggests a name for one does so for both.
+            let hint = if x.rank < y.rank { x } else { y }
+            let a = if early { v } else { u }
+            p.v_unite(a, if early { u } else { v })
+            p.vars.all[a].rank = hint.rank
+            p.vars.all[a].hint_at = hint.hint_at
+            p.vars.all[a].hint_len = hint.hint_len
+            if !early { break }
+        }
+    }
+}
+/// Is it set by a statement that comes before everything else that is done with it?
+fn Printer.v_can_join(p: Printer, v: u32) -> bool {
+    let x = p.vars.all[v]
+    if !x.seen || x.param || x.counter || x.moved || x.web == ir.NONE || x.same_as != ir.NONE || !x.set_first { return false }
+    let s = p.tree.stmts[x.start]
+    s.kind == S_DO && s.a != ir.NONE && p.v_is_set(s.a, v)
+}
+/// The same but for the variables in it. A variable or a number alone has no form.
+fn Printer.same_form(p: Printer, fd: ir.Fd, a: u32, b: u32) -> bool {
+    let x = p.tree.nodes[a]
+    while x.kind == K_CAST { x = p.tree.nodes[x.a] }
+    if x.kind == K_NAME { return p.same_text(fd, a, b) }
+    p.o_form(fd, a, b)
+}
+fn Printer.o_form(p: Printer, fd: ir.Fd, a: u32, b: u32) -> bool {
+    let x = p.tree.nodes[a]
+    let y = p.tree.nodes[b]
+    if x.kind != y.kind || x.oper != y.oper || x.ct != y.ct { return false }
+    // What belongs to the program is itself.
+    if x.kind == K_NAME { return x.ty == y.ty && (x.c != ir.NONE && y.c != ir.NONE || p.same_tree(fd, a, b)) }
+    if x.kind == K_TWO || x.kind == K_LOGIC { return p.o_form(fd, x.a, y.a) && (x.oper == MEMBER || x.oper == POINTER_MEMBER || p.o_form(fd, x.b, y.b)) && (x.kind == K_LOGIC || x.val == y.val || x.val != ir.NONE && y.val != ir.NONE) && (x.oper != MEMBER && x.oper != POINTER_MEMBER || p.same_text(fd, x.b, y.b)) }
+    if x.kind == K_ONE || x.kind == K_CAST || x.kind == K_LOW { return x.ty == y.ty && (x.kind != K_LOW || x.b == y.b) && p.o_form(fd, x.a, y.a) }
+    if x.kind == K_CALL {
+        if !p.o_form(fd, x.a, y.a) { return false }
+        let i = x.b
+        let j = y.b
+        while i != ir.NONE && j != ir.NONE { if !p.o_form(fd, i, j) { return false }; i = p.tree.nodes[i].next; j = p.tree.nodes[j].next }
+        return i == j
+    }
+    p.same_tree(fd, a, b)
+}
+fn Printer.v_is_short(p: Printer, v: u32) -> bool {
+    let x = p.vars.all[v]
+    if !x.seen || x.param || x.counter || x.moved || x.web == ir.NONE || x.same_as != ir.NONE { return false }
+    x.shares || p.v_end(x.last) - p.vars.places[x.first].order <= SHORT
+}
+/// A variable lives from one statement of a list to another. Cases are no place for a declaration: then it is the whole `switch`.
+fn Printer.v_lives(mut p: Printer, v: u32, first: u32, last: u32) {
+    let a = first
+    let b = last
+    if p.tree.stmts[a].kind == S_CASE { a = p.vars.places[a].up; b = a }
+    p.vars.all[v].first = a
+    p.vars.all[v].last = b
+    p.vars.all[v].list = p.vars.places[a].list
+}
+/// The number of the last statement inside of `s`.
+fn Printer.v_end(p: Printer, s: u32) -> u32 {
+    let x = p.tree.stmts[s]
+    let e = p.vars.places[s].order
+    let l = if second_list(x) != ir.NONE { second_list(x) } else if x.kind == S_IFGOTO { ir.NONE } else { x.b }
+    while l != ir.NONE { let k = p.tree.stmts[l]; if k.next == ir.NONE { return p.v_end(l) }; l = k.next }
+    e
+}
+/// `b` becomes `a`, which comes first.
+fn Printer.v_unite(mut p: Printer, a: u32, b: u32) {
+    let y = p.vars.all[b]
+    p.vars.all[b].same_as = a
+    p.vars.all[b].seen = false
+    p.vars.all[a].shares = true
+    if y.rank < p.vars.all[a].rank { p.vars.all[a].rank = 255 }
+    let c = p.vars.all[a].last
+    let d = y.first
+    // The list that has both, and the statements in it that have the first and the last use.
+    let first = p.vars.all[a].first
+    let last = y.last
+    let pf = p.vars.places[first]
+    let pl = p.vars.places[last]
+    while pf.list != pl.list { if pf.depth >= pl.depth { first = pf.up; pf = p.vars.places[first] } else { last = pl.up; pl = p.vars.places[last] } }
+    let _ = d
+    // What was last before can still be behind.
+    let pc = p.vars.places[c]
+    let k = c
+    while pc.list != pf.list && pc.depth > pf.depth { k = pc.up; pc = p.vars.places[k] }
+    if pc.list == pf.list && p.vars.places[k].order > p.vars.places[last].order { last = k }
+    p.v_lives(a, first, last)
+}
+
+// ---- Where to declare
+
+/// A variable is declared with its first value if that is the first thing done with it, in the list that has all its uses, and nothing can
+/// jump behind it. Otherwise before its first use, but outside of every loop, because it may keep its value from one round to the next, and
+/// at the top of the function if there are jumps that could go around the declaration.
+fn Printer.v_declare(mut p: Printer, fd: ir.Fd) {
+    let _ = fd.flags
+    for v in 0..p.vars.all.len().to_u32() {
+        let x = p.vars.all[v]
+        if x.param || !x.seen || x.same_as != ir.NONE { continue }
+        let s = x.first
+        let k = p.tree.stmts[s].kind
+        if x.set_first && x.start == s && !p.v_is_alone(s) && !p.v_jumped_into(s) {
+            if k == S_DO && p.v_is_set(p.tree.stmts[s].a, v) { p.tree.stmts[s].flags = p.tree.stmts[s].flags | F_DECLARE; continue }
+            if k == S_FOR && x.last == s && p.tree.stmts[s].d != ir.NONE && p.v_is_set(p.tree.stmts[s].d, v) { p.tree.stmts[s].flags = p.tree.stmts[s].flags | F_DECLARE; continue }
+        }
+        let at = if p.vars.places[s].loop_ != ir.NONE { p.vars.places[s].loop_ } else { s }
+        // Behind `else` or `if (...)` there is only room for a declaration if there are braces.
+        while p.v_is_alone(at) || p.tree.stmts[at].kind == S_CASE { at = p.vars.places[at].up }
+        // It could come by here a second time with the value of the first, or go around it.
+        if p.v_comes_back(at) || p.v_jumped_into(at) { at = p.tree.body }
+        // All of a list that begin without a value stand at one place.
+        let l = p.vars.places[at].list
+        while p.vars.tops.len() <= l.to_u64() { p.vars.tops.push(ir.NONE) }
+        let t = p.vars.tops[l]
+        if t == ir.NONE { p.vars.tops[l] = at } else if p.vars.places[t].order <= p.vars.places[at].order { at = t } else {
+            p.vars.places[at].before = p.vars.places[t].before
+            p.vars.places[t].before = 0
+            p.vars.tops[l] = at
+        }
+        p.vars.all[v].next = p.vars.places[at].before
+        p.vars.places[at].before = v + 1
+    }
+}
+/// `n` is `v = ...`, for the whole variable.
+fn Printer.v_is_set(p: Printer, n: u32, v: u32) -> bool {
+    let x = p.tree.nodes[n]
+    x.kind == K_TWO && x.oper == ASSIGNMENT && p.tree.nodes[x.a].kind == K_NAME && p.tree.nodes[x.a].c != ir.NONE && p.v_real(p.tree.nodes[x.a].c) == v
+}
+/// Is it all there is in the body of an `if` or a loop, where it stands without braces, or behind `else` or `case` in the same line?
+fn Printer.v_is_alone(p: Printer, s: u32) -> bool {
+    let up = p.vars.places[s].up
+    if up == ir.NONE { return false }
+    let x = p.tree.stmts[up]
+    if x.kind == S_CASE {
+        // Up to two short statements stand behind the label: see `t_case`.
+        let n: u32 = 0
+        let t = x.b
+        while t != ir.NONE && n < 2 && is_short_kind(p.tree.stmts[t].kind) { t = p.tree.stmts[t].next; n += 1 }
+        return t == ir.NONE
+    }
+    if p.tree.stmts[s].next != ir.NONE { return false }
+    x.kind != S_SWITCH && x.kind != S_TRY && (x.b == s || second_list(x) == s)
+}
+/// Can the program jump from behind the statement `s` to a place before it?
+fn Printer.v_comes_back(p: Printer, s: u32) -> bool {
+    let here = p.vars.places[s].order
+    for j in p.vars.jumps { if j.1 >= here { for l in p.vars.labels { if l.0 == j.0 && l.1 <= here { return true } } } }
+    false
+}
+/// Does a jump from outside lead to a label behind the statement `s` in its list, or inside of something there? That is where a variable
+/// declared at `s` is known.
+fn Printer.v_jumped_into(p: Printer, s: u32) -> bool {
+    if p.vars.jumps.is_empty() { return false }
+    let from = p.vars.places[s].order
+    let up = p.vars.places[s].up
+    let end = std.u32.MAX
+    while up != ir.NONE { if p.tree.stmts[up].next != ir.NONE { end = p.vars.places[p.tree.stmts[up].next].order; break }; up = p.vars.places[up].up }
+    for l in p.vars.labels {
+        if l.1 <= from || l.1 >= end { continue }
+        for j in p.vars.jumps { if j.0 == l.0 && (j.1 <= from || j.1 >= end) { return true } }
+    }
+    false
+}

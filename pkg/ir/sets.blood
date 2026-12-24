@@ -1,0 +1,1020 @@
+namespace ir
+
+// The ordered sets of varnodes and ops: Ghidra's VarnodeLocSet, VarnodeDefSet and PcodeOpTree. Ported from varnode.cc and
+// op.cc in behaviour, not in structure, because red-black trees are what the original spends most time on.
+//
+// - By location: per space, sorted chunks of up to 64 varnodes. A new or changed varnode is only noted; it is sorted in when
+//   somebody next walks or searches that space. Most varnodes change or die before that.
+// - By definition: nothing is stored but the inputs, in a sorted list. Written varnodes come in the order of their ops, which
+//   have one output each, and free ones in the order of location.
+// - Ops by address and time: a linked list. An op is new, so it goes after the last op of its instruction.
+//
+// An iterator is the element it points to and `NONE` is the end. Like Ghidra's iterators it survives any change except
+// removal of that element, and elements that arrive ahead of it are met. Step before the body changes anything:
+//     let it = fd.begin_loc_space(space)
+//     while it != ir.NONE { let vn = it; it = fd.next_loc(it); ... }
+// A walk or search by location never leaves its space. Where the original's iterator would run on into the next space, this
+// gives `NONE`. `begin_loc_all` and `next_loc_all` walk every space.
+
+const CHUNK: u64 = 64
+
+/// Elements sorted by a number, with ties resolved by the user.
+struct Chunks {
+    /// First number, first element and place in storage of each chunk, in order.
+    first: Vec<u64> = []
+    head: Vec<u32> = []
+    chunk: Vec<u32> = []
+    /// By chunk: its position in the lists above, and how much of it is used.
+    place: Vec<u32> = []
+    len: Vec<u32> = []
+    keys: Vec<u64> = []
+    ids: Vec<u32> = []
+    /// Chunks that are empty and not in the lists.
+    spare: Vec<u32> = []
+    /// Elements to be sorted in. Those whose `home` is no longer `PENDING` do not count.
+    pending: Vec<u32> = []
+    /// Chunks with elements whose `home` is no longer that chunk. A search closes such gaps first, a walk passes over them.
+    gaps: Vec<u32> = []
+    has_gap: Vec<bool> = []
+    count: u64 = 0
+    /// Place in `ids` of the element a walk reached last.
+    cursor: u32 = 0
+}
+/// Values of `VarMore.home` besides a chunk.
+const OUT: u32 = NONE
+const PENDING: u32 = 0xffff_fffe
+
+fn Chunks.reset(mut c: Chunks) {
+    c.first.clear()
+    c.head.clear()
+    c.chunk.clear()
+    c.place.clear()
+    c.len.clear()
+    c.spare.clear()
+    c.pending.clear()
+    c.gaps.clear()
+    c.has_gap.clear()
+    c.count = 0
+    c.cursor = 0
+}
+/// An empty chunk at position `d`.
+priv fn Chunks.open(mut c: Chunks, d: u64) -> u64 {
+    let at = c.spare.try_pop() ?? NONE
+    if at == NONE {
+        at = c.len.len().to_u32()
+        c.len.push(0)
+        c.place.push(0)
+        c.has_gap.push(false)
+        let from = at.to_u64() * CHUNK
+        if c.keys.len() == from { for i in 0..CHUNK { let _ = i; c.keys.push(0); c.ids.push(NONE) } } else { for i in from..from + CHUNK { c.ids[i] = NONE } }
+    }
+    c.len[at] = 0
+    let _ = try c.first.insert_copy(d, 0)
+    let _ = try c.head.insert_copy(d, NONE)
+    let _ = try c.chunk.insert_copy(d, at)
+    for i in d..c.chunk.len() { c.place[c.chunk[i]] = i.to_u32() }
+    at.to_u64()
+}
+/// Put an element at slot `s` of chunk number `d`. The result is its chunk, and the new half if that chunk
+/// had to be split, else `NONE`.
+priv fn Chunks.put(mut c: Chunks, d: u64, s: u64, key: u64, id: u32) -> (u32, u32) {
+    let to = d
+    let slot = s
+    let split = NONE
+    if c.chunk.len() == 0 { let _ = c.open(0) }
+    if c.len[c.chunk[to]].to_u64() == CHUNK {
+        let from = c.chunk[to].to_u64()
+        // Appending in order is common, so leave the full chunk alone then.
+        let keep = if slot == CHUNK && to + 1 == c.chunk.len() { CHUNK } else { CHUNK / 2 }
+        let half = c.open(to + 1)
+        split = half.to_u32()
+        let n = CHUNK - keep
+        for i in 0..n {
+            c.keys[half * CHUNK + i] = c.keys[from * CHUNK + keep + i]
+            c.ids[half * CHUNK + i] = c.ids[from * CHUNK + keep + i]
+        }
+        for i in keep..CHUNK { c.ids[from * CHUNK + i] = NONE }
+        c.len[from] = keep.to_u32()
+        c.len[half] = n.to_u32()
+        if n > 0 { c.first[to + 1] = c.keys[half * CHUNK]; c.head[to + 1] = c.ids[half * CHUNK] }
+        if slot > keep || keep == CHUNK { to += 1; slot -= keep }
+    }
+    let at = c.chunk[to].to_u64()
+    let n = c.len[at].to_u64()
+    let base = at * CHUNK
+    let i = n
+    while i > slot { c.keys[base + i] = c.keys[base + i - 1]; c.ids[base + i] = c.ids[base + i - 1]; i -= 1 }
+    c.keys[base + slot] = key
+    c.ids[base + slot] = id
+    c.len[at] = (n + 1).to_u32()
+    if slot == 0 { c.first[to] = key; c.head[to] = id }
+    c.count += 1
+    (at.to_u32(), split)
+}
+/// Add an element after all others. Returns its chunk.
+priv fn Chunks.append(mut c: Chunks, key: u64, id: u32) -> u32 {
+    let d = c.chunk.len()
+    // Leave room, so that a later insertion does not split every chunk.
+    if d == 0 || c.len[c.chunk[d - 1]] >= 48 { let _ = c.open(d); d += 1 }
+    let at = c.chunk[d - 1]
+    let n = c.len[at]
+    let i = at.to_u64() * CHUNK + n.to_u64()
+    c.keys[i] = key
+    c.ids[i] = id
+    c.len[at] = n + 1
+    if n == 0 { c.first[d - 1] = key; c.head[d - 1] = id }
+    c.count += 1
+    at
+}
+/// Fill an empty chunk, which is number `d`, with sorted elements.
+priv fn Chunks.put_all(mut c: Chunks, at: u64, d: u64, list: [(u64, u32)]) {
+    let n = list.len()
+    c.first[d] = list[0].0
+    c.head[d] = list[0].1
+    c.len[at] = n.to_u32()
+    c.count += n
+    copy_keys(mut c.keys.items.slice_mut(at * CHUNK, at * CHUNK + n), list)
+    copy_ids(mut c.ids.items.slice_mut(at * CHUNK, at * CHUNK + n), list)
+}
+@inline(always)
+priv fn copy_keys(mut to: [u64], from: [(u64, u32)]) { let i: u64 = 0; for x in mut to { x = from[i].0; i += 1 } }
+@inline(always)
+priv fn copy_ids(mut to: [u32], from: [(u64, u32)]) { let i: u64 = 0; for x in mut to { x = from[i].1; i += 1 } }
+/// Place in `ids` of an element of a chunk.
+priv fn Chunks.seek(c: Chunks, chunk: u32, id: u32) -> u64 {
+    let i = chunk.to_u64() * CHUNK
+    while c.ids[i] != id { i += 1 }
+    i
+}
+/// Whether the last walk stopped at this element. Unused slots hold `NONE`.
+@inline(always)
+priv fn Chunks.is_here(c: Chunks, id: u32) -> bool { c.cursor < c.ids.len() && c.ids[c.cursor] == id }
+/// An element of this chunk no longer belongs there.
+@inline(always)
+fn Chunks.leave(mut c: Chunks, chunk: u32) {
+    c.count -= 1
+    if !c.has_gap[chunk] { c.has_gap[chunk] = true; c.gaps.push(chunk) }
+}
+/// The element at a position, `NONE` past the end.
+@inline
+priv fn Chunks.at(c: Chunks, d: u64, s: u64) -> u32 {
+    if d >= c.chunk.len() { return NONE }
+    if s < c.len[c.chunk[d]] { return c.ids[c.chunk[d].to_u64() * CHUNK + s] }
+    if d + 1 < c.chunk.len() { c.head[d + 1] } else { NONE }
+}
+
+// ---- Varnodes by location
+
+/// Where an element goes, or would go: what `VarnodeCompareLocDef` looks at beside the space.
+@derive(Copy)
+struct Key {
+    offset: u64 = 0
+    size: u32 = 0
+    /// Input, then written, then free: the flags less one, as Ghidra computes it.
+    rank: u32 = 0
+    at: Addr = Addr {}
+    time: u32 = 0
+    /// Create index, which orders free varnodes.
+    index: u32 = 0
+}
+priv const RANK_INPUT: u32 = 7
+priv const RANK_WRITTEN: u32 = 15
+priv const ADDR_MAX: Addr = Addr { space: SPACE_MAX, offset: 0xffff_ffff_ffff_ffff }
+
+@inline
+priv fn order_addr(a: Addr, b: Addr) -> i32 {
+    if a.space != b.space { return if a.lt(b) { -1 } else { 1 } }
+    if a.offset != b.offset { return if a.offset < b.offset { -1 } else { 1 } }
+    0
+}
+@inline
+priv fn order_u32(a: u32, b: u32) -> i32 { if a == b { 0 } else { if a < b { -1 } else { 1 } } }
+
+@inline
+priv fn rank_of(v: Var) -> u32 { (v.flags & (vf.INPUT | vf.WRITTEN)).wrapping_sub(1) }
+fn Fd.key(fd: Fd, vn: u32) -> Key {
+    let v = fd.vars[vn]
+    let k = Key { offset: v.passed_on(), size: v.size, rank: rank_of(v), index: vn }
+    if k.rank == RANK_WRITTEN { k.at = fd.op_addr(v.def); k.time = v.def }
+    k
+}
+/// Order of `k` against a varnode with the same offset. Ghidra takes two sequence numbers with one time for equal whatever
+/// their address; that can only happen with a search key.
+fn Fd.order_tie(fd: Fd, k: Key, vn: u32) -> i32 {
+    let v = fd.vars[vn]
+    if k.size != v.size { return order_u32(k.size, v.size) }
+    let rank = rank_of(v)
+    if k.rank != rank { return order_u32(k.rank, rank) }
+    if rank == RANK_WRITTEN {
+        let c = order_addr(k.at, fd.op_addr(v.def))
+        return if c != 0 { c } else { order_u32(k.time, v.def) }
+    }
+    if rank == NONE { order_u32(k.index, vn) } else { 0 }
+}
+/// Whether an element comes before `k`, or is equal and `past` is set.
+@inline
+priv fn Fd.precedes(fd: Fd, key: u64, vn: u32, k: Key, past: bool) -> bool {
+    if key != k.offset { return key < k.offset }
+    let c = fd.order_tie(k, vn)
+    c > 0 || (c == 0 && past)
+}
+/// Chunk and slot of the first element not before `k`; the slot may be just past the end of the chunk.
+priv fn Fd.loc_find(fd: Fd, space: u32, k: Key, past: bool) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = fd.loc[space].chunk.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if fd.precedes(fd.loc[space].first[mid], fd.loc[space].head[mid], k, past) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return (0, 0) }
+    let d = lo - 1
+    let base = fd.loc[space].chunk[d].to_u64() * CHUNK
+    lo = 1
+    hi = fd.loc[space].len[fd.loc[space].chunk[d]].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if fd.precedes(fd.loc[space].keys[base + mid], fd.loc[space].ids[base + mid], k, past) { lo = mid + 1 } else { hi = mid }
+    }
+    (d, lo)
+}
+
+/// Note that a varnode belongs in the set. `loc_remove` must come before anything that decides its place changes.
+@inline(always)
+fn Fd.loc_insert(mut fd: Fd, vn: u32) {
+    fd.var_more[vn].home = PENDING
+    let space = fd.vars[vn].space
+    fd.loc[space].pending.push(vn)
+}
+@inline(always)
+fn Fd.loc_remove(mut fd: Fd, vn: u32) {
+    let home = fd.var_more[vn].home
+    fd.var_more[vn].home = OUT
+    if home < PENDING { let space = fd.vars[vn].space; fd.loc[space].leave(home) }
+}
+/// Close the gaps and sort in what has been noted for a space.
+@inline(always)
+priv fn Fd.settle(mut fd: Fd, space: u32) { if fd.loc[space].pending.len() != 0 || fd.loc[space].gaps.len() != 0 { fd.settle_now(space) } }
+/// Take out what has left its chunk.
+fn Fd.close_gaps(mut fd: Fd, space: u32) {
+    let empty = false
+    for k in 0..fd.loc[space].gaps.len() {
+        let chunk = fd.loc[space].gaps[k]
+        fd.loc[space].has_gap[chunk] = false
+        let base = chunk.to_u64() * CHUNK
+        let n = fd.loc[space].len[chunk].to_u64()
+        let keep: u64 = 0
+        for i in base..base + n {
+            let id = fd.loc[space].ids[i]
+            if fd.var_more[id].home != chunk { continue }
+            if base + keep != i { fd.loc[space].ids[base + keep] = id; fd.loc[space].keys[base + keep] = fd.loc[space].keys[i] }
+            keep += 1
+        }
+        for i in base + keep..base + n { fd.loc[space].ids[i] = NONE }
+        fd.loc[space].len[chunk] = keep.to_u32()
+        if keep == 0 { empty = true; fd.loc[space].spare.push(chunk) } else {
+            let d = fd.loc[space].place[chunk]
+            fd.loc[space].first[d] = fd.loc[space].keys[base]
+            fd.loc[space].head[d] = fd.loc[space].ids[base]
+        }
+    }
+    fd.loc[space].gaps.clear()
+    if !empty { return }
+    let keep: u64 = 0
+    for d in 0..fd.loc[space].chunk.len() {
+        let chunk = fd.loc[space].chunk[d]
+        if fd.loc[space].len[chunk] == 0 { continue }
+        fd.loc[space].chunk[keep] = chunk
+        fd.loc[space].first[keep] = fd.loc[space].first[d]
+        fd.loc[space].head[keep] = fd.loc[space].head[d]
+        fd.loc[space].place[chunk] = keep.to_u32()
+        keep += 1
+    }
+    fd.loc[space].chunk.truncate(keep)
+    fd.loc[space].first.truncate(keep)
+    fd.loc[space].head.truncate(keep)
+}
+@inline(never)
+priv fn Fd.settle_now(mut fd: Fd, space: u32) {
+    if fd.loc[space].gaps.len() != 0 { fd.close_gaps(space) }
+    if fd.loc[space].pending.len() == 0 { return }
+    let fresh = std.mem.take(mut fd.work.keyed)
+    let pending = std.mem.take(mut fd.loc[space].pending)
+    fresh.clear()
+    // Whether the written ones come in the order of their ops and the free ones in that of their numbers, and which sizes and kinds
+    // there are; see `loc_rebuild`.
+    let kinds = std.mem.take(mut fd.work.kinds)
+    kinds.clear()
+    let in_order = true
+    let last = NONE
+    let last_free: u32 = 0
+    let classes: u32 = 0
+    for vn in pending {
+        if fd.var_more[vn].home != PENDING { continue }
+        // Anything else, so that a second note about it is passed over.
+        fd.var_more[vn].home = OUT
+        let def = fd.vars[vn].def
+        if def != NONE {
+            if in_order && last != NONE && (last >= def || fd.op_addr(def).lt(fd.op_addr(last))) { in_order = false }
+            last = def
+        } else {
+            if vn < last_free { in_order = false }
+            last_free = vn
+        }
+        let kind = class_of(fd.vars[vn].flags, fd.vars[vn].size)
+        classes |= 1u32 << kind
+        kinds.push(kind)
+        fresh.push((fd.vars[vn].passed_on(), vn))
+    }
+    pending.clear()
+    fd.loc[space].pending = move pending
+    if fresh.len() > 8 && fresh.len() * 4 > fd.loc[space].count { fd.loc_rebuild(space, mut fresh, in_order, classes, kinds) } else {
+        for x in fresh {
+            let p = fd.loc_find(space, fd.key(x.1), false)
+            let at = fd.loc[space].put(p.0, p.1, x.0, x.1)
+            fd.var_more[x.1].home = at.0
+            if at.1 != NONE { fd.loc_rehome(space, at.1) }
+        }
+    }
+    fd.work.keyed = move fresh
+    fd.work.kinds = move kinds
+}
+priv fn Fd.loc_rehome(mut fd: Fd, space: u32, chunk: u32) {
+    let base = chunk.to_u64() * CHUNK
+    for i in 0..fd.loc[space].len[chunk].to_u64() { fd.var_more[fd.loc[space].ids[base + i]].home = chunk }
+}
+/// Sort by the number alone, keeping the order of equal ones. `other` is scratch.
+fn sort_keyed(mut list: Vec<(u64, u32)>, mut other: Vec<(u64, u32)>) {
+    let n = list.len()
+    let sorted = true
+    let any: u64 = 0
+    for i in 1..n { any |= list[i].0 ^ list[0].0; if list[i - 1].0 > list[i].0 { sorted = false } }
+    if sorted { return }
+    let run: u64 = 12
+    if n > 128 {
+        // Digit by digit, from the last, if that takes fewer rounds than merging.
+        let digits = digits_of(any, digit_bits(n), 0)
+        if (run << digits) < n * 2 { sort_digits(mut list, mut other, any, []); return }
+    }
+    let from: u64 = 0
+    while from < n {
+        let to = if from + run < n { from + run } else { n }
+        for i in from + 1..to {
+            let x = list[i]
+            let j = i
+            while j > from && list[j - 1].0 > x.0 { list[j] = list[j - 1]; j -= 1 }
+            list[j] = x
+        }
+        from = to
+    }
+    if n <= run { return }
+    other.clear()
+    for x in list { other.push(x) }
+    let in_other = false
+    while run < n {
+        if in_other { merge_runs(other, mut list, run) } else { merge_runs(list, mut other, run) }
+        in_other = !in_other
+        run *= 2
+    }
+    if in_other { std.mem.swap(mut list, mut other) }
+}
+/// How many bits a digit has, for this many numbers.
+@inline(always)
+priv fn digit_bits(n: u64) -> u64 { if n < 1500 { 8 } else { 11 } }
+/// How many digits cover the bits of `any`, if each begins at the lowest bit that is left and `taken` bits of the first are used.
+priv fn digits_of(any: u64, bits: u64, taken: u64) -> u64 {
+    let n: u64 = 0
+    let left = any
+    if taken != 0 { n = 1; left = after_digit(left, bits - taken) }
+    while left != 0 { n += 1; left = after_digit(left, bits) }
+    n
+}
+@inline(always)
+priv fn after_digit(left: u64, bits: u64) -> u64 { if left == 0 { 0 } else { left & ~(((1u64 << bits) - 1) << left.trailing_zeros()) } }
+/// Sort by the bits of the number that `any` has; all have the others in common. Below that, by the number in `kinds` for each, if
+/// it has any; those have at most five bits. Equal ones keep their order.
+priv fn sort_digits(mut list: Vec<(u64, u32)>, mut other: Vec<(u64, u32)>, any: u64, kinds: [u32]) {
+    other.clear()
+    other.append_copy(list)
+    let bits = digit_bits(list.len())
+    let left = any
+    if kinds.len() != 0 {
+        let shift = if left == 0 { 0u64 } else { left.trailing_zeros() }
+        let mask = (1u64 << (bits - 5)) - 1
+        let place: [u32; 2048] = [0; 2048]
+        for i in 0..list.len() { place[(((list[i].0 >> shift) & mask) << 5 | (kinds[i] & 31).to_u64()) & 2047] += 1 }
+        sum_up(mut place, bits)
+        for i in 0..list.len() { let d = (((list[i].0 >> shift) & mask) << 5 | (kinds[i] & 31).to_u64()) & 2047; other[place[d]] = list[i]; place[d] += 1 }
+        std.mem.swap(mut list, mut other)
+        left = after_digit(left, bits - 5)
+    }
+    let mask = (1u64 << bits) - 1
+    while left != 0 {
+        let shift = left.trailing_zeros()
+        let place: [u32; 2048] = [0; 2048]
+        for x in list { place[(x.0 >> shift) & mask & 2047] += 1 }
+        sum_up(mut place, bits)
+        for x in list { let d = (x.0 >> shift) & mask & 2047; other[place[d]] = x; place[d] += 1 }
+        std.mem.swap(mut list, mut other)
+        left = after_digit(left, bits)
+    }
+}
+/// From how many there are of each to where the first goes.
+priv fn sum_up(mut place: [u32; 2048], bits: u64) { let at: u32 = 0; for i in 0..1u64 << bits { let n = place[i & 2047]; place[i & 2047] = at; at += n } }
+priv fn merge_runs(src: Vec<(u64, u32)>, mut dst: Vec<(u64, u32)>, run: u64) {
+    let n = src.len()
+    let from: u64 = 0
+    while from < n {
+        let mid = if from + run < n { from + run } else { n }
+        let end = if mid + run < n { mid + run } else { n }
+        let i = from
+        let j = mid
+        for k in from..end {
+            if j == end || (i < mid && src[i].0 <= src[j].0) { dst[k] = src[i]; i += 1 } else { dst[k] = src[j]; j += 1 }
+        }
+        from = end
+    }
+}
+/// Size and kind of a varnode as a small number that orders them: 1, 2, 4, 8, 16 and 32 bytes, for each inputs, written ones and free
+/// ones. Any other size is `CLASS_OTHER`.
+@inline(always)
+priv fn class_of(flags: u32, size: u32) -> u32 {
+    if size == 0 || (size & (size - 1)) != 0 || size > 32 { return CLASS_OTHER }
+    size.trailing_zeros() * 3 + (if (flags & vf.INPUT) != 0 { 0 } else { if (flags & vf.WRITTEN) != 0 { 1 } else { 2 } })
+}
+priv const CLASS_OTHER: u32 = 18
+/// Sort varnodes with one offset, from `start` to `end`, as `order_tie` does. There can be thousands in one register, or of one
+/// small constant.
+priv fn Fd.sort_place(mut fd: Fd, mut list: Vec<(u64, u32)>, start: u64, end: u64, mut other: Vec<(u64, u32)>) {
+    let ties = std.mem.take(mut fd.work.ties)
+    ties.clear()
+    // Size, then inputs before written before free ones, then the time of the op or the number of the varnode.
+    for i in start..end {
+        let vn = list[i].1
+        let v = fd.vars[vn]
+        let rank = rank_of(v)
+        let kind: u64 = if rank == NONE { 2 } else { if rank == RANK_WRITTEN { 1 } else { 0 } }
+        ties.push(((v.size.to_u64() << 34) | (kind << 32) | (if kind == 2 { vn } else { if kind == 1 { v.def } else { 0 } }).to_u64(), vn))
+    }
+    sort_keyed(mut ties, mut other)
+    let to = start
+    let from: u64 = 0
+    while from < ties.len() {
+        let next = from + 1
+        let sorted = true
+        while next < ties.len() && (ties[next].0 >> 32) == (ties[from].0 >> 32) {
+            if ((ties[from].0 >> 32) & 3) == 1 && fd.op_addr(ties[next].0.to_u32()).lt(fd.op_addr(ties[next - 1].0.to_u32())) { sorted = false }
+            next += 1
+        }
+        if !sorted { fd.sort_by_address(mut ties, from, next, mut other) }
+        for i in from..next { list[to].1 = ties[i].1; to += 1 }
+        from = next
+    }
+    fd.work.ties = move ties
+}
+/// Sort written varnodes by the address of their op, keeping the order of those of one instruction.
+priv fn Fd.sort_by_address(mut fd: Fd, mut ties: Vec<(u64, u32)>, from: u64, to: u64, mut other: Vec<(u64, u32)>) {
+    let part = std.mem.take(mut fd.work.part)
+    part.clear()
+    let mixed = false
+    let space = fd.op_addr(fd.vars[ties[from].1].def).space
+    for i in from..to { let a = fd.op_addr(fd.vars[ties[i].1].def); if a.space != space { mixed = true }; part.push((a.offset, ties[i].1)) }
+    sort_keyed(mut part, mut other)
+    if mixed {
+        for i in 0..part.len() { part[i].0 = mapped(fd.op_addr(fd.vars[part[i].1].def).space).to_u64() }
+        sort_keyed(mut part, mut other)
+    }
+    for i in 0..part.len() { ties[from + i].1 = part[i].1 }
+    fd.work.part = move part
+}
+/// Merge many new elements with those there, into fresh chunks.
+priv fn Fd.loc_rebuild(mut fd: Fd, space: u32, mut fresh: Vec<(u64, u32)>, in_order: bool, classes: u32, kinds: Vec<u32>) {
+    let old = std.mem.take(mut fd.work.old)
+    // By size and kind first, if all sizes are known ones, and then by offset. Those at one place are in order then.
+    let grouped = in_order && (classes >> CLASS_OTHER) == 0 && fresh.len() > 128
+    if grouped {
+        let any: u64 = 0
+        for x in fresh { any |= x.0 ^ fresh[0].0 }
+        if (classes & (classes - 1)) == 0 { sort_keyed(mut fresh, mut old) } else {
+            if (12u64 << digits_of(any, digit_bits(fresh.len()), 5)) < fresh.len() * 4 { sort_digits(mut fresh, mut old, any, kinds) } else { grouped = false; sort_keyed(mut fresh, mut old) }
+        }
+    } else { sort_keyed(mut fresh, mut old) }
+    // Varnodes at one place mostly arrive in order already, because ops are made in order.
+    let start = if grouped { fresh.len() } else { 0 }
+    while start < fresh.len() {
+        let end = start + 1
+        while end < fresh.len() && fresh[end].0 == fresh[start].0 { end += 1 }
+        if end - start > 12 { fd.sort_place(mut fresh, start, end, mut old) } else {
+            for i in start + 1..end {
+                let x = fresh[i]
+                let k = fd.key(x.1)
+                let j = i
+                while j > start && fd.order_tie(k, fresh[j - 1].1) < 0 { fresh[j] = fresh[j - 1]; j -= 1 }
+                fresh[j] = x
+            }
+        }
+        start = end
+    }
+    let pending = std.mem.take(mut fd.loc[space].pending)
+    if fd.loc[space].count > 0 {
+        old.clear()
+        for d in 0..fd.loc[space].chunk.len() {
+            let base = fd.loc[space].chunk[d].to_u64() * CHUNK
+            for i in 0..fd.loc[space].len[fd.loc[space].chunk[d]].to_u64() { old.push((fd.loc[space].keys[base + i], fd.loc[space].ids[base + i])) }
+        }
+        let all = std.mem.take(mut fd.work.part)
+        all.clear()
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < old.len() && j < fresh.len() {
+            if old[i].0 < fresh[j].0 || (old[i].0 == fresh[j].0 && fd.order_tie(fd.key(fresh[j].1), old[i].1) > 0) { all.push(old[i]); i += 1 } else { all.push(fresh[j]); j += 1 }
+        }
+        while i < old.len() { all.push(old[i]); i += 1 }
+        while j < fresh.len() { all.push(fresh[j]); j += 1 }
+        fd.loc[space].reset()
+        fd.loc_fill(space, all)
+        fd.work.part = move all
+    } else {
+        fd.loc[space].reset()
+        fd.loc_fill(space, fresh)
+    }
+    fd.loc[space].pending = move pending
+    fd.work.old = move old
+}
+/// Put sorted elements in an empty set.
+priv fn Fd.loc_fill(mut fd: Fd, space: u32, list: Vec<(u64, u32)>) {
+    // Leave room, so that a later insertion does not split every chunk.
+    let room: u64 = 48
+    let from: u64 = 0
+    while from < list.len() {
+        let part = list.view_of()[from..std.num.min(from + room, list.len())]
+        let at = fd.loc[space].open(from / room)
+        fd.loc[space].put_all(at, from / room, part)
+        for x in part { fd.var_more[x.1].home = at.to_u32() }
+        from += room
+    }
+}
+priv fn Fd.loc_bound(mut fd: Fd, space: u32, k: Key, past: bool) -> u32 {
+    fd.settle(space)
+    let p = fd.loc_find(space, k, past)
+    fd.loc[space].at(p.0, p.1)
+}
+
+/// Where a varnode is in its space's `ids`, after sorting in what is new. There may be gaps around it.
+@inline(always)
+priv fn Fd.loc_place(mut fd: Fd, space: u32, vn: u32) -> u64 {
+    if fd.loc[space].pending.len() != 0 { fd.settle_now(space) }
+    if fd.loc[space].is_here(vn) { fd.loc[space].cursor.to_u64() } else { fd.loc[space].seek(fd.var_more[vn].home, vn) }
+}
+/// Whether slot `i` of chunk `c` holds an element that belongs there.
+@inline(always)
+priv fn Fd.is_filled(fd: Fd, space: u32, c: u64, i: u64) -> bool { !fd.loc[space].has_gap[c] || fd.var_more[fd.loc[space].ids[i]].home == c }
+/// Place in `ids` of the element after the one that a walk reached last, if that is `id` and the next is simply beside it; or `NONE`.
+@inline(always)
+priv fn Chunks.beside(c: Chunks, id: u32) -> u32 {
+    let i = c.cursor.to_u64()
+    let next = i + 1
+    if next >= c.ids.len() || c.ids[i] != id || (next & (CHUNK - 1)) == 0 || c.ids[next] == NONE || c.pending.len() != 0 || c.gaps.len() != 0 { NONE } else { next.to_u32() }
+}
+/// The varnode after `vn` by location, within its space.
+@inline
+pub fn Fd.next_loc(mut fd: Fd, vn: u32) -> u32 {
+    let space = fd.vars[vn].space
+    let at = fd.loc[space].beside(vn)
+    if at == NONE { return fd.next_loc_far(vn) }
+    fd.loc[space].cursor = at
+    fd.loc[space].ids[at]
+}
+@inline(never)
+priv fn Fd.next_loc_far(mut fd: Fd, vn: u32) -> u32 {
+    let space = fd.vars[vn].space
+    let i = fd.loc_place(space, vn)
+    let c = i / CHUNK
+    i += 1
+    loop {
+        if i == (c + 1) * CHUNK || fd.loc[space].ids[i] == NONE {
+            let d = fd.loc[space].place[c].to_u64() + 1
+            if d >= fd.loc[space].chunk.len() { return NONE }
+            c = fd.loc[space].chunk[d].to_u64()
+            i = c * CHUNK
+        }
+        if fd.is_filled(space, c, i) { break }
+        i += 1
+    }
+    fd.loc[space].cursor = i.to_u32()
+    fd.loc[space].ids[i]
+}
+/// The varnode before `vn` by location, within its space.
+pub fn Fd.prev_loc(mut fd: Fd, vn: u32) -> u32 {
+    let space = fd.vars[vn].space
+    let i = fd.loc_place(space, vn)
+    let c = i / CHUNK
+    loop {
+        if i == c * CHUNK {
+            let d = fd.loc[space].place[c].to_u64()
+            if d == 0 { return NONE }
+            c = fd.loc[space].chunk[d - 1].to_u64()
+            i = c * CHUNK + fd.loc[space].len[c].to_u64()
+        }
+        i -= 1
+        if fd.is_filled(space, c, i) { break }
+    }
+    fd.loc[space].cursor = i.to_u32()
+    fd.loc[space].ids[i]
+}
+/// First varnode of a space.
+pub fn Fd.begin_loc_space(mut fd: Fd, space: u32) -> u32 {
+    fd.settle(space)
+    fd.loc[space].at(0, 0)
+}
+/// Every varnode, by space and location.
+pub fn Fd.begin_loc_all(mut fd: Fd) -> u32 { fd.first_from(0) }
+pub fn Fd.next_loc_all(mut fd: Fd, vn: u32) -> u32 {
+    let next = fd.next_loc(vn)
+    if next != NONE { next } else { fd.first_from(fd.vars[vn].space + 1) }
+}
+priv fn Fd.first_from(mut fd: Fd, space: u32) -> u32 {
+    for s in space..fd.loc.len().to_u32() {
+        let vn = fd.begin_loc_space(s)
+        if vn != NONE { return vn }
+    }
+    NONE
+}
+
+/// The `begin_loc_*` and `end_loc_*` functions are the overloads of `beginLoc` and `endLoc`; a range runs from one to the other.
+pub fn Fd.begin_loc_addr(mut fd: Fd, addr: Addr) -> u32 { fd.loc_bound(addr.space, Key { offset: addr.offset, rank: RANK_INPUT }, false) }
+pub fn Fd.end_loc_addr(mut fd: Fd, addr: Addr) -> u32 {
+    if addr.offset == fd.spaces[addr.space].highest { NONE } else { fd.begin_loc_addr(Addr { space: addr.space, offset: addr.offset + 1 }) }
+}
+pub fn Fd.begin_loc_size(mut fd: Fd, size: u32, addr: Addr) -> u32 { fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_INPUT }, false) }
+pub fn Fd.end_loc_size(mut fd: Fd, size: u32, addr: Addr) -> u32 { fd.begin_loc_size(size + 1, addr) }
+
+/// Only the inputs (`vf.INPUT`), the written (`vf.WRITTEN`) or the free (0) varnodes of one size and place.
+pub fn Fd.begin_loc_flag(mut fd: Fd, size: u32, addr: Addr, fl: u32) -> u32 {
+    if fl == vf.INPUT { return fd.begin_loc_size(size, addr) }
+    if fl == vf.WRITTEN { return fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_WRITTEN }, false) }
+    fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_WRITTEN, at: ADDR_MAX, time: NONE }, true)
+}
+pub fn Fd.end_loc_flag(mut fd: Fd, size: u32, addr: Addr, fl: u32) -> u32 {
+    if fl == vf.WRITTEN { return fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_WRITTEN, at: ADDR_MAX, time: NONE }, true) }
+    if fl == vf.INPUT { return fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_INPUT }, true) }
+    fd.begin_loc_size(size + 1, addr)
+}
+/// Varnodes of one size and place written at `pc`, by the op with that time if `time` is not `NONE`.
+pub fn Fd.begin_loc_def(mut fd: Fd, size: u32, addr: Addr, pc: Addr, time: u32) -> u32 {
+    fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_WRITTEN, at: pc, time: if time == NONE { 0 } else { time } }, false)
+}
+pub fn Fd.end_loc_def(mut fd: Fd, size: u32, addr: Addr, pc: Addr, time: u32) -> u32 {
+    fd.loc_bound(addr.space, Key { offset: addr.offset, size, rank: RANK_WRITTEN, at: pc, time }, true)
+}
+
+/// Bounds of each group of varnodes that overlaps the one at `it`, and the union of their flags. `VarnodeBank::overlapLoc`.
+pub fn Fd.overlap_loc(mut fd: Fd, it: u32, mut bounds: Vec<u32>) -> u32 {
+    let first = fd.vars[it]
+    let max = first.passed_on().wrapping_add((first.size - 1).to_u64())
+    let flags = first.flags
+    bounds.push(it)
+    let at = fd.end_loc_flag(first.size, first.at(fd), vf.WRITTEN)
+    bounds.push(at)
+    while at != NONE {
+        let v = fd.vars[at]
+        if v.passed_on() > max { break }
+        if v.is_free() {
+            at = fd.end_loc_flag(v.size, v.at(fd), 0)
+            continue
+        }
+        let end = v.passed_on().wrapping_add((v.size - 1).to_u64())
+        if end > max { max = end }
+        flags |= v.flags
+        bounds.push(at)
+        at = fd.end_loc_flag(v.size, v.at(fd), vf.WRITTEN)
+        bounds.push(at)
+    }
+    bounds.push(at)
+    flags
+}
+/// The varnode of this size and place written at `pc`, by the op with that time if `time` is not `NONE`. `findVarnodeWritten`.
+pub fn Fd.find_written(mut fd: Fd, size: u32, addr: Addr, pc: Addr, time: u32) -> u32 {
+    let at = fd.begin_loc_def(size, addr, pc, time)
+    while at != NONE {
+        let v = fd.vars[at]
+        if v.size != size || v.passed_on() != addr.offset { break }
+        if v.def != NONE && fd.op_addr(v.def) == pc && (time == NONE || v.def == time) { return at }
+        at = fd.next_loc(at)
+    }
+    NONE
+}
+
+// ---- Inputs
+
+/// Position of the first input not before a place, or after it if `past`.
+priv fn Fd.input_find(fd: Fd, addr: Addr, size: u32, past: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = fd.inputs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let v = fd.vars[fd.inputs[mid]]
+        let c = order_addr(v.at(fd), addr)
+        if c == 0 { c = order_u32(v.size, size) }
+        if c < 0 || (c == 0 && past) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+@inline
+priv fn Fd.input_at(fd: Fd, i: u64) -> u32 { if i < fd.inputs.len() { fd.inputs[i] } else { NONE } }
+fn Fd.input_insert(mut fd: Fd, vn: u32) {
+    let at = fd.input_find(fd.vars[vn].at(fd), fd.vars[vn].size, false)
+    let _ = try fd.inputs.insert_copy(at, vn)
+}
+fn Fd.input_remove(mut fd: Fd, vn: u32) {
+    let at = fd.input_find(fd.vars[vn].at(fd), fd.vars[vn].size, false)
+    let _ = try fd.inputs.remove_copy(at)
+}
+pub fn Fd.find_input(fd: Fd, size: u32, addr: Addr) -> u32 {
+    let vn = fd.input_at(fd.input_find(addr, size, false))
+    if vn != NONE && fd.vars[vn].size == size && fd.vars[vn].is_at(fd, addr) { vn } else { NONE }
+}
+/// The last input that starts before a place.
+fn Fd.input_before(fd: Fd, addr: Addr) -> u32 {
+    let i = fd.input_find(addr, 0, false)
+    if i == 0 { NONE } else { fd.inputs[i - 1] }
+}
+/// An input that lies entirely within the given range.
+pub fn Fd.find_covered_input(fd: Fd, size: u32, addr: Addr) -> u32 {
+    let end = addr.offset.wrapping_add(size.to_u64()).wrapping_sub(1)
+    let i = fd.input_find(addr, 0, false)
+    let stop = if end == fd.spaces[addr.space].highest { fd.input_find(Addr { space: addr.space, offset: end }, 1000000, false) } else { fd.input_find(fd.addr_add(addr, size.to_i64()), 0, false) }
+    while i != stop && i < fd.inputs.len() {
+        let v = fd.vars[fd.inputs[i]]
+        if v.passed_on().wrapping_add(v.size.to_u64()).wrapping_sub(1) <= end { return fd.inputs[i] }
+        i += 1
+    }
+    NONE
+}
+/// The input that contains the given range.
+pub fn Fd.find_covering_input(mut fd: Fd, size: u32, addr: Addr) -> u32 {
+    let i = fd.input_find(addr, 0, false)
+    let vn = fd.input_at(i)
+    if vn == NONE {
+        // With no input from here on, the original looks at what comes after the inputs by definition. It gives up if there is
+        // nothing, or if that happens to be at the same address.
+        let next = fd.begin_def_flag(vf.WRITTEN)
+        if next == NONE || fd.vars[next].is_at(fd, addr) { return NONE }
+    }
+    if (vn == NONE || !fd.vars[vn].is_at(fd, addr)) && i > 0 { vn = fd.inputs[i - 1] }
+    if vn == NONE { return NONE }
+    let v = fd.vars[vn]
+    let last = v.passed_on().wrapping_add(v.size.to_u64()).wrapping_sub(1)
+    if v.space == addr.space && v.passed_on() <= addr.offset && last >= addr.offset.wrapping_add(size.to_u64()).wrapping_sub(1) { vn } else { NONE }
+}
+pub fn Fd.has_input_intersection(fd: Fd, size: u32, addr: Addr) -> bool {
+    let i = fd.input_find(addr, 0, false)
+    (i < fd.inputs.len() && fd.intersects(fd.inputs[i], addr, size)) || (i > 0 && fd.intersects(fd.inputs[i - 1], addr, size))
+}
+
+// ---- Varnodes by definition: inputs, then written ones in the order of their ops, then free ones by location
+
+/// The first op from `op` on, by address and time, that writes something; its output.
+priv fn Fd.out_from(fd: Fd, op: u32) -> u32 {
+    let at = op
+    while at != NONE {
+        if fd.ops[at].out != NONE { return fd.ops[at].out }
+        at = fd.by_seq[at].next
+    }
+    NONE
+}
+@inline
+priv fn Fd.seq_first_out(fd: Fd) -> u32 { fd.out_from(fd.seq.first) }
+/// The first free varnode from `vn` on, by location through all spaces.
+priv fn Fd.free_from(mut fd: Fd, vn: u32) -> u32 {
+    let at = vn
+    while at != NONE && !fd.vars[at].is_free() { at = fd.next_loc_all(at) }
+    at
+}
+pub fn Fd.begin_def(mut fd: Fd) -> u32 { if fd.inputs.len() > 0 { fd.inputs[0] } else { fd.begin_def_flag(vf.WRITTEN) } }
+pub fn Fd.next_def(mut fd: Fd, vn: u32) -> u32 {
+    let v = fd.vars[vn]
+    if v.is_written() { return fd.next_written(vn) ?? fd.begin_def_flag(0) }
+    if !v.is_input() { return fd.free_from(fd.next_loc_all(vn)) }
+    let i = fd.input_find(v.at(fd), v.size, true)
+    if i < fd.inputs.len() { fd.inputs[i] } else { fd.begin_def_flag(vf.WRITTEN) }
+}
+/// The next written varnode by address and time of its op. Cheaper than `next_def`, which must find the first free one at the end.
+pub fn Fd.next_written(fd: Fd, vn: u32) -> Option<u32> {
+    let next = fd.out_from(fd.by_seq[fd.vars[vn].def].next)
+    if next == NONE { .None } else { .Some(next) }
+}
+/// First input (`vf.INPUT`), written (`vf.WRITTEN`) or free (0) varnode by definition.
+pub fn Fd.begin_def_flag(mut fd: Fd, fl: u32) -> u32 {
+    if fl == vf.INPUT { return fd.begin_def() }
+    if fl == vf.WRITTEN { let vn = fd.seq_first_out(); if vn != NONE { return vn } }
+    fd.free_from(fd.begin_loc_all())
+}
+pub fn Fd.end_def_flag(mut fd: Fd, fl: u32) -> u32 {
+    if fl == vf.INPUT { return fd.begin_def_flag(vf.WRITTEN) }
+    if fl == vf.WRITTEN { return fd.begin_def_flag(0) }
+    NONE
+}
+/// Inputs or free varnodes at one address.
+pub fn Fd.begin_def_addr(mut fd: Fd, fl: u32, addr: Addr) -> u32 fails { Lowlevel } {
+    if fl == vf.WRITTEN { fail Lowlevel { why: "Cannot get contiguous written AND addressed" } }
+    if fl == vf.INPUT { return fd.input_or_later(fd.input_find(addr, 0, false)) }
+    fd.free_at(addr, 0)
+}
+pub fn Fd.end_def_addr(mut fd: Fd, fl: u32, addr: Addr) -> u32 fails { Lowlevel } {
+    if fl == vf.WRITTEN { fail Lowlevel { why: "Cannot get contiguous written AND addressed" } }
+    if fl == vf.INPUT { return fd.input_or_later(fd.input_find(addr, 1000000, false)) }
+    fd.free_at(addr, 1000000)
+}
+priv fn Fd.input_or_later(mut fd: Fd, i: u64) -> u32 { if i < fd.inputs.len() { fd.inputs[i] } else { fd.begin_def_flag(vf.WRITTEN) } }
+priv fn Fd.free_at(mut fd: Fd, addr: Addr, size: u32) -> u32 {
+    let vn = fd.begin_loc_size(size, addr)
+    fd.free_from(if vn == NONE { fd.first_from(addr.space + 1) } else { vn })
+}
+
+// ---- Ops by address and time
+
+/// Position of the first address not before `offset` among the instructions of a space.
+priv fn Chunks.find(c: Chunks, offset: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = c.chunk.len()
+    // Code is mostly made in order.
+    if hi > 0 && c.first[hi - 1] < offset { lo = hi }
+    while lo < hi { let mid = (lo + hi) / 2; if c.first[mid] < offset { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { return (0, 0) }
+    let d = lo - 1
+    let base = c.chunk[d].to_u64() * CHUNK
+    hi = c.len[c.chunk[d]].to_u64()
+    lo = if c.keys[base + hi - 1] < offset { hi } else { 1 }
+    while lo < hi { let mid = (lo + hi) / 2; if c.keys[base + mid] < offset { lo = mid + 1 } else { hi = mid } }
+    (d, lo)
+}
+@inline
+priv fn Chunks.key_at(c: Chunks, d: u64, s: u64) -> u64 { if s < c.len[c.chunk[d]] { c.keys[c.chunk[d].to_u64() * CHUNK + s] } else { c.first[d + 1] } }
+/// The last op of the closest instruction before a position that still has ops.
+priv fn Fd.last_before(fd: Fd, space: u64, d: u64, s: u64) -> u32 {
+    let sp = space
+    let dd = d
+    let ss = s
+    loop {
+        while ss > 0 {
+            ss -= 1
+            let op = fd.pc_last[fd.pcs[sp].ids[fd.pcs[sp].chunk[dd].to_u64() * CHUNK + ss]]
+            if op != NONE { return op }
+        }
+        if dd > 0 { dd -= 1 } else {
+            loop {
+                if sp == 0 { return NONE }
+                sp -= 1
+                if fd.pcs[sp].chunk.len() > 0 { break }
+            }
+            dd = fd.pcs[sp].chunk.len() - 1
+        }
+        ss = fd.pcs[sp].len[fd.pcs[sp].chunk[dd]].to_u64()
+    }
+}
+/// The instruction at an address, or `NONE`.
+fn Fd.pc_group(fd: Fd, a: Addr) -> u32 {
+    let sp = mapped(a.space).to_u64()
+    if sp >= fd.pcs.len() { return NONE }
+    let p = fd.pcs[sp].find(a.offset)
+    let g = fd.pcs[sp].at(p.0, p.1)
+    if g != NONE && fd.pcs[sp].key_at(p.0, p.1) == a.offset { g } else { NONE }
+}
+fn Fd.seq_insert(mut fd: Fd, op: u32) {
+    let a = fd.op_addr(op)
+    // Ops of one instruction mostly come one after another.
+    let hint = fd.seq_hint
+    if hint != NONE && hint < op && fd.pc_last[fd.seq_group] == hint && fd.op_addr(hint) == a {
+        fd.pc_last[fd.seq_group] = op
+        fd.pc_of[op] = fd.seq_group
+        fd.seq_hint = op
+        fd.seq = list_insert(mut fd.by_seq, fd.seq, fd.by_seq[hint].next, op)
+        return
+    }
+    // A rule makes most ops at the address of the one it looks at.
+    let near = fd.track.near
+    if near != NONE && fd.op_addr(near) == a {
+        let g = fd.pc_of[near]
+        let last = fd.pc_last[g]
+        if last != NONE && last < op {
+            fd.pc_last[g] = op
+            fd.pc_of[op] = g
+            fd.seq_hint = op
+            fd.seq_group = g
+            fd.seq = list_insert(mut fd.by_seq, fd.seq, fd.by_seq[last].next, op)
+            return
+        }
+    }
+    let sp = mapped(a.space).to_u64()
+    while fd.pcs.len() <= sp { fd.pcs.push(Chunks {}) }
+    let p = fd.pcs[sp].find(a.offset)
+    let g = fd.pcs[sp].at(p.0, p.1)
+    if g == NONE || fd.pcs[sp].key_at(p.0, p.1) != a.offset {
+        g = fd.pc_last.len().to_u32()
+        fd.pc_last.push(NONE)
+        let _ = fd.pcs[sp].put(p.0, p.1, a.offset, g)
+        p = fd.pcs[sp].find(a.offset)
+    }
+    fd.pc_of[op] = g
+    let last = fd.pc_last[g]
+    let prev = last
+    if last == NONE || last < op { fd.pc_last[g] = op; fd.seq_hint = op; fd.seq_group = g }
+    if last == NONE { prev = fd.last_before(sp, p.0, p.1) } else {
+        // Only a copy of another function's op can be older than one already here.
+        while prev != NONE && prev > op && fd.op_addr(prev) == a { prev = fd.by_seq[prev].prev }
+    }
+    let next = if prev == NONE { fd.seq.first } else { fd.by_seq[prev].next }
+    fd.seq = list_insert(mut fd.by_seq, fd.seq, next, op)
+}
+/// Add the ops of `raw` from number `from` up to `end`. They come after all ops there, in order. See raw.blood.
+fn Fd.seq_append(mut fd: Fd, raw: Raw, from: u32, end: u32, pack: bool, to: Vec<u32>) {
+    let sp = mapped(raw.space).to_u64()
+    while fd.pcs.len() <= sp { fd.pcs.push(Chunks {}) }
+    let last = fd.seq.last
+    let at = if last == NONE { 0 } else { fd.op_more[last].offset }
+    for i in from..end {
+        if (raw.flags[i] & (RAW_GONE | RAW_LEFT)) != 0 { continue }
+        let op = if pack { to[i] } else { i }
+        if last == NONE || raw.at[i] != at {
+            at = raw.at[i]
+            fd.seq_group = fd.pc_last.len().to_u32()
+            fd.pc_last.push(op)
+            let _ = fd.pcs[sp].append(at, fd.seq_group)
+        } else { fd.pc_last[fd.seq_group] = op }
+        fd.pc_of[op] = fd.seq_group
+        fd.by_seq[op] = Link { prev: last }
+        if last == NONE { fd.seq.first = op } else { fd.by_seq[last].next = op }
+        last = op
+    }
+    fd.seq.last = last
+    fd.seq_hint = last
+}
+/// `seq_append` for a new function whose ops in blocks are all there are, and in the order of addresses.
+fn Fd.seq_whole(mut fd: Fd, space: u32) {
+    let sp = mapped(space).to_u64()
+    while fd.pcs.len() <= sp { fd.pcs.push(Chunks {}) }
+    let n = fd.in_state.len()
+    if n == 0 { return }
+    fd.by_seq.clear()
+    fd.by_seq.items.copy_from_slice(0, fd.in_state.view_of(), 0, n)
+    fd.seq = fd.alive
+    fd.seq_hint = fd.alive.last
+    let at: u64 = 0
+    let group = fd.pc_last.len().to_u32().wrapping_sub(1)
+    let op = fd.alive.first
+    let left = NONE
+    while op != NONE {
+        let a = fd.op_more[op].offset
+        if left == NONE || a != at {
+            if left != NONE { fd.pc_last.push(left) }
+            at = a
+            group = group.wrapping_add(1)
+            let _ = fd.pcs[sp].append(at, group)
+        }
+        fd.pc_of[op] = group
+        left = op
+        op = fd.in_state[op].next
+    }
+    fd.pc_last.push(left)
+    fd.seq_group = group
+}
+fn Fd.seq_remove(mut fd: Fd, op: u32) {
+    if fd.seq_hint == op { fd.seq_hint = NONE }
+    let l = fd.by_seq[op]
+    let a = fd.op_addr(op)
+    if l.next == NONE || fd.op_addr(l.next) != a {
+        let g = fd.pc_of[op]
+        fd.pc_last[g] = if l.prev != NONE && fd.op_addr(l.prev) == a { l.prev } else { NONE }
+    }
+    fd.seq = list_remove(mut fd.by_seq, fd.seq, op)
+}
+
+/// All ops, alive or dead, by address and then time.
+@inline
+pub fn Fd.begin_op_all(fd: Fd) -> u32 { fd.seq.first }
+@inline
+pub fn Fd.next_op_all(fd: Fd, op: u32) -> u32 { fd.by_seq[op].next }
+/// The op before `op`. `NONE` gives the last one.
+@inline
+pub fn Fd.prev_op_all(fd: Fd, op: u32) -> u32 { if op == NONE { fd.seq.last } else { fd.by_seq[op].prev } }
+/// Ops of the instruction at `addr`.
+pub fn Fd.begin_op_addr(fd: Fd, addr: Addr) -> u32 {
+    let sp = mapped(addr.space).to_u64()
+    if sp >= fd.pcs.len() { return NONE }
+    let p = fd.pcs[sp].find(addr.offset)
+    let prev = fd.last_before(sp, p.0, p.1)
+    if prev == NONE { fd.seq.first } else { fd.by_seq[prev].next }
+}
+pub fn Fd.end_op_addr(fd: Fd, addr: Addr) -> u32 {
+    let last = fd.find_last_op(addr)
+    if last != NONE { fd.by_seq[last].next } else { fd.begin_op_addr(addr) }
+}
+/// The op with this address and time, `PcodeOpBank::findOp`.
+pub fn Fd.find_op(fd: Fd, addr: Addr, time: u32) -> u32 {
+    if time.to_u64() < fd.ops.len() && fd.op_is_live(time) && fd.op_addr(time) == addr { time } else { NONE }
+}
+/// The last op of the instruction at `addr`.
+pub fn Fd.find_last_op(fd: Fd, addr: Addr) -> u32 {
+    let g = fd.pc_group(addr)
+    if g == NONE { NONE } else { fd.pc_last[g] }
+}

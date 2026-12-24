@@ -1,0 +1,180 @@
+namespace merge
+
+priv fn ram(offset: u64) -> ir.Addr { ir.Addr { space: 1, offset } }
+priv fn begin(mut fd: ir.Fd, blocks: u64) fails { ir.Lowlevel } {
+    fd.unique_next = 0x1000
+    fd.addr = ram(0x100)
+    for i in 0..blocks {
+        let b = fd.new_block_basic(fd.flow)
+        fd.set_basic_block_range(b, ram(0x100 + 0x100 * i), ram(0x1ff + 0x100 * i))
+        if i > 0 { fd.add_edge(fd.blocks[fd.flow].parts[i - 1], b) }
+    }
+    fd.set_start_block(fd.flow, fd.blocks[fd.flow].parts[0])
+    fd.structure_reset()?
+}
+/// A function with this many blocks, one after another.
+priv fn small(blocks: u64) -> ir.Fd fails { ir.Lowlevel } {
+    let fd = ir.Fd.new()
+    fd.set_spaces([
+        ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+        ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+    ])
+    begin(mut fd, blocks)?
+    move fd
+}
+/// An op at the end of a block. Its output is at `to`, or a new temporary if that is `NONE`.
+priv fn add(mut fd: ir.Fd, block: u64, code: u8, to: u64, size: u32, a: u32, b: u32) -> u32 fails { ir.Lowlevel } {
+    let bl = fd.blocks[fd.flow].parts[block]
+    let op = fd.new_op(if b == ir.NONE { 1 } else { 2 }, ram(0x100 + 0x100 * block))
+    fd.op_set_opcode(op, code)
+    let out = if to == 0 { fd.new_unique_out(size, op)? } else { fd.new_varnode_out(size, ram(to), op)? }
+    if to != 0 { fd.set_flags(out, ir.vf.ADDRTIED) }
+    fd.op_set_input(op, a, 0)?
+    if b != ir.NONE { fd.op_set_input(op, b, 1)? }
+    fd.op_insert_end(op, bl)
+    out
+}
+priv fn number(mut fd: ir.Fd, n: u64) -> u32 { fd.new_constant(4, n) }
+
+test "a read of an old version after a new one was made goes through a COPY" {
+    let fd = small(1)?
+    let x = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 1), ir.NONE)?
+    let y = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 2), ir.NONE)?
+    let z = add(mut fd, 0, ir.opc.INT_ADD, 0, 4, x, y)?
+    let w = Work.default()
+    let _ = assign_high(mut fd)?
+    let _ = merge_required(mut fd, mut w)?
+    assert fd.high(x) == fd.high(y) && fd.merge.copy_trims.len() == 1
+    let copy = fd.merge.copy_trims[0]
+    assert fd.input(fd.vars[z].def, 0) == fd.ops[copy].out && fd.input(copy, 0) == x
+    assert fd.prev_in_block(fd.vars[y].def) == copy
+}
+test "a read by the op that makes the new version is no conflict" {
+    let fd = small(1)?
+    let x = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 1), ir.NONE)?
+    let y = add(mut fd, 0, ir.opc.INT_ADD, 0x500, 4, x, number(mut fd, 1))?
+    let w = Work.default()
+    let _ = assign_high(mut fd)?
+    let _ = merge_required(mut fd, mut w)?
+    assert fd.high(x) == fd.high(y) && fd.merge.copy_trims.len() == 0
+}
+test "storage that overlaps becomes pieces of one variable" {
+    let fd = small(1)?
+    let whole = add(mut fd, 0, ir.opc.COPY, 0x500, 8, fd.new_constant(8, 1), ir.NONE)?
+    let low = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 1), ir.NONE)?
+    let high = add(mut fd, 0, ir.opc.COPY, 0x504, 4, number(mut fd, 1), ir.NONE)?
+    let other = add(mut fd, 0, ir.opc.COPY, 0x508, 4, number(mut fd, 1), ir.NONE)?
+    let w = Work.default()
+    let _ = assign_high(mut fd)?
+    let _ = merge_required(mut fd, mut w)?
+    assert fd.same_group(fd.high(whole), fd.high(low)) && fd.same_group(fd.high(whole), fd.high(high))
+    assert fd.highs[fd.high(other)].piece == ir.NONE
+    let p = fd.highs[fd.high(high)].piece
+    assert fd.merge.pieces[p].offset == 4
+    update_overlaps(mut fd, p)
+    assert fd.merge.pieces[p].intersect.len() == 1
+}
+test "reads by an op that also changes the variable are cut in the order in which the op reads" {
+    let fd = small(1)?
+    let low = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 1), ir.NONE)?
+    let high = add(mut fd, 0, ir.opc.COPY, 0x504, 4, number(mut fd, 2), ir.NONE)?
+    let bl = fd.blocks[fd.flow].parts[0]
+    let op = fd.new_op(2, ram(0x100))
+    fd.op_set_opcode(op, ir.opc.INT_ADD)
+    fd.op_set_input(op, high, 0)?
+    fd.op_set_input(op, low, 1)?
+    let _ = fd.new_unique_out(4, op)?
+    fd.op_insert_end(op, bl)
+    let indirect = fd.new_op(2, ram(0x100))
+    fd.op_set_opcode(indirect, ir.opc.INDIRECT)
+    fd.op_set_input(indirect, low, 0)?
+    fd.op_set_input(indirect, fd.new_varnode_iop(op), 1)?
+    let next = fd.new_varnode_out(8, ram(0x500), indirect)?
+    fd.op_insert_before(indirect, op)
+    let _ = assign_high(mut fd)?
+    let w = Work.default()
+    group_with(mut fd, fd.high(high), 4, fd.high(low))?
+    group_with(mut fd, fd.high(next), 0, fd.high(low))?
+    // The original goes by the address of each variable in memory. Here the one that is read first is cut first.
+    assert w.snip_interference(mut fd, indirect)?
+    assert fd.input(fd.vars[fd.input(op, 0)].def, 0) == high && fd.input(fd.vars[fd.input(op, 1)].def, 0) == low
+    assert fd.vars[fd.input(op, 0)].def < fd.vars[fd.input(op, 1)].def
+}
+/// A variable in memory with many versions, some of which are read late, and temporaries of one type.
+priv fn long(mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let last = add(mut fd, 0, ir.opc.COPY, 0x500, 4, number(mut fd, 1), ir.NONE)?
+    for i in 0..60u64 {
+        let now = add(mut fd, i / 30, ir.opc.INT_ADD, 0x500, 4, if i == 30 { number(mut fd, 5) } else { last }, number(mut fd, i))?
+        let t = add(mut fd, i / 30, ir.opc.INT_XOR, 0, 4, if i % 7 == 3 { last } else { now }, number(mut fd, 1))?
+        let _ = add(mut fd, i / 30, ir.opc.COPY, 0x600 + 4 * (i % 3), 4, t, ir.NONE)?
+        last = now
+    }
+}
+priv fn all_passes(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let _ = assign_high(mut fd)?
+    after_first(mut fd, env, mut w)?
+}
+priv fn after_first(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let _ = merge_required(mut fd, mut w)?
+    let _ = mark_explicit(mut fd, env, mut w)?
+    let _ = mark_all_implied(mut fd, mut w)?
+    let _ = merge_copy(mut fd, mut w)?
+    let _ = dominant_copy(mut fd, mut w)?
+    let _ = merge_adjacent(mut fd, env, mut w)?
+    let _ = merge_type(mut fd, mut w)?
+    let _ = hide_shadow(mut fd, mut w)?
+    let _ = copy_marker(mut fd, mut w)?
+}
+test "a range merged at once is as if merged one by one, and nothing is allocated the second time" {
+    let env = ir.Env.blank()
+    let first = ""
+    for plain in [true, false] {
+        let fd = small(2)?
+        long(mut fd)?
+        let w = Work { plain, check: !plain, ..Work.default() }
+        all_passes(mut fd, env, mut w)?
+        let text = std.text.from_utf8_lossy(fd.dump(env).view_of())
+        assert text.len() > 1000
+        if plain { first = move text } else { assert text == first }
+        if plain { continue }
+        w.check = false
+        for round in 0..3u64 {
+            fd.reset()
+            begin(mut fd, 2)?
+            long(mut fd)?
+            let had = std.perf.heap_allocs()
+            all_passes(mut fd, env, mut w)?
+            assert round < 2 || std.perf.heap_allocs() == had
+        }
+    }
+}
+/// Without symbols in several places, because this function has no scope.
+priv fn all_quick(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let _ = assign_quick(mut fd, mut w)?
+    after_first(mut fd, env, mut w)?
+}
+test "the short way gives what the long way gives, and allocates nothing the second time" {
+    let env = ir.Env.blank()
+    let a = small(2)?
+    long(mut a)?
+    let w = Work.default()
+    all_passes(mut a, env, mut w)?
+    settle(mut a)?
+    let b = small(2)?
+    long(mut b)?
+    all_quick(mut b, env, mut w)?
+    // The place with many versions was a family, and some of its reads were cut.
+    assert w.quick.families.len() > 0 && w.quick.cuts.len() > 0
+    settle(mut b)?
+    assert a.dump(env).view_of().eq(b.dump(env).view_of())
+    for round in 0..3u64 {
+        b.reset()
+        begin(mut b, 2)?
+        long(mut b)?
+        let had = std.perf.heap_allocs()
+        all_quick(mut b, env, mut w)?
+        assert round < 2 || std.perf.heap_allocs() == had
+    }
+}

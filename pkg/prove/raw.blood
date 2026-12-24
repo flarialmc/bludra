@@ -1,0 +1,1231 @@
+namespace prove
+
+// What the machine code does: its raw p-code, one instruction after the other, exactly as pkg/sleigh lifts it. Everything somebody outside
+// could notice goes into a `Log`.
+
+/// Kinds of events.
+pub const CALL: u8 = 1
+/// An operation of the processor that does more than compute.
+pub const OTHER: u8 = 2
+/// The end of a locked instruction: from here on others may change what it wrote.
+pub const LOCKED: u8 = 3
+pub const RETURN: u8 = 4
+
+/// How a run ended.
+@derive(Copy, Eq)
+pub enum End {
+    Returned
+    /// The processor stops here: a trap, or a division by 0.
+    Trapped
+    /// A call that never returns.
+    Gone
+    /// An address that no program can use.
+    Fault
+    /// Long enough.
+    Cut
+    /// The reference itself does not know: no instruction, a return to somewhere else, an operation without a meaning.
+    Lost
+}
+
+@derive(Copy)
+pub struct Event {
+    pub kind: u8 = 0
+    /// Nothing changes but the registers: a check of Control Flow Guard or the stack probe. What is compared may leave it out.
+    pub quiet: bool = false
+    /// The call went through a stub that only jumps to RAX. `target` is where it went, `through` is the stub.
+    pub through: u64 = 0
+    pub at: u64 = 0
+    pub target: u64 = 0
+    /// The stack pointer as the called function finds it.
+    pub sp: u64 = 0
+    /// Where its registers begin in `Log.snaps`.
+    pub snap: u32 = 0
+    /// Words written since the event before: from, to in `Log.words`; and what the called function writes: in `Log.effects`.
+    pub words: Part = Part {}
+    pub effects: Part = Part {}
+    /// What variables on the stack hold that the called function gets the address of: in `Log.behind`.
+    pub behind: Part = Part {}
+    /// How many bytes of each general register mean something, by position: the others were left over from before.
+    pub widths: [u8; 32] = [8; 32]
+    /// The same for the arguments on the stack, 4 bits for each.
+    pub stacked: u64 = 0x8888_8888_8888_8888
+    /// Registers that still hold what the call before left in them: a bit for each general register, and from bit 32 on for the vectors with arguments. See `Shape.bit`.
+    pub stale: u64 = 0
+    /// Registers with what the caller had in a register that carries no argument, such as RBX, also if the function has moved it there: a bit for each.
+    /// The function has never set it on this way.
+    pub nobody: u64 = 0
+    /// How many bytes of the vectors with arguments were written last.
+    pub lanes: [u8; 8] = [8; 8]
+    /// The function has set the upper half of ymm0 itself, behind its last call, and not to 0: whoever returns so gives back 32 bytes, for else there is a `vzeroupper`.
+    pub tall: bool = false
+    /// The call threw: blocks outwards times 256, and one more than the handler's number in its block. 0 if it came back. And what was caught.
+    pub threw: u32 = 0
+    pub caught: u64 = 0
+    /// Where a call found its target: the cell, such as that of an import, or 0.
+    pub cell: u64 = 0
+}
+@derive(Copy)
+pub struct Part { pub from: u32 = 0, pub to: u32 = 0 }
+/// Words in a snapshot: the general registers by position, 16 bytes of each vector with arguments, and the arguments on the stack. Behind them the upper 16 bytes of the
+/// first four vectors, which x86 has.
+priv const SNAP: u64 = 64
+priv const WIDE: u64 = 32
+priv const STACKED: u64 = 48
+
+pub struct Log {
+    pub events: Vec<Event> = []
+    pub snaps: Vec<u64> = []
+    /// Address of a word, bits written, the whole word.
+    pub words: Vec<(u64, u64, u64)> = []
+    /// Address, size, value.
+    pub effects: Vec<(u64, u32, u64)> = []
+    /// The same, with the argument in place of the size: up to 8 bytes at an address, how many, and which argument leads there.
+    pub behind: Vec<(u64, u32, u64, u32)> = []
+    pub end: End = .Cut
+    /// Where it ended, and for a fault the address that was wrong.
+    pub at: u64 = 0
+    pub fault: u64 = 0
+    pub why: str = ""
+    pub steps: u64 = 0
+    /// The run ended at a jump that the C takes for a call and a return, with the frame still there.
+    pub jump: bool = false
+    /// From this event on the machine code relies on a register that a call may destroy, as hand-written code does. What it holds is not known here.
+    pub leans: u64 = 0xffff_ffff
+    /// Which register that was, where it was read, and the function that was called last before.
+    pub lean_reg: u64 = 0
+    pub lean_at: u64 = 0
+    pub lean_to: u64 = 0
+    /// From this event on a made-up number has led a read or a write past its object in the frame, to where the C has no variable. See `Aim.inside`.
+    pub beyond: u64 = 0xffff_ffff
+    /// From this event on something may rely on what a bit scan of 0 leaves in a register, which is only what was there.
+    pub scanned: u64 = 0xffff_ffff
+    /// Words that the machine read from its own frame with bytes in them that nobody wrote: the word, and the bits that are left over.
+    pub loose: Vec<(u64, u64)> = []
+    /// Return addresses that calls have left below a frame so large that it reaches into other memory: where, and which.
+    pub returns: Vec<(u64, u64)> = []
+    /// Words of the frame behind an address that a call gets, where no variable of the C is: event, address, what they hold.
+    pub gone: Vec<(u64, u64, u64)> = []
+    /// Where the stack pointer went down by a number in a register: how far, and to where. See `Text.room`.
+    pub rooms: Vec<(u64, u64)> = []
+}
+/// The value of a register or a stacked argument at an event.
+pub fn Log.value(l: Log, e: Event, g: Ground, p: ir.Place) -> Option<u64> {
+    let i: u64 = 0
+    let off = p.offset
+    let lane = if off >= g.shape.vectors { (off - g.shape.vectors) % g.shape.step } else { 0 }
+    if p.space == g.stack {
+        if off < g.shape.stacked || off >= g.shape.stacked + 8 * (SNAP - STACKED) { return .None }
+        i = STACKED + (off - g.shape.stacked) / 8
+    } else {
+        if p.space == ir.NONE || p.size > 8 { return .None }
+        let k = g.shape.position(off)
+        let v = g.shape.vector(off)
+        if k < g.shape.count && (g.shape.arm || k < 8 || k >= 16) { i = k }
+        else if v < g.shape.gives && lane < 16 { i = WIDE + 2 * v + lane / 8 } else if !g.shape.arm && v < g.shape.gives && lane < 32 { i = SNAP + 2 * v + (lane - 16) / 8 } else { return .None }
+    }
+    let sh = 8 * (off & 7)
+    if (off & 7) + p.size.to_u64() > 8 { return .None }
+    .Some((l.snaps[l.first(e) + i] >> sh) & ones(p.size))
+}
+/// The same for an argument on the stack, by its offset from the called function's stack pointer.
+pub fn Event.stacked_width(e: Event, g: Ground, off: u64) -> u32 { let first = g.shape.stacked; if off < first || off >= first + 0x80 { 8 } else { ((e.stacked >> (4 * ((off - first) / 8))) & 15).to_u32() } }
+/// An argument on the stack of which the machine wrote only some bytes, `mov byte [rsp+0x20], al`: the others are left from an argument of an earlier call, and
+/// together they are no address, though they look like one.
+priv fn Event.is_part(e: Event, g: Ground, p: ir.Place) -> bool { p.space == g.stack && e.stacked_width(g, p.offset) < 8 }
+/// Whether the machine passes nothing here: the register has what the last call left in it.
+pub fn Event.is_stale(e: Event, g: Ground, p: ir.Place) -> bool {
+    p.space == g.register && e.stale & g.shape.bit(p.offset) != 0
+}
+/// Whether the function passes what the caller happened to have in a register: on this way it has set nothing.
+pub fn Event.is_nobodys(e: Event, g: Ground, p: ir.Place) -> bool { p.space == g.register && e.nobody & g.shape.bit(p.offset) != 0 }
+/// How many bytes of an argument the machine put there.
+pub fn Event.width(e: Event, g: Ground, p: ir.Place) -> u32 {
+    let k = g.shape.position(p.offset)
+    if k < g.shape.count && p.offset & 7 == 0 { if k == 0 { return e.widths[0].to_u32() }; for i in 0..g.shape.arg_count { if g.shape.args[i].to_u64() == k { return e.widths[k].to_u32() } }; return 8 }
+    let v = g.shape.vector(p.offset)
+    if v < g.shape.gives && (p.offset - g.shape.vectors) % g.shape.step == 0 { e.lanes[v].to_u32() } else { 8 }
+}
+@inline
+priv fn Log.first(l: Log, e: Event) -> u64 { let _ = l; e.snap.to_u64() }
+
+@derive(Copy)
+/// `halves`: general registers whose upper halves the instruction clears, which the description forgets, a bit for each.
+/// `scan`: 1 and more is a `bsf` or `bsr` into register number `scan - 1`.
+/// ARM64, with `atomics`: `span` is how many bytes are one locked operation from here on, `helps` the small function that does one and that this calls or jumps to, or 0.
+struct Ins { at: u64 = 0, next: u64 = 0, first: u32 = 0, end: u32 = 0, ok: bool = false, scan: u32 = 0, halves: u32 = 0, span: u32 = 0, helps: u64 = 0 }
+
+/// Bytes with any alignment, kept as words.
+struct Bank { w: Vec<u64> = [] }
+@inline
+@overflow(wrap)
+priv fn Bank.get(b: Bank, off: u64, size: u32) -> u64 {
+    let i = off >> 3
+    let sh = 8 * (off & 7)
+    let v = b.w[i] >> sh
+    if (off & 7) + size.to_u64() > 8 { v = v | (b.w[i + 1] << (64 - sh)) }
+    v & ones(size)
+}
+@inline
+@overflow(wrap)
+priv fn Bank.set(mut b: Bank, off: u64, size: u32, v: u64) {
+    let i = off >> 3
+    let sh = 8 * (off & 7)
+    let m = ones(size)
+    b.w[i] = (b.w[i] & ~(m << sh)) | ((v & m) << sh)
+    if (off & 7) + size.to_u64() > 8 { b.w[i + 1] = (b.w[i + 1] & ~(m >> (64 - sh))) | ((v & m) >> (64 - sh)) }
+}
+priv fn Bank.room(mut b: Bank, words: u64) { while b.w.len() < words { b.w.push(0) } }
+
+/// A comparison that was made shortly before a branch.
+@derive(Copy)
+pub struct Compared { pub a: u64 = 0, pub b: u64 = 0, pub size: u32 = 0, pub code: u8 = 0 }
+/// A branch that never went the other way: where, which way it has not gone, what was compared before it, and how many numbers had been made up by then.
+@derive(Copy)
+pub struct Wish { pub at: u64 = 0, pub way: u16 = 0, pub last: u8 = 0, pub by: [Compared; 4] = [Compared {}, Compared {}, Compared {}, Compared {}], pub made: u64 = 0 }
+
+@derive(Copy)
+pub struct Pick { pub at: u64 = 0, pub x: u64 = 0, pub size: u32 = 0, pub most: u64 = 0, made: u64 = 0 }
+
+/// What user operations are to a run.
+priv const PURE: u8 = 0
+priv const EVENT: u8 = 1
+priv const TRAP: u8 = 2
+priv const LOCK: u8 = 3
+priv const UNLOCK: u8 = 4
+priv const NOTHING: u8 = 5
+/// By name. What is not here and has a result is a function of its inputs, the same on both sides; without a result it is an event.
+priv fn class_of(name: str) -> u8 {
+    match name {
+        "LOCK" => LOCK,
+        "UNLOCK" => UNLOCK,
+        "swi" | "invalidInstructionException" | "hlt" | "SoftwareBreakpoint" | "UndefinedInstructionException" => TRAP,
+        "XACQUIRE" | "XRELEASE" | "pause" | "endbr64" => NOTHING,
+        "rdtsc" | "rdtscp" | "cpuid" | "in" | "xgetbv" | "rdrand" | "rdrandIsValid" | "rdseed" | "rdseedIsValid" | "rdpmc" | "rdmsr" | "syscall" | "sysenter" => EVENT,
+        _ => if name.starts_with("cpuid") { EVENT } else { PURE },
+    }
+}
+
+/// The machine, for one function after another. One for each thread.
+pub struct Machine {
+    lifter: Vec<sleigh.Lifter> = []
+    code: sleigh.Pcode
+    ins: Vec<Ins> = []
+    by: std.Map<u64, u32> = std.Map.new()
+    regs: Bank = Bank {}
+    temps: Bank = Bank {}
+    pub mem: Mem = Mem {}
+    classes: Vec<u8> = []
+    forms: Vec<u32> = []
+    /// Longest run, in operations and events.
+    pub limit: u64 = 20000
+    pub events: u64 = 400
+    /// Note every result in `path`: address of the instruction, opcode, value, and for an access of memory the address.
+    pub tracing: bool = false
+    pub path: Vec<(u64, u8, u64, u64)> = []
+    kinds: Vec<bool> = []
+    /// Save single instructions with what they do in `saved_out`, for tools/oracle/prove/cpu.c: up to this many of each kind.
+    pub capture: u32 = 0
+    /// Not 0: only the first instruction of a run, under this number. See forms.blood.
+    pub key: u64 = 0
+    pub out: std.bytes.Bytes
+    counts: std.Map<u64, u32> = std.Map.new()
+    /// One is being saved: registers before it, and words of memory that it touches with what they held.
+    taking: bool = false
+    before: Vec<u64> = []
+    touched: Vec<(u64, u64)> = []
+    /// Ways that branches went in any run of this function: 1 not taken, 2 taken; and 4 if the two sides of the comparison were equal, where `<` and `<=` part.
+    pub cover: std.Map<u64, u64> = std.Map.new()
+    /// For loops.blood: the number of this run, whether it wants another round of a loop, its last conditions and how many there were, and for how many instructions the loops are known.
+    run_no: u64 = 0
+    /// How many steps there were at the last event. A run that does so much without any goes round a loop that has no end in this world, and there is nothing to compare.
+    spoke: u64 = 0
+    /// What this run adds to `cover` if it is compared: branch, bits, and how many events there were. Its ways that were not compared and are new. Its branches when it first went each way.
+    late: Vec<(u64, u64, u64)> = []
+    owed: Vec<u64> = []
+    pub firsts: Vec<Wish> = []
+    /// Its branches that asked about numbers with a point.
+    floats: Vec<Wish> = []
+    lean_reg: u64 = 0
+    /// What `_alloca` has made in this run, from and to.
+    rooms: Vec<(u64, u64)> = []
+    rounds_wanted: bool = false
+    turns: Vec<Wish> = []
+    turned: u64 = 0
+    looped: u64 = 0
+    pub wishes: Vec<Wish> = []
+    /// Jumps through tables in this run: where, the number that chooses the entry, its size, and how many entries there can be. See `through_table`.
+    pub picks: Vec<Pick> = []
+    /// The last question whether a number is below a small one, when it was: the range check of a table.
+    below: Compared = Compared {}
+    /// Where jumps through tables have led, in all runs of this function.
+    pub cases: std.Map<u64, u8> = std.Map.new()
+    /// The entry of a table in the program's memory that was read last: its address and what it holds.
+    entry_at: u64 = 0
+    entry_pc: u64 = 0
+    /// What was multiplied by 4 last, as an index, and where.
+    scaled: u64 = 0
+    scaled_at: u64 = 0
+    entry: u64 = 0
+    /// Where in the frame each instruction reads or writes, in all runs of this function: the address, or 1 if it is not always the same.
+    spots: std.Map<u64, u64> = std.Map.new()
+    /// The first such access of this run, by an instruction that goes to several places, that meets no variable of the C: where to, by which instruction, before which event, and the comparisons in front.
+    pub past: u64 = 0
+    pub past_pc: u64 = 0
+    pub past_event: u64 = 0
+    pub past_by: [Compared; 4] = [Compared {}, Compared {}, Compared {}, Compared {}]
+    /// For each general register: how many bytes were written last, if the rest is only what was there before. 8 is all.
+    narrow: [u8; 32] = [8; 32]
+    /// Words of the frame that the function itself reads, in any run: spilled registers and the like.
+    own_reads: std.Map<u64, bool> = std.Map.new()
+    /// Words behind an address that a call gets, which the function has written and no variable of the C covers: word, call, argument.
+    pub gone: Vec<(u64, u64, u32)> = []
+    /// Registers that a function keeps for its caller and that this one has not written yet, a bit for each; and where it has saved one.
+    kept: u64 = 0
+    /// The same for vectors.
+    kept_wide: u32 = 0
+    stale: u64 = 0
+    /// General registers in which the function has put a number of its own: a bit for each, by position.
+    consts: u64 = 0
+    /// As in `Event`.
+    nobody: u64 = 0
+    /// Registers in front of a call that leaves them as they are.
+    held: Vec<u64> = []
+    leans: bool = false
+    /// The words of vectors that a call may change, in order.
+    lost: Vec<u32> = []
+    /// The locked operation that is going on: where it stands in the function, from where to where it goes, and what it works on. `inside`: where a small
+    /// function goes back to that does it, or 0.
+    lock_pc: u64 = 0
+    lock_from: u64 = 0
+    lock_to: u64 = 0
+    inside: u64 = 0
+    /// Where calls have left their return addresses in the frame, and which.
+    returns: Vec<(u64, u64)> = []
+    /// How much of the vectors with arguments was written last.
+    lanes: [u8; 8] = [8; 8]
+    tall: bool = false
+    /// Words of the frame whose last store had fewer than 8 bytes, and how many.
+    short: Vec<(u64, u32)> = []
+    saved: Vec<u64> = []
+    recent: [Compared; 4] = [Compared {}, Compared {}, Compared {}, Compared {}]
+    nth: u64 = 0
+    /// Bytes of the function itself, from and to, or 0.
+    pub own: Span = Span {}
+    /// Operations that have no meaning here and were taken for some function of their inputs.
+    pub unknown: std.Map<u64, u64> = std.Map.new()
+    /// Calls that throw. See throw.blood.
+    pub throws: Throws = Throws {}
+}
+pub fn Machine.new(env: view ir.Env) -> Machine {
+    let m = Machine { code: sleigh.Pcode.new(), out: std.bytes.Bytes.new() }
+    let s = Shape.of(env)
+    for i in 0..s.many * s.step / 8 { let k = s.vectors / 8 + i; if s.lost(k) { m.lost.push(k.to_u32()) } }
+    for x in env.arch.machine.spaces { m.kinds.push(x.kind is .Internal) }
+    let l = sleigh.Lifter.new(env.code[0])
+    for x in [("addrsize", 2u32), ("opsize", 1), ("longMode", 1)] { let _ = l.set_default(env.code[0], x.0, x.1) }
+    m.lifter.push(move l)
+    for u in env.arch.userops { m.classes.push(class_of(u.name)); m.forms.push(form_of(u.name)) }
+    m.regs.room(Shape.of(env).words)
+    m.temps.room(0x1000)
+    m.mem.noting = true
+    move m
+}
+/// Go on to another function.
+pub fn Machine.begin(mut m: Machine, g: Ground, entry: u64) {
+    m.code.clear()
+    m.ins.clear()
+    m.by.clear()
+    m.cover.clear()
+    m.looped = 0
+    m.cases.clear()
+    m.spots.clear()
+    m.own_reads.clear()
+    m.gone.clear()
+    m.own = Span { from: entry, to: entry }
+    let k = g.facts.function_at(entry)
+    if k != ir.NONE { m.own = Span { from: entry, to: entry + g.facts.sizes[k].to_u64() } }
+}
+/// The register that `bsf` or `bsr` writes, counted from 1, or 0 if it is another instruction. With F3 in front it is `tzcnt` or `lzcnt`, which 0 does not trouble.
+priv fn scans(bytes: u64) -> u32 {
+    let b = bytes
+    if b & 0xff == 0x66 { b = b >> 8 }
+    let rex: u64 = 0
+    if b & 0xf0 == 0x40 { rex = b & 0xff; b = b >> 8 }
+    if b & 0xffff != 0xbc0f && b & 0xffff != 0xbd0f { return 0 }
+    ((b >> 19) & 7).to_u32() + (if rex & 4 != 0 { 8 } else { 0 }) + 1
+}
+/// `rdtsc`, `rdpmc`, `rdmsr` and `xgetbv` give EDX and EAX, `rdtscp` ECX too, `cpuid` all four: in 64-bit mode the upper halves of these registers become 0.
+priv fn clears(b: u64) -> u32 {
+    if b & 0xffff == 0x310f || b & 0xffff == 0x330f || b & 0xffff == 0x320f || b & 0xff_ffff == 0xd0_010f { return 5 }
+    if b & 0xff_ffff == 0xf9_010f { return 7 }
+    if b & 0xffff == 0xa20f { return 15 }
+    0
+}
+/// The small function with a locked operation that a call of `to` ends up in, past any stub, or 0.
+priv fn helper(g: Ground, to: u64) -> u64 {
+    let w = ir.role_at(g.facts.library.locks, to)
+    if w == 0 { return 0 }
+    for x in g.facts.library.locks { if x.1 == w && x.0 & 3 == 0 && flow.lock_span(some_bytes(g, x.0 + 12)) == 4 { return x.0 } }
+    0
+}
+/// The next 24 bytes of the program, or those that are left.
+priv fn some_bytes(g: Ground, from: u64) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..24u64 { if !g.has(from + i) { break }; v.push(g.byte(from + i)) }; move v }
+fn Machine.fetch(mut m: Machine, g: Ground, env: view ir.Env, at: u64) -> u32 {
+    if m.by.lookup(at) is .Some(i) { return i }
+    let w0: u64 = 0
+    let w1: u64 = 0
+    let any = g.has(at)
+    if any { for i in 0..8u64 { w0 = w0 | (g.byte(at + i).to_u64() << (8 * i)); w1 = w1 | (g.byte(at + 8 + i).to_u64() << (8 * i)) } }
+    let x = Ins { at, first: m.code.ops.len().to_u32() }
+    if any { let r = try m.lifter[0].lift(env.code[0], at, w0, w1, mut m.code); if r is .Ok(n) { x.ok = true; x.next = at + n.to_u64(); let _ = if g.shape.arm { flow.right_word((w0 & 0xffff_ffff).to_u32(), env.arch.machine.unique, mut m.code, x.first) } else { flow.right_ops(w0, env.arch.machine.unique, mut m.code, x.first) } } }
+    if x.ok && g.shape.arm && env.options.better.atomics {
+        x.span = flow.lock_span(some_bytes(g, at))
+        let n = m.code.ops.len()
+        if x.span == 0 && n > x.first.to_u64() && (m.code.ops[n - 1].code == ir.opc.CALL || m.code.ops[n - 1].code == ir.opc.BRANCH) {
+            let to = m.code.vars[m.code.ops[n - 1].first]
+            if to.space != 0 && to.offset != at { 
+                x.helps = helper(g, to.offset)
+                // The function is in another library: the instruction that its name says, in its place.
+                let w = ir.role_at(g.facts.library.locks, to.offset)
+                if x.helps == 0 && w != 0 && m.code.ops[n - 1].code == ir.opc.CALL {
+                    m.code.vars.truncate(m.code.ops[n - 1].first.to_u64())
+                    m.code.ops.truncate(n - 1)
+                    let _ = try m.lifter[0].lift(env.code[0], at, w.to_u64(), 0, mut m.code)
+                    x.span = 4
+                }
+            }
+        }
+    }
+    x.end = m.code.ops.len().to_u32()
+    if !g.shape.arm { x.scan = scans(w0); x.halves = clears(w0) }
+    let k = m.ins.len().to_u32()
+    m.ins.push(x)
+    m.by.insert(at, k)
+    k
+}
+/// How many bytes the instruction at `at` has, without keeping it; 0 if it is none.
+fn Machine.long_at(mut m: Machine, g: Ground, env: view ir.Env, at: u64) -> u64 {
+    let ops = m.code.ops.len()
+    let vars = m.code.vars.len()
+    let n = m.ins.len()
+    let x = m.ins[m.fetch(g, env, at)]
+    m.ins.truncate(n)
+    let _ = m.by.remove(at)
+    m.code.ops.truncate(ops)
+    m.code.vars.truncate(vars)
+    if x.ok { x.next - x.at } else { 0 }
+}
+/// How many instructions of the function were run at least once in any state.
+pub fn Machine.seen(m: Machine) -> u64 { m.ins.len() }
+
+/// The words of XMM0, for what is only about x86-64.
+priv const VECTORS: u64 = 0x1200
+/// A register when the function begins.
+pub fn World.start(w: World, word: u64) -> u64 {
+    if w.shape.arm {
+        let at = 8 * word
+        let k = w.shape.position(at)
+        if at == w.shape.sp { return w.shape.stack }
+        if k == 30 { return BACK }
+        if at == w.shape.thread && at != 0 { return GS_BASE }
+        // Not junk: X0 to X8, V0 to V7, and what the system sets.
+        if w.junk != 0 && (k < w.shape.count && k > 8 || w.shape.is_real(word) && w.shape.vector(at) >= w.shape.gives) { return w.unset(REGISTER | word) }
+        return if w.shape.is_flags(word) { w.made(REGISTER | word) & 0x0101_0101_0101_0101 } else { w.made(REGISTER | word) }
+    }
+    if w.junk != 0 && !(word == 1 || word == 2 || word == 4 || word == 16 || word == 17 || word == 34 || word == 35 || word == 64 || word == 65 || word == 530 || word >= VECTORS / 8 && word < VECTORS / 8 + 32) { return w.unset(REGISTER | word) }
+    match word {
+        4 => STACK,
+        // FS_OFFSET and GS_OFFSET.
+        34 => 0x7ff5_0000_0000,
+        35 => GS_BASE,
+        64 | 65 => w.made(REGISTER | word) & 0x0101_0101_0101_0101 & (if word == 65 { 0xffff_ffff_ff00_ffff } else { ~0u64 }),
+        530 => (w.made(REGISTER | word) & 0xffff_ffff) | (0x1f80 << 32),
+        _ => w.made(REGISTER | word),
+    }
+}
+/// A register after event number `n`, which is a call, if the called function need not keep it.
+pub fn World.left(w: World, n: u64, word: u64) -> u64 {
+    if w.shape.arm {
+        // Results: X0, X1, and 16 bytes of V0 to V3.
+        let k = w.shape.position(8 * word)
+        let gives = k < 2 || w.shape.is_flags(word) || w.shape.vector(8 * word) < 4 && (8 * word - w.shape.vectors) % w.shape.step < 16
+        if w.junk != 0 && !gives { return w.unset(left_key(n, word)) }
+        return w.made(left_key(n, word)) & (if w.shape.is_flags(word) { 0x0101_0101_0101_0101 } else { ~0u64 })
+    }
+    if w.junk != 0 && !(word == 0 || word == 64 || word == 65 || word == VECTORS / 8 || word == VECTORS / 8 + 1) { return w.unset(left_key(n, word)) }; let v = w.made(left_key(n, word)); if word == 64 { v & 0x0101_0101_0101_0101 } else if word == 65 { v & 0x0101_0101_0100_0101 } else { v }
+}
+
+@inline
+priv fn Machine.get(mut m: Machine, w: World, g: Ground, v: sleigh.Var) -> u64 {
+    if v.space == 0 { return v.offset & ones(v.size) }
+    if m.kinds[v.space] { return m.temps.get(v.offset, v.size) }
+    if v.space == g.code { if m.taking { m.touch(w, g, v.offset, v.size) }; return m.mem.read(w, g, v.offset, v.size) }
+    if m.stale != 0 {
+        if m.stale & g.shape.bit(v.offset) != 0 { m.leans = true; m.lean_reg = v.offset }
+    }
+    m.regs.get(v.offset, v.size)
+}
+fn Machine.put(mut m: Machine, w: World, g: Ground, v: sleigh.Var, x: u64) {
+    if m.tracing && m.path.len() > 0 { let k = m.path.len() - 1; m.path[k].2 = x }
+    if m.kinds[v.space] { m.temps.room((v.offset >> 3) + 10); m.temps.set(v.offset, v.size, x); return }
+    if v.space == g.code { if m.taking { m.touch(w, g, v.offset, v.size) }; m.mem.write(w, g, v.offset, v.size, x); return }
+    m.regs.set(v.offset, v.size, x)
+    let r = g.shape.position(v.offset)
+    if r == g.shape.count {
+        let k = g.shape.vector(v.offset)
+        if k < g.shape.many { m.kept_wide = m.kept_wide & ~(1u32 << k.to_u32()) }
+        if k < g.shape.gives { m.stale = m.stale & ~(1u64 << (32 + k)); let off = (v.offset - g.shape.vectors) & (g.shape.step - 1); if k == 0 && off >= 16 && off < 32 && !g.shape.arm { m.tall = x != 0 || m.tall && off == 24 }; if off < 8 { m.lanes[k] = std.num.min(8u32, off.to_u32() + v.size).to_u8() } }
+    } else { m.consts = m.consts & ~(1u64 << r); m.stale = m.stale & ~(1u64 << r); m.nobody = m.nobody & ~(1u64 << r); m.kept = m.kept & ~(1u64 << r); m.narrow[r] = if v.size >= 4 { 8 } else if v.offset & 7 == 0 { v.size.to_u8() } else { m.narrow[r] } }
+}
+priv fn Machine.get_wide(mut m: Machine, w: World, g: Ground, v: sleigh.Var) -> Value {
+    let r = Value {}
+    if v.space == 0 { return Value.of(v.offset) }
+    let i: u32 = 0
+    while 8 * i < v.size { r.w[i] = m.get(w, g, sleigh.Var { space: v.space, offset: v.offset + (8 * i).to_u64(), size: std.num.min(8, v.size - 8 * i) }); i += 1 }
+    r
+}
+priv fn Machine.put_wide(mut m: Machine, w: World, g: Ground, v: sleigh.Var, x: Value) {
+    let i: u32 = 0
+    while 8 * i < v.size { m.put(w, g, sleigh.Var { space: v.space, offset: v.offset + (8 * i).to_u64(), size: std.num.min(8, v.size - 8 * i) }, x.w[i]); i += 1 }
+}
+// ---- Single instructions for the processor
+
+priv fn Machine.touch(mut m: Machine, w: World, g: Ground, at: u64, size: u32) {
+    let a = at & ~7u64
+    while a < at + size.to_u64() {
+        let known = false
+        for x in m.touched { if x.0 == a { known = true } }
+        if !known { let v = m.mem.read(w, g, a, 8); m.touched.push((a, v)) }
+        a += 8
+    }
+}
+/// The 16 general registers, 8 flags and the 16 vector registers of 16 bytes.
+/// ARM64: X0 to X30, SP, the flags N Z C V as one byte each, and V0 to V31.
+priv fn Machine.push_registers(m: Machine, shape: Shape, mut out: Vec<u64>) {
+    if shape.arm {
+        for i in 0..31u64 { out.push(m.regs.w[shape.general / 8 + i]) }
+        out.push(m.regs.w[shape.sp / 8])
+        out.push(m.regs.w[shape.flags[0]] & 0xffff_ffff)
+        for i in 0..32u64 { out.push(m.regs.w[(shape.vectors + 32 * i) / 8]); out.push(m.regs.w[(shape.vectors + 32 * i) / 8 + 1]) }
+        return
+    }
+    for i in 0..8u64 { out.push(m.regs.w[i]) }
+    for i in 16..24u64 { out.push(m.regs.w[i]) }
+    let f: u64 = 0
+    let at: [u64; 7] = [0, 2, 4, 6, 7, 10, 11]
+    for i in 0..7u64 { f = f | (m.regs.get(0x200 + at[i], 1) << (8 * i)) }
+    out.push(f)
+    for i in 0..16u64 { out.push(m.regs.w[VECTORS / 8 + 8 * i]); out.push(m.regs.w[VECTORS / 8 + 8 * i + 1]) }
+}
+priv fn Machine.take(mut m: Machine, shape: Shape, x: Ins) {
+    let h: u64 = x.next - x.at
+    for i in x.first..x.end {
+        let o = m.code.ops[i]
+        h = mix(h, o.code.to_u64())
+        // What these do is not said by the p-code, or it is more than one step.
+        if o.code >= ir.opc.CALL && o.code <= ir.opc.CALLOTHER || o.code == ir.opc.RETURN { let k = m.code.vars[o.first + o.outs.to_u32()].offset; if o.code != ir.opc.CALLOTHER || k >= m.classes.len() || (m.classes[k] != LOCK && m.classes[k] != UNLOCK && m.forms[k] == 0) { return } }
+        for j in 0..o.outs.to_u32() + o.ins.to_u32() { h = mix(h, m.code.vars[o.first + j].size.to_u64()) }
+    }
+    if m.key != 0 { if x.at != m.own.from { return }; h = m.key }
+    let n = m.counts.lookup(h) ?? 0
+    if n >= m.capture { return }
+    m.counts.insert(h, n + 1)
+    m.taking = true
+    m.touched.clear()
+    m.before.clear()
+    let list = std.mem.take(mut m.before)
+    m.push_registers(shape, mut list)
+    m.before = move list
+}
+priv fn Machine.taken(mut m: Machine, w: World, g: Ground, x: Ins, next: u64) {
+    m.taking = false
+    let after: Vec<u64> = []
+    m.push_registers(g.shape, mut after)
+    m.out.push_u64_le(x.at)
+    m.out.push_u64_le(next)
+    m.out.push_u32_le((x.next - x.at).to_u32())
+    m.out.push_u32_le(m.touched.len().to_u32())
+    for i in 0..16u64 { m.out.push_byte(g.byte(x.at + i)) }
+    // For tools/oracle/prove/arm.c: all of them, before and after.
+    if g.shape.arm { for v in m.before { m.out.push_u64_le(v) }; for v in after { m.out.push_u64_le(v) } } else {
+    for i in 0..16u64 { m.out.push_u64_le(m.before[i]) }
+    for i in 0..16u64 { m.out.push_u64_le(after[i]) }
+    m.out.push_u64_le(m.before[16])
+    m.out.push_u64_le(after[16])
+    for i in 17..49u64 { m.out.push_u64_le(m.before[i]) }
+    for i in 17..49u64 { m.out.push_u64_le(after[i]) }
+    }
+    for i in 0..m.touched.len() { let t = m.touched[i]; let v = m.mem.read(w, g, t.0, 8); m.out.push_u64_le(t.0); m.out.push_u64_le(t.1); m.out.push_u64_le(v) }
+}
+/// Some function of the inputs, the same wherever it is asked for.
+pub fn some(what: u64, inputs: [Value], out: u32) -> Value {
+    let h = mix(0x1234, what)
+    for v in inputs { for i in 0..8u64 { if v.w[i] != 0 || i == 0 { h = mix(h, v.w[i]) } } }
+    let r = Value {}
+    for i in 0..8u64 { r.w[i] = mix(h, i + 1) }
+    r.cut(out)
+}
+
+/// A store to the frame: of a register that still belongs to the caller, or over one.
+priv fn Machine.note_saved(mut m: Machine, g: Ground, x: Ins, a: u64, size: u32) {
+    m.saved.retain { s => s + 8 <= a || a + size.to_u64() <= s }
+    m.short.retain { t => t.0 + 8 <= a || a + size.to_u64() <= t.0 }
+    if size < 8 && a & 7 == 0 { m.short.push((a, size)) }
+    if size != 8 && size != 16 { return }
+    for i in x.first..x.end {
+        let o = m.code.ops[i]
+        for j in 0..o.ins.to_u32() {
+            let v = m.code.vars[o.first + o.outs.to_u32() + j]
+            let wide = if v.space == g.register { g.shape.vector(v.offset) } else { g.shape.many }
+            if wide < g.shape.many && (m.kept_wide >> wide.to_u32()) & 1 != 0 { m.saved.push(a); if size == 16 { m.saved.push(a + 8) }; return }
+            if size != 8 { continue }
+            // The state of exception handling, which only the exception data mentions.
+            if v.space == 0 && v.size == 8 && v.offset == 0xffff_ffff_ffff_fffe && o.code != ir.opc.INT_ADD { m.saved.push(a); return }
+            if v.space == g.register && v.size == 8 && g.shape.position(v.offset) < g.shape.count && (m.kept >> g.shape.position(v.offset)) & 1 != 0 { m.saved.push(a); return }
+        }
+    }
+}
+/// Note an event with everything written before it.
+priv fn Machine.event(mut m: Machine, w: World, g: Ground, mut log: Log, kind: u8, at: u64, target: u64, quiet: bool, through: u64) {
+    let sp = m.regs.get(g.shape.sp, 8)
+    let first = g.shape.stacked
+    let e = Event { kind, quiet, through, at, target, sp, snap: log.snaps.len().to_u32(), widths: m.narrow, stale: m.stale, nobody: m.nobody, lanes: m.lanes, tall: m.tall }
+    for i in 0..WIDE { log.snaps.push(if i < g.shape.count { m.regs.w[g.shape.general / 8 + i] } else { 0 }) }
+    for i in 0..8u64 { for k in 0..2u64 { log.snaps.push(if i < g.shape.gives { m.regs.w[(g.shape.vectors + g.shape.step * i) / 8 + k] } else { 0 }) } }
+    for i in 0..SNAP - STACKED { log.snaps.push(if kind == CALL { m.mem.read(w, g, sp + first + 8 * i, 8) } else { 0 }) }
+    if !g.shape.arm { for i in 0..g.shape.gives { for k in 2..4u64 { log.snaps.push(m.regs.w[(g.shape.vectors + g.shape.step * i) / 8 + k]) } } }
+    if kind == CALL { for t in m.short { if t.0 >= sp + first && t.0 < sp + first + 8 * (SNAP - STACKED) { let k = 4 * ((t.0 - sp - first) / 8); e.stacked = (e.stacked & ~(15u64 << k)) | (t.1.to_u64() << k) } } }
+    e.words.from = log.words.len().to_u32()
+    e.effects.from = log.effects.len().to_u32()
+    if !quiet {
+        for i in 0..m.mem.dirty.len() { let a = m.mem.dirty[i]; let x = m.mem.word(w, g, a); log.words.push((a, x.2, x.0)) }
+        m.mem.settle(w, g)
+    }
+    e.words.to = log.words.len().to_u32()
+    e.effects.to = e.effects.from
+    e.behind.from = log.behind.len().to_u32()
+    e.behind.to = e.behind.from
+    log.events.push(e)
+    m.spoke = log.steps
+}
+/// Note what the variables hold that a call gets the address of.
+priv fn Machine.show_behind(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log) {
+    let n = log.events.len() - 1
+    let e = log.events[n]
+    if sites.at(e.at) is .Some(s) {
+        for i in s.first..s.first + s.count {
+            // An argument of a byte is no address, though the register around it may still hold one.
+            if sites.args[i].size < 8 { continue }
+            let p = log.value(e, g, ir.Place { size: 8, ..sites.args[i] }) ?? 0
+            if !in_frame(p) || e.is_part(g, sites.args[i]) { continue }
+            let len = std.num.min(sites.behind(p), 64)
+            let k: u64 = 0
+            while k < len { let size = std.num.min(8, len - k).to_u32(); let at = p + k; k += 8; let own = false; for y in m.saved { if y < at + size.to_u64() && at < y + 8 { own = true } }; if own { continue }; let v = m.mem.read(w, g, at, size); for z in m.returns { if z.0 == at && z.1 == v { own = true } }; if own { continue }; log.behind.push((at, size, v, i - s.first)) }
+        }
+    }
+    log.events[n].behind.to = log.behind.len().to_u32()
+    // Room that `_alloca` made lies over what earlier calls were passed on the stack: up to where that goes.
+    let over: u64 = 0
+    for x in log.events[0..n] { if x.sp > e.sp { over = std.num.max(over, x.sp + g.shape.stacked + 8 * (SNAP - STACKED)) } }
+    if sites.at(e.at) is .Some(s) { for i in s.first..s.first + s.count { if sites.args[i].size < 8 { continue }; let p = log.value(e, g, ir.Place { size: 8, ..sites.args[i] }) ?? 0; if in_frame(p) && !e.is_stale(g, sites.args[i]) && !e.is_part(g, sites.args[i]) { m.look_behind(w, g, sites, mut log, e, i - s.first, p, over) } } }
+}
+/// From the end of the variable that `p` points to on, up to the next address that is passed or the first word that was never written.
+priv fn Machine.look_behind(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log, e: Event, arg: u32, p: u64, over: u64) {
+    let at = (p + sites.behind(p) + 7) & ~7u64
+    for k in 0..32u64 {
+        let a = at + 8 * k
+        if a >= g.shape.stack || a < e.sp || a < over || sites.covers(a) { return }
+        let c = m.mem.word(w, g, a)
+        if c.2 == 0 || m.saved.contains(a) { return }
+        let known = false
+        for x in m.gone { if x.0 == a { known = true } }
+        if !known && m.gone.len() < 64 { m.gone.push((a, e.at, arg)) }
+        if log.gone.len() < 256 { log.gone.push((log.events.len() - 1, a, c.0)) }
+    }
+}
+/// The first of `gone` that the function never reads itself, so that only the called function can want it, and that the C had otherwise when it called: `lost` of its `Follower`.
+pub fn Machine.vanished(m: Machine, lost: std.Map<u64, bool>) -> Option<(u64, u64, u32)> { for x in m.gone { if !m.own_reads.contains(x.0) && lost.contains(x.0) { return .Some(x) } }; .None }
+/// What the called function writes to variables that it was given the address of.
+priv fn Machine.touched(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log) {
+    let n = log.events.len() - 1
+    let e = log.events[n]
+    if sites.at(e.at) is .Some(s) {
+        for i in s.first..s.first + s.count {
+            // An argument of a byte is no address, though the register around it may still hold one.
+            if sites.args[i].size < 8 { continue }
+            let p = log.value(e, g, ir.Place { size: 8, ..sites.args[i] }) ?? 0
+            if !in_frame(p) || e.is_part(g, sites.args[i]) { continue }
+            let len = std.num.min(sites.behind(p), 64)
+            // Nobody writes over what a function has saved for its caller, or over the cookie; the C need not have a variable there.
+            for y in m.saved { if y + 8 > p && y < p + len { len = if y > p { y - p } else { 0 } } }
+            if ir.has_address(g.readers, e.target) { continue }
+            if ir.has_address(g.copies, e.target) { len = if i == s.first { std.num.min(len, log.snaps[e.snap.to_u64() + g.shape.args[2].to_u64()]) } else { 0 } }
+            if w.junk != 0 { let i: u64 = 0; let all = std.num.min(sites.behind(p), 0x4000); while i < all { let size = std.num.min(8 - ((p + i) & 7), all - i).to_u32(); m.mem.hand_over(w, g, p + i, size); i += size.to_u64() } }
+            let k: u64 = 0
+            while k < len {
+                let size = std.num.min(8 - ((p + k) & 7), len - k).to_u32()
+                let h = mix(w.seed ^ 0x77, memory_key(p + k, m.mem.epoch))
+                if h & 7 < 5 {
+                    let key = memory_key((p + k) & ~7u64, m.mem.epoch)
+                    let v = (w.made(key) >> (8 * ((p + k) & 7))) & ones(size)
+                    if m.mem.noting { m.mem.notes.push((key, w.made(key))) }
+                    log.effects.push((p + k, size, v))
+                    m.mem.write(w, g, p + k, size, v)
+                }
+                k += size.to_u64()
+            }
+        }
+    }
+    log.events[n].effects.to = log.effects.len().to_u32()
+}
+/// How many bytes of RAX the function at `to` gives, if it is one of the program and its signature is known; otherwise 8.
+priv fn result_width(g: Ground, to: u64) -> u32 {
+    let k = g.facts.function_at(to)
+    if k == ir.NONE || k.to_u64() >= g.facts.signs.len() { return 8 }
+    if g.shape.arm { let s = sign.ArmSign { word: g.facts.signs[k] }; return if s.known() && s.result() is .Integer { s.result_bytes() } else { 8 } }
+    let s = sign.Sign { word: g.facts.signs[k] }
+    if s.result() is .Integer { s.result_bytes() } else { 8 }
+}
+/// The called function has run.
+fn Machine.after_call(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log) {
+    let n = log.events.len() - 1
+    let s = g.shape
+    let first = s.general / 8
+    for i in 0..s.count { let k = first + i; if s.lost(k) { m.narrow[i] = 8; let v = w.left(n, k); m.regs.w[k] = v; m.mem.notes.push((left_key(n, k), v)) } }
+    // Only what the called function can give (answers.blood): set behind all the others.
+    let few = !g.shape.arm && (for x in sites.answers { if x.to == log.events[n].target { break true } } else { false })
+    // RAX above what the called function gives, as its own machine code says: a register that it may change, like the others.
+    if w.junk != 0 && !few { let wide = result_width(g, log.events[n].target); if wide < 8 { m.regs.w[first] = (m.regs.w[first] & ones(wide)) | (w.unset(left_key(n, first)) & ~ones(wide)) } }
+    for k in s.flags { if k != 0 { m.regs.w[k] = w.left(n, k) } }
+    for k in m.lost { let k = k.to_u64(); m.regs.w[k] = w.left(n, k); if k < s.vectors / 8 + 2 { m.mem.notes.push((left_key(n, k), m.regs.w[k])) } }
+    if few { m.regs.w[first] = sites.answer(log.events[n].target, w.left(n, first)) }
+    // RAX and XMM0 are the result; whoever passes them on means it.
+    m.stale = s.left
+    m.consts = 0
+    m.nobody = m.nobody & s.kept
+    m.lanes = [8; 8]
+    m.tall = false
+    m.mem.epoch += 1
+    m.touched(w, g, sites, mut log)
+}
+/// Whether an address is one of a list of four, 0 being none.
+@inline
+pub fn one_of(v: [u64; 4], at: u64) -> bool { at != 0 && (at == v[0] || at == v[1] || at == v[2] || at == v[3]) }
+
+/// A call leaves its own return address in the frame, below everything that is in use. Who reads it later reads what nobody has put there on purpose.
+priv fn Machine.back(mut m: Machine, w: World, g: Ground, mut log: Log) {
+    if g.shape.arm { return }
+    let a = m.regs.get(0x20, 8)
+    if a & 7 != 0 { return }
+    let v = m.mem.read(w, g, a, 8)
+    if !in_frame(a) { if log.returns.len() < 64 { log.returns.push((a, v)) }; return }
+    for i in 0..m.returns.len() { if m.returns[i].0 == a { m.returns[i] = (a, v); return } }
+    if m.returns.len() < 16 { m.returns.push((a, v)) }
+}
+/// The registers of which `written` (`Sites.leaves`) says that a call leaves them alone, as bits like those of `Shape.bit`, but for all vectors.
+priv fn untouched(written: u32) -> u64 {
+    let b: u64 = 0
+    for r in 0..16u32 {
+        if (written >> r) & 1 == 0 && r != 4 { b = b | (1u64 << (if r < 8 { r } else { r + 8 })) }
+        if (written >> (16 + r)) & 1 == 0 { b = b | (1u64 << (32 + r)) }
+    }
+    b
+}
+/// The called function has run, and registers `same` hold what they held before.
+priv fn Machine.call_but(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log, same: u64) {
+    m.held.clear()
+    for i in 0..24u64 { m.held.push(m.regs.w[i]) }
+    for i in 0..128u64 { m.held.push(m.regs.w[g.shape.vectors / 8 + i]) }
+    let (narrow, stale, nobody, lanes) = (m.narrow, m.stale, m.nobody, m.lanes)
+    m.after_call(w, g, sites, mut log)
+    for i in 0..24u64 { if (same >> i) & 1 != 0 { m.regs.w[i] = m.held[i]; m.narrow[i] = narrow[i] } }
+    for i in 0..128u64 { if (same >> (32 + i / 8)) & 1 != 0 { m.regs.w[g.shape.vectors / 8 + i] = m.held[24 + i] } }
+    for i in 0..4u64 { if (same >> (32 + i)) & 1 != 0 { m.lanes[i] = lanes[i] } }
+    m.stale = (m.stale & ~same) | (stale & same)
+    m.nobody = (m.nobody & ~same) | (nobody & same)
+}
+/// Call `target`. `cell` is where the address came from, or 0. False if the run ends here.
+priv fn Machine.call(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log, at: u64, target: u64, cell: u64) -> bool {
+    let to = target
+    let through: u64 = 0
+    let b: [u8; 3] = [0, 0, 0]
+    if !g.shape.arm && g.has(target) { for i in 0..3u64 { b[i] = g.byte(target + i) } }
+    // `jmp rax`, or the stub that wants a hash and jumps on to that one.
+    if b[0] == 0xff && b[1] == 0xe0 || b[0] == 0x48 && b[1] == 0xff && b[2] == 0xe0 || b[0] == 0xff && b[1] == 0x25 && one_of(g.facts.dispatch, target) { through = target; to = m.regs.w[0] }
+    let quiet = one_of(g.facts.check, target) || ir.has_address(g.facts.probes, target)
+    m.event(w, g, mut log, CALL, at, to, quiet, through)
+    log.events[log.events.len() - 1].cell = cell
+    if quiet { m.back(w, g, mut log); return true }
+    m.show_behind(w, g, sites, mut log)
+    m.back(w, g, mut log)
+    if to < LEAST || to >= LIMIT { log.end = .Fault; log.fault = to; return false }
+    if ir.has_address(g.facts.dead, to) || cell != 0 && ir.has_address(g.facts.dead, cell) { log.end = .Gone; if m.throws.on { m.after_call(w, g, sites, mut log) }; return false }
+    // The one that checks the cookie of the stack leaves all registers but RCX as they are, and the result of a function stands in RAX by then.
+    let keeps = if g.facts.signs.is_empty() || g.facts.words { false } else { let k = g.facts.function_at(to); k != ir.NONE && (sign.Sign { word: g.facts.signs[k] }).keeps() }
+    if keeps { m.call_but(w, g, sites, mut log, 0xffff_00ff_fffd); return true }
+    for x in sites.leaves { if x.0 == to { m.call_but(w, g, sites, mut log, untouched(x.1)); return true } }
+    m.after_call(w, g, sites, mut log)
+    true
+}
+/// A locked operation on what is at `locked` is done, that of the instruction at `pc`.
+priv fn Machine.unlocked(mut m: Machine, w: World, g: Ground, mut log: Log, pc: u64, locked: u64) {
+    m.event(w, g, mut log, LOCKED, pc, locked, false, 0)
+    m.mem.epoch += 1
+    // Another thread changes it at once, every second time.
+    if locked == 0 || in_frame(locked) || mix(w.seed, m.mem.epoch.to_u64()) & 1 != 0 { return }
+    let key = memory_key(locked & ~7u64, m.mem.epoch)
+    let y = w.made(key)
+    log.effects.push((locked & ~7u64, 8, y))
+    m.mem.set(w, g, locked & ~7u64, y)
+    let n = log.events.len() - 1
+    log.events[n].effects.to = log.effects.len().to_u32()
+}
+/// A jump through a pointer to another function, with the frame taken down and the return address on top, is the end of this one, also where the C has no call for it: it may
+/// stand in an operation with a name, `shared_ptr::release_set(v)`. Going on inside of the other function would find its calls and miss them in the C (2af4fe0 of Bedrock).
+/// Not what a table of this function may lead to.
+priv fn Machine.leaves_by(mut m: Machine, w: World, g: Ground, to: u64) -> bool {
+    if g.shape.arm || m.entry_at != 0 || to < LEAST || to >= LIMIT || to >= m.own.from && to < m.own.to || g.has(to) && g.facts.function_at(to) == ir.NONE { return false }
+    let sp = m.regs.get(g.shape.sp, 8)
+    sp == g.shape.stack && m.mem.read(w, g, sp, 8) == BACK
+}
+/// A jump that the decompiler takes for a call and a return.
+priv fn Machine.tail(mut m: Machine, w: World, g: Ground, sites: Sites, mut log: Log, at: u64, target: u64, cell: u64) {
+    let sp = m.regs.get(g.shape.sp, 8)
+    // V8 puts the last argument on the stack and the return address on top of it again: `push [rsp]; mov [rsp+8], rax; jmp f`. That is a call and a return.
+    if sp != g.shape.stack && (g.shape.arm || m.mem.read(w, g, sp, 8) != BACK) { log.end = .Lost; log.why = "a jump out of the function with a frame"; log.jump = true; return }
+    if target > m.own.from && target < m.own.to { log.end = .Lost; log.why = "a jump inside the function is taken for a call"; return }
+    if !m.call(w, g, sites, mut log, at, target, cell) { return }
+    if !g.shape.arm { m.regs.set(0x20, 8, STACK + 8) }
+    m.event(w, g, mut log, RETURN, at, BACK, false, 0)
+    log.end = .Returned
+}
+/// Whether a jump goes where the entry of a table says that was read right before it: the entry is the distance from the table itself, or from the start of the program.
+/// 0: no; 1: yes; 2: yes, but it is no entry of the table. Compilers leave out the check if they know that a number cannot be, and the worlds here do not know.
+/// Notes which number chose the entry, so that `Aim` can try the others.
+@overflow(wrap)
+priv fn Machine.through_table(mut m: Machine, g: Ground, pc: u64, to: u64) -> u8 {
+    let base = to - m.entry
+    if m.entry_at == 0 || !g.has(base) && base != g.facts.base { return 0 }
+    let from = m.entry_at
+    m.entry_at = 0
+    let inside = to >= m.own.from && to < m.own.to
+    if base != g.facts.base {
+        // The table begins where it counts from. How many entries it has: up to the next thing that somebody refers to, and all of them lead into this function.
+        let next = g.facts.next_place(base + 1)
+        let most = if next > base { std.num.min((next - base) / 4, 1024) } else { 1024 }
+        let n: u64 = 0
+        while n < most { let t = base + extend((g.word((base + 4 * n) & ~7u64) >> (8 * ((base + 4 * n) & 4))) & 0xffff_ffff, 4); if t < m.own.from || t >= m.own.to { break }; n += 1 }
+        let x = if m.scaled_at == m.entry_pc { m.scaled } else { (from - base) >> 2 }
+        m.picks.push(Pick { made: m.mem.notes.len(), at: pc, x, size: 8, most: n })
+        if x >= n || from != base + 4 * x { return 2 }
+    } else {
+        // From the check in front, if there is one. Between it and the jump other flags are made (`add rax, rcx`), so it is kept by itself.
+        let x = m.below
+        if x.size != 0 { m.picks.push(Pick { made: m.mem.notes.len(), at: pc, x: x.a, size: x.size, most: x.b + 1 }) }
+        m.below = Compared {}
+    }
+    if !inside { return 2 }
+    m.cases.insert(to, 1)
+    1
+}
+/// ARM64: whether the entry that was read last belongs to the table of the jump at `pc`, as far as the index knows that table.
+priv fn Machine.in_table(mut m: Machine, g: Ground, pc: u64) -> bool {
+    let i = g.facts.library.switch_at(pc)
+    if i == ir.NONE { return true }
+    let s = g.facts.library.switches[i]
+    let from = m.entry_at
+    m.entry_at = 0
+    if from < s.table { return false }
+    let x = (from - s.table) / s.width.to_u64()
+    m.picks.push(Pick { made: m.mem.notes.len(), at: pc, x, size: 8, most: s.count.to_u64() })
+    x < s.count.to_u64()
+}
+/// `mov eax, 0x5c68; call probe; sub rsp, rax`: the frame itself, and no room.
+priv fn probed(g: Ground, pc: u64) -> bool { g.has(pc - 10) && g.byte(pc - 10) == 0xb8 && g.byte(pc - 5) == 0xe8 }
+priv const SILENT: u64 = 5000
+priv const LARGEST_ROOM: u64 = 0x1_0000
+/// An access in the frame at `a`, by operation `nth` of the instruction: STP goes to two places every time. What always goes to one place is a variable or a saved register, whether the C knows it or not; what goes to several counts from an object.
+priv fn Machine.wander(mut m: Machine, sites: Sites, pc: u64, nth: u32, a: u64, event: u64) {
+    // The room of `_alloca` is an object too.
+    for x in m.rooms { if a >= x.0 && a < x.1 { return } }
+    let key = pc | (nth.to_u64() << 48)
+    let was = m.spots.lookup(key) ?? 0
+    if was == 0 { m.spots.insert(key, a); return }
+    if was == a { return }
+    if was != 1 { m.spots.insert(key, 1) }
+    if m.past == 0 && sites.behind(a) == 0 { m.past = a; m.past_pc = pc; m.past_event = event; m.past_by = m.recent }
+}
+/// An access that goes to several places and meets a register that was saved for the caller, the cookie or the return address: no program does that, so a made-up number
+/// has led out of an object. No C can have the same there.
+priv fn Machine.trample(m: Machine, g: Ground, mut log: Log, pc: u64, nth: u32, a: u64, size: u32, arm: bool, x: Ins, load: bool) {
+    let known = (m.spots.lookup(pc | (nth.to_u64() << 48)) ?? 0) == 1
+    if !known && (!load || arm) { return }
+    let end = a + size.to_u64()
+    // ARM64 has the return address among the saved registers, and an argument there.
+    let hit = !arm && a < STACK + 8 && end > STACK
+    if !hit { for s in m.saved { if a < s + 8 && end > s { hit = true } } }
+    // It may have been elsewhere outside the frame only, or nowhere yet: `any->big() ? any->pointer : &any` goes to one place of the frame.
+    if hit && (known || !m.by_frame(g, x, nth)) { log.beyond = std.num.min(log.beyond, log.events.len()) }
+}
+/// Whether operation `nth`, counted from 1, of an instruction of x86 gets its address from rsp, rbp or r11 and a number, as what restores a saved register does.
+priv fn Machine.by_frame(m: Machine, g: Ground, x: Ins, nth: u32) -> bool {
+    let at = x.first + nth - 1
+    let load = m.code.ops[at]
+    let a = m.code.vars[load.first + load.outs.to_u32() + 1]
+    if a.space == g.register { return is_base(g, a) }
+    let by = false
+    for k in x.first..at {
+        let o = m.code.ops[k]
+        if o.outs == 0 { continue }
+        let to = m.code.vars[o.first]
+        if to.space != a.space || to.offset != a.offset { continue }
+        by = false
+        let v = o.first + o.outs.to_u32()
+        if o.code == ir.opc.COPY { by = is_base(g, m.code.vars[v]) }
+        if o.code == ir.opc.INT_ADD { let p = m.code.vars[v]; let q = m.code.vars[v + 1]; by = p.space == 0 && is_base(g, q) || q.space == 0 && is_base(g, p) }
+    }
+    by
+}
+priv fn is_base(g: Ground, v: sleigh.Var) -> bool { v.space == g.register && (v.offset == 0x20 || v.offset == 0x28 || v.offset == 0x98) }
+priv fn Machine.compared(mut m: Machine, a: u64, b: u64, size: u32, code: u8) { if (code == ir.opc.INT_LESS || code == ir.opc.INT_SBORROW) && b < 1024 && a <= b && b != 0 { m.below = Compared { a, b, size, code } }; m.recent[m.nth & 3] = Compared { a, b, size, code }; m.nth += 1 }
+
+/// Run the function at `entry` once.
+pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites: Sites, entry: u64, mut log: Log) {
+    log.events.clear()
+    log.snaps.clear()
+    log.words.clear()
+    log.rooms.clear()
+    log.effects.clear()
+    log.behind.clear()
+    log.end = .Cut
+    log.why.clear()
+    log.fault = 0
+    log.steps = 0
+    log.leans = 0xffff_ffff
+    m.leans = false
+    m.mem.reset()
+    m.wishes.clear()
+    m.rooms.clear()
+    m.spoke = 0
+    m.late.clear()
+    m.firsts.clear()
+    m.floats.clear()
+    m.run_no += 1
+    m.rounds_wanted = false
+    m.turns.clear()
+    m.turned = 0
+    m.picks.clear()
+    m.below = Compared {}
+    m.entry_at = 0
+    m.past = 0
+    log.beyond = 0xffff_ffff
+    log.jump = false
+    log.scanned = 0xffff_ffff
+    log.loose.clear()
+    log.returns.clear()
+    log.gone.clear()
+    m.path.clear()
+    m.nth = 0
+    let shape = g.shape
+    m.narrow = [8; 32]
+    m.kept = shape.kept
+    m.kept_wide = shape.kept_wide
+    m.saved.clear()
+    m.stale = 0
+    m.consts = 0
+    m.nobody = shape.nobodys
+    m.lanes = [8; 8]
+    m.tall = false
+    m.short.clear()
+    m.returns.clear()
+    m.lock_to = 0
+    m.lock_pc = 0
+    m.inside = 0
+    m.recent = [Compared {}, Compared {}, Compared {}, Compared {}]
+    for i in 0..shape.words { m.regs.w[i] = 0 }
+    let first = shape.general / 8
+    for i in 0..shape.count { if shape.arm || i < 8 || i >= 16 { let k = first + i; m.regs.w[k] = w.start(k); m.mem.notes.push((REGISTER | k, m.regs.w[k])) } }
+    if shape.arm { m.regs.w[shape.sp / 8] = shape.stack; for k in 0x200..0x400u64 { m.regs.w[k] = w.start(k) }; m.regs.w[shape.flags[0]] = w.start(shape.flags[0]) } else { for i in [34u64, 35, 64, 65, 530] { m.regs.w[i] = w.start(i) } }
+    for i in 0..128u64 { let k = shape.vectors / 8 + i; m.regs.w[k] = w.start(k); if i % (shape.step / 8) < 2 { m.mem.notes.push((REGISTER | k, m.regs.w[k])) } }
+    let pc = entry
+    let locked: u64 = 0
+    while log.steps < m.limit && log.steps < m.spoke + SILENT && log.events.len() < m.events {
+        log.at = pc
+        if m.lock_to != 0 && (pc < m.lock_from || pc >= m.lock_to) {
+            m.unlocked(w, g, mut log, m.lock_pc, locked)
+            m.lock_to = 0
+            m.lock_pc = 0
+            locked = 0
+        }
+        let x = m.ins[m.fetch(g, env, pc)]
+        if x.span != 0 && m.lock_to == 0 { m.lock_from = pc; m.lock_to = pc + x.span.to_u64(); locked = 0; if m.lock_pc == 0 { m.lock_pc = pc } }
+        if !x.ok { log.end = .Lost; log.why = "no instruction"; return }
+        let i = x.first
+        let next = x.next
+        m.taking = false
+        let scan = if x.scan == 0 { ~0u64 } else if x.scan <= 8 { (x.scan - 1).to_u64() } else { x.scan.to_u64() + 7 }
+        let kept = if x.scan != 0 { m.regs.w[scan] } else { 0 }
+        let stale = m.stale
+        let nobody = m.nobody
+        let consts = m.consts
+        if m.capture > 0 { m.take(shape, x) }
+        // An instruction without p-code still takes time.
+        if x.first == x.end { log.steps += 1 }
+        while i < x.end {
+            let o = m.code.ops[i]
+            let v = (o.first + o.outs.to_u32()).to_u64()
+            log.steps += 1
+            if m.leans && log.leans == 0xffff_ffff {
+                log.leans = log.events.len()
+                log.lean_reg = m.lean_reg
+                log.lean_at = pc
+                log.lean_to = 0
+                for e in log.events { if e.kind == CALL { log.lean_to = e.target } }
+            }
+            // A branch inside an instruction, such as `rep movsb`, can go round for ever.
+            if log.steps >= m.limit || log.steps >= m.spoke + SILENT { return }
+            i += 1
+            if m.tracing { let a = if o.code == ir.opc.LOAD || o.code == ir.opc.STORE { m.get(w, g, m.code.vars[v + 1]) } else { 0 }; m.path.push((pc, o.code, 0, a)) }
+            match o.code {
+                ir.opc.LOAD => {
+                    let a = m.get(w, g, m.code.vars[v + 1])
+                    let r = m.code.vars[o.first]
+                    if a < LEAST || a >= LIMIT { log.end = .Fault; log.fault = a; return }
+                    if locked == 0 { locked = a }
+                    if m.taking { m.touch(w, g, a, r.size) }
+                    if g.shape.arm && r.size <= 4 && g.has(a) { m.entry_at = a }
+                    else if r.size == 4 && (g.has(a) || m.scaled_at == pc) { m.entry_at = a; m.entry_pc = pc; m.entry = extend(m.mem.read(w, g, a, 4), 4) }
+                    if in_frame(a) { m.wander(sites, pc, i - x.first, a, log.events.len()); m.trample(g, mut log, pc, i - x.first, a, r.size, shape.arm, x, true); let k: u64 = 0; while k < r.size.to_u64() { m.own_reads.insert((a + k) & ~7u64, true); let t = m.mem.word(w, g, (a + k) & ~7u64); if a < shape.stack && ~t.2 & (if r.size < 8 { ones(r.size) << (8 * (a & 7)) } else { ~0u64 }) != 0 && log.loose.len() < 64 { log.loose.push((t.0, ~t.2)) }; for z in m.returns { if z.0 == (a + k) & ~7u64 && z.1 == t.0 && log.loose.len() < 64 { log.loose.push((t.0, ~0u64)) } }; k += 8 } }
+                    if r.size <= 8 { let y = m.mem.read(w, g, a, r.size); m.put(w, g, r, y) } else { let y = m.mem.read_wide(w, g, a, r.size); m.put_wide(w, g, r, y) }
+                }
+                ir.opc.STORE => {
+                    let a = m.get(w, g, m.code.vars[v + 1])
+                    let r = m.code.vars[v + 2]
+                    if a < LEAST || a >= LIMIT || g.has(a) { log.end = .Fault; log.fault = a; return }
+                    if locked == 0 { locked = a }
+                    if m.taking { m.touch(w, g, a, r.size) }
+                    if in_frame(a) {
+                        m.wander(sites, pc, i - x.first, a, log.events.len())
+                        m.trample(g, mut log, pc, i - x.first, a, r.size, shape.arm, x, false)
+                        m.note_saved(g, x, a, r.size)
+                        // The stack cookie with an address of the frame: only the check at the end reads it, and a name may stand for that.
+                        if r.size == 8 && g.facts.cookie != 0 && in_frame(m.get(w, g, r) ^ m.mem.read(w, g, g.facts.cookie, 8)) { m.saved.push(a) }
+                        // The same of Linux and Android, where nothing is mixed into it.
+                        if r.size == 8 && g.shape.thread != 0 && m.get(w, g, r) == m.mem.read(w, g, GS_BASE + 0x28, 8) { m.saved.push(a) }
+                    }
+                    if r.size <= 8 { let y = m.get(w, g, r); m.mem.write(w, g, a, r.size, y) } else { let y = m.get_wide(w, g, r); m.mem.write_wide(w, g, a, r.size, y) }
+                }
+                ir.opc.BRANCH | ir.opc.CBRANCH => {
+                    let t = m.code.vars[v]
+                    let takes = o.code == ir.opc.BRANCH || m.get(w, g, m.code.vars[v + 1]) != 0
+                    let away = t.space != 0
+                    // CSEL, CSET and CCMP choose within the instruction: worth trying both ways as well, as CMOV of x86 is, which leaves it.
+                    if o.code == ir.opc.CBRANCH && (away || shape.arm) {
+                        let old = m.cover.lookup(pc) ?? 0
+                        let now = m.reached(pc, old, takes, log.events.len()) | (if takes { 2u64 } else { 1 }) | (if m.at_limit() { 4u64 } else { 0 }) | (if m.signs_differ() { 8u64 } else { 0 }) | m.beside_limit()
+                        if m.rounds_wanted { m.note_turn(pc, takes) }
+                        if m.floats.len() < 24 { let l = m.recent[(m.nth + 3) & 3].code; if l == ir.opc.FLOAT_LESS || l == ir.opc.FLOAT_EQUAL { m.floats.push(Wish { at: pc, by: m.recent, made: m.mem.notes.len() }) } }
+                        if now & (SEEN | ABOVE | BELOW) != SEEN | ABOVE | BELOW && now & WISHED != WISHED && m.wishes.len() < 400 {
+                            now += WISH
+                            for way in [3 ^ (now & 3), 4 & ~now, 8 & ~now, ABOVE & ~now, BELOW & ~now] { if way != 0 { m.wishes.push(Wish { at: pc, last: ((m.nth + 3) & 3).to_u8(), way: way.to_u16(), by: m.recent, made: m.mem.notes.len() }) } }
+                        }
+                        if now != old { m.cover.insert(pc, now) }
+                    }
+                    if !takes { continue }
+                    if !away {
+                        let to = (i - 1).wrapping_add(t.offset.to_u32())
+                        if to < x.first || to > x.end { log.end = .Lost; log.why = "a jump out of an instruction"; return }
+                        i = to
+                        continue
+                    }
+                    if (sites.at(pc) is .Some(_)) || (t.offset < m.own.from || t.offset >= m.own.to) && sites.frees.contains(pc) { m.tail(w, g, sites, mut log, pc, t.offset, 0); return }
+                    next = if x.helps != 0 { x.helps } else { t.offset }
+                    i = x.end
+                }
+                ir.opc.BRANCHIND => {
+                    let t = m.get(w, g, m.code.vars[v])
+                    let cell = m.cell_of(g, x)
+                    if (sites.at(pc) is .Some(_)) || m.leaves_by(w, g, t) { m.tail(w, g, sites, mut log, pc, t, cell); return }
+                    if t < LEAST || t >= LIMIT { log.end = .Fault; log.fault = t; return }
+                    if g.shape.arm && !m.in_table(g, pc) { log.end = .Lost; log.why = "a jump table is read beside its entries"; return }
+                    if g.shape.arm { if t < m.own.from || t >= m.own.to { log.end = .Lost; log.why = "a jump table is read beside its entries"; return } }
+                    else if m.through_table(g, pc, t) == 2 { log.end = .Lost; log.why = "a jump table is read beside its entries"; return }
+                    next = t
+                    i = x.end
+                }
+                ir.opc.CALL if x.helps != 0 => { m.lock_pc = pc; m.inside = x.next; next = x.helps; i = x.end }
+                ir.opc.CALL | ir.opc.CALLIND => {
+                    let t = if o.code == ir.opc.CALL { m.code.vars[v].offset } else { m.get(w, g, m.code.vars[v]) }
+                    let back = m.call(w, g, sites, mut log, pc, t, if o.code == ir.opc.CALL { 0 } else { m.cell_of(g, x) })
+                    if !back && !(m.throws.on && log.end is .Gone && log.events[log.events.len() - 1].target == m.throws.thrower) { return }
+                    if m.throws.on && !log.events[log.events.len() - 1].quiet {
+                        let to = m.raises(w, g, env, mut log, x.next, !back)
+                        if to != 0 { log.end = .Cut; next = to; i = x.end; continue }
+                    }
+                    if !back { return }
+                    if !g.shape.arm { m.regs.set(0x20, 8, m.regs.get(0x20, 8) + 8) }
+                }
+                ir.opc.RETURN => {
+                    let t = m.get(w, g, m.code.vars[v])
+                    if m.throws.on && t == RUNTIME {
+                        next = m.goes_on(w, g, env)
+                        if next == 0 { log.end = .Lost; log.why = "a handler that does not say where the function goes on"; return }
+                        i = x.end
+                        continue
+                    }
+                    if m.inside != 0 && t == m.inside { next = t; m.inside = 0; i = x.end; continue }
+                    if t != BACK || m.regs.get(g.shape.sp, 8) != g.shape.stack + (if g.shape.arm { 0u64 } else { 8 }) { log.end = .Lost; log.why = "a return to somewhere else"; return }
+                    m.event(w, g, mut log, RETURN, pc, t, false, 0)
+                    log.end = .Returned
+                    return
+                }
+                ir.opc.CALLOTHER => {
+                    let which = m.code.vars[v].offset
+                    let class = if which < m.classes.len() { m.classes[which] } else { EVENT }
+                    if class == NOTHING || m.lock_to != 0 && o.outs == 0 { continue }
+                    if class == LOCK { locked = 0; continue }
+                    if class == UNLOCK {
+                        if m.taking { m.taken(w, g, x, x.next) }
+                        // Memory at a fixed address is a place and not a LOAD.
+                        if locked == 0 { locked = m.cell_of_any(g, x) }
+                        m.unlocked(w, g, mut log, pc, locked)
+                        continue
+                    }
+                    let ins: [Value; 5] = [Value {}, Value {}, Value {}, Value {}, Value {}]
+                    let texts = class == PURE && m.forms[which] & COMPARE != 0
+                    let n = std.num.min(o.ins.to_u64() - 1, if texts { 5 } else { 4 })
+                    for j in 0..n { ins[j] = m.get_wide(w, g, m.code.vars[v + 1 + j]) }
+                    if class != PURE || o.outs == 0 {
+                        m.event(w, g, mut log, OTHER, pc, which, false, 0)
+                        if class == TRAP { log.end = .Trapped; return }
+                    }
+                    if o.outs != 0 {
+                        let r = m.code.vars[o.first]
+                        if class == PURE && m.forms[which] == 0 { let k = 0x10000 + which; let old = m.unknown.lookup(k) ?? 0; m.unknown.insert(k, old + 1) }
+                        let y = if class == PURE { pure(which, m.forms[which], ins[0..n], r.size) } else { some(which ^ (log.events.len() << 32) ^ w.seed, ins[0..0], r.size) }
+                        m.put_wide(w, g, r, y)
+                        if texts { m.set_text_flags(compare_operands(m.forms[which], ins[0..n])) }
+                    }
+                }
+                _ => {
+                    let r = m.code.vars[o.first]
+                    let a = m.code.vars[v]
+                    let b = if o.ins > 1 { m.code.vars[v + 1] } else { sleigh.Var {} }
+                    // `x ^ x` does not depend on x, nor do `x | -1` and `x & 0`.
+                    let before = m.leans
+                    let same = o.ins > 1 && (a.space == b.space && a.offset == b.offset && a.size == b.size && (o.code == ir.opc.INT_XOR || o.code == ir.opc.INT_SUB)
+                        || b.space == 0 && a.size <= 8 && (o.code == ir.opc.INT_OR && b.offset & ones(a.size) == ones(a.size) || o.code == ir.opc.INT_AND && b.offset & ones(a.size) == 0))
+                    if r.size <= 8 && a.size <= 8 && b.size <= 8 {
+                        let p = m.get(w, g, a)
+                        let q = if o.ins > 1 { m.get(w, g, b) } else { 0 }
+                        // Moving it does not set it.
+                        let moved = m.nobody != 0 && (o.code == ir.opc.COPY || o.code == ir.opc.INT_ZEXT) && a.size >= 4 && r.size >= 4 && a.space == g.register && g.shape.position(a.offset) < g.shape.count && a.offset & 7 == 0 && r.space == a.space && g.shape.position(r.offset) < g.shape.count && r.offset & 7 == 0 && m.nobody & g.shape.bit(a.offset) != 0
+                        match o.code { ir.opc.INT_LESS | ir.opc.INT_SBORROW | ir.opc.INT_AND | ir.opc.FLOAT_LESS | ir.opc.FLOAT_EQUAL | ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => m.note_compared(p, q, a.size, o.code), _ => {} }
+                        // ARM64 asks for a sign with TBZ of the highest bit: a comparison with 0.
+                        if shape.arm && o.code == ir.opc.INT_RIGHT && a.size >= 4 && q == (8 * a.size - 1).to_u64() { m.note_compared(p, 0, a.size, ir.opc.INT_SBORROW) }
+                        if o.code == ir.opc.INT_MULT && q == 4 && r.size == 8 { m.scaled = p; m.scaled_at = pc }
+                        if !g.shape.arm && (o.code == ir.opc.INT_DIV || o.code == ir.opc.INT_SDIV) && r.size > 1 && !fits_half(Value.of(small(o.code, r.size, a.size, b.size, p, q) ?? 0), r.size, o.code == ir.opc.INT_SDIV) { log.end = .Trapped; return }
+                        let y = small(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { log.end = .Trapped; return }; m.guess(o.code, a.size, p, q, r.size).w[0] } }
+                        m.put(w, g, r, y)
+                        if o.code == ir.opc.INT_SUB && r.offset == g.shape.sp && a.offset == g.shape.sp && b.space != 0 && r.space == a.space && r.space == b.space && !probed(g, pc) {
+                            // Nobody makes a room of gigabytes: ask for a small one, and go no further with this.
+                            if q > LARGEST_ROOM { m.note_compared(q, 0x40, a.size, ir.opc.INT_LESS); m.wishes.push(Wish { at: pc, last: ((m.nth + 3) & 3).to_u8(), way: 1, by: m.recent, made: m.mem.notes.len() }); log.end = .Lost; log.why = "a room of ${hex(q)} bytes on the stack"; return }
+                            log.rooms.push((q, y))
+                            m.rooms.push((y, y + q))
+                        }
+                        if moved { m.nobody = m.nobody | g.shape.bit(r.offset) }
+                        // `mov eax, 63`, `xor eax, eax`: the function's own number.
+                        if r.space == g.register && r.size >= 4 && (a.space == 0 && (o.code == ir.opc.COPY || o.code == ir.opc.INT_ZEXT) || same) { let k = g.shape.position(r.offset); if k < g.shape.count { m.consts = m.consts | 1u64 << k } }
+                    } else {
+                        let p = m.get_wide(w, g, a)
+                        let q = if o.ins > 1 { m.get_wide(w, g, b) } else { Value {} }
+                        let y = wide(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { log.end = .Trapped; return }; m.miss(o.code, a.size); some(1000 + o.code.to_u64(), [p, q], r.size) } }
+                        if !g.shape.arm && (o.code == ir.opc.INT_DIV || o.code == ir.opc.INT_SDIV) && r.size == 16 && !fits_half(y, r.size, o.code == ir.opc.INT_SDIV) { log.end = .Trapped; return }
+                        m.put_wide(w, g, r, y)
+                    }
+                    if same { m.leans = before }
+                }
+            }
+        }
+        if x.halves != 0 { for r in 0..4u64 { if (x.halves >> r.to_u32()) & 1 != 0 { m.regs.w[r] = m.regs.w[r] & 0xffff_ffff } } }
+        // `xgetbv`: the state that this processor has, whatever ECX asks for, on both sides.
+        if x.halves == 5 && g.byte(pc) == 0x0f && g.byte(pc + 1) == 1 { let v = w.start(0x600 / 8); m.regs.w[0] = v & 0xffff_ffff; m.regs.w[2] = v >> 32 }
+        if m.taking { m.taken(w, g, x, next) }
+        // A scan of 0 leaves the register as it was: AMD says so, Intel's do so, and clang relies on it (`mov eax, 63; bsr eax, r8d` for a count of zeros).
+        if x.scan != 0 && m.regs.get(0x206, 1) != 0 {
+            m.regs.w[scan] = kept
+            let made = kept & 0xffff_ffff
+            // Unless the function has put a number there for just that.
+            if made > 0x100 && made != 0xffff_ffff || (consts >> scan.to_u32()) & 1 == 0 || ((stale | nobody) >> scan.to_u32()) & 1 != 0 { log.scanned = std.num.min(log.scanned, log.events.len()) }
+            m.stale = stale
+            m.consts = consts
+            // What the caller had there is there still, also if it is a small number (1227850 of node.exe).
+            m.nobody = nobody
+        }
+        pc = next
+    }
+}
+/// The flags behind one of them, which the description leaves as they were.
+fn Machine.set_text_flags(mut m: Machine, f: Found) {
+    let zero = f.second < f.count
+    let sign = f.first < f.count
+    for x in [(0x200u64, f.bits != 0), (0x202, false), (0x204, false), (0x206, zero), (0x207, sign), (0x20b, f.bits & 1 != 0)] { m.regs.set(x.0, 1, if x.1 { 1 } else { 0 }) }
+}
+/// `div` and `idiv` divide twice as many bytes as the register for the quotient has. If it does not fit, the processor stops as if for 0. Not so ARM64, where both have one size.
+fn fits_half(y: Value, size: u32, signed: bool) -> bool {
+    let h = size / 2
+    if h == 8 { return y.w[1] == (if signed && y.w[0] >> 63 != 0 { ~0u64 } else { 0 }) }
+    let low = y.w[0] & ones(h)
+    y.w[0] & ones(size) == (if signed { extend(low, h) & ones(size) } else { low })
+}
+/// Whether the last comparison was one of equal values, or there was none that has a limit.
+priv fn Machine.at_limit(m: Machine) -> bool {
+    // The flags that follow from it are noted behind it.
+    for i in 1..5u64 {
+        if m.nth < i { return true }
+        let x = m.recent[(m.nth - i) & 3]
+        if x.code == ir.opc.INT_LESS || x.code == ir.opc.INT_SBORROW || x.code == ir.opc.FLOAT_LESS { return x.a == x.b }
+    }
+    true
+}
+/// Whether the highest bits of what was compared last are not the same: only then does it matter whether the comparison has a sign. True if there was none.
+/// Whether the first side of the last comparison was one above the second, or one below. Where there is none that has a limit, or one with a point, nobody need try.
+@overflow(wrap)
+priv fn Machine.beside_limit(m: Machine) -> u64 {
+    for i in 1..5u64 {
+        if m.nth < i { break }
+        let x = m.recent[(m.nth - i) & 3]
+        if x.code == ir.opc.INT_LESS || x.code == ir.opc.INT_SBORROW { let d = (x.a - x.b) & ones(x.size); return if d == 1 { ABOVE } else if d == ones(x.size) { BELOW } else { 0 } }
+        if x.code == ir.opc.FLOAT_LESS { break }
+    }
+    ABOVE | BELOW
+}
+priv fn Machine.signs_differ(m: Machine) -> bool {
+    for i in 1..5u64 {
+        if m.nth < i { return true }
+        let x = m.recent[(m.nth - i) & 3]
+        if x.code == ir.opc.INT_LESS || x.code == ir.opc.INT_SBORROW { return ((x.a ^ x.b) >> (8 * x.size - 1).to_u64()) & 1 != 0 }
+        // `test x, x`. The parity flag is made with INT_AND too, of the result and 0xff.
+        if x.code == ir.opc.INT_AND && x.a == x.b { return (x.a >> (8 * x.size - 1).to_u64()) & 1 != 0 }
+    }
+    true
+}
+@inline
+priv fn Machine.note_compared(mut m: Machine, a: u64, b: u64, size: u32, code: u8) {
+    // Flags compared with 0 say nothing new.
+    if size == 1 && code != ir.opc.INT_LESS && code != ir.opc.INT_SBORROW && code != ir.opc.INT_AND { return }
+    if m.nth > 0 { let last = m.recent[(m.nth - 1) & 3]; if last.a == a && last.b == b && last.size == size { return } }
+    m.compared(a, b, size, code)
+}
+priv fn Machine.miss(mut m: Machine, code: u8, size: u32) { let k = code.to_u64() << 8 | size.to_u64(); let n = if m.unknown.lookup(k) is .Some(c) { c } else { 0u64 }; m.unknown.insert(k, n + 1) }
+priv fn Machine.guess(mut m: Machine, code: u8, size: u32, a: u64, b: u64, out: u32) -> Value { m.miss(code, size); some(1000 + code.to_u64(), [Value.of(a), Value.of(b)], out) }
+/// The first place of the program's memory that an instruction names, or 0.
+priv fn Machine.cell_of_any(m: Machine, g: Ground, x: Ins) -> u64 {
+    for i in x.first..x.end { let o = m.code.ops[i]; for j in 0..o.ins.to_u32() + o.outs.to_u32() { let v = m.code.vars[o.first + j]; if v.space == g.code { return v.offset } } }
+    0
+}
+/// The place in the import table that an instruction reads, or 0.
+priv fn Machine.cell_of(m: Machine, g: Ground, x: Ins) -> u64 {
+    for i in x.first..x.end { let o = m.code.ops[i]; for j in 0..o.ins.to_u32() { let v = m.code.vars[o.first + o.outs.to_u32() + j]; if v.space == g.code && v.size == 8 { return v.offset } } }
+    0
+}

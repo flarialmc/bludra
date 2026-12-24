@@ -1,0 +1,450 @@
+namespace print
+
+// Questions about the function and the program. All of the printer's reading of symbols, unions, comments, strings, jump
+// tables and calling conventions is in this file, so that it can follow when those change. Nothing here changes the
+// function: what Ghidra computes when it is first asked for and then keeps is computed here each time it is out of date.
+// Ported from the getters in variable.cc, varnode.cc, type.cc, database.cc, jumptable.cc, stringmanage.cc and userop.cc.
+
+/// The number that a constant has in the function's `share.Trail`, 0 for none. The compiler knows that it is 0 while nobody records.
+@inline(always)
+fn number_of(fd: ir.Fd, vn: u32) -> u32 { fd.value_number(vn) }
+/// The value of a constant for which there will be a mark, so that nobody has to ask for it.
+@inline(always)
+fn marked_value(fd: ir.Fd, vn: u32) -> u64 { fd.vars[vn].passed_on() }
+
+fn bad(why: str) -> ir.Lowlevel { ir.Lowlevel { why: why.clone() } }
+
+// ---- Types of varnodes
+
+/// `Varnode::getHigh`.
+@inline
+fn high_of(fd: ir.Fd, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let h = fd.high(vn)
+    if h == ir.NONE { fail bad("Requesting non-existent high-level") }
+    h
+}
+
+/// `HighVariable::getType`.
+@inline
+fn high_type(fd: ir.Fd, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let h = high_of(fd, vn)?
+    if fd.highs[h].highflags & (ir.hf.TYPEDIRTY | ir.hf.TYPE_FINALIZED) != ir.hf.TYPEDIRTY { return fd.highs[h].ty }
+    stale_type(fd, h)
+}
+
+priv fn stale_type(fd: ir.Fd, h: u32) -> u32 {
+    let vars = fd.highs[h].vars
+    let rep = vars[0]
+    for i in 1..vars.len() {
+        let vn = vars[i]
+        let lock = fd.vars[vn].is_type_lock()
+        if fd.vars[rep].is_type_lock() != lock { if lock { rep = vn } }
+        else if fd.types.order_formal(fd.ty(vn), fd.ty(rep)) < 0 { rep = vn }
+    }
+    let ty = fd.ty(rep)
+    let t = fd.types.at(ty)
+    if !t.has(types.T_HAS_STRIPPED) { return ty }
+    if t.meta == types.TYPE_PARTIALUNION || t.meta == types.TYPE_PARTIALSTRUCT {
+        let s = fd.highs[h].symbol
+        if s != ir.NONE && fd.highs[h].symbol_offset != -1 {
+            let whole = fd.types.at(symbol(fd, s).ty).meta
+            if whole == types.TYPE_STRUCT || whole == types.TYPE_UNION || whole == types.TYPE_ARRAY { return ty }
+        }
+    } else if t.has(types.T_ENUM) && vars.len() == 1 && fd.vars[vars[0]].is_constant() { return ty }
+    t.stripped
+}
+
+/// `getHighTypeReadFacing`: the type of `vn` where `op` reads it.
+@inline
+fn type_read(fd: ir.Fd, vn: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let ty = high_type(fd, vn)?
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return ty }
+    find_resolve(fd, ty, op, slot_of(fd, op, vn))
+}
+/// `getHighTypeDefFacing`: the type of `vn` where it is written.
+@inline
+fn type_def(fd: ir.Fd, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let ty = high_type(fd, vn)?
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return ty }
+    find_resolve(fd, ty, fd.vars[vn].def, -1)
+}
+/// `getTypeReadFacing` and `getTypeDefFacing`: of the varnode itself.
+fn own_type_read(fd: ir.Fd, vn: u32, op: u32) -> u32 {
+    let ty = fd.ty(vn)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { find_resolve(fd, ty, op, slot_of(fd, op, vn)) } else { ty }
+}
+fn own_type_def(fd: ir.Fd, vn: u32) -> u32 {
+    let ty = fd.ty(vn)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { find_resolve(fd, ty, fd.vars[vn].def, -1) } else { ty }
+}
+@inline
+fn slot_of(fd: ir.Fd, op: u32, vn: u32) -> i32 { fd.get_slot(op, vn).to_i32() }
+
+/// The same three for quick.blood: `NONE` where they fail.
+@inline
+fn known_high_type(fd: ir.Fd, vn: u32) -> u32 {
+    let h = fd.high(vn)
+    if h == ir.NONE { return ir.NONE }
+    let x = fd.highs[h]
+    if x.highflags & (ir.hf.TYPEDIRTY | ir.hf.TYPE_FINALIZED) != ir.hf.TYPEDIRTY { x.ty } else { stale_type(fd, h) }
+}
+@inline
+fn type_in(fd: ir.Fd, vn: u32, op: u32) -> u32 {
+    let ty = known_high_type(fd, vn)
+    if ty == ir.NONE || !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { ty } else { find_resolve(fd, ty, op, slot_of(fd, op, vn)) }
+}
+@inline
+fn type_out(fd: ir.Fd, op: u32) -> u32 {
+    let ty = known_high_type(fd, fd.ops[op].out)
+    if ty == ir.NONE || !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { ty } else { find_resolve(fd, ty, op, -1) }
+}
+/// Is some space of the program big endian?
+fn any_big(fd: ir.Fd) -> bool {
+    for s in fd.spaces { if s.flags & ir.sf.BIG_ENDIAN != 0 { return true } }
+    false
+}
+
+// ---- Unions
+
+/// `getUnionResolution`: what was decided about a union where `op` uses it.
+fn union_resolution(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> Option<ir.UnionChoice> {
+    if fd.unions.len() == 0 || op == ir.NONE { return .None }
+    let t = fd.types.at(ty)
+    let encoding = slot
+    let id = t.id
+    if t.meta == types.TYPE_PTR {
+        id = fd.types.at(t.elem).id
+        encoding += 0x1000
+    } else if t.meta == types.TYPE_PARTIALUNION { id = fd.types.at(t.parent).id }
+    let i = fd.union_choice(id, encoding, op)
+    if i == ir.NONE { .None } else { .Some(fd.unions[i]) }
+}
+/// `getUnionField`: the same, if the choice has the size of the union.
+fn union_field(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> Option<ir.UnionChoice> {
+    if union_resolution(fd, ty, op, slot) is .Some(u) && fd.types.at(ty).size == fd.types.at(u.resolved).size { return .Some(u) }
+    .None
+}
+
+/// `Datatype::findResolve`: the type that `ty` stands for in this use.
+fn find_resolve(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> u32 {
+    let t = fd.types.at(ty)
+    let other = match t.kind {
+        .Pointer | .PointerRel => if fd.types.at(t.elem).meta == types.TYPE_UNION { ty } else { return ty },
+        .Array => t.elem,
+        .Struct => if t.fields.is_empty() { return ty } else { t.fields[0].ty },
+        .Union => ty,
+        .PartialUnion => t.stripped,
+        _ => return ty,
+    }
+    if union_field(fd, ty, op, slot) is .Some(u) { u.resolved } else { other }
+}
+
+/// A field, by the type it is in and its position there, and an offset into it.
+@derive(Copy)
+struct FieldAt { holder: u32, field: u32, off: i64 }
+
+/// `Datatype::findTruncation`: the field that holds `size` bytes from `off`.
+@overflow(wrap)
+fn find_truncation(fd: ir.Fd, ty: u32, off: i64, size: i32, op: u32, slot: i32) -> Option<FieldAt> {
+    let t = fd.types.at(ty)
+    match t.kind {
+        .Struct => if fd.types.field_holding(ty, off, size) is .Some(r) { return .Some(FieldAt { holder: ty, field: r.0, off: r.1 }) },
+        .Union => if union_resolution(fd, ty, op, slot) is .Some(u) && u.field >= 0 {
+            let x = t.fields[u.field.to_u32()]
+            let left = off - x.offset.to_i64()
+            if left + size.to_i64() <= fd.types.at(x.ty).size.to_i64() { return .Some(FieldAt { holder: ty, field: u.field.to_u32(), off: left }) }
+        },
+        .PartialUnion => return find_truncation(fd, t.parent, off + t.offset.to_i64(), size, op, slot),
+        _ => {}
+    }
+    .None
+}
+
+// ---- Symbols of varnodes
+
+/// `HighVariable::getSymbol` and `getSymbolOffset`. The offset is -1 if the variable is all of the symbol.
+@inline
+fn high_symbol(fd: ir.Fd, vn: u32) -> (u32, i32) fails { ir.Lowlevel } {
+    let h = high_of(fd, vn)?
+    if fd.highs[h].highflags & ir.hf.SYMBOLDIRTY == 0 { return (fd.highs[h].symbol, fd.highs[h].symbol_offset) }
+    stale_symbol(fd, h)
+}
+
+@overflow(wrap)
+fn stale_symbol(fd: ir.Fd, h: u32) -> (u32, i32) {
+    let old = fd.highs[h].symbol_offset
+    for vn in fd.highs[h].vars {
+        let e = fd.symbol(vn)
+        if e == ir.NONE { continue }
+        let x = entry_at(fd, e)
+        let s = x.symbol
+        let v = fd.vars[vn]
+        if v.is_proto_partial() && fd.highs[h].piece != ir.NONE {
+            let p = fd.highs[h].piece
+            return (s, fd.merge.pieces[p].offset + fd.merge.groups[fd.merge.pieces[p].group].symbol_offset)
+        }
+        if x.is_dynamic() || symbol(fd, s).category == EQUATE { return (s, -1) }
+        let size = fd.types.at(symbol(fd, s).ty).size
+        if size.to_u32() == v.size && x.space == v.space && x.offset == v.off(fd) && !x.piece { return (s, -1) }
+        // `Address::overlapJoin`, where both are in the same ordinary space.
+        let dist = v.off(fd) - x.offset
+        return (s, (if x.space != v.space || dist >= size.to_u64() { -1 } else { dist.to_i32() }) + x.piece_at)
+    }
+    (ir.NONE, old)
+}
+
+/// `HighVariable::getSymbolEntry`.
+fn high_entry(fd: ir.Fd, vn: u32, s: u32) -> u32 {
+    let h = fd.high(vn)
+    for v in fd.highs[h].vars {
+        let e = fd.symbol(v)
+        if e != ir.NONE && entry_at(fd, e).symbol == s { return e }
+    }
+    ir.NONE
+}
+
+/// `HighVariable::getNameRepresentative`.
+fn name_representative(fd: ir.Fd, vn: u32) -> u32 {
+    let h = fd.high(vn)
+    if fd.highs[h].highflags & ir.hf.NAMEREPDIRTY == 0 { return fd.highs[h].name_rep }
+    let vars = fd.highs[h].vars
+    let rep = vars[0]
+    for i in 1..vars.len() { if better_name(fd, rep, vars[i]) { rep = vars[i] } }
+    rep
+}
+/// `compareName`: should `b` name the variable rather than `a`?
+priv fn better_name(fd: ir.Fd, a: u32, b: u32) -> bool {
+    let v = fd.vars[a]
+    let w = fd.vars[b]
+    if v.is_name_lock() { return false }
+    if w.is_name_lock() { return true }
+    if v.is_unaffected() != w.is_unaffected() { return w.is_unaffected() }
+    if v.is_persist() != w.is_persist() { return w.is_persist() }
+    if v.is_input() != w.is_input() { return w.is_input() }
+    if v.is_addr_tied() != w.is_addr_tied() { return w.is_addr_tied() }
+    if v.is_proto_partial() != w.is_proto_partial() { return w.is_proto_partial() }
+    let inner = fd.spaces[v.space].kind == ir.sk.INTERNAL
+    if inner != (fd.spaces[w.space].kind == ir.sk.INTERNAL) { return inner }
+    if v.is_written() != w.is_written() { return w.is_written() }
+    v.is_written() && w.def < v.def
+}
+
+// ---- The symbol table
+
+const EQUATE: i32 = symbols.cat.EQUATE
+
+/// A symbol and an entry, by number.
+@inline
+fn symbol(fd: ir.Fd, s: u32) -> view symbols.Symbol { fd.syms.symbol(fd.base, s) }
+@inline
+fn entry_at(fd: ir.Fd, e: u32) -> view symbols.Entry { fd.syms.entry(fd.base, e) }
+/// The name to print.
+@inline
+fn shown_name(fd: ir.Fd, s: u32) -> view str { fd.syms.display(fd.base, s) }
+
+@inline
+fn local_scope(fd: ir.Fd) -> u32 { fd.syms.local_scope() }
+@inline
+fn global_scope(fd: ir.Fd) -> u32 { fd.syms.global_scope() }
+/// Is the scope of the program, not of a function?
+fn is_global(fd: ir.Fd, scope: u32) -> bool { fd.syms.scope(fd.base, scope).owner is .Nobody }
+/// The name of the scope `up` levels above a symbol's.
+fn scope_name(fd: ir.Fd, s: u32, up: u32) -> view str {
+    let at = symbol(fd, s).scope
+    for i in 0..up { let _ = i; at = fd.syms.scope(fd.base, at).parent }
+    fd.syms.scope(fd.base, at).display
+}
+/// `Symbol::getResolutionDepth`: how many scopes have to be named to reach a symbol from `using`, or all if that is `NONE`.
+fn resolution_depth(fd: ir.Fd, s: u32, using: u32) -> u32 { fd.syms.resolution_depth(fd.base, s, using).to_u32() }
+
+/// `Scope::queryContainer`: the smallest entry around `size` bytes, seen from `scope`, or `NONE`.
+fn query_container(fd: ir.Fd, scope: u32, a: ir.Addr, size: u32, using: ir.Addr) -> u32 {
+    fd.syms.query_container(fd.base, scope, a.to_proto(), size.to_i32(), using.to_proto())
+}
+/// `Scope::isReadOnly`, for the global scope and one byte.
+fn is_read_only(fd: ir.Fd, a: ir.Addr) -> bool { fd.syms.is_read_only(fd.base, global_scope(fd), a.to_proto(), 1, proto.Addr {}) }
+/// The function at an address, as its symbol, or `NONE`. `queryFunction`.
+fn function_at(fd: ir.Fd, a: ir.Addr) -> u32 { fd.syms.query_function(fd.base, global_scope(fd), a.to_proto()) }
+/// `Funcdata::getSymbol` of the function at an address: also of one in a namespace, where `function_at` does not look.
+fn function_symbol(fd: ir.Fd, a: ir.Addr) -> u32 {
+    let here = fd.syms.scope(fd.base, local_scope(fd)).parent
+    let s = if here == ir.NONE { here } else { fd.syms.find_function(fd.base, here, a.to_proto()) }
+    if s != ir.NONE { return s }
+    let g = fd.syms.find_function(fd.base, global_scope(fd), a.to_proto())
+    if g != ir.NONE { return g }
+    for c in fd.syms.scopes_by_id(fd.base) {
+        let f = fd.syms.find_function(fd.base, c, a.to_proto())
+        if f != ir.NONE { return f }
+    }
+    ir.NONE
+}
+/// The name given to a place in the code, as its symbol, or `NONE`. `queryCodeLabel`.
+fn label_at(fd: ir.Fd, scope: u32, a: ir.Addr) -> u32 { fd.syms.query_label(fd.base, scope, a.to_proto()) }
+
+/// The first entry of a scope in Ghidra's order: by space and address, then the dynamic ones. `next_entry` leads on.
+fn first_entry(fd: ir.Fd, scope: u32) -> u32 { entry_from(fd, scope, 0) }
+fn next_entry(fd: ir.Fd, scope: u32, e: u32) -> u32 {
+    let n = fd.syms.next_in(fd.base, e)
+    if n != ir.NONE || entry_at(fd, e).is_dynamic() { n } else { entry_from(fd, scope, entry_at(fd, e).space + 1) }
+}
+/// The first one in the spaces from `space` on.
+priv fn entry_from(fd: ir.Fd, scope: u32, space: u32) -> u32 {
+    let there = fd.syms.spaces_of(fd.base, scope)
+    let at = space
+    if at < 63 {
+        let left = there & (std.u64.MAX << at.to_u64())
+        at = left.trailing_zeros().to_u32()
+        while at < 63 {
+            let e = fd.syms.first_in(fd.base, scope, at)
+            if e != ir.NONE { return e }
+            left = left & (left - 1)
+            at = left.trailing_zeros().to_u32()
+        }
+    }
+    if there >> 63 != 0 { while at < fd.spaces.len().to_u32() { let e = fd.syms.first_in(fd.base, scope, at); if e != ir.NONE { return e }; at += 1 } }
+    fd.syms.first_dynamic(fd.base, scope)
+}
+/// Scopes directly inside another, in order of their ids.
+fn child_scopes(fd: ir.Fd, scope: u32) -> Vec<u32> { fd.syms.children(fd.base, scope) }
+/// `Symbol::getMapEntryPosition`.
+fn entry_position(fd: ir.Fd, e: u32) -> i32 { fd.syms.entry_position(fd.base, fd.types, entry_at(fd, e).symbol, e) }
+
+// ---- Pointers to the symbol table
+
+/// `TypeSpacebase::getAddress`: where a constant offset from the base of a space leads.
+@overflow(wrap)
+fn spacebase_address(fd: ir.Fd, ty: u32, off: u64) -> ir.Addr {
+    let space = fd.types.at(ty).space
+    ir.Addr { space, offset: wrap_offset(fd, space, off * fd.spaces[space].word_size.to_u64()) }
+}
+@overflow(wrap)
+fn wrap_offset(fd: ir.Fd, space: u32, off: u64) -> u64 {
+    let highest = fd.spaces[space].highest
+    if off <= highest { off } else { off % (highest + 1) }
+}
+/// `Datatype::getSubType`, for every type. Of a spacebase: the type of the symbol at `off`.
+@overflow(wrap)
+fn sub_type(fd: ir.Fd, ty: u32, off: i64) -> (u32, i64) {
+    let t = fd.types.at(ty)
+    if !(t.kind is .Spacebase) {
+        let s = fd.types.sub_type(ty, off)
+        return (s.ty, s.off)
+    }
+    let a = spacebase_address(fd, ty, off.to_u64() / fd.spaces[t.space].word_size.to_u64())
+    let scope = fd.syms.scope_by_id(fd.base, t.scope)
+    let e = query_container(fd, scope, a, 1, ir.Addr {})
+    if e == ir.NONE { return (ir.NONE, if fd.syms.owns(fd.base, scope, a.to_proto(), 1) { 0 } else { off }) }
+    let x = entry_at(fd, e)
+    (symbol(fd, x.symbol).ty, (a.offset - x.offset).to_i64() + x.piece_at.to_i64())
+}
+
+// ---- Jump tables
+
+/// Which entries of `Jump.block2addr` lead to a basic block: the first, and how many.
+fn labels_of(fd: ir.Fd, jump: u32, basic: u32) -> (u64, u64) fails { ir.Lowlevel } {
+    let from = fd.ops[fd.jumps[jump].op].block
+    let position: i32 = -1
+    for e in fd.blocks[basic].ins { if e.block == from { position = e.reverse.to_i32(); break } }
+    if position < 0 { fail bad("Requested block, not in jumptable") }
+    let list = fd.jumps[jump].block2addr
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi { let mid = (lo + hi) / 2; if list[mid].0 < position { lo = mid + 1 } else { hi = mid } }
+    let end = lo
+    while end < list.len() && list[end].0 == position { end += 1 }
+    (lo, end - lo)
+}
+@inline
+fn label_value(fd: ir.Fd, jump: u32, i: u64) -> u64 fails { ir.Lowlevel } {
+    if i >= fd.jumps[jump].block2addr.len() { fail bad("Could not get jumptable index for block") }
+    fd.jumps[jump].labels[fd.jumps[jump].block2addr[i].1.to_u32()]
+}
+
+// ---- User operations
+
+const STRING_DATA: u64 = 0x1000_0000
+const VOLATILE_READ: u64 = 0x1000_0001
+const VOLATILE_WRITE: u64 = 0x1000_0002
+
+/// How a user operation prints; `UserPcodeOp::getDisplay`.
+@derive(Copy, Eq)
+enum Display { Call, Assignment, Nothing, String, Caught }
+
+fn display_of(env: ir.Env, index: u64) -> Display {
+    if index == STRING_DATA { return .String }
+    if index == ir.eh.CAUGHT { return .Caught }
+    if env.arch.volatile_calls { return .Call }
+    if index == VOLATILE_READ { .Nothing } else if index == VOLATILE_WRITE { .Assignment } else { .Call }
+}
+/// What a handler caught, as an expression: its name, and whether that needs a `&`.
+fn caught_name(fd: ir.Fd, op: u32) -> (str, bool) {
+    let k = fd.vars[fd.input(op, 1)].off(fd)
+    if k < fd.tries.caught.len() && fd.tries.caught[k].name.len() > 0 { (fd.tries.caught[k].name.clone(), fd.tries.caught[k].address) } else { ("caught_exception()", false) }
+}
+/// `getOperatorName`.
+fn userop_name(fd: ir.Fd, env: ir.Env, op: u32, mut out: std.bytes.Bytes) {
+    let index = fd.vars[fd.input(op, 0)].off(fd)
+    if index < env.arch.userops.len() { out.push_str(env.arch.userops[index].name); return }
+    let size: u32 = 0
+    if index == STRING_DATA { out.push_str("stringdata") }
+    else if index == VOLATILE_READ {
+        out.push_str(if env.arch.volatile_read.len() > 0 { env.arch.volatile_read } else { "read_volatile" })
+        if fd.ops[op].out == ir.NONE { return }
+        size = fd.vars[fd.ops[op].out].size
+    }
+    else if index == VOLATILE_WRITE {
+        out.push_str(if env.arch.volatile_write.len() > 0 { env.arch.volatile_write } else { "write_volatile" })
+        if fd.num_input(op) < 3 { return }
+        size = fd.vars[fd.input(op, 2)].size
+    }
+    else if index == 0x1000_0003 { out.push_str("builtin_memcpy") }
+    else if index == 0x1000_0004 { out.push_str("builtin_strncpy") }
+    else if index == 0x1000_0005 { out.push_str("builtin_wcsncpy") }
+    else if ir.idiom.is_one(index) { ir.idiom.push_name(index, mut out) }
+    else if ir.packed.is_one(index) { ir.packed.push_name(index, mut out) }
+    else { out.push_str(ir.own_name(index)) }
+    if size > 0 {
+        out.push_byte('_')
+        out.push_u64(size.to_u64())
+    }
+}
+/// How many inputs an op has that the C shows. Only operations that pkg/idioms made have more.
+fn shown_inputs(fd: ir.Fd, op: u32) -> u64 {
+    let n = fd.num_input(op)
+    if fd.ops[op].code != ir.opc.CALLOTHER { n } else { 1 + ir.idiom.shown(fd.vars[fd.input(op, 0)].off(fd), n - 1) }
+}
+/// `extractAnnotationSize`: how much of memory an annotation on this operation stands for.
+fn annotation_size(fd: ir.Fd, op: u32) -> u32 fails { ir.Lowlevel } {
+    let index = fd.vars[fd.input(op, 0)].off(fd)
+    if index == VOLATILE_READ { return if fd.ops[op].out == ir.NONE { 1 } else { fd.vars[fd.ops[op].out].size } }
+    if index == VOLATILE_WRITE { return fd.vars[fd.input(op, 2)].size }
+    fail bad("Unexpected annotation input for CALLOTHER")
+}
+
+// ---- Calling conventions
+
+/// `printModelInDecl` and `getModelName`: the convention to print in the declaration, or "".
+fn printed_model(fd: ir.Fd, env: ir.Env) -> view str {
+    let m = fd.proto.model
+    if m != ir.NONE && env.arch.models[m].printed { env.arch.models[m].name } else { "" }
+}
+
+/// `getRegisterName`: the register that holds `size` bytes from an address, as a position in `Machine.registers`.
+fn register_around(env: ir.Env, a: ir.Addr, size: u32) -> u32 {
+    let regs = env.arch.machine.registers
+    let at = proto.Loc { space: a.space, offset: a.offset, size }
+    let lo: u64 = 0
+    let hi = regs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if at.before(regs[mid].0) { hi = mid } else { lo = mid + 1 } }
+    let base: u64 = 0
+    let first = true
+    while lo > 0 {
+        lo -= 1
+        let r = regs[lo].0
+        if r.space != a.space || (!first && r.offset != base) { return ir.NONE }
+        if r.offset + r.size.to_u64() >= a.offset + size.to_u64() { return lo.to_u32() }
+        base = r.offset
+        first = false
+    }
+    ir.NONE
+}

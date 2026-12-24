@@ -1,0 +1,270 @@
+namespace program
+
+// Where functions of ARM64 begin and end when nothing says so. Every instruction has 4 bytes, so code can be read from any place without
+// getting out of step, and the few instructions that matter are told apart by some bits: no p-code is needed.
+
+/// What an instruction does to the way through a function. `to` is where a branch goes, from the start of the program.
+@derive(Copy, Eq)
+pub enum Way { Next, Branch, Always, Call, Return, Jump, Trap, Near, None }
+
+const NOP: u32 = 0xd503_201f
+/// Behind functions that assemblers of their own wrote, V8's for one.
+const FILLED: u32 = 0xcccc_cccc
+
+@inline
+fn signed(v: u32, bits: u32) -> u32 { let s = 32 - bits; ((v << s).to_i32() >> s.to_i32()).to_u32() }
+
+/// `Near`: it takes an address close by (ADR), as jumps through tables do. `None`: no instruction has these bits.
+pub fn arm64_way(w: u32, rva: u32) -> (Way, u32) {
+    if w >> 26 == 5 { return (.Always, rva.wrapping_add(signed(w & 0x3ff_ffff, 26) << 2)) }
+    if w >> 26 == 0x25 { return (.Call, rva.wrapping_add(signed(w & 0x3ff_ffff, 26) << 2)) }
+    // B.cond, CBZ and CBNZ, TBZ and TBNZ.
+    if w & 0xff00_0000 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 { return (.Branch, rva.wrapping_add(signed((w >> 5) & 0x7_ffff, 19) << 2)) }
+    if w & 0x7e00_0000 == 0x3600_0000 { return (.Branch, rva.wrapping_add(signed((w >> 5) & 0x3fff, 14) << 2)) }
+    // BR, BLR, RET and their forms that check a signature.
+    if w >> 25 == 0x6b {
+        let k = (w >> 21) & 15
+        if k & 7 == 0 { return (.Jump, 0) }
+        if k & 7 == 1 { return (.Call, NONE) }
+        if k == 2 { return (.Return, 0) }
+        return (.Return, 0)
+    }
+    if w & 0xffe0_001f == 0xd420_0000 || w & 0xffe0_001f == 0xd440_0000 || w >> 16 == 0 { return (.Trap, 0) }
+    if w & 0x9f00_0000 == 0x1000_0000 { return (.Near, rva.wrapping_add(signed(((w >> 3) & 0x1f_fffc) | ((w >> 29) & 3), 21))) }
+    // Bits 25 to 28 say what group an instruction belongs to; these three have none, or matrices that programs do not use.
+    let group = (w >> 25) & 15
+    if group == 0 || group == 1 || group == 3 { return (.None, 0) }
+    (.Next, 0)
+}
+
+/// Whether a function begins like this: a landing pad, a signature, or room made on the stack.
+fn arm64_begins(w: u32) -> bool {
+    w == 0xd503_245f || w == 0xd503_24df || w == 0xd503_233f || w == 0xd503_237f || w & 0xffc0_03ff == 0xd100_03ff && w != 0xd100_03ff
+        || w & 0xffc0_03e0 == 0xa980_03e0 || w & 0xffe0_0fe0 == 0xf800_0fe0
+}
+
+/// How far the code at `rva` goes: up to an end that nothing jumps over. `starts` are places that belong to others, `far` is one that is known to belong
+/// to it, `dead` are functions that never come back. 0 if it is no code. `table`: it jumps to an address in a register.
+fn arm64_extent(b: [u8], rva: u32, limit: u32, starts: Set<u32>, dead: Set<u32>, far: u32) -> Extent {
+    let at: u32 = 0
+    let far = far
+    let table = false
+    // The last end that only a jump over it speaks against.
+    let ended: u32 = 0
+    while at < 0x40_0000 && at < limit - rva && at.to_u64() + 4 <= b.len() {
+        let here = rva + at
+        if at > 0 && at > far && starts.contains(here) { return Extent { size: at, table } }
+        let word = u32_at(b, at.to_u64())
+        let (way, to) = arm64_way(word, here)
+        if word == FILLED || way is .None { return Extent { size: ended, table, seen: at } }
+        at += 4
+        // What it jumps to further on is part of it, unless somebody else begins on the way.
+        if to > here && to < limit && !starts.contains(to) {
+            let own = if way is .Branch { to - rva < 0x40_0000 }
+                // The first case of a `switch` is right behind its jump. An address further on is that of something else.
+                else if way is .Near { to - here <= 64 }
+                // What the code in front of it runs into is no function of its own: a loop that begins with its condition.
+                // One that makes a frame behind an end is the next function, and this a call of it.
+                else if way is .Always { to - here < 0x1000 && at <= far && !next_one(b, to - rva, to, dead) || to - here < 0x1_0000 && runs_into(b, to - rva, to, dead) } else { false }
+            if own { far = std.num.max(far, to - rva) }
+        }
+        if way is .Jump { table = true }
+        if way is .Always | .Return | .Jump { ended = at }
+        if at <= far { continue }
+        if way is .Always | .Return | .Jump | .Trap { return Extent { size: at, table } }
+        if way is .Call && dead.contains(to) { return Extent { size: at, table } }
+        // A call that never comes back: another function begins right behind it.
+        if way is .Call && at.to_u64() + 4 <= b.len() && arm64_begins(u32_at(b, at.to_u64())) { return Extent { size: at, table } }
+    }
+    // It goes on into what is known to be another one: the last thing is a call that never comes back.
+    if ended != 0 || arm64_begins(u32_at(b, 0)) { return Extent { size: at, table } }
+    Extent { falls: far == 0 && rva + at == limit, seen: at }
+}
+fn next_one(b: [u8], at: u32, rva: u32, dead: Set<u32>) -> bool { at.to_u64() + 4 <= b.len() && arm64_begins(u32_at(b, at.to_u64())) && !runs_into(b, at, rva, dead) }
+
+/// Whether the instruction in front of `at` goes on there.
+fn runs_into(b: [u8], at: u32, rva: u32, dead: Set<u32>) -> bool {
+    if at < 4 || at.to_u64() > b.len() { return false }
+    let w = u32_at(b, at.to_u64() - 4)
+    if w == FILLED || w == NOP { return false }
+    let (way, to) = arm64_way(w, rva - 4)
+    match way { .Next | .Branch | .Near => true, .Call => !dead.contains(to), _ => false }
+}
+
+/// Which of `places`, sorted, never come back, if no function is longer than up to the next one. `dead` has those that are known from their names.
+/// One that calls or jumps to one of these at its end and returns nowhere is one too.
+fn arm64_dead(m: Image, d: [u8], places: [u32], mut dead: Set<u32>) {
+    let left: Vec<u32> = []
+    for i in 0..places.len() { if !dead.contains(places[i]) { left.push(i.to_u32()) } }
+    for _ in 0..16 {
+        let again: Vec<u32> = []
+        let more = false
+        for i in left {
+            let rva = places[i]
+            let limit = if i.to_u64() + 1 < places.len() { places[i.to_u64() + 1] } else { NONE }
+            match never_back(m.bytes(d, rva), rva, limit, dead) { 0 => {}, 1 => again.push(i), _ => { let _ = dead.insert(rva); more = true } }
+        }
+        if !more { break }
+        left = move again
+    }
+}
+/// 0: it returns. 1: it goes on somewhere that is not known to be dead. 2: it never comes back.
+fn never_back(b: [u8], rva: u32, limit: u32, dead: Set<u32>) -> u8 {
+    let at: u32 = 0
+    let far: u32 = 0
+    let open = false
+    while at < 0x1_0000 && at < limit - rva && at.to_u64() + 4 <= b.len() {
+        let here = rva + at
+        let w = u32_at(b, at.to_u64())
+        let (way, to) = arm64_way(w, here)
+        at += 4
+        if way is .Return | .Jump { return 0 }
+        if way is .None || w == FILLED { return 1 }
+        if (way is .Branch | .Always) && !dead.contains(to) { if to < rva || to >= limit { open = true } else { far = std.num.max(far, to - rva) } }
+        if at <= far { continue }
+        if way is .Always | .Trap || way is .Call && dead.contains(to) { return if open { 1 } else { 2 } }
+    }
+    1
+}
+
+/// One bit for each word of the program.
+struct Marks { v: Vec<u64> }
+fn Marks.new(m: Image) -> Marks { Marks { v: Vec.filled((m.end / 256 + 1).to_u64(), 0u64) } }
+@inline
+fn Marks.has(k: Marks, rva: u32) -> bool { let i = (rva >> 8).to_u64(); i < k.v.len() && (k.v[i] >> ((rva >> 2) & 63).to_u64()) & 1 != 0 }
+/// True if it was not there.
+@inline
+fn Marks.add(mut k: Marks, rva: u32) -> bool { if k.has(rva) { return false }; let i = (rva >> 8).to_u64(); if i < k.v.len() { k.v[i] = k.v[i] | (1u64 << ((rva >> 2) & 63).to_u64()) }; true }
+
+/// Whom nobody expects back: where another function begins right behind a call, that never returns. One place can be an accident if there are many others.
+fn arm64_expected(m: Image, d: [u8], starts: Set<u32>, mut dead: Set<u32>) {
+    let first = Marks.new(m)
+    starts.for_each { x => let _ = first.add(x) }
+    let hit = Marks.new(m)
+    let some: Vec<u32> = []
+    let all: Map<u32, u32> = Map.new()
+    for round in 0..2 {
+        for s in m.sections {
+            if s.flags & EXECUTE == 0 { continue }
+            let b = m.bytes(d, s.rva)
+            let at: u64 = 0
+            while at + 8 <= b.len() {
+                let w = u32_at(b, at)
+                at += 4
+                if w >> 26 != 0x25 { continue }
+                let here = s.rva + at.to_u32()
+                let (_, to) = arm64_way(w, here - 4)
+                if round == 0 { if first.has(here) { some.push(to); let _ = hit.add(to) } }
+                else if hit.has(to) { all.insert(to, (all.lookup(to) ?? 0) + 1) }
+            }
+        }
+    }
+    some.sort_unstable()
+    let k: u64 = 0
+    while k < some.len() {
+        let e = k
+        while e < some.len() && some[e] == some[k] { e += 1 }
+        let sites = all.lookup(some[k]) ?? 0
+        if e - k >= 2 && (e - k) * 20 >= sites.to_u64() || sites <= 4 { let _ = dead.insert(some[k]) }
+        k = e
+    }
+}
+
+/// Where functions begin in code without unwind data: what is called there, and pointers in data to places that nothing runs into.
+fn arm64_starts(m: Image, d: [u8], known: [(u32, u32)], pointers: [(u32, u32)], mut starts: Set<u32>, mut wanted: Vec<u32>) {
+    let k: u64 = 0
+    let seen = Marks.new(m)
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { continue }
+        let b = m.bytes(d, s.rva)
+        let end = s.rva + (b.len() & ~3u64).to_u32()
+        let at = s.rva
+        while at < end {
+            while k < known.len() && known[k].0 + known[k].1 <= at { k += 1 }
+            if k < known.len() && known[k].0 <= at { at = known[k].0 + known[k].1; continue }
+            let limit = if k < known.len() { std.num.min(known[k].0, end) } else { end }
+            while at < limit {
+                let w = u32_at(b, (at - s.rva).to_u64())
+                if w >> 26 == 0x25 {
+                    let (_, to) = arm64_way(w, at)
+                    if seen.add(to) && m.is_code(to) && !inside(known, to) && starts.insert(to) { wanted.push(to) }
+                }
+                at += 4
+            }
+        }
+    }
+    let none: Set<u32> = Set.new()
+    for (_, to) in pointers {
+        if to & 3 != 0 || !m.is_code(to) || starts.contains(to) || inside(known, to) { continue }
+        let k = m.section(to)
+        let b = m.bytes(d, m.sections[k].rva)
+        if !runs_into(b, to - m.sections[k].rva, to, none) || arm64_begins(u32_at(m.bytes(d, to), 0)) { let _ = starts.insert(to); wanted.push(to) }
+    }
+}
+
+/// Longer ones are not searched for tables to find where they end.
+const TOO_LONG: u32 = 0x4_0000
+
+/// `arm64_extent`, with the cases of a `switch`.
+fn whole_words<R: Rules>(mut w: Reach<R>, sla: sleigh.Sla, m: Image, d: [u8], rva: u32, limit: u32, starts: Set<u32>) -> Extent {
+    let b = m.bytes(d, rva)
+    let e = arm64_extent(b, rva, limit, starts, w.dead, 0)
+    let far: u32 = 0
+    for _ in 0..ROUNDS {
+        if !e.table || e.size == 0 || e.size > TOO_LONG { break }
+        w.function(sla, m, d, [], [(rva, e.size)])
+        let most = far
+        for x in w.jumps {
+            let t = Table { site: x.0, at: x.1, base: x.2, count: w.bound(w.step_at(x.0), x.3 >> NUMBERED), form: x.3 & ((1 << NUMBERED) - 1) }
+            let bytes = m.bytes(d, t.at)
+            let n = t.count
+            if n == LONGEST {
+                let k = Measure {}
+                while k.n < n { let to = t.goal(bytes, k.n); if to < rva || to > limit || to - rva >= 0x40_0000 || to & 3 != 0 || to != limit && starts.contains(to) { break }; if !k.add(!runs_into(b, to - rva, to, w.dead)) { break } }
+                n = k.length
+            }
+            for i in 0..n {
+                let to = t.goal(bytes, i)
+                if to < rva || to > limit || to - rva >= 0x40_0000 { break }
+                // The end of the function, for numbers that cannot come.
+                if to == limit { continue }
+                if starts.contains(to) { break }
+                if next_one(b, to - rva, to, w.dead) { continue }
+                most = std.num.max(most, to - rva)
+            }
+        }
+        if most <= far || most < e.size { break }
+        far = most
+        let next = arm64_extent(b, rva, limit, starts, w.dead, far)
+        if next.size <= e.size { break }
+        e = next
+    }
+    e
+}
+
+/// Code between functions that nothing mentions, in the gaps that `all` leaves, sorted. Each piece is behind a function or filling, and is code up to its end.
+fn arm64_rest<R: Rules>(mut w: Reach<R>, sla: sleigh.Sla, m: Image, d: [u8], all: [(u32, u32)], starts: Set<u32>, mut more: Vec<Function>) {
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { continue }
+        let b = m.bytes(d, s.rva)
+        let end = s.rva + (b.len() & ~3u64).to_u32()
+        let at = s.rva
+        let k: u64 = 0
+        while at < end {
+            while k < all.len() && all[k].0 + all[k].1 <= at { k += 1 }
+            if k < all.len() && all[k].0 <= at { at = all[k].0 + all[k].1; continue }
+            let limit = if k < all.len() { std.num.min(all[k].0, end) } else { end }
+            let x = u32_at(b, (at - s.rva).to_u64())
+            // Filling: zeros, NOP, traps.
+            if x == NOP || x == FILLED || x >> 16 == 0 || x & 0xffe0_001f == 0xd420_0000 { at += 4; continue }
+            let e = whole_words(mut w, sla, m, d, at, limit, starts)
+            if e.size == 0 {
+                // Constants in code are at multiples of 16, and so is what follows them.
+                at = (at + std.num.max(e.seen, 1) + 15) & ~15u32
+                continue
+            }
+            more.push(Function { rva: at, size: e.size, kind: LEAF })
+            at += e.size
+        }
+    }
+}

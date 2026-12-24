@@ -1,0 +1,121 @@
+namespace idioms
+
+// Static objects that are made when a function first runs, as compilers for Windows guard them:
+//
+//   if (epoch < guard) { header(&guard); if (guard == -1) { make the object; footer(&guard); } }       if (static_uninitialized(&guard)) { ... }
+//
+// The epoch is 4 bytes into the thread's storage: `*(int *)(*(long *)(*(long *)(GS + 0x58) + index * 8) + 4)`. That is the anchor: a function that
+// does not read GS has none.
+
+/// Collect the comparisons `epoch < x` from everything that is computed from GS + 0x58.
+fn Work.find_epochs(mut w: Work, fd: ir.Fd, env: ir.Env) {
+    if w.gs == ir.NONE { return }
+    // Each step: what may read the value, and how it goes on. Depth: +0x58, LOAD, +index * 8, LOAD, +4, LOAD, comparison.
+    w.walk.clear()
+    let gs = env.arch.machine.registers[w.gs].0
+    let start = fd.find_input(8, ir.Addr { space: gs.space, offset: gs.offset })
+    if start == ir.NONE { return }
+    let it = fd.begin_descend(start)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].code == ir.opc.INT_ADD && fd.vars[fd.input(op, 1)].is_value(fd, 0x58) { w.walk.push(fd.ops[op].out) }
+    }
+    // LOAD, then an addition that is not of 4, LOAD, + 4, LOAD.
+    for stage in 0..5u64 {
+        let n = w.walk.len()
+        for i in 0..n {
+            let r = fd.begin_descend(w.walk[i])
+            while r != ir.NONE {
+                let op = fd.reader(r)
+                r = fd.next_descend(r)
+                let o = fd.ops[op]
+                let fits = match stage {
+                    1 => o.code == ir.opc.INT_ADD || o.code == ir.opc.PTRADD,
+                    3 => o.code == ir.opc.INT_ADD && fd.vars[fd.input(op, 1)].is_value(fd, 4),
+                    _ => o.code == ir.opc.LOAD && (stage != 4 || fd.vars[o.out].size == 4),
+                }
+                if fits { w.walk.push(o.out) }
+            }
+        }
+        // The next step looks only at what this one found.
+        for i in n..w.walk.len() { w.walk[i - n] = w.walk[i] }
+        for i in 0..n { let _ = i; let _ = w.walk.try_pop() }
+        if w.walk.len() == 0 { return }
+    }
+    for vn in w.walk {
+        let r = fd.begin_descend(vn)
+        while r != ir.NONE {
+            let op = fd.reader(r)
+            r = fd.next_descend(r)
+            if fd.ops[op].code == ir.opc.INT_SLESS && fd.input(op, 0) == vn { note_branches(fd, fd.ops[op].out, mut w.epochs) }
+        }
+    }
+}
+
+/// `a` ends with the test of the epoch.
+fn Work.once(mut w: Work, mut fd: ir.Fd, env: ir.Env, a: u32) -> bool fails { ir.Lowlevel } {
+    let last = fd.block_last(a)
+    if last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH || fd.blocks[a].size_out() != 2 { return false }
+    let cond = fd.input(last, 1)
+    if !fd.vars[cond].is_written() || fd.ops[fd.vars[cond].def].code != ir.opc.INT_SLESS { return false }
+    let guard = fd.vars[fd.input(fd.vars[cond].def, 1)]
+    w.miss = 1
+    if guard.space != env.arch.machine.data || guard.size != 4 { return false }
+    let yes = !fd.ops[last].is_boolean_flip()
+    let h = if yes { fd.blocks[a].get_true_out() } else { fd.blocks[a].get_false_out() }
+    let no = if yes { fd.blocks[a].get_false_out() } else { fd.blocks[a].get_true_out() }
+    if h == no || !only_from(fd, h, a) || fd.blocks[h].size_out() != 2 { return false }
+    let (j, past) = beyond(fd, a, no)
+    // `h`: the call, and the guard compared with -1 again. Nothing else.
+    w.miss = 2
+    let call = ir.NONE
+    let end = fd.block_last(h)
+    if fd.ops[end].code != ir.opc.CBRANCH || !fd.vars[fd.input(end, 1)].is_written() { return false }
+    let again = fd.vars[fd.input(end, 1)].def
+    let op = fd.begin_op(h)
+    while op != end {
+        let o = fd.ops[op]
+        if o.code == ir.opc.CALL { if call != ir.NONE { return false }; call = op }
+        else if op != again && !is_passing(fd, op) && !(is_pure(o) && !fd.vars[o.out].is_addr_tied()) && !(o.code == ir.opc.INDIRECT && fd.space_kind(fd.vars[fd.input(op, 1)].space) == ir.sk.IOP) { return false }
+        op = fd.next_in_block(op)
+    }
+    if call == ir.NONE || fd.ops[call].out != ir.NONE || fd.num_input(call) < 2 { return false }
+    // The address of the guard: a number, or computed if the prototype has a type for it.
+    if !is_address_of(fd, env, fd.input(call, 1), guard) { return false }
+    w.miss = 3
+    let c = fd.ops[again].code
+    if (c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL) || !fd.vars[fd.input(again, 1)].is_value(fd, 0xffff_ffff) || fd.lone_descend(fd.ops[again].out) != end { return false }
+    let g = fd.vars[fd.input(again, 0)]
+    if g.space != guard.space || !g.has_offset_of(fd, guard) || g.size != 4 { return false }
+    // Both ways past the object lead to the same place, with the same values but for what the call may have changed.
+    let taken = (c == ir.opc.INT_EQUAL) != fd.ops[end].is_boolean_flip()
+    let other = if taken { fd.blocks[h].get_false_out() } else { fd.blocks[h].get_true_out() }
+    let (k, round) = beyond(fd, h, other)
+    if k != j { return false }
+    let (x, y) = (fd.blocks[j].get_in_index(past).to_u64(), fd.blocks[j].get_in_index(round).to_u64())
+    w.miss = 4
+    op = fd.begin_op(j)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        if before_call(fd, fd.input(op, x), ir.NONE) != before_call(fd, fd.input(op, y), call) { return false }
+        op = fd.next_in_block(op)
+    }
+    w.miss = 0
+    fd.delete_call_specs(call)
+    while fd.num_input(call) > 2 { let i = fd.num_input(call) - 1; let vn = fd.input(call, i); fd.op_remove_input(call, i); drop_value(mut fd, vn) }
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.ONCE), 0)?
+    let r = fd.new_unique_out(1, call)?
+    let _ = fd.update_type(r, fd.types.base(1, types.TYPE_BOOL))
+    let test_out = fd.input(end, 1)
+    let v = r
+    if c == ir.opc.INT_NOTEQUAL { v = fd.op_bool_negate(r, end, false)? }
+    fd.op_set_input(end, v, 1)?
+    drop_value(mut fd, test_out)
+    fd.remove_branch_quietly(a, fd.blocks[a].get_out_index(no).to_u64())?
+    drop_value(mut fd, cond)
+    if past != a { fd.remove_blocks_quietly([past])? }
+    let _ = w.join(mut fd, h)?
+    w.done(fd, ir.idiom.ONCE)
+    true
+}

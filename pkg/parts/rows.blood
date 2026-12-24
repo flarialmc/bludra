@@ -1,0 +1,177 @@
+namespace parts
+
+// Neighbouring writes to one variable on the stack are one write: docs/status/packed.md. Not in the original, which cuts a write wherever any access
+// anywhere in the function begins or ends.
+//
+//   x.f8._0_4_ = 0;  x.f8._4_1_ = 0;  x.f8._5_3_ = 0;                  x.f8 = 0;
+//   x = v;  x._0_4_ = SUB84(v, 0);  x._4_4_ = (uint)(v >> 0x20);       x = v;
+//
+// The parts stay in the graph as what they are, parts of the value that is written now, so whoever reads one finds it. A part that lies in its own
+// variable is not printed.
+
+/// A write of a constant, or of bytes `at` of value `from`.
+@derive(Copy)
+struct Bit { op: u32, off: u64, size: u32, from: u32 = ir.NONE, at: u64 = 0 }
+
+/// After all rules, before variables are merged. Gives how many rows there were.
+@overflow(wrap)
+pub fn join_rows(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let stack = env.arch.machine.stack
+    // Only blocks with two writes of less than 8 bytes. The plain list of varnodes is enough for that; asking for them in order of place costs far more.
+    w.small.clear()
+    w.rows.clear()
+    for i in 0..fd.vars.len() {
+        if fd.vars[i].space != stack || fd.vars[i].size >= 8 || !fd.vars[i].is_written() || !fd.vars[i].is_live() { continue }
+        let def = fd.vars[i].def
+        if fd.ops[def].code != ir.opc.COPY && fd.ops[def].code != ir.opc.SUBPIECE { continue }
+        let bl = fd.ops[def].block
+        if !w.small.contains(bl) { w.small.push(bl) } else if !w.rows.contains(bl) { w.rows.push(bl) }
+    }
+    let n: i32 = 0
+    for k in 0..w.rows.len() {
+        let bl = w.rows[k]
+        w.bits.clear()
+        let op = fd.begin_op(bl)
+        while op != ir.NONE {
+            let next = fd.next_in_block(op)
+            if a_bit(fd, op, stack) is .Some(b) {
+                let k = w.bit_over(b.off, b.size)
+                // What is there already, written again.
+                if k != ir.NONE && repeats(fd, w.bits[k], b) {
+                    let whole = fd.ops[w.bits[k].op].out
+                    if b.size == w.bits[k].size { fd.op_set_opcode(op, ir.opc.COPY); fd.op_set_all_input(op, [whole])? }
+                    else { fd.op_set_opcode(op, ir.opc.SUBPIECE); fd.op_set_all_input(op, [whole, fd.new_constant(4, b.off - w.bits[k].off)])? }
+                    n += 1
+                } else {
+                    if k != ir.NONE || (b.from != ir.NONE && fd.vars[b.from].space == stack && w.bit_over(fd.vars[b.from].off(fd), fd.vars[b.from].size) != ir.NONE) { n += w.join_bits(mut fd, env)?; w.bits.clear() }
+                    w.bits.push(b)
+                }
+            } else if w.bits.len() > 0 && !w.leaves_alone(fd, op, stack) { n += w.join_bits(mut fd, env)?; w.bits.clear() }
+            op = next
+        }
+        if w.bits.len() > 1 { n += w.join_bits(mut fd, env)? }
+    }
+    n
+}
+/// If an op writes a constant or a part of a value to the stack.
+@inline
+priv fn a_bit(fd: ir.Fd, op: u32, stack: u32) -> Option<Bit> {
+    let o = fd.ops[op]
+    if o.code != ir.opc.COPY && o.code != ir.opc.SUBPIECE { return .None }
+    let v = fd.vars[o.out]
+    if v.space != stack || !v.is_addr_tied() || v.size > 8 { return .None }
+    // Above the frame lie arguments and saved registers, where the layout makes no variables for us.
+    if v.off(fd) >> 63 == 0 { return .None }
+    let x = fd.input(op, 0)
+    if o.code == ir.opc.SUBPIECE { return .Some(Bit { op, off: v.off(fd), size: v.size, from: x, at: fd.vars[fd.input(op, 1)].off(fd) }) }
+    if fd.vars[x].is_constant() { return .Some(Bit { op, off: v.off(fd), size: v.size }) }
+    // A value on its way: which bytes of what.
+    if fd.vars[x].is_written() && !fd.vars[x].is_addr_tied() {
+        let d = fd.vars[x].def
+        if fd.ops[d].code == ir.opc.SUBPIECE { return .Some(Bit { op, off: v.off(fd), size: v.size, from: fd.input(d, 0), at: fd.vars[fd.input(d, 1)].off(fd) }) }
+    }
+    .Some(Bit { op, off: v.off(fd), size: v.size, from: x })
+}
+/// The write that shares a byte with a place, or `NONE`.
+@overflow(wrap)
+priv fn Work.bit_over(w: Work, off: u64, size: u32) -> u32 {
+    for k in 0..w.bits.len() { let b = w.bits[k]; if off - b.off < b.size.to_u64() || b.off - off < size.to_u64() { return k.to_u32() } }
+    ir.NONE
+}
+/// Whether `b` writes what `a` has written there.
+@overflow(wrap)
+priv fn repeats(fd: ir.Fd, a: Bit, b: Bit) -> bool {
+    let far = b.off - a.off
+    if far >= a.size.to_u64() || far + b.size.to_u64() > a.size.to_u64() || a.from != b.from { return false }
+    if a.from != ir.NONE { return b.at == a.at + far }
+    let ones = if b.size == 8 { std.u64.MAX } else { (1u64 << (8 * b.size)) - 1 }
+    (fd.vars[fd.input(a.op, 0)].off(fd) >> (8 * far)) & ones == fd.vars[fd.input(b.op, 0)].off(fd)
+}
+/// Whether the writes may be made before an op that stands between them: it only calculates, and with nothing that they write.
+priv fn Work.leaves_alone(w: Work, fd: ir.Fd, op: u32, stack: u32) -> bool {
+    let o = fd.ops[op]
+    if o.is_call() || o.is_marker() || o.is_branch() || o.code == ir.opc.LOAD || o.code == ir.opc.STORE || o.out == ir.NONE { return false }
+    let out = fd.vars[o.out]
+    if out.space == stack && w.bit_over(out.off(fd), out.size) != ir.NONE { return false }
+    for i in 0..fd.num_input(op) { let v = fd.vars[fd.input(op, i)]; if v.space == stack && w.bit_over(v.off(fd), v.size) != ir.NONE { return false } }
+    true
+}
+/// Join what lies side by side in one member of a variable. `bits` are writes of one block with nothing between them that minds, in order; none touches another.
+@overflow(wrap)
+priv fn Work.join_bits(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    if w.bits.len() < 2 { return 0 }
+    let stack = env.arch.machine.stack
+    let n: i32 = 0
+    let list = std.mem.take(mut w.bits)
+    list.sort_by { a, b => a.off.to_i64().cmp(b.off.to_i64()) }
+    let i: u64 = 0
+    while i < list.len() {
+        let j = i + 1
+        while j < list.len() && follows(fd, list[j - 1], list[j]) { j += 1 }
+        // One row; now cut where a member ends.
+        while i < j {
+            let end = member_end(fd, stack, list[i].off, list[i].size)
+            let k = i
+            let size: u32 = 0
+            while k < j && list[k].off - list[i].off + list[k].size.to_u64() <= end { size += list[k].size; k += 1 }
+            if k > i + 1 { if join_one(mut fd, env, list, i, k, size)? { n += 1 } }
+            i = if k > i { k } else { i + 1 }
+        }
+    }
+    w.bits = move list
+    w.bits.clear()
+    n
+}
+@overflow(wrap)
+priv fn follows(fd: ir.Fd, a: Bit, b: Bit) -> bool {
+    let _ = fd.flags
+    a.off + a.size.to_u64() == b.off && a.from == b.from && (a.from == ir.NONE || b.at == a.at + a.size.to_u64())
+}
+/// How many bytes from `off` on belong to the same member of a variable, 8 at most; 0 if there is no variable or the write does not lie in one member.
+@overflow(wrap)
+priv fn member_end(fd: ir.Fd, stack: u32, off: u64, size: u32) -> u64 {
+    let e = fd.syms.find_overlap(fd.base, fd.syms.local_scope(), proto.Addr { space: stack, offset: off }, size.to_i32())
+    if e == ir.NONE { return 0 }
+    let x = fd.syms.entry(fd.base, e)
+    let far = off - x.offset
+    if far >= x.size.to_u64() { return 0 }
+    let s = types.Sub { ty: fd.syms.symbol(fd.base, x.symbol).ty, off: far.to_i64() + x.piece_at.to_i64() }
+    let left = x.size.to_u64() - far
+    while s.ty != ir.NONE && (fd.types.at(s.ty).meta == types.TYPE_STRUCT || fd.types.at(s.ty).meta == types.TYPE_ARRAY) {
+        // Bytes that nobody knows: words of 8.
+        if fd.types.at(s.ty).meta == types.TYPE_ARRAY && fd.types.at(fd.types.at(s.ty).elem).size == 1 { return std.num.min(left, 8 - (s.off.to_u64() & 7)) }
+        s = fd.types.sub_type(s.ty, s.off)
+    }
+    if s.ty == ir.NONE { return std.num.min(left, 8 - (far & 7)) }
+    let whole = fd.types.at(s.ty).size.to_i64()
+    if whole > 8 { return std.num.min(left, 8 - (s.off.to_u64() & 7)) }
+    if s.off >= whole { 0 } else { (whole - s.off).to_u64() }
+}
+/// Make writes `i` up to `j` of `list` one write of `size` bytes in front of the first of them.
+priv fn join_one(mut fd: ir.Fd, env: ir.Env, list: Vec<Bit>, i: u64, j: u64, size: u32) -> bool fails { ir.Lowlevel } {
+    let first = list[i].op
+    for k in i + 1..j { if fd.compare_order(list[k].op, first) < 0 { first = list[k].op } }
+    let from = list[i].from
+    if from != ir.NONE && fd.vars[from].is_written() && fd.ops[fd.vars[from].def].block == fd.ops[first].block && fd.compare_order(first, fd.vars[from].def) <= 0 { return false }
+    let whole = from == ir.NONE || (list[i].at == 0 && fd.vars[from].size == size)
+    let op = fd.new_op(if whole { 1 } else { 2 }, fd.op_addr(first))
+    fd.op_set_opcode(op, if whole { ir.opc.COPY } else { ir.opc.SUBPIECE })
+    let out = fd.new_varnode_out(size, ir.Addr { space: env.arch.machine.stack, offset: list[i].off }, op)?
+    if from == ir.NONE {
+        let v: u64 = 0
+        for k in i..j { v |= fd.vars[fd.input(list[k].op, 0)].off(fd) << (8 * (list[k].off - list[i].off)) }
+        fd.op_set_input(op, fd.new_constant(size, v), 0)?
+    } else {
+        fd.op_set_input(op, from, 0)?
+        if !whole { fd.op_set_input(op, fd.new_constant(4, list[i].at), 1)? }
+    }
+    fd.op_insert_before(op, first)
+    fd.set_flags(out, ir.vf.ADDRTIED | ir.vf.MAPPED)
+    fd.note_tied(out)
+    for k in i..j {
+        let x = list[k].op
+        fd.op_set_opcode(x, ir.opc.SUBPIECE)
+        fd.op_set_all_input(x, [out, fd.new_constant(4, list[k].off - list[i].off)])?
+    }
+    true
+}

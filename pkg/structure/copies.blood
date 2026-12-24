@@ -1,0 +1,253 @@
+namespace structure
+
+// Short blocks that stand in the C twice, in place of a goto to them. Part of `ir.Better.gotos`, not Ghidra's.
+//
+//   if (a) { x = 1; goto L; }  ...  L: *p = 0; return x;            if (a) { x = 1; *p = 0; return x; }  ...
+//
+// Nothing changes in the flow graph or in the data flow: the structured graph has two copies of one block, and the printer writes its statements at both. That
+// is what the goto does. So it is right by itself, and nobody before the printer has to know.
+//
+// - A block is copied if it has no condition at its end, and few statements: `FLOW` if it goes on, `RETURN` in all from there to a return.
+// - It is not copied if it closes a loop, or leads to the head of one: `for` loops move statements out of such blocks.
+// - Copies that did not save a goto are taken back, and all of them if they cost more than `PRICE` statements for each goto saved.
+
+/// The most statements of one copy that goes on somewhere, and of one that ends the function, with the `return`.
+priv const FLOW: u32 = 2
+priv const RETURN: u32 = 4
+/// Statements that may be added for each goto less.
+priv const PRICE: u32 = 2
+/// No more blocks than this in a chain to a return.
+priv const CHAIN: u32 = 4
+
+/// A chain of blocks to copy: from `first` on, `len` blocks, each the only exit of the one before. The ways into it are `w.ways[from..end]`: blocks of the flow graph.
+@derive(Copy)
+struct Split { first: u32 = NO, len: u32 = 0, from: u32 = 0, end: u32 = 0, cost: u32 = 0, wasted: bool = false, last_copy: u32 = NO }
+
+/// Statements that a block of the flow graph shows, before anybody knows it exactly. A value without a statement of its own is read once, where it is made.
+fn statements(fd: ir.Fd, bl: u32) -> u32 {
+    let n: u32 = 0
+    let op = fd.begin_op(bl)
+    while op != NO {
+        let o = fd.ops[op]
+        if !o.is_marker() && !o.not_printed() {
+            if o.is_call() || o.code == ir.opc.STORE || o.code == ir.opc.RETURN { n += 1 }
+            // What a place holds, put there again: heritage does it with every global in front of a return. It is never written.
+            else if o.code == ir.opc.COPY && fd.vars[o.out].is_addr_tied() && fd.vars[o.out].is_same_place(fd, fd.vars[fd.input(op, 0)]) {}
+            else if o.out != NO { if fd.vars[o.out].is_addr_tied() || !fd.no_descend(o.out) && !stays_inside(fd, op) { n += 1 } }
+        }
+        op = fd.next_in_block(op)
+    }
+    n
+}
+/// The same, from `counts` if it is there.
+fn Work.shown(w: Work, fd: ir.Fd, bl: u32) -> u32 { if bl.to_u64() < w.counts.len() { w.counts[bl] } else { statements(fd, bl) } }
+/// Whether an empty block stands for all of a `try`: that is not short.
+priv fn is_try(fd: ir.Fd, bl: u32) -> bool { fd.tries.blocks.len() > 0 && fd.tries.block_at(bl) != ir.NONE }
+/// Whether `bl` may stand twice: it goes on to one place that is no head of a loop, or nowhere.
+priv fn may_copy(fd: ir.Fd, bl: u32) -> bool {
+    let b = fd.blocks[bl]
+    if b.outs.len() > 1 || b.ins.len() < 2 || is_try(fd, bl) { return false }
+    for e in b.ins { if (e.label & (ir.ef.BACK_EDGE | ir.ef.LOOP_EDGE)) != 0 { return false } }
+    if b.outs.len() == 1 {
+        if (b.outs[0].label & (ir.ef.BACK_EDGE | ir.ef.LOOP_EDGE | ir.ef.IRREDUCIBLE)) != 0 || b.outs[0].block == bl { return false }
+        for e in fd.blocks[b.outs[0].block].ins { if (e.label & (ir.ef.BACK_EDGE | ir.ef.LOOP_EDGE)) != 0 { return false } }
+    }
+    true
+}
+/// The chain to copy that begins at `bl`: up to a return if that is near, otherwise the block alone. `len` 0 if there is none.
+fn Work.chain(w: Work, fd: ir.Fd, bl: u32) -> Split {
+    if !may_copy(fd, bl) { return Split {} }
+    let n = w.shown(fd, bl)
+    let sum = n
+    let at = bl
+    let len: u32 = 1
+    while fd.blocks[at].outs.len() == 1 && sum <= RETURN && len < CHAIN {
+        let next = fd.blocks[at].outs[0].block
+        // A block that only this one leads to belongs to it anyway.
+        if fd.blocks[next].outs.len() > 1 || fd.blocks[next].ins.len() > 1 && !may_copy(fd, next) || is_try(fd, next) { break }
+        at = next
+        len += 1
+        sum += w.shown(fd, at)
+    }
+    if fd.blocks[at].outs.len() == 0 && sum <= RETURN { return Split { first: bl, len, cost: sum } }
+    if n <= FLOW { Split { first: bl, len: 1, cost: n } } else { Split {} }
+}
+
+/// Go through the gotos that are written below `bl` and note what could be copied for each.
+priv fn Work.find_splits_below(mut w: Work, fd: ir.Fd, bl: u32, s: Scope) {
+    let b = fd.blocks[bl]
+    let n = b.parts.len()
+    match b.kind {
+        .Plain | .Basic | .Copy | .Condition => {}
+        .Graph | .List => for i in 0..n { w.find_splits_below(fd, b.parts[i], Scope { next: if i + 1 == n { s.next } else { fd.get_front_leaf(b.parts[i + 1]) }, ..s }) },
+        .Goto | .IfGoto => {
+            let to = fd.get_front_leaf(b.target)
+            let plain = b.kind is .Goto
+            w.find_splits_below(fd, b.parts[0], Scope { next: if plain { to } else { NO }, ..s })
+            if to == s.leave || to == s.again || plain && to == s.next { return }
+            w.note_split(fd, bl, fd.blocks[to].copy_of)
+        }
+        .MultiGoto => w.find_splits_below(fd, b.parts[0], Scope { next: NO, ..s }),
+        .If | .IfElse | .IfNoExit => {
+            w.find_splits_below(fd, b.parts[0], Scope { next: NO, ..s })
+            for i in 1..n { w.find_splits_below(fd, b.parts[i], if b.kind is .IfNoExit && i == 1 { Scope { next: fd.get_front_leaf(b.parts[2]), ..s } } else { s }) }
+        }
+        .WhileDo => { let head = fd.get_front_leaf(b.parts[0]); w.find_splits_below(fd, b.parts[1], Scope { next: head, leave: s.next, again: head }) }
+        .DoWhile => w.find_splits_below(fd, b.parts[0], Scope { next: NO, leave: s.next, again: test_of(fd, bl) }),
+        .InfLoop => { let head = fd.get_front_leaf(b.parts[0]); w.find_splits_below(fd, b.parts[0], Scope { next: head, leave: s.next, again: head }) }
+        .Switch => {
+            w.find_splits_below(fd, b.parts[0], Scope { next: NO, ..s })
+            for c in b.cases { if c.goto_type == 0 { w.find_splits_below(fd, c.block, Scope { next: s.next, leave: s.next, again: s.again }) } }
+        }
+    }
+}
+/// The goto block `bl` leads to `to`: copy that, for all ways that leave from inside of `bl`.
+priv fn Work.note_split(mut w: Work, fd: ir.Fd, bl: u32, to: u32) {
+    let x = w.chain(fd, to)
+    if x.len != 0 { w.note_ways(fd, bl, to, x) }
+}
+/// Copy the chain `x`, which begins at `to`, for all ways there from inside of `bl`.
+fn Work.note_ways(mut w: Work, fd: ir.Fd, bl: u32, to: u32, move x: Split) {
+    x.from = w.ways.len().to_u32()
+    for e in fd.blocks[to].ins {
+        // Not from a switch, whose cases are found by their edges, and not from a block that is there twice itself.
+        if fd.blocks[e.block].outs.len() > 2 || w.is_copied(e.block) { continue }
+        let at = fd.blocks[e.block].copy_map
+        while at != NO && at != bl { at = fd.blocks[at].parent }
+        if at == bl && !w.is_way(e.block, to) { w.ways.push(e.block) }
+    }
+    x.end = w.ways.len().to_u32()
+    // One way in has to stay for the block itself.
+    let taken: u64 = (x.end - x.from).to_u64()
+    for y in w.copies_wanted { if y.first == to { taken += (y.end - y.from).to_u64() } }
+    if x.end == x.from || taken >= fd.blocks[to].ins.len() { w.ways.truncate(x.from.to_u64()); return }
+    w.copies_wanted.push(x)
+}
+/// Whether a way from `from` to `to` has its own copy already.
+priv fn Work.is_way(w: Work, from: u32, to: u32) -> bool {
+    for y in w.copies_wanted { if y.first == to { for k in y.from..y.end { if w.ways[k] == from { return true } } } }
+    false
+}
+priv fn Work.is_copied(w: Work, bl: u32) -> bool {
+    for x in w.copies_wanted { let at = x.first; let _ = at; if x.last_copy != NO && x.first == bl { return true } }
+    false
+}
+
+/// Put the copies into the graph that `Net.load` has just made.
+fn Work.make_copies(mut w: Work, mut g: Graph, fd: ir.Fd) {
+    let wanted = std.mem.take(mut w.copies_wanted)
+    for x in mut wanted {
+        x.last_copy = NO
+        let to = fd.blocks[x.first].index.to_u32()
+        let before = NO
+        let old = to
+        for k in 0..x.len {
+            let me = g.places.len().to_u32()
+            let p = g.places[old]
+            if k == 0 {
+                // Those who lead to the block, but one of them at least has to stay.
+                let some = false
+                for i in x.from..x.end {
+                    let from = fd.blocks[w.ways[i]].index.to_u32()
+                    let e = find_out(g.places, g.arcs, from, to)
+                    if e == NO || g.places[from].twice || g.places[to].ins < 2 { continue }
+                    if !some { some = true; w.add_copy(mut g, me, p) }
+                    unlink_in(mut g.places, mut g.arcs, e)
+                    link_in(mut g.places, mut g.arcs, e, me)
+                }
+                if !some { break }
+            } else {
+                w.add_copy(mut g, me, p)
+                let e = w.new_arc(mut g)
+                g.arcs[e] = ir.Arc { from: before, label: g.arcs[g.places[w.net.flow_place(fd, before)].first_out].label, label_in: g.arcs[g.places[w.net.flow_place(fd, before)].first_out].label_in, to: me }
+                g.places[before].first_out = e
+                g.places[before].last_out = e
+                g.places[before].outs = 1
+                link_in(mut g.places, mut g.arcs, e, me)
+            }
+            x.last_copy = me
+            before = me
+            if p.outs == 0 { break }
+            old = g.arcs[p.first_out].to
+        }
+        if x.last_copy == NO { continue }
+        let end = g.places[w.net.flow_place(fd, before)]
+        if end.outs == 1 {
+            // It goes on where the block itself does.
+            let a = g.arcs[end.first_out]
+            let e = w.new_arc(mut g)
+            g.arcs[e] = ir.Arc { from: before, label: a.label, label_in: a.label_in, to: a.to }
+            g.places[before].first_out = e
+            g.places[before].last_out = e
+            g.places[before].outs = 1
+            link_in(mut g.places, mut g.arcs, e, a.to)
+        }
+    }
+    w.copies_wanted = move wanted
+}
+/// The place of the block that the place `p` is a copy of.
+priv fn Net.flow_place(g: Net, fd: ir.Fd, p: u32) -> u32 { fd.blocks[g.flow[p]].index.to_u32() }
+priv fn Work.add_copy(mut w: Work, mut g: Graph, me: u32, p: Place) {
+    // A number of its own: `Fd.scope_break` knows blocks by it.
+    g.places.push(Place { flags: p.flags, index: me.to_i32(), block: me, at: me, up: me })
+    w.net.flow.push(w.net.flow[p.block])
+    w.net.list.push(me)
+    w.net.kept.push(ir.Kept {})
+    w.net.copies += 1
+}
+priv fn Work.new_arc(mut w: Work, mut g: Graph) -> u32 {
+    let e = w.net.used
+    w.net.used += 1
+    w.make_room(mut g)
+    e
+}
+
+/// Copy short blocks where that saves gotos. `way` is how the graph is structured, `best` how it looks now. The structure that is there at the end is the best.
+fn Work.copy_short_blocks(mut w: Work, mut fd: ir.Fd, max_ref: u32, way: u64, mut best: Looks) -> i32 fails { ir.Lowlevel } {
+    let done: i32 = 0
+    for round in 0..3u32 {
+        let _ = round
+        if best.gotos == 0 { break }
+        let had = w.copies_wanted.len()
+        let had_ways = w.ways.len()
+        w.find_splits_below(fd, fd.structure, Scope {})
+        if w.copies_wanted.len() == had { break }
+        w.hold()
+        let now = w.with_copies(mut fd, max_ref, way)?
+        // What still needs a goto behind it has gained nothing.
+        let wasted = false
+        for i in had..w.copies_wanted.len() {
+            let x = w.copies_wanted[i]
+            w.copies_wanted[i].wasted = x.last_copy == NO || w.needs_goto(fd, fd.layout_copy(x.last_copy))
+            if w.copies_wanted[i].wasted { wasted = true }
+        }
+        if wasted {
+            let k = had
+            for i in had..w.copies_wanted.len() { if !w.copies_wanted[i].wasted { w.copies_wanted[k] = w.copies_wanted[i]; k += 1 } }
+            w.copies_wanted.truncate(k)
+            now = w.with_copies(mut fd, max_ref, way)?
+        }
+        let cost: u32 = 0
+        for i in had..w.copies_wanted.len() { cost += w.copies_wanted[i].cost }
+        if now.gotos < best.gotos && cost <= PRICE * (best.gotos - now.gotos) && now.cost() < best.cost() { best = now; done += 1; continue }
+        w.copies_wanted.truncate(had)
+        w.ways.truncate(had_ways)
+        w.put_back(mut fd)
+        break
+    }
+    done
+}
+fn Work.with_copies(mut w: Work, mut fd: ir.Fd, max_ref: u32, way: u64) -> Looks fails { ir.Lowlevel } {
+    w.turn_back(mut fd, 0)
+    let _ = w.one_way(mut fd, max_ref, way)?
+    w.looks(fd)
+}
+/// Whether the copy `leaf` of the structured graph ends in a goto that is written.
+priv fn Work.needs_goto(w: Work, fd: ir.Fd, leaf: u32) -> bool {
+    let at = leaf
+    let up = fd.blocks[at].parent
+    // It is the last of everything up to the goto.
+    while up != NO && fd.blocks[up].kind is .List && fd.blocks[up].parts[fd.blocks[up].parts.len() - 1] == at { at = up; up = fd.blocks[at].parent }
+    let _ = w.kinds
+    up != NO && fd.blocks[up].kind is .Goto && fd.goto_prints(up)
+}

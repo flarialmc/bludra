@@ -1,0 +1,337 @@
+namespace idioms
+
+// An empty string: `s.size = 0; s.fits = 15; *(char *)&s = 0;` in any order becomes `string::string(&s)`. That is what the constructor does, and what is
+// left of a string that was moved from. Often all 16 characters are cleared, 16 bytes at once: that is `string::string_zeroed(&s)`. The pieces are those of text.blood.
+
+/// The anchor: a capacity of 15 is written, alone or together with a size of 0.
+fn is_capacity(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_constant() { return v.size == 8 && v.off(fd) == 15 }
+    if v.size != 16 || !v.is_written() { return false }
+    if constant_of(fd, vn) is .Some(c) { c.0 == 0 && c.1 == 15 } else { false }
+}
+/// `v & ~0xff` in a place on the stack: one byte becomes 0, and the others stay. In a place of more than 8 bytes, which is copied as a whole, the
+/// same is `zext(v >> 8) << 8`.
+fn clears_first(fd: ir.Fd, env: ir.Env, op: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code == ir.opc.INT_LEFT { return fd.vars[o.out].space == env.arch.machine.stack && wide_rest(fd, op) != ir.NONE }
+    if o.code != ir.opc.INT_AND { return false }
+    let v = fd.vars[o.out]
+    if v.space != env.arch.machine.stack || v.size < 2 || v.size > 8 { return false }
+    let k = fd.vars[fd.input(op, 1)]
+    k.is_constant() && k.off(fd) == (if v.size == 8 { std.u64.MAX } else { (1u64 << (8 * v.size)) - 1 }) & ~0xffu64
+}
+/// Where a constant of 8 bytes in a temporary belongs: to the place on the stack that has it from the next op on that only says so. Splitting a value
+/// of 16 bytes leaves such temporaries.
+fn home_of(fd: ir.Fd, env: ir.Env, vn: u32) -> Option<u64> {
+    let v = fd.vars[vn]
+    if v.size != 8 || fd.space_kind(v.space) != ir.sk.INTERNAL { return .None }
+    let home: Option<u64> = .None
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let o = fd.ops[fd.reader(it)]
+        it = fd.next_descend(it)
+        if o.code != ir.opc.INDIRECT && o.code != ir.opc.MULTIEQUAL { continue }
+        let to = fd.vars[o.out]
+        if to.space != env.arch.machine.stack || to.size != 8 { return .None }
+        if home is .Some(h) { if h != to.off(fd) { return .None } }
+        home = .Some(to.off(fd))
+    }
+    home
+}
+/// The same as `take_write` for such a temporary: the call writes the place.
+priv fn take_home(mut fd: ir.Fd, env: ir.Env, call: u32, op: u32, at: u64) fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    let ind = fd.new_indirect_creation(call, ir.Addr { space: env.arch.machine.stack, offset: at }, 8, true)?
+    let now = fd.ops[ind].out
+    if fd.ty(out) != ir.NONE { let _ = fd.update_type(now, fd.ty(out)) }
+    fd.total_replace(out, now)?
+    fd.op_destroy(op)
+    one_effect(mut fd, call, ind)?
+}
+/// An operation gets the address of a string: all variables in its 32 bytes are memory from now on.
+priv fn tie_string(mut fd: ir.Fd, env: ir.Env, at: u64) {
+    let vn = fd.begin_loc_addr(ir.Addr { space: env.arch.machine.stack, offset: at })
+    while vn != ir.NONE {
+        let v = fd.vars[vn]
+        if v.space != env.arch.machine.stack || v.off(fd).wrapping_sub(at) >= 32 { break }
+        if !v.is_free() && !v.is_addr_tied() { fd.set_flags(vn, ir.vf.ADDRTIED | ir.vf.MAPPED) }
+        vn = fd.next_loc(vn)
+    }
+}
+/// For `x = zext(sub(old, 1)) << 8`, where x and old are one place: the SUBPIECE.
+priv fn wide_rest(fd: ir.Fd, op: u32) -> u32 {
+    let o = fd.ops[op]
+    let x = fd.vars[o.out]
+    if x.size <= 8 || x.size > 16 { return ir.NONE }
+    let e = fd.vars[fd.input(op, 0)]
+    if !e.is_written() || fd.ops[e.def].code != ir.opc.INT_ZEXT || !fd.vars[fd.input(op, 1)].is_value(fd, 8) { return ir.NONE }
+    let r = fd.vars[fd.input(e.def, 0)]
+    if r.size + 1 != x.size || !r.is_written() || fd.ops[r.def].code != ir.opc.SUBPIECE || !fd.vars[fd.input(r.def, 1)].is_value(fd, 1) { return ir.NONE }
+    let old = fd.vars[fd.input(r.def, 0)]
+    if old.size == x.size && old.is_at(fd, x.at(fd)) { r.def } else { ir.NONE }
+}
+/// What was there before a `clears_first`.
+fn before_clearing(fd: ir.Fd, op: u32) -> u32 { if fd.ops[op].code == ir.opc.INT_LEFT { fd.input(wide_rest(fd, op), 0) } else { fd.input(op, 0) } }
+/// Whether an op only reads the other characters for a `clears_first` of more than 8 bytes, which puts them back.
+fn keeps_rest(fd: ir.Fd, env: ir.Env, op: u32) -> bool {
+    let c = fd.ops[op].code
+    if c != ir.opc.SUBPIECE && c != ir.opc.INT_ZEXT { return false }
+    let to = fd.lone_descend(fd.ops[op].out)
+    if to != ir.NONE && c == ir.opc.SUBPIECE && fd.ops[to].code == ir.opc.INT_ZEXT { to = fd.lone_descend(fd.ops[to].out) }
+    to != ir.NONE && fd.ops[to].code == ir.opc.INT_LEFT && clears_first(fd, env, to)
+}
+/// The string whose capacity is piece `i`.
+@overflow(wrap)
+fn Work.new_string(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64) -> bool fails { ir.Lowlevel } {
+    let me = w.pieces[i]
+    let at = me.at - FITS
+    // Above the frame nobody makes strings.
+    if me.base == 0 && at >> 63 == 0 { return false }
+    // The nearest writes of the size and of the first character.
+    let (size, char) = (ir.NONE, ir.NONE)
+    let (low, high) = (ir.NONE, ir.NONE)
+    for k in 0..w.pieces.len() {
+        let p = w.pieces[k]
+        if p.used || p.base != me.base || p.value != 0 { continue }
+        if p.at == at + SIZE && p.size == 8 && (size == ir.NONE || away(k, i) < away(size.to_u64(), i)) { size = k.to_u32() }
+        if p.at == at && p.size == 1 && (char == ir.NONE || away(k, i) < away(char.to_u64(), i)) { char = k.to_u32() }
+        if p.at == at && p.size == 8 && (low == ir.NONE || away(k, i) < away(low.to_u64(), i)) { low = k.to_u32() }
+        if p.at == at + 8 && p.size == 8 && (high == ir.NONE || away(k, i) < away(high.to_u64(), i)) { high = k.to_u32() }
+    }
+    if size == ir.NONE { return false }
+    w.miss = 1
+    // All characters, and not only the first.
+    let zeroed = char == ir.NONE
+    if zeroed && (low == ir.NONE || high == ir.NONE) { return false }
+    w.picked.clear()
+    w.picked.push(i.to_u32())
+    w.picked.push(size)
+    if zeroed { w.picked.push(low); w.picked.push(high) } else { w.picked.push(char) }
+    // The capacity may have been 0 first, together with other zeros.
+    let least = w.picked[0]
+    for k in w.picked { if k < least { least = k } }
+    for k in 0..i { let p = w.pieces[k]; if !p.used && p.base == me.base && p.value == 0 && p.at == me.at && p.size == 8 && (k + 1 >= least.to_u64() || (k > 0 && w.picked.contains((k - 1).to_u32()))) && k.to_u32() != size { w.picked.push(k.to_u32()) } }
+    w.picked.sort()
+    // Both halves of a write, or it stays.
+    w.miss = 2
+    for k in w.picked { for x in 0..w.pieces.len() { if w.pieces[x].op == w.pieces[k].op && !w.picked.contains(x.to_u32()) { return false } } }
+    w.miss = 3
+    if !w.is_undisturbed(fd, env, me, at, 32) { return false }
+    let first = w.pieces[w.picked[0]].op
+    // The characters that stay were there before.
+    w.miss = 4
+    if !zeroed && w.pieces[char].partial {
+        let byte = w.pieces[char].op
+        let old = fd.vars[before_clearing(fd, byte)]; if old.is_written() && (old.def == first || is_after(fd, old.def, first)) { return false } }
+    w.miss = 0
+    // A size that nobody reaches by a pointer was a variable of its own so far.
+    if me.base == 0 { tie_string(mut fd, env, at) }
+    let target: Option<(u32, u64)> = if zeroed { .None } else { w.moved_to(mut fd, env, me, at) }
+    // The copies stand in front.
+    first = w.pieces[w.picked[0]].op
+    let from = w.text_address(mut fd, env, me.base, at, first)?
+    let which = if zeroed { ir.idiom.STRING_ZERO } else if target is .Some(_) { ir.idiom.STRING_MOVE } else { ir.idiom.STRING_NEW }
+    let call = fd.new_op(if target is .Some(_) { 3 } else { 2 }, fd.op_addr(first))
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, which), 0)?
+    if target is .Some(t) {
+        let to = w.text_address(mut fd, env, t.0, t.1, first)?
+        fd.op_set_input(call, to, 1)?
+        fd.op_set_input(call, from, 2)?
+        fd.op_insert_before(call, first)
+        for k in w.picked { if w.pieces[k].copied { if where_is(fd, env, copied_value(fd, w.pieces[k].op)) is .Some(x) { hold(mut fd, call, x)? } } }
+        if t.0 == 0 { tie_string(mut fd, env, t.1); w.has_string(env, Where { space: env.arch.machine.stack, offset: t.1 }, false) }
+    } else {
+        fd.op_set_input(call, from, 1)?
+        fd.op_insert_before(call, first)
+    }
+    let picked = std.mem.take(mut w.picked)
+    for k in picked {
+        let op = w.pieces[k].op
+        w.pieces[k].used = true
+        if fd.ops[op].is_dead() { continue }
+        if w.pieces[k].partial { take_byte(mut fd, call, op)? } else if w.pieces[k].away { take_home(mut fd, env, call, op, w.pieces[k].at)? } else { take_write(mut fd, call, op)? }
+    }
+    w.picked = move picked
+    if me.base == 0 { tie_string(mut fd, env, at); w.has_string(env, Where { space: env.arch.machine.stack, offset: at }, false) }
+    w.done(fd, which)
+    true
+}
+/// The string whose capacity is piece `i`, if it is made of a short text: 16 characters that are all written, the text and then zeros, and its length.
+@overflow(wrap)
+fn Work.text_string(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64) -> bool fails { ir.Lowlevel } {
+    let me = w.pieces[i]
+    let at = me.at - FITS
+    // Above the frame nobody makes strings.
+    if me.base == 0 && at >> 63 == 0 { return false }
+    let size = ir.NONE
+    for k in 0..w.pieces.len() {
+        let p = w.pieces[k]
+        if p.used || p.copied || p.partial || p.base != me.base || p.at != at + SIZE || p.size != 8 || p.value == 0 || p.value > 15 { continue }
+        if size == ir.NONE || away(k, i) < away(size.to_u64(), i) { size = k.to_u32() }
+    }
+    if size == ir.NONE { return false }
+    w.miss = 6
+    let n = w.pieces[size].value
+    w.picked.clear()
+    let chars: [u8; 16] = [0; 16]
+    let set: u64 = 0
+    // Pieces stand in the order of the program, so a later one wins.
+    for k in 0..w.pieces.len() {
+        let p = w.pieces[k]
+        let far = p.at - at
+        if k == i || k == size.to_u64() { w.picked.push(k.to_u32()); continue }
+        if p.used || p.copied || p.base != me.base { continue }
+        // The size or the capacity may have been 0 first.
+        if far >= 16 && far < 32 && p.value == 0 && far + p.size.to_u64() <= 32 && k < std.num.max(i, size.to_u64()) { w.picked.push(k.to_u32()); continue }
+        if far >= 16 { if far > 0u64 - 8 && far + p.size.to_u64() < 16 { return false }; continue }
+        if p.partial || far + p.size.to_u64() > 16 { return false }
+        for x in 0..p.size.to_u64() { chars[far + x] = (p.value >> (8 * x)).to_u8(); set |= 1u64 << (far + x) }
+        w.picked.push(k.to_u32())
+    }
+    w.miss = 7
+    if set != 0xffff { return false }
+    w.miss = 8
+    for x in 0..16u64 { if if x < n { !is_letter(chars[x].to_u64()) } else { chars[x] != 0 } { return false } }
+    w.miss = 9
+    for k in w.picked { for x in 0..w.pieces.len() { if w.pieces[x].op == w.pieces[k].op && !w.picked.contains(x.to_u32()) { return false } } }
+    w.miss = 10
+    if !w.is_undisturbed(fd, env, me, at, 32) { return false }
+    w.miss = 0
+    let first = w.pieces[w.picked[0]].op
+    let char = fd.types.char(fd.types.sizes.char) ?? ir.NONE
+    if char == ir.NONE { return false }
+    if me.base == 0 { tie_string(mut fd, env, at) }
+    let to = w.text_address(mut fd, env, me.base, at, first)?
+    let text = fd.new_text(chars[0..n], fd.types.pointer(fd.types.sizes.pointer, char, 1), first)?
+    if text == ir.NONE { return false }
+    let call = fd.new_op(3, fd.op_addr(first))
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.STRING_TEXT), 0)?
+    fd.op_set_input(call, to, 1)?
+    fd.op_set_input(call, text, 2)?
+    fd.op_insert_before(call, first)
+    let picked = std.mem.take(mut w.picked)
+    for k in picked {
+        let op = w.pieces[k].op
+        w.pieces[k].used = true
+        if fd.ops[op].is_dead() { continue }
+        if w.pieces[k].away { take_home(mut fd, env, call, op, w.pieces[k].at)? } else { take_write(mut fd, call, op)? }
+    }
+    w.picked = move picked
+    if me.base == 0 { tie_string(mut fd, env, at); w.has_string(env, Where { space: env.arch.machine.stack, offset: at }, false) }
+    w.done(fd, ir.idiom.STRING_TEXT)
+    true
+}
+/// What a STORE writes, or a COPY to the stack.
+priv fn copied_value(fd: ir.Fd, op: u32) -> u32 { fd.input(op, if fd.ops[op].code == ir.opc.STORE { 2 } else { 0 }) }
+/// Whether all of the string at `at` is copied to one other place right before the picked writes make it empty. Then the copies
+/// are picked as well, and this is the place: a base and an offset.
+@overflow(wrap)
+priv fn Work.moved_to(mut w: Work, mut fd: ir.Fd, env: ir.Env, me: Piece, at: u64) -> Option<(u32, u64)> {
+    let stack = env.arch.machine.stack
+    let had = w.pieces.len()
+    let op = w.pieces[w.picked[w.picked.len() - 1]].op
+    let left: i32 = 80
+    // From the last write backwards, so that the nearest copies come first.
+    while left > 0 {
+        op = fd.prev_in_block(op)
+        if op == ir.NONE || (fd.ops[op].is_call() && fd.ops[op].code != ir.opc.CALLOTHER) { break }
+        left -= 1
+        let o = fd.ops[op]
+        if o.code != ir.opc.STORE && !(o.code == ir.opc.COPY && fd.vars[o.out].space == stack) { continue }
+        let value = copied_value(fd, op)
+        let size = fd.vars[value].size
+        if (size != 8 && size != 16) || fd.vars[value].is_constant() { continue }
+        let .Some(x) = where_is(fd, env, value) else { continue }
+        // From the string itself: on the stack, or behind the pointer that its size is written through.
+        if me.base == 0 && x.space != stack || me.base != 0 && (x.space != ir.NONE || w.bases[me.base].to(x.at) is .None) { continue }
+        let far = (if me.base == 0 { x.offset } else { x.at.k }) - at
+        if far >= 32 || far + size.to_u64() > 32 { continue }
+        let (base, to) = (0u32, 0u64)
+        if o.code == ir.opc.STORE {
+            let sum = sum_of(fd, fd.input(op, 1))
+            if sum.bad || sum.n > 1 || (sum.n == 1 && sum.times[0] != 1) { continue }
+            if storage_at(fd, env, sum) is .Some(s) { if s.0 != stack { continue }; to = s.1 } else { to = sum.k; base = w.base_of(sum) }
+        } else { to = fd.vars[o.out].off(fd) }
+        // The string itself, or a place over it.
+        if base == me.base && touches(at, 32, to - far, 32) { continue }
+        w.pieces.push(Piece { op, at: to, size, value: far, base, copied: true })
+    }
+    for i in had..w.pieces.len() {
+        let one = w.pieces[i]
+        if one.value != 0 { continue }
+        let to = one.at
+        let have: u64 = 0
+        for k in had..w.pieces.len() {
+            let p = w.pieces[k]
+            let bytes = ((1u64 << p.size) - 1) << p.value
+            if p.base != one.base || p.at - p.value != to || have & bytes != 0 { continue }
+            have |= bytes
+            w.picked.push(k.to_u32())
+        }
+        if have == 0xffff_ffff && w.can_move(mut fd, env, me, at, Piece { base: one.base, at: to }) {
+            // The others are nobody's.
+            for k in had..w.pieces.len() { if !w.picked.contains(k.to_u32()) { w.pieces[k].used = true } }
+            return .Some((one.base, to))
+        }
+        // As before: they may stand in another order by now.
+        let k: u64 = 0
+        for j in 0..w.picked.len() { if w.picked[j].to_u64() < had { w.picked[k] = w.picked[j]; k += 1 } }
+        w.picked.truncate(k)
+        w.picked.sort()
+    }
+    w.pieces.truncate(had)
+    .None
+}
+/// Put the picked writes in the order of the program, and see whether they can be one operation in front of the first.
+priv fn Work.can_move(mut w: Work, mut fd: ir.Fd, env: ir.Env, me: Piece, at: u64, to: Piece) -> bool {
+    for i in 1..w.picked.len() {
+        let k = i
+        while k > 0 && fd.compare_order(w.pieces[w.picked[k]].op, w.pieces[w.picked[k - 1]].op) < 0 { let x = w.picked[k]; w.picked[k] = w.picked[k - 1]; w.picked[k - 1] = x; k -= 1 }
+    }
+    let first = w.pieces[w.picked[0]].op
+    for i in 0..w.picked.len() {
+        let p = w.pieces[w.picked[i]]
+        if !p.copied { continue }
+        let .Some(x) = where_is(fd, env, copied_value(fd, p.op)) else { return false }
+        for vn in x.parts { if vn != ir.NONE && fd.vars[vn].is_written() && (fd.vars[vn].def == first || is_after(fd, fd.vars[vn].def, first)) { return false } }
+        // Read only behind the first write: that nothing changed it is seen below. But two pointers may lead to one place, and then a part of the
+        // string would have been written over before it was read.
+        if x.load != ir.NONE && (x.load == first || is_after(fd, x.load, first)) {
+            if me.base != 0 && to.base != 0 { return false }
+            // Not a part that was made empty before it was read.
+            for j in w.picked { let q = w.pieces[j]; if !q.copied && q.base == me.base && touches(q.at, q.size, at + p.value, p.size) && fd.compare_order(q.op, x.load) < 0 { return false } }
+            continue
+        }
+        if !w.is_still(mut fd, env, x, first) { return false }
+    }
+    w.is_undisturbed(fd, env, me, at, 32) && w.is_undisturbed(fd, env, to, to.at, 32)
+}
+priv fn away(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+/// Let `call` do what `op`, a `clears_first`, does: it changes a part of the variable, and the rest is what it was.
+fn take_byte(mut fd: ir.Fd, call: u32, op: u32) fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    let v = fd.vars[out]
+    let ind = fd.new_op(2, fd.op_addr(call))
+    let now = fd.new_varnode_out(v.size, v.at(fd), ind)?
+    fd.op_set_opcode(ind, ir.opc.INDIRECT)
+    fd.op_set_input(ind, before_clearing(fd, op), 0)?
+    fd.op_set_input(ind, fd.new_varnode_iop(call), 1)?
+    fd.op_insert_before(ind, call)
+    if fd.ty(out) != ir.NONE { let _ = fd.update_type(now, fd.ty(out)) }
+    fd.total_replace(out, now)?
+    if v.is_addr_force() { fd.set_addr_force(now) }
+    let rest = if fd.ops[op].code == ir.opc.INT_LEFT { fd.input(op, 0) } else { ir.NONE }
+    fd.op_destroy(op)
+    // The other characters stay, so nobody needs them.
+    while rest != ir.NONE && fd.vars[rest].is_written() && fd.vars[rest].has_no_descend() && (fd.ops[fd.vars[rest].def].code == ir.opc.INT_ZEXT || fd.ops[fd.vars[rest].def].code == ir.opc.SUBPIECE) {
+        let def = fd.vars[rest].def
+        let last = fd.ops[def].code == ir.opc.SUBPIECE
+        rest = fd.input(def, 0)
+        fd.op_destroy(def)
+        if last { break }
+    }
+    one_effect(mut fd, call, ind)?
+}

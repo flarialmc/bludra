@@ -1,0 +1,140 @@
+namespace prove
+
+// Which registers a called function may write, by its machine code: itself, in what it jumps to and in what it calls. A run that reads r10 behind a call is not judged
+// from there on (`Log.leans`), unless every function that was called in between surely leaves r10 alone. That is only asked when a run needs it.
+//
+// Whatever is not certain counts as written: a call through a pointer, an import, bytes that are no instruction, more code than `MOST`. Of a function with a jump
+// through a table all instructions are read, one behind the other, from its start to its end, and every direct jump in it has to lead to one of them.
+
+/// Every register.
+const ALL: u32 = 0xffff_ffff
+priv const MOST: u64 = 20000
+priv const DEEPEST: u32 = 12
+
+/// What one function writes, and whom it calls.
+struct Writes { mask: u32 = 0, calls: Vec<u64> = [], unknown: bool = false }
+/// The registers that a call of `to` may write: bit r for a general one, 16 + r for a vector, as `Sites.leaves` has them.
+fn Aim.written(mut a: Aim, g: Ground, env: view ir.Env, to: u64, deep: u32) -> u32 {
+    if a.writes.lookup(to) is .Some(x) { return x }
+    if deep >= DEEPEST || !g.has(to) || g.shape.arm { return ALL }
+    // Whoever comes back to it on the way does not know yet.
+    a.writes.insert(to, ALL)
+    if a.reader.is_empty() { a.reader.push(Machine.new(env)) }
+    let w = a.reader[0].read_writes(g, env, to)
+    // What may carry a result counts as written: the C has a result where the program looks at one.
+    let mask = if w.unknown { ALL } else { w.mask | 1 | (1u32 << 2) | (1u32 << 16) }
+    for x in w.calls { if mask == ALL { break }; mask = mask | a.written(g, env, x, deep + 1) }
+    a.writes.insert(to, mask)
+    mask
+}
+priv fn Machine.read_writes(mut m: Machine, g: Ground, env: view ir.Env, entry: u64) -> Writes {
+    m.begin(g, entry)
+    let w = Writes {}
+    let todo: Vec<u64> = [entry]
+    let jumps: Vec<u64> = []
+    let swept = false
+    while todo.try_pop() is .Some(at) {
+        let pc = at
+        while !m.by.contains(pc) {
+            if m.ins.len() > MOST || !g.has(pc) { w.unknown = true; return move w }
+            let x = m.ins[m.fetch(g, env, pc)]
+            if !x.ok { w.unknown = true; return move w }
+            let on = true
+            for k in x.first..x.end {
+                let o = m.code.ops[k]
+                let v = o.first.to_u64()
+                if o.outs != 0 {
+                    let r = m.code.vars[v]
+                    if r.space == g.register { w.mask = w.mask | register_bit(g, r.offset) }
+                    v += 1
+                }
+                match o.code {
+                    ir.opc.CALL => { let t = m.code.vars[v]; if !w.calls.contains(t.offset) { w.calls.push(t.offset) } }
+                    ir.opc.CALLIND | ir.opc.CALLOTHER if o.code == ir.opc.CALLIND || m.classes[m.code.vars[v].offset] == EVENT => { w.unknown = true; return move w }
+                    ir.opc.BRANCH | ir.opc.CBRANCH => {
+                        let t = m.code.vars[v]
+                        if t.space != 0 { jumps.push(t.offset); todo.push(t.offset); if o.code == ir.opc.BRANCH { on = false } }
+                    }
+                    ir.opc.BRANCHIND => {
+                        on = false
+                        // `jmp [import]`, `jmp rax` for a virtual function: nobody knows who that is.
+                        if !m.through_rows(g, env, pc) { w.unknown = true; return move w }
+                        if swept { continue }
+                        swept = true
+                        // Everything from start to end.
+                        if m.own.to <= m.own.from || pc < m.own.from || pc >= m.own.to { w.unknown = true; return move w }
+                        let p = m.own.from
+                        while p < m.own.to { todo.push(p); let y = m.length(g, env, p); if y == 0 { w.unknown = true; return move w }; p += y }
+                    }
+                    ir.opc.RETURN => on = false,
+                    _ => {}
+                }
+            }
+            if !on { break }
+            pc = x.next
+        }
+    }
+    // Jumps into the middle of what was read in a row: then it was not read as the processor does.
+    if swept {
+        let p = m.own.from
+        let starts: std.Map<u64, bool> = std.Map.new()
+        while p < m.own.to { starts.insert(p, true); let y = m.length(g, env, p); if y == 0 { break }; p += y }
+        for t in jumps { if t >= m.own.from && t < m.own.to && !starts.contains(t) { w.unknown = true } }
+    }
+    move w
+}
+/// Whether the jump at `pc` goes through a table of distances: `mov eax, [rcx+rax*4+table]; add rax, rcx; jmp rax`, one right behind the other, other instructions between
+/// the first two at most.
+priv fn Machine.through_rows(mut m: Machine, g: Ground, env: view ir.Env, pc: u64) -> bool {
+    // FF E0 and the like, also with 41 in front: the jump itself reads no memory.
+    let b = if g.byte(pc) & 0xf0 == 0x40 { pc + 1 } else { pc }
+    if !g.has(b + 1) || g.byte(b) != 0xff || g.byte(b + 1) & 0xf8 != 0xe0 { return false }
+    let p = m.own.from
+    let last: Vec<u32> = []
+    while p < pc { let y = m.length(g, env, p); if y == 0 { return false }; last.push(m.fetch(g, env, p)); p += y }
+    if p != pc || last.len() < 2 { return false }
+    if !m.does(last[last.len() - 1], ir.opc.INT_ADD, 0) { return false }
+    for k in 2..std.num.min(last.len(), 6) + 1 { let i = last[last.len() - k]; if m.does(i, ir.opc.INT_MULT, 4) && m.does(i, ir.opc.LOAD, 0) { return true } }
+    false
+}
+/// Whether instruction `i` has an operation `code`, with `by` as its second operand if that is not 0.
+priv fn Machine.does(m: Machine, i: u32, code: u8, by: u64) -> bool {
+    let x = m.ins[i]
+    for k in x.first..x.end {
+        let o = m.code.ops[k]
+        if o.code != code { continue }
+        if by == 0 { return true }
+        let v = m.code.vars[o.first + o.outs.to_u32() + 1]
+        if v.space == 0 && v.offset == by { return true }
+    }
+    false
+}
+/// How long the instruction at `at` is, or 0.
+priv fn Machine.length(mut m: Machine, g: Ground, env: view ir.Env, at: u64) -> u64 {
+    if m.by.lookup(at) is .Some(i) { let x = m.ins[i]; return if x.ok { x.next - x.at } else { 0 } }
+    m.long_at(g, env, at)
+}
+priv fn register_bit(g: Ground, off: u64) -> u32 {
+    let p = g.shape.position(off)
+    if p < g.shape.count { return if p < 8 { 1u32 << p.to_u32() } else if p >= 16 && p < 24 { 1u32 << (p - 8).to_u32() } else { 0 } }
+    let v = g.shape.vector(off)
+    if v < 16 { 1u32 << (16 + v).to_u32() } else { 0 }
+}
+/// The run just made reads a register behind calls. If the code of these shows that they leave registers alone, say so, and it is worth making the run again.
+fn Aim.ask_calls(mut a: Aim, m: Machine, g: Ground, env: view ir.Env, mut c: Case) -> bool {
+    if c.log.leans == 0xffff_ffff || g.shape.arm { return false }
+    let more = false
+    let n = std.num.min(c.log.leans, c.log.events.len())
+    let _ = m
+    for i in 0..n {
+        let e = c.log.events[i]
+        if e.kind != CALL || e.quiet || a.asked.contains(e.target) { continue }
+        let _ = a.asked.insert(e.target)
+        let known = false
+        for x in c.sites.leaves { if x.0 == e.target { known = true } }
+        if known { continue }
+        let w = a.written(g, env, e.target, 0)
+        if w != ALL { c.sites.leaves.push((e.target, w)); more = true }
+    }
+    more
+}

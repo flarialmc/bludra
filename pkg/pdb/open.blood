@@ -1,0 +1,342 @@
+namespace pdb
+
+// What a PDB says about itself: its identity, modules, sections and where its tables are. Ported from Ghidra's PdbIdentifiers,
+// NameTable, PdbNewDebugInfo, DebugData and ModuleInformation600.
+//
+// Opening reads the directory, the module list and a few headers, a megabyte or two of a big file. Types and symbols are
+// looked up when asked for.
+
+/// A compiled file or library member.
+@derive(Copy)
+pub struct Module {
+    /// Its stream, or `NIL` when it has no symbols.
+    pub stream: u32
+    /// Bytes of symbols, and of line numbers in the old and new form, which follow each other in the stream.
+    pub symbols: u32
+    pub old_lines: u32
+    pub lines: u32
+    pub files: u32
+    pub flags: u32
+    /// Where its record starts in the DBI stream, and its two names.
+    at: u32
+    name: u32
+    name_len: u32
+    object_len: u32
+}
+
+/// A section of the executable, as the linker numbered it: the first is 1.
+@derive(Copy)
+pub struct Section { pub name: u64 = 0, pub rva: u32, pub size: u32, pub raw: u32, pub flags: u32 }
+
+/// A table of numbered type records: the TPI stream's types, or the IPI stream's names of functions and files.
+pub struct Table {
+    pub stream: Stream = Stream {}
+    /// The first index, and one more than the last.
+    pub first: u32 = 0x1000
+    pub end: u32 = 0x1000
+    /// Where the records start and end in the stream.
+    pub from: u32 = 0
+    pub to: u32 = 0
+    /// The stream with one hash for each record, and every few kilobytes an index with its offset.
+    pub hashes: Stream = Stream {}
+    pub hash_at: u32 = 0
+    pub hash_size: u32 = 0
+    pub buckets: u32 = 0
+    /// The index of some records and their offset from `from`, in ascending order.
+    marks: Vec<Mark> = []
+    /// The offset of every record in the stream, or nothing. See `Pdb.index`.
+    offsets: Vec<u32> = []
+}
+
+@derive(Copy)
+struct Mark { index: u32, at: u32 }
+
+/// Piece of a stream.
+@derive(Copy)
+pub struct Piece { pub at: u32 = 0, pub size: u32 = 0 }
+
+/// 16 bytes that name one build of a program.
+@derive(Copy, Eq)
+pub struct Guid { pub a: u64 = 0, pub b: u64 = 0 }
+
+pub struct Pdb {
+    pub msf: Msf
+    /// Identity. An executable names both in its debug directory.
+    pub guid: Guid = Guid {}
+    pub age: u32 = 0
+    /// Time stamp, and the age of the info stream, which differs from `age` when the PDB was changed after linking.
+    pub signature: u32 = 0
+    pub info_age: u32 = 0
+    pub version: u32 = 0
+    pub machine: u32 = 0
+    pub flags: u32 = 0
+    pub modules: Vec<Module> = []
+    pub sections: Vec<Section> = []
+    /// Sections before the code was moved about, and how: pairs of old and new addresses.
+    pub original: Vec<Section> = []
+    pub moved: Stream = Stream {}
+    pub dbi: Stream = Stream {}
+    /// Parts of `dbi`: which module each stretch of the executable came from, the section map, and source files.
+    pub contributions: Piece = Piece {}
+    pub contribution_size: u32 = 28
+    pub section_map: Piece = Piece {}
+    pub files: Piece = Piece {}
+    pub ec: Piece = Piece {}
+    /// Stream numbers of FPO, exceptions, fixups, address maps and so on.
+    pub debug: Vec<u32> = []
+    pub types: Table = Table {}
+    pub items: Table = Table {}
+    /// For each type, the one that describes it when it only refers to that, else 0. Filled by `Pdb.index`.
+    links: Vec<u32> = []
+    /// Tables of virtual bases by mangled name. Filled by `Pdb.read_tables`.
+    tables: Map<str, Vec<i32>> = Map.new()
+    /// Symbols in order of address. Filled by `Pdb.index_places`.
+    places: Vec<Place> = []
+    /// Records of all global and public symbols, and the two hash tables that list them.
+    pub records: Stream = Stream {}
+    pub globals: Stream = Stream {}
+    pub publics: Stream = Stream {}
+    /// Text of file names, from the stream "/names".
+    pub names: Stream = Stream {}
+    names_size: u32 = 0
+    /// Streams with a name, and what the file says it has.
+    pub named: Vec<(str, u32)> = []
+    pub has_items: bool = false
+    /// Types were not merged, or are left in the object files.
+    pub unmerged: bool = false
+    pub minimal: bool = false
+}
+
+pub fn Pdb.open(d: [u8]) -> Pdb fails { Bad } {
+    let p = Pdb { msf: Msf.open(d)? }
+    let buf = std.bytes.Bytes.new()
+    p.read_info(d, mut buf)?
+    p.read_dbi(d, mut buf)?
+    p.types = p.read_table(d, 2, mut buf)?
+    // Without this mark there is no table of items, whatever stream 4 holds.
+    if p.has_items { p.items = p.read_table(d, 4, mut buf)? }
+    move p
+}
+
+/// A whole small stream, in one piece.
+fn Msf.whole(m: Msf, d: [u8], s: Stream, part: Piece, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    let near = Near {}
+    m.bytes(d, s, part.at, part.size, mut near, mut buf)?
+}
+
+/// The PDB info stream: identity, and a hash table from names to streams.
+priv fn Pdb.read_info(mut p: Pdb, d: [u8], mut buf: std.bytes.Bytes) fails { Bad } {
+    let s = p.msf.stream(1)
+    if s.size < 28 { return bad("the info stream is too short")? }
+    let r = p.msf.whole(d, s, Piece { size: s.size }, mut buf)?
+    p.version = u32_at(r, 0)?
+    if p.version < 20000404 { return bad("a PDB of before Visual C++ 7.0")? }
+    p.signature = u32_at(r, 4)?
+    p.info_age = u32_at(r, 8)?
+    p.age = p.info_age
+    p.guid = Guid { a: u64_at(r, 12)?, b: u64_at(r, 20)? }
+    // The names, then a hash table with a bit for each slot in use and one for each slot deleted.
+    let text = 32u64
+    let size = u32_at(r, 28)?.to_u64()
+    if size > r.len() - text { return bad("the table of named streams is cut off")? }
+    let at = text + size
+    let count = u32_at(r, at)?
+    let slots = u32_at(r, at + 4)?
+    let words = u32_at(r, at + 8)?.to_u64()
+    let bits = at + 12
+    if words * 4 > r.len() - bits { return bad("the table of named streams is cut off")? }
+    let deleted = u32_at(r, bits + 4 * words)?.to_u64()
+    at = bits + 4 * words + 4 + 4 * deleted
+    let found: u32 = 0
+    for i in 0..std.num.min(slots.to_u64(), words * 32) {
+        if u32_at(r, bits + i / 32 * 4)? >> (i % 32).to_u32() & 1 == 0 { continue }
+        let name = u32_at(r, at)?.to_u64()
+        let stream = u32_at(r, at + 4)?
+        at += 8
+        found += 1
+        if name >= size { return bad("a named stream has no name")? }
+        let end = std.bytes.find_byte(r, text + name, text + size, 0)
+        p.named.push((std.text.from_utf8_lossy(r[text + name..end]), stream))
+    }
+    if found != count { return bad("the table of named streams is damaged")? }
+    // Skip a number that is always 0, then marks for what else the file has.
+    at += 4
+    while at + 4 <= r.len() {
+        match u32_at(r, at)? {
+            20091201 | 20140508 => p.has_items = true,
+            0x4d544f4e => p.unmerged = true,
+            0x494e494d => p.minimal = true,
+            _ => {}
+        }
+        at += 4
+    }
+    for k in 0..p.named.len() { if p.named[k].0 == "/names" { p.names = p.msf.stream(p.named[k].1) } }
+    if p.names.size > 0 {
+        let h = p.msf.whole(d, p.names, Piece { size: std.num.min(p.names.size, 12) }, mut buf)?
+        if u32_at(h, 0)? != 0xeffe_effe { return bad("the table of file names is damaged")? }
+        p.names_size = u32_at(h, 8)?
+        if p.names_size > p.names.size - 12 { return bad("the table of file names is cut off")? }
+    }
+}
+
+/// A file name by its offset in the table of names. Other records refer to names so.
+pub fn Pdb.name(p: Pdb, d: [u8], offset: u32, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    if offset >= p.names_size { return bad("there is no such name")? }
+    p.msf.text(d, p.names, 12 + offset, mut buf)?
+}
+
+/// The debug information stream: modules, contributions, sections and the numbers of all other streams.
+priv fn Pdb.read_dbi(mut p: Pdb, d: [u8], mut buf: std.bytes.Bytes) fails { Bad } {
+    p.dbi = p.msf.stream(3)
+    if p.dbi.size == 0 { return () }
+    if p.dbi.size < 64 { return bad("the DBI stream is too short")? }
+    let h = p.msf.whole(d, p.dbi, Piece { size: 64 }, mut buf)?
+    if u32_at(h, 0)? != 0xffff_ffff { return bad("a DBI stream of before Visual C++ 4.1")? }
+    p.age = u32_at(h, 8)?
+    p.globals = p.msf.stream(u16_at(h, 12)?)
+    p.publics = p.msf.stream(u16_at(h, 16)?)
+    p.records = p.msf.stream(u16_at(h, 20)?)
+    p.flags = u16_at(h, 56)?
+    p.machine = u16_at(h, 58)?
+    let sizes: [u32; 7] = [u32_at(h, 24)?, u32_at(h, 28)?, u32_at(h, 32)?, u32_at(h, 36)?, u32_at(h, 40)?, u32_at(h, 52)?, u32_at(h, 48)?]
+    let parts: [Piece; 7] = [Piece {}; 7]
+    let at: u32 = 64
+    for i in 0..7 {
+        if sizes[i] > p.dbi.size - at { return bad("the parts of the DBI stream are longer than the stream")? }
+        parts[i] = Piece { at, size: sizes[i] }
+        at += sizes[i]
+    }
+    p.section_map = parts[2]
+    p.files = parts[3]
+    p.ec = parts[5]
+    p.read_modules(d, parts[0], mut buf)?
+    if parts[1].size > 4 {
+        let v = u32_at(p.msf.whole(d, p.dbi, Piece { at: parts[1].at, size: 4 }, mut buf)?, 0)?
+        p.contribution_size = match v { 0xf12e_ba2d => 28, 0xf131_51e4 => 32, _ => bad("section contributions of an unknown form")? }
+        p.contributions = Piece { at: parts[1].at + 4, size: (parts[1].size - 4) / p.contribution_size * p.contribution_size }
+    }
+    let r = p.msf.whole(d, p.dbi, parts[6], mut buf)?
+    for i in 0..r.len() / 2 { p.debug.push(u16_at(r, 2 * i)?) }
+    p.sections = p.read_sections(d, p.debug_stream(5), mut buf)?
+    p.original = p.read_sections(d, p.debug_stream(10), mut buf)?
+    p.moved = p.debug_stream(4)
+}
+
+/// Stream `i` of the list at the end of the DBI stream, or an empty one.
+pub fn Pdb.debug_stream(p: Pdb, i: u64) -> Stream { if i < p.debug.len() { p.msf.stream(p.debug[i]) } else { Stream {} } }
+
+priv fn Pdb.read_sections(p: Pdb, d: [u8], s: Stream, mut buf: std.bytes.Bytes) -> Vec<Section> fails { Bad } {
+    let r = p.msf.whole(d, s, Piece { size: s.size }, mut buf)?
+    let out: Vec<Section> = []
+    for i in 0..r.len() / 40 {
+        let at = 40 * i
+        out.push(Section { name: u64_at(r, at)?, size: u32_at(r, at + 8)?, rva: u32_at(r, at + 12)?, raw: u32_at(r, at + 16)?, flags: u32_at(r, at + 36)? })
+    }
+    move out
+}
+
+priv fn Pdb.read_modules(mut p: Pdb, d: [u8], part: Piece, mut buf: std.bytes.Bytes) fails { Bad } {
+    let r = p.msf.whole(d, p.dbi, part, mut buf)?
+    let at: u64 = 0
+    while at < r.len() {
+        if r.len() - at < 64 { return bad("the list of modules is cut off")? }
+        let name = at + 64
+        let end = std.bytes.find_byte(r, name, r.len(), 0)
+        if end + 1 >= r.len() { return bad("a module's name has no end")? }
+        let last = std.bytes.find_byte(r, end + 1, r.len(), 0)
+        if last == r.len() { return bad("a module's name has no end")? }
+        p.modules.push(Module {
+            flags: u16_at(r, at + 32)?, stream: u16_at(r, at + 34)?, symbols: u32_at(r, at + 36)?, old_lines: u32_at(r, at + 40)?, lines: u32_at(r, at + 44)?,
+            files: u16_at(r, at + 48)?, at: part.at + at.to_u32(), name: part.at + name.to_u32(), name_len: (end - name).to_u32(), object_len: (last - end - 1).to_u32(),
+        })
+        at = (last + 4) & ~3u64
+    }
+}
+
+/// The name of module `i`, from 0: an object file, or a member of a library.
+pub fn Pdb.module_name(p: Pdb, d: [u8], i: u32, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    if i >= p.modules.len() { return bad("there is no such module")? }
+    let m = p.modules[i]
+    p.msf.whole(d, p.dbi, Piece { at: m.name, size: m.name_len }, mut buf)?
+}
+
+/// The library that module `i` came from, or again the object file.
+pub fn Pdb.module_object(p: Pdb, d: [u8], i: u32, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    if i >= p.modules.len() { return bad("there is no such module")? }
+    let m = p.modules[i]
+    p.msf.whole(d, p.dbi, Piece { at: m.name + m.name_len + 1, size: m.object_len }, mut buf)?
+}
+
+/// The header of the TPI or IPI stream.
+priv fn Pdb.read_table(p: Pdb, d: [u8], number: u32, mut buf: std.bytes.Bytes) -> Table fails { Bad } {
+    let s = p.msf.stream(number)
+    if s.size == 0 { return Table {} }
+    if s.size < 56 { return bad("a stream of types is too short")? }
+    let h = p.msf.whole(d, s, Piece { size: 56 }, mut buf)?
+    if u32_at(h, 0)? != 20040203 { return bad("types of a form from before Visual C++ 8.0")? }
+    let from = u32_at(h, 4)?
+    let size = u32_at(h, 16)?
+    if from < 56 || from > s.size || size > s.size - from { return bad("a stream of types is cut off")? }
+    let t = Table { stream: s, first: u32_at(h, 8)?, end: u32_at(h, 12)?, from, to: from + size, hashes: p.msf.stream(u16_at(h, 20)?), buckets: u32_at(h, 28)?, hash_at: u32_at(h, 32)?, hash_size: u32_at(h, 36)? }
+    // A record has at least 4 bytes, so a count that is too high is caught before anything is allocated for it.
+    if t.first < 0x1000 || t.end < t.first || t.end - t.first > size / 4 { return bad("a stream of types has a wrong number of records")? }
+    let marks = Piece { at: u32_at(h, 40)?, size: u32_at(h, 44)? }
+    if u32_at(h, 24)? != 4 || t.hash_size != 4 * (t.end - t.first) || t.hash_size > t.hashes.size || t.hash_at > t.hashes.size - t.hash_size { t.hash_size = 0 }
+    if marks.size <= t.hashes.size && marks.at <= t.hashes.size - marks.size {
+        let r = p.msf.whole(d, t.hashes, marks, mut buf)?
+        for i in 0..r.len() / 8 { t.marks.push(Mark { index: u32_at(r, 8 * i)?, at: u32_at(r, 8 * i + 4)? }) }
+    }
+    if !t.are_marks_right(size) { t.marks.clear(); t.marks.push(Mark { index: t.first, at: 0 }) }
+    move t
+}
+
+/// Marks only save time. Ones that make no sense are left out rather than trusted.
+priv fn Table.are_marks_right(t: Table, size: u32) -> bool {
+    if t.marks.is_empty() || t.marks[0].index != t.first || t.marks[0].at != 0 { return false }
+    for i in 1..t.marks.len() {
+        let a = t.marks[i - 1]
+        let b = t.marks[i]
+        if b.index <= a.index || b.index >= t.end || b.at <= a.at || b.at >= size { return false }
+    }
+    true
+}
+
+// ---- The executable
+
+/// Is this the PDB of the executable `exe`? Compares the GUID and age in its debug directory, as Ghidra does.
+pub fn Pdb.fits(p: Pdb, exe: [u8]) -> bool fails { Bad } {
+    let k = pdb_key(exe)?
+    k.guid == p.guid && k.age == p.age
+}
+
+/// The identity of the PDB that an executable was linked with, and the file name the linker noted.
+pub struct Key { pub guid: Guid, pub age: u32, pub path: str }
+
+pub fn pdb_key(exe: [u8]) -> Key fails { Bad } {
+    if u16_at(exe, 0)? != 0x5a4d { return bad("not an executable: it has no MZ header")? }
+    let nt = u32_at(exe, 60)?.to_u64()
+    if u32_at(exe, nt)? != 0x4550 { return bad("not an executable: it has no PE header")? }
+    let count = u16_at(exe, nt + 6)?.to_u64()
+    let table = nt + 24 + u16_at(exe, nt + 20)?.to_u64()
+    let dirs = match u16_at(exe, nt + 24)? { 0x20b => 112u64, 0x10b => 96, _ => bad("not an executable: the optional header is of an unknown form")? }
+    let rva = u32_at(exe, nt + 24 + dirs + 48)?.to_u64()
+    let size = u32_at(exe, nt + 24 + dirs + 52)?.to_u64()
+    let dir: u64 = 0
+    for i in 0..count {
+        let s = table + 40 * i
+        let start = u32_at(exe, s + 12)?.to_u64()
+        if rva >= start && rva - start < u32_at(exe, s + 16)?.to_u64() { dir = u32_at(exe, s + 20)?.to_u64() + rva - start }
+    }
+    if dir == 0 || size == 0 { return bad("the executable has no debug directory")? }
+    for i in 0..size / 28 {
+        let e = dir + 28 * i
+        if u32_at(exe, e + 12)? != 2 { continue }
+        let len = u32_at(exe, e + 16)?.to_u64()
+        let at = u32_at(exe, e + 24)?.to_u64()
+        if u32_at(exe, at)? != 0x5344_5352 { continue }
+        let end = std.num.min(at + len, exe.len())
+        let path = if at + 24 < end { exe[at + 24..std.bytes.find_byte(exe, at + 24, end, 0)] } else { exe[0..0] }
+        return Key { guid: Guid { a: u64_at(exe, at + 4)?, b: u64_at(exe, at + 12)? }, age: u32_at(exe, at + 20)?, path: std.text.from_utf8_lossy(path) }
+    }
+    bad("the executable names no PDB")?
+}

@@ -1,0 +1,281 @@
+namespace live
+
+// Which bits of each varnode something uses, and removing what nothing does. Ported from `ActionDeadCode` in coreaction.cc.
+//
+// `consumed` has one bit for each bit of a value that reaches an effect. `vf VACCONSUME` says that anything reaches it at all,
+// even if none of the bits matter: such a value is replaced by 0, but only if it is small enough to be sure.
+
+const ALL: u64 = 0xffff_ffff_ffff_ffff
+
+/// Add bits to what is consumed of a varnode, and put it on the list if that is news. `pushConsumed`.
+@inline(always)
+priv fn Work.push(mut w: Work, mut fd: ir.Fd, val: u64, vn: u32) {
+    let old = fd.consumed(vn)
+    let now = (val | old) & num.mask(fd.vars[vn].size)
+    if now == old && fd.is_consume_vacuous(vn) { return }
+    fd.set_consume_vacuous(vn)
+    if !fd.is_consume_list(vn) {
+        fd.set_consume_list(vn)
+        if fd.vars[vn].is_written() { w.list.push(vn) }
+    }
+    fd.put_consumed(vn, now)
+}
+
+/// What an op consumes of one of its inputs when `outc` of its output is consumed. The shifts are those of an x86-64: a count
+/// is taken modulo 64.
+@overflow(wrap)
+@inline
+fn use_of(fd: ir.Fd, op: u32, slot: u64, outc: u64) -> u64 {
+    let any: u64 = if outc == 0 { 0 } else { ALL }
+    let o = fd.ops[op]
+    let c = o.code
+    if c == ir.opc.COPY || c == ir.opc.MULTIEQUAL || c == ir.opc.INT_ZEXT || c == ir.opc.INT_NEGATE || c == ir.opc.INT_XOR || c == ir.opc.INT_OR || c == ir.opc.INDIRECT { return outc }
+    if c == ir.opc.INT_ADD || c == ir.opc.INT_SUB { return num.covering_mask(outc) }
+    if c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL || c == ir.opc.INT_LESS || c == ir.opc.INT_LESSEQUAL {
+        return if outc == 0 { 0 } else { fd.masks_of(fd.input(op, 0), fd.input(op, 1)) }
+    }
+    if c == ir.opc.INT_AND {
+        let b = fd.vars[fd.input(op, 1)]
+        return if slot == 0 && b.is_constant() { b.cut(fd, outc) } else { outc }
+    }
+    if c == ir.opc.INT_MULT {
+        let all = num.covering_mask(outc)
+        let b = fd.vars[fd.input(op, 1)]
+        if slot != 0 || !b.is_constant() { return all }
+        return if b.equals(fd, 0) { 0 } else { (num.mask(fd.vars[o.out].size) >> b.low_zeros(fd)) & all }
+    }
+    if c == ir.opc.SUBPIECE {
+        if slot != 0 { return any }
+        let n = fd.vars[fd.input(op, 1)].off(fd) & 0xffff_ffff
+        let a: u64 = if n >= 8 { 0 } else { outc << (n * 8) }
+        // The bits above 64 have no place in the mask, so the highest one stands for them.
+        return if a == 0 && outc != 0 && fd.vars[fd.input(op, 0)].size > 8 { 1u64 << 63 } else { a }
+    }
+    if c == ir.opc.PIECE {
+        let n = fd.vars[fd.input(op, 1)].size.to_u64()
+        let size = fd.vars[o.out].size
+        if size > 8 && n >= 8 { return if slot == 0 { ALL } else { outc } }
+        let a = outc >> ((n * 8) & 63)
+        if size > 8 { a ^= ALL << (8 * (8 - n)) }
+        return if slot == 0 { a } else { outc ^ (a << ((n * 8) & 63)) }
+    }
+    if c == ir.opc.INT_SEXT {
+        let b = num.mask(fd.vars[fd.input(op, 0)].size)
+        return (outc & b) | (if outc > b { b ^ (b >> 1) } else { 0 })
+    }
+    if c == ir.opc.INT_LEFT {
+        let b = fd.vars[fd.input(op, 1)]
+        if !b.is_constant() || slot != 0 { return any }
+        let sa = b.off(fd).to_u32()
+        let size = fd.vars[o.out].size
+        if size <= 8 { return outc >> (sa.to_u64() & 63) }
+        let a = if sa >= 64 { ALL } else { if sa == 0 { outc } else { (outc >> sa.to_u64()) ^ (ALL << (64 - sa).to_u64()) } }
+        // Bits that are shifted out at the top are not consumed.
+        let rest = 8 * size - sa
+        return if rest < 64 { a & ~(ALL << rest.to_u64()) } else { a }
+    }
+    if c == ir.opc.INT_RIGHT {
+        let b = fd.vars[fd.input(op, 1)]
+        if !b.is_constant() || slot != 0 { return any }
+        let sa = b.off(fd).to_u32()
+        return if sa >= 64 { 0 } else { outc << sa.to_u64() }
+    }
+    if c == ir.opc.INSERT {
+        if slot > 3 { return 0 }
+        if slot >= 2 { return any }
+        let a = (1u64 << (fd.vars[fd.input(op, 3)].off(fd) & 63)) - 1
+        return if slot == 1 { a } else { outc & ~(a << (fd.vars[fd.input(op, 2)].off(fd) & 63)) }
+    }
+    if c == ir.opc.ZPULL || c == ir.opc.SPULL {
+        if slot != 0 { return any }
+        let a = (1u64 << (fd.vars[fd.input(op, 2)].off(fd) & 63)) - 1
+        return (a & outc) << (fd.vars[fd.input(op, 1)].off(fd) & 63)
+    }
+    if c == ir.opc.POPCOUNT || c == ir.opc.LZCOUNT {
+        return if ((16 * fd.vars[fd.input(op, 0)].size - 1).to_i32().to_i64().to_u64() & outc) == 0 { 0 } else { ALL }
+    }
+    if c == ir.opc.FLOAT_INT2FLOAT { return if outc == 0 { 0 } else { num.covering_mask(fd.mask_of(fd.input(op, 0))) } }
+    any
+}
+
+/// The op that an INDIRECT stands for, or `NONE`.
+@inline
+fn effect_of(fd: ir.Fd, indirect: u32) -> u32 {
+    let v = fd.vars[fd.input(indirect, 1)]
+    if fd.space_kind(v.space) != ir.sk.IOP { return ir.NONE }
+    let op = v.off(fd).to_u32()
+    if !fd.op_is_live(op) || fd.ops[op].is_dead() { ir.NONE } else { op }
+}
+/// Whether an INDIRECT needs the op it stands for. Not if that has become a COPY to somewhere else.
+@inline
+fn holds(fd: ir.Fd, indirect: u32, op: u32) -> bool { fd.ops[op].code != ir.opc.COPY || fd.characterize_overlap(fd.ops[op].out, fd.ops[indirect].out) > 0 }
+
+/// Pass on what is consumed of the last varnode on the list. `propagateConsumed`.
+priv fn Work.propagate(mut w: Work, mut fd: ir.Fd, vn: u32) {
+    let outc = fd.consumed(vn)
+    fd.clear_consume_list(vn)
+    let op = fd.vars[vn].def
+    let c = fd.ops[op].code
+    if c == ir.opc.CALL || c == ir.opc.CALLIND { return }
+    if c == ir.opc.INDIRECT {
+        w.push(mut fd, outc, fd.input(op, 0))
+        let by = effect_of(fd, op)
+        if by == ir.NONE || !holds(fd, op, by) { return }
+        if fd.ops[by].code == ir.opc.COPY { w.push(mut fd, ALL, fd.ops[by].out) }
+        fd.op_set_indirect_source(by)
+        return
+    }
+    if c == ir.opc.INSERT {
+        // The original's order.
+        w.push(mut fd, use_of(fd, op, 1, outc), fd.input(op, 1))
+        for i in [0u64, 2, 3] { w.push(mut fd, use_of(fd, op, i, outc), fd.input(op, i)) }
+        return
+    }
+    for i in 0..fd.num_input(op) { w.push(mut fd, use_of(fd, op, i, outc), fd.input(op, i)) }
+}
+priv fn Work.drain(mut w: Work, mut fd: ir.Fd) { while w.list.try_pop() is .Some(vn) { w.propagate(mut fd, vn) } }
+
+/// Whether a varnode is used even if nothing reads it: `isAutoLive`, but for one that need not be forced any more and is about to
+/// lose the flag.
+@inline(always)
+fn is_kept(v: ir.Var) -> bool { let f = v.get_flags(); (f & ir.vf.AUTOLIVE_HOLD) != 0 || (f & (ir.vf.ADDRFORCE | ir.vf.DIRECTWRITE)) == (ir.vf.ADDRFORCE | ir.vf.DIRECTWRITE) }
+
+/// What a call consumes of input `i`. `markConsumedParameters`.
+fn call_use(fd: ir.Fd, call: u64, i: u64, vn: u32) -> u64 {
+    let q = fd.calls[call]
+    if i == 0 || q.proto.input_locked() || q.input_active { return ALL }
+    let v = if is_kept(fd.vars[vn]) { ALL } else { fd.mask_span(vn) }
+    let bytes = if i < q.consume.len() { q.consume[i] } else { 0 }
+    if bytes != 0 { v & num.mask(bytes.to_u32()) } else { v }
+}
+/// What RETURNs consume of the value they return. `gatherConsumedReturn`.
+fn return_use(fd: ir.Fd) -> u64 {
+    if fd.proto.output_locked() || fd.output_active { return ALL }
+    let out: u64 = 0
+    let it = fd.begin_op_code(ir.opc.RETURN)
+    while it != ir.NONE {
+        if !fd.ops[it].is_dead() && fd.num_input(it) > 1 { out |= fd.mask_span(fd.input(it, 1)) }
+        it = fd.next_op_code(it)
+    }
+    if fd.proto.consumed != 0 { out & num.mask(fd.proto.consumed.to_u32()) } else { out }
+}
+/// What a BRANCHIND consumes of its input.
+fn switch_use(fd: ir.Fd, op: u32) -> u64 {
+    let j = fd.find_jump_table(op)
+    if j == ir.NONE { ALL } else { fd.jumps[j].consume }
+}
+
+/// LOADs that nothing uses but that may read a volatile address, which is not known yet. `lastChanceLoad`.
+priv fn Work.last_chance_load(mut w: Work, mut fd: ir.Fd) -> bool {
+    if fd.heritage.pass > 1 || (fd.flags & ir.ff.JUMPTABLERECOVERY_ON) != 0 { return false }
+    let any = false
+    let it = fd.begin_op_code(ir.opc.LOAD)
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_op_code(it)
+        if fd.ops[op].is_dead() { continue }
+        let vn = fd.ops[op].out
+        if fd.is_consume_vacuous(vn) || !fd.is_eventual_constant(fd.input(op, 1), 3, 1) { continue }
+        w.push(mut fd, ALL, vn)
+        fd.set_auto_live_hold(vn)
+        any = true
+    }
+    any
+}
+
+/// Whether dead code is looked for in a space, and whether it may already be removed there.
+@inline
+fn has_dead_code(fd: ir.Fd, space: u32) -> bool { fd.spaces[space].name.len() > 0 && (fd.spaces[space].flags & ir.sf.DOES_DEADCODE) != 0 }
+
+/// Remove the op that writes a varnode nobody uses. A call only loses its output.
+fn remove_writer(mut fd: ir.Fd, vn: u32) {
+    let op = fd.vars[vn].def
+    if fd.ops[op].is_call() { fd.op_unset_output(op) } else { fd.op_destroy(op) }
+}
+/// Remove a varnode that is read but none of whose bits matter: its readers get 0. `neverConsumed`.
+fn never_consumed(mut fd: ir.Fd, vn: u32) -> bool fails { ir.Lowlevel } {
+    let size = fd.vars[vn].size
+    if size > 8 { return false }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let zero = fd.new_constant(size, 0)
+        fd.op_set_input(op, zero, fd.get_slot(op, vn))?
+    }
+    remove_writer(mut fd, vn)
+    true
+}
+
+/// Compute what is consumed just as the original does it, which visits everything in its order.
+fn Work.consume_plain(mut w: Work, mut fd: ir.Fd) {
+    w.list.clear()
+    fd.begin_consumed()
+    for i in 0..fd.num_vars() {
+        let v = fd.vars[i]
+        if !v.is_live() { continue }
+        fd.clear_consume_list(i)
+        fd.clear_consume_vacuous(i)
+        fd.put_consumed(i, 0)
+        if v.is_addr_force() && !v.is_direct_write() { fd.clear_addr_force(i) }
+    }
+    for s in 0..fd.spaces.len().to_u32() {
+        if !has_dead_code(fd, s) || fd.dead_removal_allowed(s) { continue }
+        let it = fd.begin_loc_space(s)
+        while it != ir.NONE { w.push(mut fd, ALL, it); it = fd.next_loc(it) }
+    }
+    let ret = return_use(fd)
+    let it = fd.begin_op_alive()
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_in_state(it)
+        fd.op_clear_indirect_source(op)
+        let o = fd.ops[op]
+        let n = fd.num_input(op)
+        if o.is_call() {
+            if o.is_call_without_spec() { for i in 0..n { w.push(mut fd, ALL, fd.input(op, i)) } }
+            if o.out == ir.NONE { continue }
+            if fd.op_hold_output(op) { w.push(mut fd, ALL, o.out) }
+        } else { if o.out == ir.NONE {
+            if o.code == ir.opc.BRANCHIND { w.push(mut fd, switch_use(fd, op), fd.input(op, 0)) }
+            else { for i in 0..n { w.push(mut fd, if o.code == ir.opc.RETURN && i > 0 { ret } else { ALL }, fd.input(op, i)) } }
+            continue
+        } else {
+            for i in 0..n { let vn = fd.input(op, i); if fd.vars[vn].is_auto_live() { w.push(mut fd, ALL, vn) } }
+        } }
+        if fd.vars[o.out].is_auto_live() { w.push(mut fd, ALL, o.out) }
+    }
+    for q in 0..fd.calls.len() {
+        let op = fd.calls[q].op
+        for i in 0..fd.num_input(op) { let vn = fd.input(op, i); w.push(mut fd, call_use(fd, q, i, vn), vn) }
+    }
+    w.drain(mut fd)
+    if w.last_chance_load(mut fd) { w.drain(mut fd) }
+    fd.end_consumed()
+}
+/// `ActionDeadCode` just as the original does it.
+pub fn dead_code_plain(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.consume_plain(mut fd)
+    remove_plain(mut fd)?
+    0
+}
+/// Remove what is not consumed, looking at every varnode.
+fn remove_plain(mut fd: ir.Fd) fails { ir.Lowlevel } {
+    for s in 0..fd.spaces.len().to_u32() {
+        if !has_dead_code(fd, s) || !fd.dead_removal_allowed(s) { continue }
+        let changed = false
+        let at = fd.begin_loc_space(s)
+        while at != ir.NONE {
+            let vn = at
+            at = fd.next_loc(at)
+            if !fd.vars[vn].is_written() { continue }
+            let used = fd.is_consume_vacuous(vn)
+            fd.clear_consume_list(vn)
+            fd.clear_consume_vacuous(vn)
+            if !used { remove_writer(mut fd, vn); changed = true } else { if fd.consumed(vn) == 0 && never_consumed(mut fd, vn)? { changed = true } }
+        }
+        if changed { fd.seen_dead_code(s) }
+    }
+    fd.clear_dead_varnodes()?
+    fd.clear_dead_ops()
+}

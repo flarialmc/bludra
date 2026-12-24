@@ -1,0 +1,310 @@
+namespace calls
+
+// ActionStackPtrFlow from coreaction.cc: how much each call pops when no convention says so, for 32-bit x86. The changes of the
+// stack pointer are equations between its versions.
+
+/// Ghidra's StackEqn: version `a` is version `b` plus `rhs`.
+@derive(Copy)
+struct Equation { a: u32 = 0, b: u32 = 0, rhs: i32 = 0 }
+/// "No solution." The original uses this value too, and so takes a solution of 65535 for none.
+priv const UNSOLVED: i32 = 65535
+
+/// Ghidra's StackSolver.
+@derive(Default)
+struct StackSolver {
+    known: Vec<Equation> = []
+    guesses: Vec<Equation> = []
+    /// Versions of the stack pointer, in order of location.
+    vars: Vec<u32> = []
+    /// For the output of an INDIRECT, the version it was before, or `NONE`.
+    before: Vec<u32> = []
+    solution: Vec<i32> = []
+    /// `known` by `a`, with each equation also the other way round: where the list of each version starts.
+    starts: Vec<u32> = []
+    sorted: Vec<Equation> = []
+    todo: Vec<u32> = []
+}
+
+/// Where the original's `lower_bound` with `comparePointers` finds a version. The list is in the order that compares.
+priv fn StackSolver.find(s: StackSolver, fd: ir.Fd, vn: u32) -> u32 {
+    let i = fd.temp(vn)
+    if i < s.vars.len() && s.vars[i] == vn { i } else { ir.NONE }
+}
+/// Collect the versions and what is known of them. `StackSolver::build`.
+priv fn StackSolver.build(mut s: StackSolver, mut fd: ir.Fd, space: u32) fails { ir.Lowlevel } {
+    s.known.clear()
+    s.guesses.clear()
+    s.vars.clear()
+    s.before.clear()
+    let sp = fd.spaces[space].bases[0]
+    let base = ir.Addr { space: sp.space, offset: sp.offset }
+    let it = fd.begin_loc_size(sp.size, base)
+    while it != ir.NONE && fd.vars[it].is_at(fd, base) && fd.vars[it].size == sp.size && !fd.vars[it].is_free() {
+        fd.set_temp(it, s.vars.len().to_u32())
+        s.vars.push(it)
+        s.before.push(ir.NONE)
+        it = fd.next_loc(it)
+    }
+    if s.vars.len() == 0 { return }
+    if !fd.vars[s.vars[0]].is_input() { fail ir.Lowlevel { why: "Input value of stackpointer is not used" } }
+    for i in 1..s.vars.len() {
+        let op = fd.vars[s.vars[i]].def
+        let code = fd.ops[op].code
+        let x = Equation { a: i.to_u32() }
+        if code == ir.opc.INT_ADD || code == ir.opc.INT_AND {
+            // An AND aligns the stack; take it for a copy.
+            let from = fd.input(op, 0)
+            let c = fd.input(op, 1)
+            if fd.vars[from].is_constant() { c = from; from = fd.input(op, 1) }
+            if !fd.vars[c].is_constant() || !fd.vars[from].is_at(fd, base) { continue }
+            if code == ir.opc.INT_ADD { x.rhs = fd.vars[c].off(fd).to_i32() }
+            x.b = s.version(fd, from)?
+            s.known.push(x)
+            continue
+        }
+        if code == ir.opc.COPY || code == ir.opc.MULTIEQUAL {
+            for k in 0..fd.num_input(op) {
+                let from = fd.input(op, k)
+                if !fd.vars[from].is_at(fd, base) { continue }
+                x.b = s.version(fd, from)?
+                s.known.push(x)
+            }
+            continue
+        }
+        if code != ir.opc.INDIRECT { continue }
+        let from = fd.input(op, 0)
+        if !fd.vars[from].is_at(fd, base) { continue }
+        x.b = s.version(fd, from)?
+        s.before[i] = x.b
+        let k = call_behind(fd, op)
+        if k != ir.NONE && fd.calls[k].proto.extrapop != proto.EXTRAPOP_UNKNOWN { x.rhs = fd.calls[k].proto.extrapop; s.known.push(x); continue }
+        x.rhs = 4
+        s.guesses.push(x)
+    }
+}
+priv fn StackSolver.version(s: StackSolver, fd: ir.Fd, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let i = s.find(fd, vn)
+    if i == ir.NONE { fail ir.Lowlevel { why: "the original mixes up versions of the stack pointer" } }
+    i
+}
+/// The call that an INDIRECT belongs to, as a position in `fd.calls`, or `NONE`.
+priv fn call_behind(fd: ir.Fd, op: u32) -> u32 {
+    let v = fd.vars[fd.input(op, 1)]
+    if fd.space_kind(v.space) != ir.sk.IOP { return ir.NONE }
+    let by = v.off(fd).to_u32()
+    if fd.num_input(by) == 0 || fd.input(by, 0) == ir.NONE { ir.NONE } else { fd.get_call_specs(by) }
+}
+/// `duplicate`: every equation both ways, by version. Those of one version stay in the order in which they were made.
+priv fn StackSolver.index(mut s: StackSolver) {
+    let n = s.known.len()
+    for i in 0..n { let x = s.known[i]; s.known.push(Equation { a: x.b, b: x.a, rhs: 0i32.wrapping_sub(x.rhs) }) }
+    s.starts.clear()
+    for i in 0..s.vars.len() + 1 { let _ = i; s.starts.push(0) }
+    for x in s.known { s.starts[x.a + 1] += 1 }
+    for i in 0..s.vars.len() { s.starts[i + 1] += s.starts[i] }
+    s.sorted.clear()
+    for x in s.known { s.sorted.push(x) }
+    for x in s.known { let at = s.starts[x.a]; s.sorted[at] = x; s.starts[x.a] = at + 1 }
+    // Each start has moved to the end of its list, which is the start of the next.
+    for i in 0..s.vars.len() { let k = s.vars.len() - i; s.starts[k] = s.starts[k - 1] }
+    s.starts[0] = 0
+}
+priv fn StackSolver.propagate(mut s: StackSolver, i: u32, v: i32) {
+    if s.solution[i] != UNSOLVED { return }
+    s.solution[i] = v
+    s.todo.clear()
+    s.todo.push(i)
+    while s.todo.len() > 0 {
+        let a = s.todo[s.todo.len() - 1]
+        s.todo.truncate(s.todo.len() - 1)
+        for k in s.starts[a]..s.starts[a + 1] {
+            let x = s.sorted[k]
+            if s.solution[x.b] == UNSOLVED { s.solution[x.b] = s.solution[a].wrapping_sub(x.rhs); s.todo.push(x.b) }
+        }
+    }
+}
+/// `solve`. Guesses are used only where something else depends on them.
+fn StackSolver.solve(mut s: StackSolver) {
+    s.solution.clear()
+    for v in s.vars { let _ = v; s.solution.push(UNSOLVED) }
+    s.index()
+    s.propagate(0, 0)
+    let last = s.guesses.len() + 2
+    loop {
+        let open: u64 = 0
+        for i in 0..s.guesses.len() {
+            let x = s.guesses[i]
+            let a = s.solution[x.a]
+            let b = s.solution[x.b]
+            if a != UNSOLVED && b == UNSOLVED { s.propagate(x.b, a.wrapping_sub(x.rhs)) } else {
+                if a == UNSOLVED && b != UNSOLVED { s.propagate(x.a, b.wrapping_add(x.rhs)) } else { if a == UNSOLVED { open += 1 } }
+            }
+        }
+        if open == last || open == 0 { return }
+        last = open
+    }
+}
+
+/// `analyzeExtraPop`: solve, and write each version of the stack pointer as the first one plus a constant.
+priv fn analyze_extrapop(mut fd: ir.Fd, env: ir.Env, mut w: Work, space: u32) fails { ir.Lowlevel } {
+    if env.arch.models[called_model(env)].extrapop != proto.EXTRAPOP_UNKNOWN { return }
+    let why: str = ""
+    let ok = try { w.solver.build(mut fd, space)?; true } catch { ir.Lowlevel { why: x } => { why.push(x); false } }
+    if !ok {
+        if why.starts_with("the original") { fail ir.Lowlevel { why } }
+        fd.warning_header("Stack frame is not setup normally: $why")
+        return
+    }
+    if w.solver.vars.len() == 0 { return }
+    w.solver.solve()
+    let first = w.solver.vars[0]
+    let size = fd.vars[first].size
+    let warned = false
+    for i in 1..w.solver.vars.len() {
+        let off = w.solver.solution[i]
+        if off == UNSOLVED {
+            if !warned { let name = fd.spaces[space].name.clone(); fd.warning_header("Unable to track spacebase fully for $name"); warned = true }
+            continue
+        }
+        let op = fd.vars[w.solver.vars[i]].def
+        if fd.ops[op].code == ir.opc.INDIRECT {
+            let k = call_behind(fd, op)
+            if k != ir.NONE {
+                let b = w.solver.before[i]
+                fd.calls[k].extrapop = off.wrapping_sub(if b == ir.NONE { 0 } else { w.solver.solution[b] })
+            }
+        }
+        w.ins.clear()
+        w.ins.push(first)
+        w.ins.push(fd.new_constant(size, off.to_i64().to_u64() & num.mask(size)))
+        fd.op_set_opcode(op, ir.opc.INT_ADD)
+        fd.op_set_all_input(op, w.ins)?
+    }
+}
+
+/// How far `vn` is from the stack pointer that the function starts with, if that is a constant. `isStackRelative`.
+priv fn from_stack(fd: ir.Fd, base: u32, vn: u32) -> Option<u64> {
+    if vn == base { return .Some(0) }
+    if fd.def_code(vn) != ir.opc.INT_ADD { return .None }
+    let op = fd.vars[vn].def
+    let c = fd.vars[fd.input(op, 1)]
+    if fd.input(op, 0) != base || !c.is_constant() { .None } else { .Some(c.off(fd)) }
+}
+/// Make the LOAD at `at` from the stack a copy of what was stored there. `repair` and `adjustLoad`.
+priv fn repair(mut fd: ir.Fd, space: u32, base: u32, load: u32, at: u64) -> i32 fails { ir.Lowlevel } {
+    let size = fd.vars[fd.ops[load].out].size
+    let bl = fd.ops[load].block
+    let op = fd.prev_in_block(load)
+    loop {
+        while op == ir.NONE {
+            // Back as long as there is only one way.
+            if fd.blocks[bl].size_in() != 1 { return 0 }
+            bl = fd.blocks[bl].get_in(0)
+            op = fd.block_last(bl)
+        }
+        let o = fd.ops[op]
+        if o.is_call() { return 0 }
+        if o.code != ir.opc.STORE {
+            // The stack has been traced already.
+            if o.out != ir.NONE && fd.vars[o.out].space == space { return 0 }
+            op = fd.prev_in_block(op)
+            continue
+        }
+        let .Some(to) = from_stack(fd, base, fd.input(op, 1)) else { return 0 }
+        let vn = fd.input(op, 2)
+        let v = fd.vars[vn]
+        if to == at && size == v.size {
+            if v.is_constant() { vn = fd.same_constant(v) } else { if v.is_free() { return 0 } }
+            fd.op_remove_input(load, 1)
+            fd.op_set_opcode(load, ir.opc.COPY)
+            fd.op_set_input(load, vn, 0)?
+            return 1
+        }
+        if to <= at.wrapping_add((size - 1).to_u64()) && to.wrapping_add((v.size - 1).to_u64()) >= at { return 0 }
+        op = fd.prev_in_block(op)
+    }
+}
+/// Where a number read from the stack is added to the stack pointer, find what was stored there. `checkClog`.
+priv fn check_clog(mut fd: ir.Fd, w: Work, space: u32) -> i32 fails { ir.Lowlevel } {
+    let sp = fd.spaces[space].bases[0]
+    let at = ir.Addr { space: sp.space, offset: sp.offset }
+    // Mostly nothing of the kind is there, and the inputs say so without putting all varnodes in order.
+    if !w.exact && !may_clog(fd, sp.size, at) {
+        if w.checking && check_clog_at(mut fd, space, sp.size, at)? != 0 { fail ir.Lowlevel { why: "check: the stack pointer is moved by a number from the stack" } }
+        return 0
+    }
+    check_clog_at(mut fd, space, sp.size, at)?
+}
+/// Whether something that is not a constant is added to the stack pointer that the function starts with, or to that plus a constant.
+priv fn may_clog(fd: ir.Fd, size: u32, at: ir.Addr) -> bool {
+    let base = fd.find_input(size, at)
+    if base == ir.NONE { return false }
+    let it = fd.begin_descend(base)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].code != ir.opc.INT_ADD { continue }
+        if adds_other(fd, op, base, size, at) { return true }
+        if fd.input(op, 0) != base || !fd.vars[fd.input(op, 1)].is_constant() { continue }
+        let sum = fd.ops[op].out
+        let of = fd.begin_descend(sum)
+        while of != ir.NONE {
+            let o = fd.reader(of)
+            of = fd.next_descend(of)
+            if fd.ops[o].code == ir.opc.INT_ADD && adds_other(fd, o, sum, size, at) { return true }
+        }
+    }
+    false
+}
+/// Whether an INT_ADD of `vn` and something computed gives a stack pointer.
+@inline
+priv fn adds_other(fd: ir.Fd, op: u32, vn: u32, size: u32, at: ir.Addr) -> bool {
+    let o = fd.vars[fd.ops[op].out]
+    if o.size != size || !o.is_at(fd, at) { return false }
+    let x = fd.input(op, 0)
+    fd.vars[if x == vn { fd.input(op, 1) } else { x }].is_written()
+}
+priv fn check_clog_at(mut fd: ir.Fd, space: u32, size: u32, at: ir.Addr) -> i32 fails { ir.Lowlevel } {
+    let base = fd.begin_loc_size(size, at)
+    if base == ir.NONE || !fd.vars[base].is_at(fd, at) || fd.vars[base].size != size || !fd.vars[base].is_input() { return 0 }
+    let count: i32 = 0
+    let it = fd.next_loc(base)
+    while it != ir.NONE && fd.vars[it].is_at(fd, at) && fd.vars[it].size == size {
+        let vn = it
+        it = fd.next_loc(it)
+        if fd.def_code(vn) != ir.opc.INT_ADD { continue }
+        let op = fd.vars[vn].def
+        let x = fd.input(op, 0)
+        let y = fd.input(op, 1)
+        if !fd.vars[y].is_written() { continue }
+        if from_stack(fd, base, x).is_none() {
+            let z = x
+            x = y
+            y = z
+            if from_stack(fd, base, x).is_none() { continue }
+        }
+        if !fd.vars[y].is_written() { continue }
+        if fd.def_code(y) == ir.opc.INT_MULT {
+            let mul = fd.vars[y].def
+            let c = fd.vars[fd.input(mul, 1)]
+            if !c.is_constant() || c.off(fd) != num.mask(c.size) { continue }
+            y = fd.input(mul, 0)
+        }
+        if fd.def_code(y) != ir.opc.LOAD { continue }
+        let load = fd.vars[y].def
+        let .Some(from) = from_stack(fd, base, fd.input(load, 1)) else { continue }
+        count += repair(mut fd, space, base, load, from)?
+    }
+    count
+}
+
+/// `ActionStackPtrFlow`. `state` is `analysis_finished`.
+pub fn stack_ptr_flow(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut state: i32) -> i32 fails { ir.Lowlevel } {
+    if state != 0 { return 0 }
+    let space = env.arch.machine.stack
+    if space == ir.NONE { state = 1; return 0 }
+    if check_clog(mut fd, w, space)? > 0 { return 1 }
+    analyze_extrapop(mut fd, env, mut w, space)?
+    state = 1
+    0
+}

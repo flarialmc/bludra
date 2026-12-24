@@ -1,0 +1,286 @@
+namespace image
+
+// A language as one file, ready to use: what `langs` makes from .ldefs, .sla, .pspec and .cspec, written down once it is made.
+//
+//   8 bytes  MAGIC
+//   8        checksum of everything behind it
+//   8        FORMAT, which changes with every type in the image
+//   8        the program that wrote it, see `program_id`
+//   8        length of the file
+//   key, stamps, texts, tables (codec.blood)
+//
+// An image is only used when all of these are what they should be and every file and folder it was made from is unchanged. If not,
+// or if it is damaged in any way, `load` gives nothing and the caller makes it again. A checksum finds damage, not malice:
+// tables somebody made up, with a checksum that fits, are still read without going out of bounds, but nonsense in them can stop the
+// program later. The folder for images should be the user's own.
+
+priv const MAGIC: u64 = 0x3165_6761_6d69_6267                // "gbimage1"
+const HEAD: u64 = 40
+
+/// The file is not an image, or a damaged one.
+pub struct Damaged {}
+
+/// A file or folder the image depends on, and how it was when the image was made. `hash` is of a file's bytes, 0 for a folder.
+pub struct Stamp { pub path: str, pub size: u64 = 0, pub modified: i64 = 0, pub changed: i64 = 0, pub inode: u64 = 0, pub hash: u64 = 0, pub folder: bool = false }
+
+/// Nanoseconds. A file that changed this shortly before the image was written may have changed again without a new time.
+priv const CLOSE: i64 = 2_000_000_000
+
+// ---- Checksum
+
+/// Sixteen bytes go into each multiplication, four of them side by side. Any single change gives another sum.
+@overflow(wrap)
+pub fn checksum(d: [u8]) -> u64 {
+    let a: u64 = 0x9e37_79b9_7f4a_7c15
+    let b: u64 = 0xc2b2_ae3d_27d4_eb4f
+    let c: u64 = 0x1656_67b1_9e37_79f9
+    let e: u64 = 0x27d4_eb2f_1656_67c5
+    let n = d.len()
+    let at: u64 = 0
+    while at + 64 <= n {
+        let s = d[at..at + 64]
+        a = std.hash.wymix(std.bytes.load_u64_le(s, 0) ^ a, std.bytes.load_u64_le(s, 8) ^ 0xa076_1d64_78bd_642f) + 0x9e37_79b9_7f4a_7c15
+        b = std.hash.wymix(std.bytes.load_u64_le(s, 16) ^ b, std.bytes.load_u64_le(s, 24) ^ 0xe703_7ed1_a0b4_28db) + 0x9e37_79b9_7f4a_7c15
+        c = std.hash.wymix(std.bytes.load_u64_le(s, 32) ^ c, std.bytes.load_u64_le(s, 40) ^ 0x8ebc_6af0_9c88_c6e3) + 0x9e37_79b9_7f4a_7c15
+        e = std.hash.wymix(std.bytes.load_u64_le(s, 48) ^ e, std.bytes.load_u64_le(s, 56) ^ 0x5899_65cc_7537_4cc3) + 0x9e37_79b9_7f4a_7c15
+        at += 64
+    }
+    let rest = std.hash.wyhash(d[at..], n)
+    std.hash.wymix(std.hash.wymix(a ^ rest, b ^ 0xa076_1d64_78bd_642f), std.hash.wymix(c ^ n, e ^ 0xe703_7ed1_a0b4_28db) ^ rest)
+}
+
+// ---- What the generated functions use
+
+struct Writer { out: std.bytes.Bytes, ids: Map<str, u32>, texts: Vec<str> }
+fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new(), ids: Map.new(), texts: [] } }
+fn Writer.count(mut w: Writer, n: u64) { w.out.push_u32_le(n.to_u32()) }
+fn Writer.text(mut w: Writer, s: str) {
+    let id = w.texts.len().to_u32()
+    if w.ids.get_view(s) is .Some(i) { id = i.to_owned() } else { w.ids.insert(s.clone(), id); w.texts.push(s.clone()) }
+    w.out.push_u32_le(id)
+}
+/// Start a list of records: room for how it is stored.
+fn Writer.begin(mut w: Writer) -> u64 { w.out.push_u32_le(0); w.out.push_u32_le(0); w.out.len() }
+/// End it. When many records are equal, keep the different ones and write where each is among them.
+fn Writer.shrink(mut w: Writer, from: u64, size: u64) {
+    let n = (w.out.len() - from) / size
+    if n < 64 || size < 4 { return }
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let few = std.bytes.Bytes.new()
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let one = w.out.view_of()[from + i * size..from + (i + 1) * size]
+        let k: Vec<u8> = one.to_vec()
+        if seen.get_view(k) is .Some(id) { ids.push(id.to_owned()); continue }
+        ids.push(seen.len().to_u32())
+        few.push_bytes(one)
+        seen.insert(move k, seen.len().to_u32())
+    }
+    let kinds = seen.len()
+    let form: u64 = if kinds <= 0x1_0000 { 2 } else { 4 }
+    if (kinds * size + n * form) * 4 > n * size * 3 { return }
+    w.out.truncate(from)
+    w.out.put_u32_le(from - 8, kinds.to_u32())
+    w.out.put_u32_le(from - 4, form.to_u32())
+    w.out.push_bytes(few)
+    for i in ids { if form == 2 { w.out.push_u16_le(i.to_u16()) } else { w.out.push_u32_le(i) } }
+}
+
+/// A place in the file, whose bytes are passed to each call.
+struct Reader { at: u64 = 0, texts: Vec<str> = [], bad: bool = false }
+/// Pass over `n` bytes, if they are there, and say where they start.
+@inline
+fn Reader.skip(mut r: Reader, d: [u8], n: u64) -> u64 fails { Damaged } {
+    if r.at > d.len() || n > d.len() - r.at { fail Damaged {} }
+    let from = r.at
+    r.at += n
+    from
+}
+fn Reader.u32(mut r: Reader, d: [u8]) -> u32 fails { Damaged } { std.bytes.load_u32_le(d, r.skip(d, 4)?) }
+fn Reader.u64(mut r: Reader, d: [u8]) -> u64 fails { Damaged } { std.bytes.load_u64_le(d, r.skip(d, 8)?) }
+/// How many different records there are, and how many bytes stand for each: 0 if they are written one by one.
+fn Reader.form(mut r: Reader, d: [u8]) -> (u64, u64) fails { Damaged } {
+    let kinds = r.u32(d)?
+    let form = r.u32(d)?
+    if form != 0 && form != 2 && form != 4 { fail Damaged {} }
+    (kinds.to_u64(), form.to_u64())
+}
+@inline
+fn Reader.text(mut r: Reader, id: u32) -> str { if id.to_u64() < r.texts.len() { r.texts[id].clone() } else { r.bad = true; "" } }
+@inline(always)
+fn load_u16(d: [u8], at: u64) -> u16 { d[at].to_u16() | (d[at + 1].to_u16() << 8) }
+@inline(always)
+fn flag(b: u8, mut bad: bool) -> bool { if b > 1 { bad = true }; b == 1 }
+
+/// All texts: how many, how long together, where each ends, the letters.
+priv fn put_texts(mut out: std.bytes.Bytes, texts: Vec<str>) {
+    let all: u64 = 0
+    for t in texts { all += t.len() }
+    out.push_u32_le(texts.len().to_u32())
+    out.push_u32_le(all.to_u32())
+    let end: u64 = 0
+    for t in texts { end += t.len(); out.push_u32_le(end.to_u32()) }
+    for t in texts { out.push_str(t) }
+}
+fn Reader.read_texts(mut r: Reader, d: [u8]) fails { Damaged } {
+    let n = r.u32(d)?.to_u64()
+    let all = r.u32(d)?.to_u64()
+    let ends = r.skip(d, 4 * n)?
+    let first = r.skip(d, all)?
+    let letters = std.text.from_utf8_slice(d[first..first + all]) catch { std.Malformed { .. } => fail Damaged {} }
+    r.texts.reserve(n)
+    let from: u64 = 0
+    for i in 0..n {
+        let to = std.bytes.load_u32_le(d, ends + 4 * i).to_u64()
+        if to < from || to > all || !letters.is_char_boundary(to) { fail Damaged {} }
+        r.texts.push(letters[from..to].clone())
+        from = to
+    }
+}
+
+// ---- The whole file
+
+/// The tables of a language as bytes.
+pub fn pack(arch: proto.Arch, sla: Vec<sleigh.Sla>) -> std.bytes.Bytes {
+    let w = Writer.new()
+    head_proto_Arch(mut w, arch)
+    tail_proto_Arch(mut w, arch)
+    w.count(sla.len())
+    for s in sla { head_sleigh_Sla(mut w, s); tail_sleigh_Sla(mut w, s) }
+    let out = std.bytes.Bytes.new()
+    put_texts(mut out, w.texts)
+    out.push_bytes(w.out)
+    move out
+}
+/// The tables from the bytes of `pack`, which start at `from`. Fails if they are not that; never reads past the end, whatever is there.
+pub fn tables(d: [u8], from: u64) -> (proto.Arch, Vec<sleigh.Sla>) fails { Damaged } {
+    let r = Reader { at: from }
+    r.read_texts(d)?
+    let at = r.skip(d, ARCH_HEAD)?
+    let arch = get_proto_Arch(mut r, d, d[at..at + ARCH_HEAD])?
+    let n = r.u32(d)?
+    if n > 1 { fail Damaged {} }
+    let code: Vec<sleigh.Sla> = []
+    for _ in 0..n { let at = r.skip(d, SLA_HEAD)?; code.push(get_sleigh_Sla(mut r, d, d[at..at + SLA_HEAD])?) }
+    if r.bad || r.at != d.len() { fail Damaged {} }
+    (move arch, move code)
+}
+/// An Env from the bytes of `pack`. Give it only what a checksum has vouched for: tables can be readable and still make no sense.
+pub fn unpack(d: [u8], from: u64) -> ir.Env fails { Damaged } {
+    let (arch, code) = tables(d, from)?
+    let env = ir.Env.of_arch(move arch) catch { ir.BadEnv { .. } => fail Damaged {} }
+    env.code = move code
+    move env
+}
+
+/// The same tables in both? `==` is made by the compiler and knows every field.
+pub fn same(a: ir.Env, b: ir.Env) -> bool { a.arch == b.arch && a.code == b.code }
+
+/// A whole image file.
+pub fn write(key: str, program: u64, stamps: Vec<Stamp>, env: ir.Env) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for x in [MAGIC, 0, FORMAT, program, 0u64] { out.push_u64_le(x) }
+    out.push_u32_le(key.len().to_u32())
+    out.push_str(key)
+    out.push_u32_le(stamps.len().to_u32())
+    for s in stamps {
+        out.push_u32_le(s.path.len().to_u32())
+        out.push_str(s.path)
+        for x in [s.size, s.modified.to_u64(), s.changed.to_u64(), s.inode, s.hash, if s.folder { 1u64 } else { 0u64 }] { out.push_u64_le(x) }
+    }
+    out.push_bytes(pack(env.arch, env.code))
+    out.put_u64_le(32, out.len())
+    out.put_u64_le(8, checksum(out.view_of()[16..]))
+    move out
+}
+
+/// Is this an undamaged image, made by this program for this key? Gives its stamps and where its tables start.
+pub fn open(d: [u8], key: str, program: u64) -> (Vec<Stamp>, u64) fails { Damaged } {
+    let r = Reader {}
+    if r.u64(d)? != MAGIC { fail Damaged {} }
+    let sum = r.u64(d)?
+    if r.u64(d)? != FORMAT || r.u64(d)? != program || r.u64(d)? != d.len() || checksum(d[16..]) != sum { fail Damaged {} }
+    let n = r.u32(d)?.to_u64()
+    let at = r.skip(d, n)?
+    if !d[at..at + n].eq(key) { fail Damaged {} }
+    let stamps: Vec<Stamp> = []
+    for _ in 0..r.u32(d)? {
+        let n = r.u32(d)?.to_u64()
+        let at = r.skip(d, n)?
+        let path = std.text.from_utf8_slice(d[at..at + n]) catch { std.Malformed { .. } => fail Damaged {} }
+        stamps.push(Stamp { path: move path, size: r.u64(d)?, modified: r.u64(d)?.to_i64(), changed: r.u64(d)?.to_i64(), inode: r.u64(d)?, hash: r.u64(d)?, folder: r.u64(d)? != 0 })
+    }
+    (move stamps, r.at)
+}
+
+// ---- Files
+
+/// How a file or folder is now. A link counts as what it leads to.
+priv fn look(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+/// Note a file with these bytes, or a folder.
+pub fn Stamp.of(path: str, bytes: Option<[u8]>) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = look(path)?
+    let hash: u64 = if bytes is .Some(b) { checksum(b) } else { 0 }
+    Stamp { path: path.clone(), size: s.len, modified: s.modified.ns, changed: s.changed.ns, inode: s.inode, hash, folder: bytes.is_none() }
+}
+/// Is it as it was? `made` is when the image was written.
+priv fn Stamp.holds(s: Stamp, made: i64) -> bool needs { std.sys.Fs } {
+    let now = look(s.path) catch { std.sys.IoError { .. } => return false }
+    let quiet = s.changed < made.wrapping_sub(CLOSE)
+    if quiet && now.len == s.size && now.modified.ns == s.modified && now.changed.ns == s.changed && now.inode == s.inode { return true }
+    if s.folder { return false }
+    // Another time, or one that says nothing: the contents decide.
+    let b = std.sys.Fs.read(s.path) catch { std.sys.IoError { .. } => return false }
+    b.len() == s.size && checksum(b) == s.hash
+}
+
+/// A number for the running program's file, or 0 where the system does not tell which that is. An image is a memory of what one
+/// program made of the sources, so another version of it must not use it, even if no type has changed.
+pub fn program_id() -> u64 needs { std.sys.Fs } {
+    let s = look("/proc/self/exe") catch { std.sys.IoError { .. } => return 0 }
+    let b = std.bytes.Bytes.new()
+    for x in [s.len, s.modified.ns.to_u64(), s.changed.ns.to_u64(), s.inode, s.dev] { b.push_u64_le(x) }
+    checksum(b) | 1
+}
+
+/// The file for a key: one for each language, set of folders and program.
+pub fn file_name(folder: str, id: str, key: str) -> str needs { std.sys.Fs } {
+    let program = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    let h = checksum("$program\n$key")
+    let name = ""
+    for c in std.bytes.of_str(id) { name.push(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' { std.text.from_utf8_lossy([c]) } else { "_" }) }
+    let hex = ""
+    for i in 0..8u64 { hex.push(std.text.from_utf8_lossy([std.enc.hex_digit_lower((h >> (60 - 8 * i)) & 15), std.enc.hex_digit_lower((h >> (56 - 8 * i)) & 15)])) }
+    "$folder/$name.$hex.image"
+}
+
+/// The Env in an image file, if there is one that can be trusted.
+pub fn load(path: str, key: str, program: u64) -> Option<ir.Env> needs { std.sys.Fs } {
+    if program == 0 { return .None }
+    let s = look(path) catch { std.sys.IoError { .. } => return .None }
+    if s.len < HEAD { return .None }
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    let env = read(m.view_of(), key, program, s.changed.ns) ?? .None
+    let _ = try std.ReadMap.close(move m)
+    move env
+}
+priv fn read(d: [u8], key: str, program: u64, made: i64) -> Option<ir.Env> needs { std.sys.Fs } fails { Damaged } {
+    let (stamps, at) = open(d, key, program)?
+    for s in stamps { if !s.holds(made) { return .None } }
+    .Some(unpack(d, at)?)
+}
+/// Write an image. It appears whole or not at all, so that programs started at the same time do not disturb each other. False if it
+/// could not be written, which only means that the next start is as slow as this one.
+/// Nothing is written that is not equal to `env` when it is read back: a field that was added to a type and that codec.blood does
+/// not know, because nobody ran codec.sh, compiles all the same if it has a default. It must not get lost.
+pub fn save(path: str, key: str, program: u64, stamps: Vec<Stamp>, env: ir.Env) -> bool needs { std.sys.Fs } {
+    if program == 0 { return false }
+    let d = write(key, program, stamps, env)
+    let whole = try { let (_, at) = open(d, key, program)?; let (arch, code) = tables(d, at)?; arch == env.arch && code == env.code } catch { Damaged {} => false }
+    if !whole { return false }
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    if cut > 1 { let _ = try std.sys.Fs.make_dir_all(path[..cut - 1]) }
+    let r = try std.sys.Fs.write_atomic(path, d)
+    r is .Ok(_)
+}

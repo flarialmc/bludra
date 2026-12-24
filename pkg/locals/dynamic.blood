@@ -1,0 +1,102 @@
+namespace locals
+
+// Symbols that are found by a hash of the data flow, because their place says too little: equates, choices of union fields, and
+// variables in temporaries. Ported from funcdata_varnode.cc, ActionDynamicMapping and ActionDynamicSymbols.
+
+/// `applyUnionFacet`: the user says which field of a union is meant. True if that is news.
+priv fn apply_facet(mut fd: ir.Fd, mut w: Work, e: symbols.Entry) -> bool {
+    let (ty, field, by_address) = { let y = fd.syms.symbol(fd.base, e.symbol); (y.ty, y.field(), y.extra != 0) }
+    let hash = e.hash()
+    let slot = num.hash_slot(hash)
+    let at = ir.addr_of(e.first_use())
+    if by_address {
+        let c = expr.make_choice(mut fd, ty, field)
+        c.lock = true
+        return expr.set_union_choice_at(mut fd, ty, at, c)
+    }
+    let op = w.hash.find_op(fd, at, hash)
+    if op == ir.NONE { return false }
+    if expr.find_union_choice(fd, ty, op, slot) is .Some(c) && c.field == field { return false }
+    let vn = if slot < 0 { fd.ops[op].out } else { fd.input(op, slot.to_u64()) }
+    // The varnode may have a pointer to the union, or a piece of something that holds it.
+    let own = fd.ty(vn)
+    let t = fd.types.at(own)
+    let inner = if t.meta == types.TYPE_PTR { t.elem } else { if t.meta == types.TYPE_PARTIALSTRUCT || t.meta == types.TYPE_PARTIALUNION { t.parent } else { ir.NONE } }
+    let of = if inner == ty { own } else { ty }
+    let c = expr.make_choice(mut fd, of, field)
+    c.lock = true
+    let _ = expr.set_union_choice(mut fd, of, op, slot, c)
+    true
+}
+
+/// The original never ends here: a value is said to point to a structure, a rule puts the step to its member at 0 between the value and the load, `PTRSUB(v, 0)`, and the
+/// hash, which looks at what is around, finds that step the next time. It gets the type too, the rule puts another step behind it, and so on. The step is no value of its own: the
+/// one in front of it is meant, which has the type already.
+priv fn in_front(fd: ir.Fd, vn: u32, ty: u32) -> u32 {
+    let v = fd.vars[vn]
+    if !v.is_written() || fd.ops[v.def].code != ir.opc.PTRSUB { return vn }
+    let (from, by) = (fd.input(v.def, 0), fd.input(v.def, 1))
+    if fd.vars[by].is_constant() && fd.vars[by].off(fd) == 0 && fd.vars[from].is_type_lock() && fd.ty(from) == ty { from } else { vn }
+}
+
+/// `attemptDynamicMapping`: type and flags of a symbol go to the varnode it is found at. True if anything changed.
+priv fn map_early(mut fd: ir.Fd, mut w: Work, entry: u32) -> bool fails { ir.Lowlevel } {
+    let e = fd.syms.entry(fd.base, entry).to_owned()
+    let category = fd.syms.symbol(fd.base, e.symbol).category
+    if category == symbols.cat.UNION_FACET { return apply_facet(mut fd, mut w, e) }
+    let vn = w.hash.find_varnode(fd, ir.addr_of(e.first_use()), e.hash())
+    if vn != ir.NONE && category != symbols.cat.EQUATE { vn = in_front(fd, vn, fd.syms.symbol(fd.base, e.symbol).ty) }
+    if vn == ir.NONE || fd.symbol(vn) != ir.NONE { return false }
+    if category == symbols.cat.EQUATE { let _ = attach(mut fd, vn, entry)?; return true }
+    e.size == fd.vars[vn].size.to_i32() && fd.set_symbol_properties(vn, entry)
+}
+
+/// `attemptDynamicMappingLate`: only the name goes to the varnode, and the symbol gets its type.
+priv fn map_late(mut fd: ir.Fd, env: ir.Env, mut w: Work, entry: u32) -> bool fails { ir.Lowlevel } {
+    let e = fd.syms.entry(fd.base, entry).to_owned()
+    let y = e.symbol
+    let category = fd.syms.symbol(fd.base, y).category
+    if category == symbols.cat.UNION_FACET { return apply_facet(mut fd, mut w, e) }
+    let vn = w.hash.find_varnode(fd, ir.addr_of(e.first_use()), e.hash())
+    if vn != ir.NONE && category != symbols.cat.EQUATE { vn = in_front(fd, vn, fd.syms.symbol(fd.base, e.symbol).ty) }
+    if vn == ir.NONE || fd.symbol(vn) != ir.NONE { return false }
+    if category == symbols.cat.EQUATE { let _ = attach(mut fd, vn, entry)?; return true }
+    let v = fd.vars[vn]
+    if v.size.to_i32() != e.size {
+        let name = if fd.syms.is_unnamed(fd.base, y) { "" } else { "${fd.syms.name(fd.base, y)} " }
+        fd.warning_header("Unable to use symbol $name: Size does not match variable it labels")
+        return false
+    }
+    if v.is_implied() {
+        // A CAST has come between. Take what is on its other side, if that is a variable.
+        let other = ir.NONE
+        if v.is_written() && fd.ops[v.def].code == ir.opc.CAST { other = fd.input(v.def, 0) } else {
+            let op = fd.lone_descend(vn)
+            if op != ir.NONE && fd.ops[op].code == ir.opc.CAST { other = fd.ops[op].out }
+        }
+        if other != ir.NONE && fd.vars[other].is_explicit() { vn = other }
+    }
+    let _ = attach(mut fd, vn, entry)?
+    let ty = fd.ty(vn)
+    let (locked, old) = { let x = fd.syms.symbol(fd.base, y); (x.is_type_locked(), x.ty) }
+    if locked && old != ty { fd.warning_header("Unable to use type for symbol ${fd.syms.name(fd.base, y)}") }
+    if !locked || old != ty { fd.syms.retype(fd.base, env.arch, fd.storage.joins, fd.types, y, ty) catch { symbols.Bad { why } => fail bad(why) } }
+    true
+}
+
+/// Ghidra's ActionDynamicMapping.
+pub fn dynamic_mapping(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    let e = fd.syms.first_dynamic(fd.base, fd.syms.local_scope())
+    while e != ir.NONE { let at = e; e = fd.syms.next_in(fd.base, e); if map_early(mut fd, mut w, at)? { n += 1 } }
+    if n != 0 { fd.note_symbols() }
+    n
+}
+/// Ghidra's ActionDynamicSymbols.
+pub fn dynamic_symbols(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    let e = fd.syms.first_dynamic(fd.base, fd.syms.local_scope())
+    while e != ir.NONE { let at = e; e = fd.syms.next_in(fd.base, e); if map_late(mut fd, env, mut w, at)? { n += 1 } }
+    if n != 0 { fd.note_symbols(); fd.refresh_params() }
+    n
+}

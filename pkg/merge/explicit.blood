@@ -1,0 +1,372 @@
+namespace merge
+
+// Which values get a variable of their own in the C, and which are written out where they are used. Ported from ActionMarkExplicit
+// and ActionMarkImplied in coreaction.cc.
+
+// ---- Explicit
+
+/// Why a value must be explicit: -1, or -2 for the result of `new`, which may be printed with a constructor. Otherwise how often
+/// it is read. `baseExplicit`.
+priv fn must_be_explicit(mut fd: ir.Fd, env: ir.Env, vn: u32) -> i32 fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.def == NONE { return -1 }
+    let o = fd.ops[v.def]
+    if o.is_marker() { return -1 }
+    if fd.is_atomic_op(v.def) { let r = fd.lone_descend(vn); return if r != NONE && !fd.ops[r].is_marker() && !v.is_addr_tied() { 1 } else { -1 } }
+    if o.is_call() { return if o.code == ir.opc.NEW && o.num_input() == 1 { -2 } else { -1 } }
+    let h = fd.high(vn)
+    if h != NONE && fd.highs[h].vars.len() > 1 { return -1 }
+    if v.is_addr_tied() {
+        if o.code == ir.opc.SUBPIECE {
+            let whole = fd.input(v.def, 0)
+            if fd.vars[whole].is_addr_tied() && fd.overlap_join(vn, whole)?.to_i64().to_u64() == fd.vars[fd.input(v.def, 1)].off(fd) { return -1 }
+        }
+        let reader = fd.lone_descend(vn)
+        if reader == NONE { return -1 }
+        let code = fd.ops[reader].code
+        if code == ir.opc.INT_ZEXT {
+            let out = fd.ops[reader].out
+            if !fd.vars[out].is_addr_tied() || fd.contains(out, vn) != 0 { return -1 }
+        } else if code == ir.opc.PIECE {
+            let root = fd.piece_root(env, vn)?
+            // A part of a structure is explicit; PIECEs within it are not printed.
+            if root == vn || fd.op_is_partial_root(fd.vars[root].def) { return -1 }
+        } else { return -1 }
+    } else if v.is_mapped() || v.is_proto_partial() || (o.code == ir.opc.PIECE && fd.vars[fd.input(v.def, 0)].is_proto_partial()) { return -1 }
+    if v.has_no_descend() { return -1 }
+    if o.code == ir.opc.INSERT { let store = fd.lone_descend(o.out); if store == NONE || fd.ops[store].code != ir.opc.STORE { return -1 } }
+    let max = env.options.max_implied_ref
+    if o.code == ir.opc.PTRSUB {
+        let base = fd.vars[fd.input(v.def, 0)]
+        if base.is_spacebase() && (base.is_constant() || base.is_input()) { max = 1000000 }
+    }
+    let count: i32 = 0
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        if fd.ops[fd.reader(it)].is_marker() { return -1 }
+        count += 1
+        if count > max { return -1 }
+        it = fd.next_descend(it)
+    }
+    count
+}
+/// Let the call that constructs a new object print the `new` as well. `checkNewToConstructor`.
+priv fn join_constructor(mut fd: ir.Fd, vn: u32) {
+    let op = fd.vars[vn].def
+    let first = NONE
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        let at = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[at].block != fd.ops[op].block { continue }
+        if first == NONE || fd.ops[at].order < fd.ops[first].order { first = at } else if fd.ops[at].code == ir.opc.CALLIND {
+            let to = fd.vars[fd.input(at, 0)]
+            if to.is_written() && to.def == first { first = at }
+        }
+    }
+    if first == NONE { return }
+    let o = fd.ops[first]
+    if !o.is_call() || o.out != NONE || o.num_input() < 2 || fd.input(first, 1) != vn { return }
+    fd.op_mark_special_print(first)
+    fd.op_mark_non_printing(op)
+}
+/// Values with several readers that go into another such value: make the inner one explicit. How many there are.
+/// `multipleInteraction`, for the marked varnodes in `list`.
+priv fn Work.split_nested(mut w: Work, mut fd: ir.Fd) -> i32 {
+    w.more.clear()
+    for vn in w.list {
+        let op = fd.vars[vn].def
+        let o = fd.ops[op]
+        if !o.is_bool_output() && o.code != ir.opc.INT_ZEXT && o.code != ir.opc.INT_SEXT && o.code != ir.opc.PTRADD { continue }
+        for j in 0..(if o.num_input() < 2 { o.num_input() } else { 2 }) {
+            let top = fd.input(op, j)
+            let t = fd.vars[top]
+            if !t.is_mark() { continue }
+            let code = if t.is_written() { fd.ops[t.def].code } else { ir.opc.COPY }
+            if t.is_written() && fd.ops[t.def].is_bool_output() { continue }
+            if o.code != ir.opc.PTRADD || code == ir.opc.PTRADD { w.more.push(top) }
+        }
+    }
+    for vn in w.more { fd.set_explicit(vn); fd.clear_implied(vn); fd.clear_mark(vn) }
+    w.more.len().to_i32()
+}
+/// The first input of an op to follow in an expression, and the one after the last.
+priv fn terms_of(fd: ir.Fd, vn: u32) -> (u32, u32) {
+    if !fd.vars[vn].is_written() { return (0, 0) }
+    let o = fd.ops[fd.vars[vn].def]
+    if o.code == ir.opc.LOAD { return (1, 2) }
+    if o.code == ir.opc.PTRADD { return (0, 1) }
+    if o.code == ir.opc.SEGMENTOP { (2, 3) } else { (0, o.num_input().to_u32()) }
+}
+/// Make a value with several readers explicit if its expression has more than `max` terms, or has a marked value in it.
+/// `processMultiplier`.
+priv fn Work.split_long(mut w: Work, mut fd: ir.Fd, vn: u32, max: i32) {
+    let terms: i32 = 0
+    w.stack.clear()
+    w.stack.push((vn, terms_of(fd, vn).0))
+    while w.stack.len() > 0 {
+        let top = w.stack.len() - 1
+        let (at, slot) = w.stack[top]
+        let v = fd.vars[at]
+        let term = v.is_explicit() || !v.is_written()
+        if term || slot >= terms_of(fd, at).1 {
+            if term && !v.is_spacebase() { terms += 1 }
+            if terms > max { fd.set_explicit(vn); fd.clear_implied(vn); return }
+            w.stack.truncate(top)
+            continue
+        }
+        w.stack[top] = (at, slot + 1)
+        let next = fd.input(v.def, slot.to_u64())
+        if fd.vars[next].is_mark() { fd.set_explicit(vn); fd.clear_implied(vn) }
+        w.stack.push((next, terms_of(fd, next).0))
+    }
+}
+/// The next input or written varnode by definition, or `NONE`.
+@inline
+fn next_defined(mut fd: ir.Fd, vn: u32) -> u32 {
+    if fd.vars[vn].is_written() { return fd.next_written(vn) ?? NONE }
+    let next = fd.next_def(vn)
+    if next != NONE && fd.vars[next].is_free() { NONE } else { next }
+}
+/// Make a value explicit if it has to be. Otherwise put it in `list` if it is read several times. 1 if it was made explicit.
+priv fn Work.decide(mut w: Work, mut fd: ir.Fd, env: ir.Env, vn: u32) -> i32 fails { ir.Lowlevel } {
+    let n = must_be_explicit(mut fd, env, vn)?
+    if n >= 0 { if n > 1 { fd.set_mark(vn); w.list.push(vn) }; return 0 }
+    fd.set_explicit(vn)
+    if n < -1 { join_constructor(mut fd, vn) }
+    1
+}
+/// `ActionMarkExplicit::apply`.
+fn Work.mark_explicit(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    w.list.clear()
+    if w.plain {
+        let at = fd.begin_def()
+        if at != NONE && fd.vars[at].is_free() { at = NONE }
+        while at != NONE { let vn = at; at = next_defined(mut fd, at); count += w.decide(mut fd, env, vn)? }
+    } else if w.ready {
+        let q = std.mem.take(mut w.quick)
+        q.refresh(mut fd, mut w.order)
+        for vn in q.loose { count += w.decide(mut fd, env, vn)? }
+        w.quick = move q
+    } else {
+        // What is decided for one does not depend on the others, so take each with the op that makes it. The order of `list` does not matter either:
+        // `split_long` changes only marked values, and one with a marked value in it becomes explicit whatever that one has become.
+        for i in 0..fd.inputs.len() { count += w.decide(mut fd, env, fd.inputs[i])? }
+        let op = fd.begin_op_alive()
+        while op != NONE { let out = fd.ops[op].out; if out != NONE { count += w.decide(mut fd, env, out)? }; op = fd.next_in_state(op) }
+    }
+    count += w.split_nested(mut fd)
+    for i in 0..w.list.len() { let vn = w.list[i]; if fd.vars[vn].is_mark() { w.split_long(mut fd, vn, env.options.max_term_duplication) } }
+    for vn in w.list { fd.clear_mark(vn) }
+    count
+}
+
+// ---- Implied
+
+/// Whether two varnodes can hold the same value: false only if one is known to be the other plus something that is not 0.
+/// `isPossibleAliasStep`.
+priv fn may_equal_step(fd: ir.Fd, a: u32, b: u32) -> bool { !is_sum_of(fd, a, b) && !is_sum_of(fd, b, a) }
+priv fn is_sum_of(fd: ir.Fd, a: u32, b: u32) -> bool {
+    let def = fd.vars[a].def
+    if def == NONE { return false }
+    let c = fd.ops[def].code
+    (c == ir.opc.INT_ADD || c == ir.opc.PTRSUB || c == ir.opc.PTRADD || c == ir.opc.INT_XOR) && fd.input(def, 0) == b && fd.vars[fd.input(def, 1)].is_constant()
+}
+/// The same, looking `depth` ops further. `isPossibleAlias`.
+@overflow(wrap)
+priv fn may_equal(fd: ir.Fd, a: u32, b: u32, depth: i32) -> bool {
+    if a == b { return true }
+    let v = fd.vars[a]
+    let x = fd.vars[b]
+    if !v.is_written() || !x.is_written() {
+        if v.is_constant() && x.is_constant() { return v.has_offset_of(fd, x) }
+        return may_equal_step(fd, a, b)
+    }
+    if !may_equal_step(fd, a, b) { return false }
+    let (c, m) = as_sum(fd, v.def)
+    let (d, n) = as_sum(fd, x.def)
+    if c != d || depth == 0 { return true }
+    let a0 = fd.input(v.def, 0)
+    let b0 = fd.input(x.def, 0)
+    if c == ir.opc.COPY || c == ir.opc.INT_ZEXT || c == ir.opc.INT_SEXT || c == ir.opc.INT_2COMP || c == ir.opc.INT_NEGATE { return may_equal(fd, a0, b0, depth - 1) }
+    if c != ir.opc.INT_ADD { return true }
+    let a1 = fd.input(v.def, 1)
+    let b1 = fd.input(x.def, 1)
+    if fd.vars[a1].is_constant() && fd.vars[b1].is_constant() {
+        if m.to_i64().to_u64() * fd.vars[a1].off(fd) == n.to_i64().to_u64() * fd.vars[b1].off(fd) { return may_equal(fd, a0, b0, depth - 1) }
+        return !expr.functional_equality(fd, a0, b0)
+    }
+    if m != n { return true }
+    if expr.functional_equality(fd, a0, b0) { return may_equal(fd, a1, b1, depth - 1) }
+    if expr.functional_equality(fd, a1, b1) { return may_equal(fd, a0, b0, depth - 1) }
+    if expr.functional_equality(fd, a0, b1) { return may_equal(fd, a1, b0, depth - 1) }
+    if expr.functional_equality(fd, a1, b0) { return may_equal(fd, a0, b1, depth - 1) }
+    true
+}
+/// What a pointer is computed from by adding constants, and their sum.
+priv fn without_offset(fd: ir.Fd, start: u32, sum: u64) -> (u32, u64) {
+    let vn = start
+    let all = sum
+    loop {
+        let def = fd.vars[vn].def
+        if def == NONE { return (vn, all) }
+        let (c, each) = as_sum(fd, def)
+        if fd.ops[def].code == ir.opc.COPY || fd.ops[def].code == ir.opc.CAST { vn = fd.input(def, 0); continue }
+        if c != ir.opc.INT_ADD || !fd.vars[fd.input(def, 1)].is_constant() { return (vn, all) }
+        all = all.wrapping_add(fd.vars[fd.input(def, 1)].off(fd).wrapping_mul(each.to_i64().to_u64()))
+        vn = fd.input(def, 0)
+    }
+}
+/// Whether `n` bytes at `a + x` and `m` bytes at `b + y` can have one in common: with `Better.wide_moves`, in place of `may_equal`. That one only
+/// asks whether the two begin at the same byte, which is right as long as all stores are cut into the parts that are read. A move of 16 bytes to
+/// `p + 0x18` also changes `p[4]`. True if nothing is known.
+priv fn may_overlap(fd: ir.Fd, a: u32, x: u64, n: u32, b: u32, y: u64, m: u32, depth: i32) -> bool {
+    let (p, from) = without_offset(fd, a, x)
+    let (q, to) = without_offset(fd, b, y)
+    let v = fd.vars[p]
+    let w = fd.vars[q]
+    if v.is_constant() && w.is_constant() { return share_bytes(v.off(fd).wrapping_add(from), n, w.off(fd).wrapping_add(to), m) }
+    if p == q { return share_bytes(from, n, to, m) }
+    if !v.is_written() || !w.is_written() { return true }
+    if expr.functional_equality(fd, p, q) { return share_bytes(from, n, to, m) }
+    let (c, each) = as_sum(fd, v.def)
+    let (d, other) = as_sum(fd, w.def)
+    if depth == 0 || c != ir.opc.INT_ADD || d != c || each != other { return true }
+    let (p0, p1) = (fd.input(v.def, 0), fd.input(v.def, 1))
+    let (q0, q1) = (fd.input(w.def, 0), fd.input(w.def, 1))
+    if expr.functional_equality(fd, p0, q0) {
+        if each == 1 { return may_overlap(fd, p1, from, n, q1, to, m, depth - 1) }
+        // Counted: only if one index is the other plus a number.
+        let (i, k) = without_offset(fd, p1, 0)
+        let (j, l) = without_offset(fd, q1, 0)
+        let size = each.to_i64().to_u64()
+        return i != j || share_bytes(from.wrapping_add(k.wrapping_mul(size)), n, to.wrapping_add(l.wrapping_mul(size)), m)
+    }
+    if expr.functional_equality(fd, p1, q1) { return may_overlap(fd, p0, from, n, q0, to, m, depth - 1) }
+    if each != 1 { return true }
+    if expr.functional_equality(fd, p0, q1) { return may_overlap(fd, p1, from, n, q0, to, m, depth - 1) }
+    if expr.functional_equality(fd, p1, q0) { return may_overlap(fd, p0, from, n, q1, to, m, depth - 1) }
+    true
+}
+priv fn share_bytes(x: u64, n: u32, y: u64, m: u32) -> bool { y.wrapping_sub(x) < n.to_u64() || x.wrapping_sub(y) < m.to_u64() }
+/// The opcode, with pointer arithmetic taken as a sum, and the size of what a PTRADD counts.
+priv fn as_sum(fd: ir.Fd, op: u32) -> (u8, i32) {
+    let c = fd.ops[op].code
+    if c == ir.opc.PTRSUB { return (ir.opc.INT_ADD, 1) }
+    if c == ir.opc.PTRADD { (ir.opc.INT_ADD, fd.vars[fd.input(op, 2)].off(fd).to_u32().to_i32()) } else { (c, 1) }
+}
+
+/// Whether `vn` would overlap another value of its variable if it lived as long as variable `h`. `Merge::inflateTest`.
+fn Work.overlaps_if_inflated(mut w: Work, mut fd: ir.Fd, vn: u32, h: u32) -> bool {
+    let mine = fd.high(vn)
+    // It does not clash with itself.
+    if fd.highs[mine].vars.len() == 1 && fd.highs[mine].piece == NONE && !w.plain { if !w.ready { let _ = w.update_high(mut fd, h) }; return false }
+    let _ = w.update_high(mut fd, h)
+    if w.ready && fd.highs[mine].piece == NONE {
+        let f = w.quick.family(mine)
+        if f != NONE {
+            for k in 0..fd.highs[h].cover.len() { let p = fd.highs[h].cover[k]; if w.quick.alive_in(mut fd, f, p, { g, y => !g.copy_shadow(y, vn) }) { return true } }
+            return false
+        }
+    }
+    if w.member_clashes(mut fd, mine, h, vn, false, 0) { return true }
+    let p = fd.highs[mine].piece
+    if p == NONE { return false }
+    update_overlaps(mut fd, p)
+    for i in 0..fd.merge.pieces[p].intersect.len() {
+        let q = fd.merge.pieces[p].intersect[i]
+        if w.member_clashes(mut fd, fd.merge.pieces[q].high, h, vn, true, fd.merge.pieces[q].offset - fd.merge.pieces[p].offset) { return true }
+    }
+    false
+}
+/// Whether the result of a locked operation may be written where it is used: once, in the same block, and nothing that touches memory
+/// lies between the operation and the statement that it then is a part of. What uses it has been decided before.
+priv fn runs_in_place(fd: ir.Fd, op: u32) -> bool {
+    let root = op
+    loop {
+        let out = fd.ops[root].out
+        if out == NONE || (root != op && !fd.vars[out].is_implied()) { break }
+        root = fd.lone_descend(out)
+        if root == NONE || fd.ops[root].is_marker() || fd.ops[root].block != fd.ops[op].block { return false }
+    }
+    let at = fd.next_in_block(op)
+    while at != root {
+        if at == NONE { return false }
+        let o = fd.ops[at]
+        if o.is_call() || o.code == ir.opc.LOAD || o.code == ir.opc.STORE { return false }
+        if !o.is_marker() {
+            if o.out != NONE && fd.vars[o.out].is_persist() { return false }
+            for i in 0..fd.num_input(at) { if fd.vars[fd.input(at, i)].is_persist() { return false } }
+        }
+        at = fd.next_in_block(at)
+    }
+    true
+}
+/// Whether a value can be written out where it is used: nothing in its expression changes in between. `checkImpliedCover`.
+priv fn Work.can_be_implied(mut w: Work, mut fd: ir.Fd, vn: u32) -> bool {
+    let op = fd.vars[vn].def
+    let load = fd.ops[op].code == ir.opc.LOAD
+    if fd.is_atomic_op(op) && !runs_in_place(fd, op) { return false }
+    if load && w.stores.len() > 0 {
+        fd.update_cover(vn)
+        let space = fd.vars[fd.input(op, 0)].off(fd)
+        let at = fd.input(op, 1)
+        // A LOAD may pass a STORE unless both are known to go to the same place.
+        let size = fd.vars[vn].size
+        let ranges = w.wide_stores
+        if any_inside(fd, fd.cover(vn), w.stores, { s => fd.vars[fd.input(s, 0)].equals(fd, space) && (if ranges { may_overlap(fd, fd.input(s, 1), 0, fd.vars[fd.input(s, 2)].size, at, 0, size, 2) } else { may_equal(fd, fd.input(s, 1), at, 2) }) }) { return false }
+    }
+    if (load || fd.ops[op].is_call()) && w.calls.len() > 0 {
+        fd.update_cover(vn)
+        if any_inside(fd, fd.cover(vn), w.calls, { _ => true }) { return false }
+    }
+    for i in 0..fd.num_input(op) {
+        let x = fd.input(op, i)
+        if !fd.vars[x].is_constant() && w.overlaps_if_inflated(mut fd, x, fd.high(vn)) { return false }
+    }
+    true
+}
+/// `Merge::markImplied`: `vn` becomes part of the expressions that use it, so its inputs live longer.
+fn Work.mark_implied(mut w: Work, mut fd: ir.Fd, vn: u32) {
+    fd.set_implied(vn)
+    let op = fd.vars[vn].def
+    for i in 0..fd.num_input(op) { let x = fd.input(op, i); if fd.vars[x].has_cover() { w.note_loose(fd, x); if w.ready { let f = w.quick.family(fd.high(x)); if f != NONE { w.quick.look_at(f, x) } }; fd.set_flags(x, ir.vf.COVERDIRTY) } }
+}
+/// `ActionMarkImplied::apply`.
+fn Work.mark_all_implied(mut w: Work, mut fd: ir.Fd) -> i32 {
+    let count: i32 = 0
+    let settled = ir.vf.EXPLICT | ir.vf.IMPLIED
+    w.calls.clear()
+    for c in fd.calls { w.calls.push(op_at(fd, c.op)) }
+    // No read of memory may go past a locked operation, or one that fills or copies memory, or a pattern of the C++ library that has a name, either.
+    let locked = fd.begin_op_code(ir.opc.CALLOTHER)
+    while locked != NONE { if !fd.ops[locked].is_dead() && (fd.is_own_op(locked) || ir.idiom.changes_memory(fd.vars[fd.input(locked, 0)].off(fd))) { w.calls.push(op_at(fd, locked)) }; locked = fd.next_op_code(locked) }
+    sort_ops(mut w.calls)
+    w.stores.clear()
+    let store = fd.begin_op_code(ir.opc.STORE)
+    while store != NONE { if !fd.ops[store].is_dead() { w.stores.push(op_at(fd, store)) }; store = fd.next_op_code(store) }
+    sort_ops(mut w.stores)
+    if w.ready { w.order.clear(); w.order.append_copy(w.quick.loose) } else { fd.loc_order(mut w.order) }
+    for i in 0..w.order.len() {
+        let vn = w.order[i]
+        if fd.vars[vn].is_free() || (fd.vars[vn].flags & settled) != 0 { continue }
+        // Everything that uses the value first.
+        w.stack.clear()
+        w.stack.push((vn, fd.begin_descend(vn)))
+        while w.stack.len() > 0 {
+            let top = w.stack.len() - 1
+            let (x, it) = w.stack[top]
+            if it == NONE {
+                count += 1
+                if w.can_be_implied(mut fd, x) { w.mark_implied(mut fd, x) } else { fd.set_explicit(x) }
+                w.stack.truncate(top)
+                continue
+            }
+            w.stack[top] = (x, fd.next_descend(it))
+            let out = fd.ops[fd.reader(it)].out
+            if out != NONE && (fd.vars[out].flags & settled) == 0 { w.stack.push((out, fd.begin_descend(out))) }
+        }
+    }
+    count
+}

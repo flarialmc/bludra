@@ -1,0 +1,428 @@
+namespace wide
+
+// Better.join_stores: what is written with several stores side by side becomes one statement. After the `cleanup` pool, where types are known and
+// nothing is merged yet.
+//
+// - A wide number that is a smaller one extended is written as that number.
+// - A wide store of two values that are not both constants is two stores: the C had to put them together with CONCAT.
+// - Stores of one byte value to neighbouring places become `memset`, and copies from neighbouring places `memcpy`, or `memmove` if source and
+//   target may overlap but everything was read before anything was written. Only if one of the stores is a vector move: then the compiler has
+//   treated the place as a block of bytes. Three pointers set to 0 stay three statements.
+//
+// The one operation stands where the last store was. So nothing between the first and the last may read or write memory, and for copies no store
+// may change what a later one reads. What cannot be shown stays as it is: two pointers of unknown origin may be equal.
+
+/// A STORE, or the LOAD of its value: root pointer and offset.
+@derive(Copy)
+struct Neighbour { op: u32 = ir.NONE, at: u64 = 0, size: u32 = 0, load: u32 = ir.NONE, from: u64 = 0 }
+
+/// The varnode that a pointer is computed from by adding constants, and their sum.
+fn root_of(fd: ir.Traced, start: u32) -> (u32, u64) {
+    let vn = start
+    let off: u64 = 0
+    loop {
+        let v = fd.now.vars[vn]
+        if !v.is_written() { return (vn, off) }
+        let c = fd.now.ops[v.def].code
+        if c == ir.opc.COPY { vn = fd.input(v.def, 0); continue }
+        if c != ir.opc.INT_ADD && c != ir.opc.PTRSUB && c != ir.opc.PTRADD { return (vn, off) }
+        let k = fd.now.vars[fd.input(v.def, 1)]
+        if !k.is_constant() { return (vn, off) }
+        off = off.wrapping_add(if c == ir.opc.PTRADD { k.off(fd.plain()).wrapping_mul(fd.now.vars[fd.input(v.def, 2)].off(fd.plain())) } else { k.off(fd.plain()) })
+        vn = fd.input(v.def, 0)
+    }
+}
+/// The same without the sum, which nobody has to know as long as nothing comes of it.
+priv fn base_of(fd: ir.Traced, start: u32) -> u32 {
+    let vn = start
+    loop {
+        let v = fd.now.vars[vn]
+        if !v.is_written() { return vn }
+        let c = fd.now.ops[v.def].code
+        if c != ir.opc.COPY && ((c != ir.opc.INT_ADD && c != ir.opc.PTRSUB && c != ir.opc.PTRADD) || !fd.now.vars[fd.input(v.def, 1)].is_constant()) { return vn }
+        vn = fd.input(v.def, 0)
+    }
+}
+/// Whether one of the stores that `first` could be joined with has 16 bytes. Without one nothing is joined.
+priv fn has_wide(fd: ir.Traced, first: u32) -> bool {
+    if fd.now.vars[fd.input(first, 2)].size >= 16 { return true }
+    let to = base_of(fd, fd.input(first, 1))
+    let op = fd.next_in_block(first)
+    while op != ir.NONE {
+        let c = fd.now.ops[op].code
+        if c == ir.opc.STORE {
+            if base_of(fd, fd.input(op, 1)) != to { return false }
+            if fd.now.vars[fd.input(op, 2)].size >= 16 { return true }
+        } else { if c != ir.opc.LOAD && !keeps_quiet(fd, op) { return false } }
+        op = fd.next_in_block(op)
+    }
+    false
+}
+/// The byte that a constant repeats, or `None`.
+priv fn one_byte(v: u64, size: u32) -> Option<u64> {
+    if v == 0 { return .Some(0) }
+    if size > 8 { return .None }
+    let b = v & 255
+    if v == (b.wrapping_mul(0x0101_0101_0101_0101) & num.mask(size)) { .Some(b) } else { .None }
+}
+/// A pointer `by` bytes behind `ptr`, before `op`, for a value like `like`.
+priv fn pointer_behind(mut fd: ir.Traced, ptr: u32, by: u64, op: u32, like: u32) -> u32 fails { ir.Lowlevel } {
+    let v = fd.now.vars[ptr]
+    let base = ptr
+    let add = by
+    let each: u64 = 0
+    if v.is_written() {
+        let d = v.def
+        let c = fd.now.ops[d].code
+        if (c == ir.opc.INT_ADD || c == ir.opc.PTRADD) && fd.now.vars[fd.input(d, 1)].is_constant() {
+            let k = fd.now.vars[fd.input(d, 1)].off(fd.plain())
+            if c == ir.opc.INT_ADD { base = fd.input(d, 0); add = k.wrapping_add(by) }
+            else { let e = fd.now.vars[fd.input(d, 2)].off(fd.plain()); if e != 0 && by % e == 0 { base = fd.input(d, 0); add = k.wrapping_mul(e).wrapping_add(by); each = e } }
+        }
+    }
+    if base == ptr {
+        let t = fd.now.types.at(fd.ty(ptr))
+        if t.meta == types.TYPE_PTR { let n = fd.now.types.at(t.elem).align_size.to_i64().to_u64(); if n != 0 && by % n == 0 && fd.now.types.at(t.elem).meta != types.TYPE_STRUCT { each = n } }
+    }
+    let now = fd.new_op(if each != 0 { 3 } else { 2 }, fd.op_addr(op))
+    fd.op_set_opcode(now, if each != 0 { ir.opc.PTRADD } else { ir.opc.INT_ADD })
+    fd.op_set_input(now, base, 0)?
+    fd.op_set_input(now, fd.new_constant(v.size, if each != 0 { add / each } else { add }), 1)?
+    if each != 0 { fd.op_set_input(now, fd.new_constant(v.size, each), 2)? }
+    let out = fd.new_unique_out(v.size, now)?
+    let word = fd.now.types.arch().data
+    let ty = if each != 0 { fd.ty(base) } else { fd.now.types.pointer(v.size.to_i32(), like, fd.now.spaces[word].word_size) }
+    let _ = fd.update_type(out, ty)
+    fd.op_insert_before(now, op)
+    out
+}
+/// Whether a pointer is to characters.
+priv fn is_text(fd: ir.Traced, ptr: u32) -> bool { let t = fd.now.types.at(fd.ty(ptr)); t.meta == types.TYPE_PTR && fd.now.types.at(t.elem).is_char_print() }
+/// Before the `cleanup` pool: 16 constant bytes that go to characters are two stores, because the rules that find text take constants of up to 8.
+pub fn split_text(mut fd: ir.Traced, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let _ = env.options.better.wide_moves
+    w.a.clear()
+    let op = fd.begin_op_code(ir.opc.STORE)
+    while op != ir.NONE { if !fd.now.ops[op].is_dead() { w.a.push(op) }; op = fd.next_op_code(op) }
+    let count: i32 = 0
+    for i in 0..w.a.len() { if split_pair(mut fd, w.a[i], true)? { count += 1 } }
+    count
+}
+/// `*p = CONCAT(b, a)` becomes `*p = a; p[1] = b`. With `both`: only if the two are constants, and characters.
+priv fn split_pair(mut fd: ir.Traced, op: u32, both: bool) -> bool fails { ir.Lowlevel } {
+    let vn = fd.input(op, 2)
+    if fd.now.vars[vn].size != 16 || fd.def_code(vn) != ir.opc.PIECE || fd.is_big_endian(fd.now.vars[fd.input(op, 0)].off(fd.plain()).to_u32()) { return false }
+    let d = fd.now.vars[vn].def
+    let high = fd.input(d, 0)
+    let low = fd.input(d, 1)
+    let text = both && is_text(fd, fd.input(op, 1))
+    if fd.now.vars[low].size != 8 || fd.now.vars[high].is_constant() && fd.now.vars[low].is_constant() && !text || both && !text { return false }
+    // INDIRECTs stay with the first part, as when `splitstore` splits.
+    let like = fd.ty(high)
+    let ptr = pointer_behind(mut fd, fd.input(op, 1), 8, op, like)?
+    let space = fd.now.vars[fd.input(op, 0)]
+    let now = fd.new_op(3, fd.op_addr(op))
+    fd.op_set_opcode(now, ir.opc.STORE)
+    fd.op_set_input(now, fd.same_constant(space), 0)?
+    fd.op_set_input(now, ptr, 1)?
+    fd.op_set_input(now, high_of(mut fd, high), 2)?
+    fd.op_insert_after(now, op)
+    fd.op_set_input(op, high_of(mut fd, low), 2)?
+    drop_unread(mut fd, vn)
+    true
+}
+/// Constants belong to one reader each.
+priv fn high_of(mut fd: ir.Traced, vn: u32) -> u32 { let v = fd.now.vars[vn]; if v.is_constant() { fd.same_constant(v) } else { vn } }
+
+/// Whether an op may stand between two stores that become one: it neither reads nor writes memory.
+priv fn keeps_quiet(fd: ir.Traced, op: u32) -> bool {
+    let o = fd.now.ops[op]
+    if o.code == ir.opc.INDIRECT { return true }
+    if o.get_eval_type() == ir.of.SPECIAL && o.code != ir.opc.MULTIEQUAL && o.code != ir.opc.CAST { return false }
+    if o.out != ir.NONE && fd.now.vars[o.out].is_addr_tied() { return false }
+    for i in 0..fd.num_input(op) { if fd.now.vars[fd.input(op, i)].is_addr_tied() { return false } }
+    true
+}
+/// Where a pointer can lead: 1 into this function's own frame, 2 to a fixed place of the program, 3 to something that was there before the function
+/// was called, 0 anywhere.
+priv fn realm(fd: ir.Traced, root: u32, at: u64) -> u32 {
+    let v = fd.now.vars[root]
+    if v.is_constant() { return if v.is_spacebase() { 0 } else { 2 } }
+    if !v.is_input() { return 0 }
+    if v.is_spacebase() { return if at.to_i64() < 0 { 1 } else { 0 } }
+    3
+}
+/// Whether `n` bytes at each of two places cannot have one in common.
+priv fn apart(fd: ir.Traced, a: u32, x: u64, b: u32, y: u64, n: u64) -> bool {
+    if a == b { return y.wrapping_sub(x) >= n && x.wrapping_sub(y) >= n }
+    let p = realm(fd, a, x)
+    let q = realm(fd, b, y)
+    if p == 2 && q == 2 { let s = fd.now.vars[a].off(fd.plain()).wrapping_add(x); let t = fd.now.vars[b].off(fd.plain()).wrapping_add(y); return t.wrapping_sub(s) >= n && s.wrapping_sub(t) >= n }
+    // The frame did not exist when the others were made, and the program's places are none of it. An input may well point to the program.
+    p == 1 && (q == 2 || q == 3) || q == 1 && (p == 2 || p == 3)
+}
+/// The LOAD that a value comes straight from, if nothing else reads it.
+priv fn load_of(fd: ir.Traced, vn: u32) -> u32 {
+    if !fd.now.vars[vn].is_written() || fd.lone_descend(vn) == ir.NONE { return ir.NONE }
+    let d = fd.now.vars[vn].def
+    if fd.now.ops[d].code == ir.opc.LOAD { d } else { ir.NONE }
+}
+
+/// Whether a structure has a member at this offset, at any depth, that is just as long.
+priv fn is_field(f: types.Factory, whole: u32, at: i64, size: i32) -> bool {
+    let t = whole
+    let off = at
+    if off < 0 || off >= f.at(t).size.to_i64() { return false }
+    loop {
+        let s = f.sub_type(t, off)
+        if s.ty == ir.NONE { return false }
+        t = s.ty
+        off = s.off
+        if off == 0 && f.at(t).size == size { return true }
+        if f.at(t).size < size { return false }
+    }
+}
+
+/// Try to join the store `first` with those behind it. The op that replaces them, or `NONE`.
+priv fn join_from(mut fd: ir.Traced, mut run: Vec<Neighbour>, first: u32) -> u32 fails { ir.Lowlevel } {
+    if !has_wide(fd, first) { return ir.NONE }
+    let to = root_of(fd, fd.input(first, 1))
+    let value = fd.input(first, 2)
+    let load = load_of(fd, value)
+    let byte: u64 = 0
+    let from = (ir.NONE, 0u64)
+    if fd.now.vars[value].is_constant() {
+        let .Some(b) = one_byte(fd.now.vars[value].off(fd.plain()), fd.now.vars[value].size) else { return ir.NONE }
+        byte = b
+    } else {
+        if load == ir.NONE || fd.now.ops[load].block != fd.now.ops[first].block { return ir.NONE }
+        from = root_of(fd, fd.input(load, 1))
+    }
+    run.clear()
+    run.push(Neighbour { op: first, at: to.1, size: fd.now.vars[value].size, load, from: from.1 })
+    // `late`: a LOAD of the copy comes after a store of it.
+    let late = false
+    let space = fd.now.vars[fd.input(first, 0)].off(fd.plain())
+    let op = fd.next_in_block(first)
+    let waiting: u32 = 0
+    let good: u64 = 1
+    let good_late = false
+    while op != ir.NONE && run.len() < 256 {
+        let now = op
+        op = fd.next_in_block(op)
+        let o = fd.now.ops[now]
+        if o.code == ir.opc.STORE {
+            let r = root_of(fd, fd.input(now, 1))
+            let vn = fd.input(now, 2)
+            let v = fd.now.vars[vn]
+            if r.0 != to.0 || !fd.now.vars[fd.input(now, 0)].equals(fd.plain(), space) { break }
+            let x = Neighbour { op: now, at: r.1, size: v.size }
+            if load == ir.NONE {
+                if !v.is_constant() { break }
+                let .Some(b) = one_byte(v.off(fd.plain()), v.size) else { break }
+                if b != byte { break }
+            } else {
+                x.load = load_of(fd, vn)
+                if x.load == ir.NONE || fd.now.ops[x.load].block != o.block || !fd.now.vars[fd.input(x.load, 0)].equals(fd.plain(), space) { break }
+                let s = root_of(fd, fd.input(x.load, 1))
+                if s.0 != from.0 || s.1.wrapping_sub(r.1) != from.1.wrapping_sub(to.1) { break }
+                x.from = s.1
+                if waiting > 0 && fd.now.ops[x.load].order > fd.now.ops[first].order { waiting -= 1 }
+            }
+            // Written twice: the order would matter.
+            let twice = false
+            for y in run { if x.at.wrapping_sub(y.at) < y.size.to_u64() || y.at.wrapping_sub(x.at) < x.size.to_u64() { twice = true } }
+            if twice { break }
+            run.push(x)
+            if waiting == 0 { good = run.len(); good_late = late }
+            continue
+        }
+        if o.code == ir.opc.LOAD && load != ir.NONE {
+            let s = root_of(fd, fd.input(now, 1))
+            if s.0 != from.0 || fd.lone_descend(o.out) == ir.NONE { break }
+            waiting += 1
+            late = true
+            continue
+        }
+        if !keeps_quiet(fd, now) { break }
+    }
+    run.truncate(good)
+    // The longest part without a hole, from the first on.
+    let wide = false
+    run.sort_unstable_by { a, b => a.at.to_i64().cmp(b.at.to_i64()) }
+    let total: u64 = 0
+    for i in 0..run.len() {
+        if i > 0 && run[i].at != run[i - 1].at.wrapping_add(run[i - 1].size.to_u64()) { return ir.NONE }
+        if run[i].size >= 16 { wide = true }
+        total += run[i].size.to_u64()
+    }
+    if run.len() < 2 || !wide { return ir.NONE }
+    let id = ir.MEMSET
+    if load != ir.NONE {
+        // LOADs before the first store: everything between is quiet, or nothing says so.
+        for x in run {
+            let at = fd.next_in_block(x.load)
+            while at != ir.NONE && at != first && fd.now.ops[at].order < fd.now.ops[first].order { if fd.now.ops[at].code != ir.opc.LOAD && !keeps_quiet(fd, at) { return ir.NONE }; at = fd.next_in_block(at) }
+        }
+        let separate = apart(fd, to.0, run[0].at, from.0, run[0].from, total)
+        if good_late && !separate { return ir.NONE }
+        id = if separate { ir.MEMCPY } else { ir.MEMMOVE }
+    }
+    // Known fields are better written one by one, unless a vector move goes over several of them or over what is not known.
+    let ty = fd.now.types.at(fd.ty(to.0))
+    if ty.meta == types.TYPE_PTR {
+        let whole = ty.elem
+        let e = fd.now.types.at(whole)
+        if (e.meta == types.TYPE_STRUCT || e.meta == types.TYPE_UNION) && total != e.size.to_i64().to_u64() {
+            let fields = true
+            for x in run { if !is_field(fd.now.types, whole, x.at.to_i64(), x.size.to_i32()) { fields = false } }
+            if fields { return ir.NONE }
+        }
+    }
+    let last = first
+    for x in run { if fd.now.ops[x.op].order > fd.now.ops[last].order { last = x.op } }
+    let now = fd.new_op(4, fd.op_addr(last))
+    fd.op_set_opcode(now, ir.opc.CALLOTHER)
+    fd.op_set_input(now, fd.new_constant(4, id), 0)?
+    fd.op_set_input(now, high_of(mut fd, fd.input(run[0].op, 1)), 1)?
+    if load == ir.NONE { fd.op_set_input(now, fd.new_constant(4, byte), 2)? } else { fd.op_set_input(now, high_of(mut fd, fd.input(run[0].load, 1)), 2)? }
+    fd.op_set_input(now, fd.new_constant(8, total), 3)?
+    fd.op_insert_after(now, last)
+    for x in run { move_effects(mut fd, x.op, now)? }
+    for x in run {
+        let p = fd.input(x.op, 1)
+        let v = fd.input(x.op, 2)
+        fd.op_destroy(x.op)
+        drop_unread(mut fd, p)
+        drop_unread(mut fd, v)
+    }
+    now
+}
+/// Remove what computes a value that nobody reads any more: pointers, and the LOADs of a copy.
+priv fn drop_unread(mut fd: ir.Traced, start: u32) {
+    let vn = start
+    loop {
+        let v = fd.now.vars[vn]
+        if !v.is_live() || !v.is_written() || !fd.no_descend(vn) || v.is_addr_tied() { return }
+        let d = v.def
+        let c = fd.now.ops[d].code
+        if c != ir.opc.INT_ADD && c != ir.opc.PTRADD && c != ir.opc.PTRSUB && c != ir.opc.COPY && c != ir.opc.LOAD && c != ir.opc.PIECE { return }
+        let next = fd.input(d, if c == ir.opc.LOAD { 1 } else { 0 })
+        fd.op_destroy(d)
+        vn = next
+    }
+}
+/// The INDIRECTs of a STORE belong to `now` from here on. Several for one variable become one.
+priv fn move_effects(mut fd: ir.Traced, old: u32, now: u32) fails { ir.Lowlevel } {
+    let at = fd.prev_in_block(old)
+    while at != ir.NONE && fd.now.ops[at].code == ir.opc.INDIRECT {
+        let next = fd.prev_in_block(at)
+        let by = fd.now.vars[fd.input(at, 1)]
+        if fd.space_kind(by.space) != ir.sk.IOP || by.off(fd.plain()) != old.to_u64() { break }
+        fd.op_uninsert(at)
+        fd.op_set_input(at, fd.new_varnode_iop(now), 1)?
+        fd.op_insert_before(at, now)
+        at = next
+    }
+    at = fd.prev_in_block(now)
+    while at != ir.NONE && fd.now.ops[at].code == ir.opc.INDIRECT {
+        let next = fd.prev_in_block(at)
+        let vn = fd.input(at, 0)
+        if fd.now.vars[vn].is_written() {
+            let d = fd.now.vars[vn].def
+            if fd.now.ops[d].code == ir.opc.INDIRECT && fd.now.vars[fd.input(d, 1)].off(fd.plain()) == now.to_u64() {
+                fd.op_set_input(at, fd.input(d, 0), 0)?
+                if fd.no_descend(vn) { if next == d { next = fd.prev_in_block(d) }; fd.op_destroy(d) }
+            }
+        }
+        at = next
+    }
+}
+
+/// `p[7] = 1.4013e-45` and `p[6] = 40.817688` of one instruction, which was split into lanes because floats stand next to them: together an address. `list[i]` is the later of the
+/// two; the one before it is one of the last few in the list. What one instruction writes has no byte twice, so the stores between them do not matter.
+priv fn join_halves(mut fd: ir.Traced, env: ir.Env, list: Vec<u32>, i: u64) -> bool fails { ir.Lowlevel } {
+    let op = list[i]
+    if fd.now.ops[op].is_dead() { return false }
+    let v = fd.now.vars[fd.input(op, 2)]
+    if v.size != 4 || !v.is_constant() || env.facts.base == 0 { return false }
+    let to = root_of(fd, fd.input(op, 1))
+    let k = i
+    while k > 0 && i - k < 4 {
+        k -= 1
+        let old = list[k]
+        if fd.now.ops[old].is_dead() { continue }
+        if fd.now.ops[old].block != fd.now.ops[op].block || fd.op_addr(old) != fd.op_addr(op) { return false }
+        let w = fd.now.vars[fd.input(old, 2)]
+        let at = root_of(fd, fd.input(old, 1))
+        if at.0 != to.0 { return false }
+        let up = at.1 == to.1.wrapping_add(4)
+        if w.size == 4 && w.is_constant() && (up || to.1 == at.1.wrapping_add(4)) {
+            let both = if up { (w.off(fd.plain()) << 32) | v.off(fd.plain()) } else { (v.off(fd.plain()) << 32) | w.off(fd.plain()) }
+            if !env.facts.is_place(both) { continue }
+            let between = fd.next_in_block(old)
+            while between != ir.NONE && between != op { if fd.now.ops[between].code != ir.opc.STORE && !keeps_quiet(fd, between) { return false }; between = fd.next_in_block(between) }
+            let unread = fd.input(if up { old } else { op }, 1)
+            if !up { fd.op_set_input(op, high_of(mut fd, fd.input(old, 1)), 1)? }
+            fd.op_set_input(op, fd.new_constant(8, both), 2)?
+            move_effects(mut fd, old, op)?
+            fd.op_destroy(old)
+            drop_unread(mut fd, unread)
+            return true
+        }
+    }
+    false
+}
+
+/// All of it, once. The number of changes.
+pub fn join_stores(mut fd: ir.Traced, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if !env.options.better.join_stores { return 0 }
+    let count: i32 = 0
+    // Wide numbers.
+    let op = fd.begin_op_alive()
+    while op != ir.NONE {
+        let now = op
+        op = fd.next_in_state(op)
+        let o = fd.now.ops[now]
+        // A rule has made a shift of two constants of which the lower one is 0.
+        if o.code == ir.opc.INT_LEFT && fd.now.vars[o.out].size == 16 && fd.now.vars[fd.input(now, 1)].is_value(fd.plain(), 64) {
+            let h = fd.now.vars[fd.input(now, 0)]
+            let high: Option<u64> = if h.is_constant() { .Some(h.off(fd.plain())) } else if fd.def_code(fd.input(now, 0)) == ir.opc.INT_ZEXT && fd.now.vars[fd.input(h.def, 0)].is_constant() { .Some(fd.now.vars[fd.input(h.def, 0)].off(fd.plain())) } else { .None }
+            if high is .Some(x) {
+                fd.op_set_opcode(now, ir.opc.PIECE)
+                fd.op_set_input(now, fd.new_constant(8, x), 0)?
+                fd.op_set_input(now, fd.new_constant(8, 0), 1)?
+                count += 1
+            }
+            continue
+        }
+        if o.code != ir.opc.INT_ZEXT || fd.now.vars[o.out].size <= 8 { continue }
+        let c = fd.now.vars[fd.input(now, 0)]
+        if !c.is_constant() { continue }
+        fd.op_set_opcode(now, ir.opc.COPY)
+        fd.op_set_input(now, fd.new_constant(fd.now.vars[o.out].size, c.off(fd.plain())), 0)?
+        count += 1
+    }
+    w.a.clear()
+    op = fd.begin_op_code(ir.opc.STORE)
+    while op != ir.NONE { if !fd.now.ops[op].is_dead() { w.a.push(op) }; op = fd.next_op_code(op) }
+    if w.a.len() == 0 { return count }
+    for i in 0..w.a.len() {
+        let s = w.a[i]
+        let vn = fd.input(s, 2)
+        let v = fd.now.vars[vn]
+        if v.size > 8 && fd.def_code(vn) == ir.opc.COPY && fd.now.vars[fd.input(v.def, 0)].is_constant() && !v.is_addr_tied() {
+            fd.op_set_input(s, fd.new_constant(v.size, fd.now.vars[fd.input(v.def, 0)].off(fd.plain())), 2)?
+            if fd.no_descend(vn) { fd.op_destroy(v.def) }
+            count += 1
+        } else if split_pair(mut fd, s, false)? { count += 1 }
+    }
+    w.a.sort_unstable_by { a, b => if fd.now.ops[a].block != fd.now.ops[b].block { fd.now.ops[a].block.cmp(fd.now.ops[b].block) } else { fd.now.ops[a].order.cmp(fd.now.ops[b].order) } }
+    for i in 1..w.a.len() { if join_halves(mut fd, env, w.a, i)? { count += 1 } }
+    for i in 0..w.a.len() {
+        let s = w.a[i]
+        if fd.now.ops[s].is_dead() { continue }
+        if join_from(mut fd, mut w.run, s)? != ir.NONE { count += 1 }
+    }
+    count
+}

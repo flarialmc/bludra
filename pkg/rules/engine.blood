@@ -1,0 +1,643 @@
+namespace rules
+
+// Rule pools: Ghidra's ActionPool, for `oppool1`, `oppool2` and `cleanup`. Ported from action.cc.
+//
+// The original visits every op by address and time and tries on each the rules registered for its opcode, over and over until
+// a whole pass changes nothing. Here a pass visits only ops for which something that the rules read has changed since they
+// last declined it; pkg/ir/changes.blood keeps the record, and the order of visits stays the original's. Within a visit, a
+// table by opcode and by what the first two inputs are leaves out rules that cannot apply.
+
+/// A rule that works, for the `*_ports` list of its file. What it says it needs must follow from the rule: if any of it does not
+/// hold, the rule would return 0. The checking mode tests that. All of it may be left out.
+pub struct Port {
+    /// The rule's number in table.blood.
+    pub id: u32
+    /// What input 0 and input 1 may be: opcodes that write them, `CONST`, `ZERO`, `ONE`, `INPUT`, `FREE` or `WRITTEN`; empty
+    /// for anything. An input that the op does not have satisfies everything.
+    pub a: Vec<u8> = []
+    pub b: Vec<u8> = []
+    /// The same for input 2.
+    pub third: Vec<u8> = []
+    /// At least one of the two inputs is one of these, or both are of one kind, such as two constants.
+    pub either: Vec<u8> = []
+    /// The op has an output that nothing reads.
+    pub unread: bool = false
+    /// Every input is constant, and the opcode is one whose value can be computed.
+    pub consts: bool = false
+    /// Input 0 and input 1 are the same, or written by the same opcode.
+    pub same: bool = false
+    /// `a`, `b` and `either` need not hold if the output is marked as the lower half of a pair.
+    pub lower: bool = false
+    /// The output has a type with bit fields, or one that stands for several.
+    pub bitfields: bool = false
+    /// Facts about the function without which it returns 0 before anything else: `STARTED`, `TRUNCATED`.
+    pub when: u32 = 0
+}
+/// Type recovery has started.
+pub const STARTED: u32 = 1
+/// Pointers are shorter than addresses on this processor.
+pub const TRUNCATED: u32 = 2
+priv const FACTS: u64 = 4
+/// What an input is, besides the opcode that writes it.
+pub const FREE: u8 = 0
+/// Any constant.
+pub const CONST: u8 = 76
+pub const INPUT: u8 = 77
+/// The constants 0 and 1.
+pub const ZERO: u8 = 78
+pub const ONE: u8 = 79
+/// Any written varnode.
+pub const WRITTEN: u8 = 80
+/// Any constant but 0.
+pub const NONZERO: u8 = 81
+priv const KINDS: u64 = 80
+priv const CODES: u64 = 75
+/// The kind of an input that is not there. No opcode has this number.
+priv const ABSENT: u64 = 75
+priv const NOTHING: u64 = 0
+priv const EVERYTHING: u64 = 0xffff_ffff_ffff_ffff
+
+/// How a pool decides what to visit. The result is the same in every mode.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Only ops that are due.
+    Tracked
+    /// Every op on every pass, with every rule registered for it, as the original does.
+    Full
+    /// As `Tracked`, but every rule that was left out is tried as well, and the function fails if one of them applies, or if
+    /// a visit that was thought unnecessary reads something else than it did the last time.
+    Checked
+}
+
+/// A pool, ready to run. Read-only: one serves all threads.
+pub struct Pool {
+    pub which: u32
+    /// For each opcode up to 64 rules in order, as `file << 16 | id`.
+    priv lists: Vec<u32> = []
+    /// Bits of those lists: all rules, those that can apply by the kinds of input 0 and 1, and those with other needs.
+    priv all: Vec<u64> = []
+    /// Those of `all` that the facts allow: `on[code * FACTS + facts]`.
+    priv on: Vec<u64> = []
+    priv by_kind: Vec<Allowed> = []
+    priv needs: Vec<Needs> = []
+    priv names: Vec<str> = []
+    /// For `track_asks`, without and with `TRUNCATED`, and a number for each.
+    priv asks: [Vec<u8>; 2] = [[], []]
+    priv ids: [u32; 2] = [0, 0]
+    /// It has the four rules that `ends_in_sum` is about.
+    priv sums: bool = false
+    /// `earlyremoval` is its first rule.
+    priv clears: bool = false
+}
+/// Rules that allow a kind as input 0, as input 1, those that need nothing more than this one of the two for `Port.either`, and those
+/// that allow it as input 2.
+/// A table of pairs would do with one lookup, but it has 4 MB, and most lookups would miss the caches.
+@derive(Copy)
+priv struct Allowed { a: u64 = 0, b: u64 = 0, enough: u64 = 0, third: u64 = 0 }
+@derive(Copy)
+priv struct Needs {
+    unread: u64 = 0
+    consts: u64 = 0
+    third: u64 = 0
+    lower: u64 = 0
+    bitfields: u64 = 0
+    /// A rule for this opcode asks what input 0, or input 1, is.
+    first: bool = false
+    second: bool = false
+}
+/// What one thread keeps from one pool run to the next.
+@derive(Default)
+pub struct State {
+    pub work: Work
+    /// Ops visited, rules tried and rules applied, for measuring.
+    pub visits: u64 = 0
+    pub tried: u64 = 0
+    pub applied: u64 = 0
+    /// The facts at the last pass of each pool, or `NONE`.
+    facts: [u32; 3] = [ir.NONE, ir.NONE, ir.NONE]
+    /// Changes that a pool has done already although the original does them in its next pass. They count there, because the pool ends with the first
+    /// pass that changes nothing, and some rules leave a trace each time they are tried.
+    owed: [i32; 3] = [0, 0, 0]
+    /// Rules that always follow each other may be done at once in this pass.
+    at_once: bool = false
+    /// How often they were.
+    pub at_once_done: u64 = 0
+    /// Passes over the function.
+    pub passes: u64 = 0
+    /// The last two rules that applied, for whoever finds that a pool never ends.
+    recent: [u32; 2] = [ir.NONE, ir.NONE]
+    /// Pools of which a pass was broken off because it made changes without end, a bit for each. They do nothing until the next function.
+    pub endless: u32 = 0
+    /// More changes than this in one pass are without end.
+    most: i32 = std.i32.MAX
+    /// For `Mode.Checked`: what the last visit of each op read, as a hash, by pool. 0 if it cannot be compared.
+    priv hashes: Vec<u32> = []
+    /// How often `Mode.Checked` tried each rule, by its number, and how often it applied.
+    pub tries: Vec<(u64, u64)> = []
+    /// With `PROFILE`: how often and how much, for each step of the engine, and from `RULES` on for each rule as it declined and
+    /// as it applied.
+    pub spent: Vec<(u64, u64)> = []
+    last: u64 = 0
+    /// With `PROFILE`, by pool and opcode: visits, those that called no rule, and those in which one applied.
+    pub seen: Vec<(u64, u64, u64)> = []
+    /// Each rule that applied, as rule and op, if `log` is set.
+    pub log: bool = false
+    pub applications: Vec<(u32, u32)> = []
+}
+/// A sum with a pointer in it: the pointer's slot, or 2, and what `evaluate_pointer` says. `op` is `NONE` when anything may have changed.
+@derive(Copy, Default)
+struct PointerSum { op: u32 = ir.NONE, slot: u64 = 0, how: i32 = 0 }
+/// Scratch memory of the rules: take what you need with `std.mem.take`, clear it, and put it back.
+@derive(Default)
+pub struct Work {
+    pub a: Vec<u32> = []
+    pub b: Vec<u32> = []
+    pub c: Vec<u32> = []
+    pub order: expr.TermOrder
+    /// For the rules in pkg/wide.
+    pub wide: wide.Work
+    pub tree: AddTree
+    pub equal: expr.CseList
+    pub pieces: Vec<ir.Piece> = []
+    pub unions: expr.UnionWork
+    /// What `pointer_sum` found last.
+    sum: PointerSum = PointerSum {}
+    /// Where `ptrsubundo` took something back in this function, and how often.
+    undone: Vec<(u64, u32)> = []
+}
+/// `ptrarith` and `ptrsubundo` do not always agree on what a pointer can lead to, and then one undoes the other for ever. `ptrarith` leaves a sum alone, which is
+/// always right, where that happened more often than in any function that comes to an end: the main loop never needed more than 31 rounds in 32,000 of them.
+priv const QUARREL: u32 = 64
+fn Work.took_back(mut w: Work, at: u64) { for i in 0..w.undone.len() { if w.undone[i].0 == at { w.undone[i].1 += 1; return } }; w.undone.push((at, 1)) }
+fn Work.is_quarrel(w: Work, at: u64) -> bool { for x in w.undone { if x.0 == at { return x.1 > QUARREL } }; false }
+/// Steps of the engine, in `State.spent`: outside the pools, start of a pass, finding the next op, opening its record, the gate, what
+/// follows a rule that applied, closing the record, forgetting a dead op, and two that say what looking costs: nothing at all, and `see`.
+pub const STEPS: [str; 10] = ["outside", "begin", "next", "open", "gate", "after", "close", "forget", "clock", "tally"]
+pub const RULES: u64 = 16
+/// With `PROFILE`: what came since the last call belongs to step `at`.
+@inline(always)
+priv fn State.mark(mut s: State, at: u64) { if PROFILE { s.note(at) } }
+@inline(never)
+priv fn State.see(mut s: State, slot: u32, tried: bool, applied: bool) {
+    while s.seen.len() <= slot { s.seen.push((0, 0, 0)) }
+    let x = s.seen[slot]
+    s.seen[slot] = (x.0 + 1, x.1 + (if tried { 0 } else { 1 }), x.2 + (if applied { 1 } else { 0 }))
+}
+@inline(never)
+priv fn State.note(mut s: State, at: u64) {
+    let now = std.perf.now_ns()
+    while s.spent.len() <= at { s.spent.push((0, 0)) }
+    let x = s.spent[at]
+    s.spent[at] = (x.0 + 1, x.1 + now - s.last)
+    s.last = std.perf.now_ns()
+}
+/// The names of the last two rules that applied.
+pub fn State.last_names(s: State) -> (str, str) { (name_of(s.recent[0]), name_of(s.recent[1])) }
+priv fn name_of(rule: u32) -> str { for which in 0..3u32 { for row in rows(which) { if row.id == rule { return row.name.clone() } } }; "none" }
+/// A pass over 100 ops never made more than 233 changes in 32,000 functions of Bedrock and node.exe. This allows 100 times as many. An op that is made in a
+/// pass can be behind the one that was changed, and has its turn in the same pass, so that two rules that undo each other can keep one pass going.
+priv const MOST_CHANGES: u64 = 250
+/// Forget the function.
+pub fn State.reset(mut s: State) { s.endless = 0; s.work.undone.clear(); s.recent = [ir.NONE, ir.NONE]; s.hashes.clear(); s.applications.clear(); s.facts = [ir.NONE, ir.NONE, ir.NONE]; s.owed = [0, 0, 0] }
+
+const MAX_RULES: u64 = 64
+/// Measure the time of each rule. tools/oracle/rules/build.sh turns this on in its copy when `PROFILE` is set.
+const PROFILE: bool = false
+
+/// Build a pool of the rules that are ported. `only` restricts it to these names; empty means all.
+pub fn Pool.new(which: u32, only: [str]) -> Pool {
+    let p = Pool { which }
+    for i in 0..CODES * MAX_RULES { let _ = i; p.lists.push(0) }
+    for i in 0..CODES { let _ = i; p.all.push(0); p.needs.push(Needs {}) }
+    for i in 0..CODES * FACTS { let _ = i; p.on.push(0) }
+    for i in 0..CODES * KINDS { let _ = i; p.by_kind.push(Allowed {}) }
+    let files = ports()
+    for row in rows(which) {
+        if only.len() > 0 && !has(only, row.name) { continue }
+        for f in 0..files.len() {
+            for port in files[f] {
+                if port.id != row.id { continue }
+                for c in 0..CODES { if row.ops.len() == 0 || row.ops.contains(c.to_u8()) { p.add(c, (f.to_u32() << 16) | row.id, port) } }
+                p.names.push(row.name.clone())
+            }
+        }
+    }
+    p.sums = has(p.names, "earlyremoval") && has(p.names, "sub2add") && has(p.names, "collapseconstants") && has(p.names, "propagatecopy")
+    p.clears = p.names.len() > 0 && p.names[0] == "earlyremoval"
+    for t in 0..2u64 {
+        let id: u32 = 0x811c_9dc5
+        for c in 0..CODES {
+            let bits = p.on[c * FACTS + (if t == 0 { STARTED } else { STARTED | TRUNCATED }).to_u64()]
+            let need = p.needs[c]
+            p.asks[t].push((if bits & ~need.unread & ~need.bitfields != 0 { 1 } else { 0 }) | (if bits & need.unread != 0 { 2 } else { 0 }) | (if bits & need.bitfields != 0 { 4 } else { 0 }))
+            id = (id ^ p.asks[t][c].to_u32()).wrapping_mul(0x0100_0193)
+        }
+        p.ids[t] = id | 1
+    }
+    move p
+}
+/// The rule's number in table.blood.
+priv const SUB2ADD: u32 = 41
+priv fn has(list: [str], name: str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+/// Names of the rules in the pool, in order.
+pub fn Pool.rule_names(p: Pool) -> view Vec<str> { p.names }
+fn Pool.add(mut p: Pool, code: u64, rule: u32, port: Port) {
+    if port.consts && ir.opc.FLAGS[code] & ir.of.NOCOLLAPSE != 0 { return }
+    let i = p.all[code].popcount()
+    let bit = 1u64 << i
+    p.lists[code * MAX_RULES + i] = rule
+    p.all[code] |= bit
+    for f in 0..FACTS { if port.when & ~f.to_u32() == 0 { p.on[code * FACTS + f] |= bit } }
+    if port.unread { p.needs[code].unread |= bit }
+    if port.consts { p.needs[code].consts |= bit }
+    if port.third.len() > 0 { p.needs[code].third |= bit }
+    if port.lower { p.needs[code].lower |= bit }
+    if port.bitfields { p.needs[code].bitfields |= bit }
+    if port.a.len() > 0 || port.either.len() > 0 || port.same || port.consts { p.needs[code].first = true }
+    if port.b.len() > 0 || port.either.len() > 0 || port.same || port.consts { p.needs[code].second = true }
+    for i in 0..KINDS {
+        let kind = i.to_u8()
+        let x = p.by_kind[code * KINDS + i]
+        let fits = !port.consts || is_const(kind) || i == ABSENT
+        if fits && allows(port.a, kind) { x.a |= bit }
+        if fits && allows(port.b, kind) { x.b |= bit }
+        if !port.same && allows(port.either, kind) { x.enough |= bit }
+        if allows(port.third, kind) { x.third |= bit }
+        p.by_kind[code * KINDS + i] = x
+    }
+}
+@inline
+priv fn is_const(kind: u8) -> bool { kind == CONST || kind == ZERO || kind == ONE }
+priv fn allows(list: Vec<u8>, kind: u8) -> bool {
+    if list.len() == 0 || kind == ABSENT.to_u8() || list.contains(kind) { return true }
+    if is_const(kind) { list.contains(CONST) || (kind != ZERO && list.contains(NONZERO)) } else { kind != FREE && kind < ABSENT.to_u8() && list.contains(WRITTEN) }
+}
+
+/// What an input is, for the tables.
+@inline(always)
+priv fn kind_of(fd: ir.Traced, vn: u32) -> u64 {
+    let v = fd.v(vn)
+    if v.is_written() { return fd.o(v.def).code.to_u64() }
+    if v.is_constant() { let k = v.below(fd.plain(), 2); return if k < 2 { k + ZERO.to_u64() } else { CONST.to_u64() } }
+    if v.is_input() { INPUT.to_u64() } else { FREE.to_u64() }
+}
+/// What `Port.when` asks about the function.
+priv fn facts_of(fd: ir.Traced, env: ir.Env) -> u32 {
+    let m = env.arch.machine
+    (if (fd.now.flags & ir.ff.TYPERECOVERY_START) != 0 { STARTED } else { 0 }) | (if m.data != ir.NONE && m.spaces[m.data].flags & ir.sf.TRUNCATED != 0 { TRUNCATED } else { 0 })
+}
+/// Start a pass, and say which ops it is for.
+@inline(always)
+fn Pool.begin(p: Pool, mut fd: ir.Traced, facts: u32) { fd.track_begin(); let t = if facts & TRUNCATED != 0 { 1u64 } else { 0 }; fd.track_asks(p.which, p.ids[t], p.asks[t]) }
+/// Rules out of `from` that may apply to an op as it is now.
+@inline(always)
+fn Pool.likely(p: Pool, fd: ir.Traced, op: u32, code: u64, facts: u32, from: u64) -> u64 {
+    let bits = p.on[code * FACTS + facts.to_u64()] & from
+    if bits == 0 { return 0 }
+    let o = fd.o(op)
+    let need = p.needs[code]
+    if need.unread != 0 && (o.out == ir.NONE || !fd.no_descend(o.out)) { bits &= ~need.unread }
+    if (bits & need.bitfields) != 0 && (o.out == ir.NONE || !fd.now.types.at(fd.ty(o.out)).has(types.T_BITFIELDS | types.T_NEEDS_RESOLUTION)) { bits &= ~need.bitfields }
+    if bits == 0 { return 0 }
+    let n = o.num_input()
+    // What nobody asks for counts as absent, which satisfies everything, and is not read.
+    let a = if need.first && n > 0 { kind_of(fd, fd.arg(op, 0)) } else { ABSENT }
+    let b = if need.second && n > 1 { kind_of(fd, fd.arg(op, 1)) } else { ABSENT }
+    let x = p.by_kind[code * KINDS + a]
+    let y = p.by_kind[code * KINDS + b]
+    let alike = a == b || (is_const(a.to_u8()) && is_const(b.to_u8()))
+    let fits = x.a & y.b
+    if !alike { fits &= x.enough | y.enough }
+    if (bits & ~fits & need.lower) != 0 && o.out != ir.NONE && fd.v(o.out).is_precis_lo() { fits |= need.lower }
+    bits &= fits
+    if (bits & need.third) != 0 { bits &= p.by_kind[code * KINDS + (if n > 2 { kind_of(fd, fd.arg(op, 2)) } else { ABSENT })].third }
+    // The first two inputs have been looked at.
+    if n > 2 && (bits & need.consts) != 0 { for i in 2..n { if !fd.v(fd.arg(op, i)).is_constant() { bits &= ~need.consts; break } } }
+    bits
+}
+
+/// Run the pool to its end. The result is the number of changes, as `Action::perform` counts them.
+pub fn Pool.run(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, mode: Mode) -> i32 fails { ir.Lowlevel } {
+    let total: i32 = 0
+    loop {
+        let n = p.pass(mut fd, env, mut st, mode)?
+        total += n
+        if n == 0 { return total }
+    }
+}
+/// Look once at every op. `ActionPool::apply`.
+pub fn Pool.pass(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, mode: Mode) -> i32 fails { ir.Lowlevel } {
+    let nobody = ir.Nobody {}
+    p.pass_watched(mut fd, env, mut st, mode, mut nobody)?
+}
+/// The same, telling `w` of each rule that applied.
+pub fn Pool.pass_watched<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, mode: Mode, mut w: W) -> i32 fails { ir.Lowlevel } {
+    st.passes += 1
+    if st.endless != 0 && (st.endless >> p.which) & 1 != 0 { return 0 }
+    // An op is looked at again when a fact allows it another rule. Nothing has recorded that.
+    let old = st.facts[p.which]
+    let facts = facts_of(fd, env)
+    st.facts[p.which] = facts
+    let new = if old == ir.NONE { 0 } else { facts & ~old }
+    let owed = st.owed[p.which]
+    st.owed[p.which] = 0
+    st.most = std.num.min(MOST_CHANGES * (fd.now.num_ops().to_u64() + 100), 0x4000_0000).to_i32()
+    st.at_once = mode == .Tracked && facts & TRUNCATED == 0 && !st.log && !w.each_rule()
+    owed + match mode {
+        .Tracked => if new == 0 { p.tracked(mut fd, env, mut st, mut w)? } else { p.tracked_all(mut fd, env, mut st, old, mut w)? },
+        .Full => p.full(mut fd, env, mut st, mut w)?,
+        .Checked => p.checked(mut fd, env, mut st, if new == 0 { ir.NONE } else { old }, mut w)?,
+    }
+}
+/// Whether an opcode has more rules now than with the facts `old`.
+@inline
+priv fn Pool.has_more(p: Pool, code: u8, old: u32, facts: u32) -> bool { p.on[code.to_u64() * FACTS + facts.to_u64()] & ~p.on[code.to_u64() * FACTS + old.to_u64()] != 0 }
+/// `tracked` after a fact has changed: ops that are due, and those that have more rules now.
+@inline(never)
+priv fn Pool.tracked_all<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, old: u32, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    st.mark(0)
+    p.begin(mut fd, st.facts[p.which])
+    st.mark(1)
+    let it = fd.begin_op_all()
+    while it != ir.NONE {
+        let op = it
+        if fd.track_is_due(p.which, op) || p.has_more(fd.now.ops[op].code, old, st.facts[p.which]) {
+            st.mark(2)
+            if fd.now.ops[op].is_dead() {
+                it = fd.next_op_all(op)
+                fd.op_dead_and_gone(op)?
+                st.mark(7)
+                continue
+            }
+            fd.track_skip(p.which, fd.track_place(op))
+            count += p.look(mut fd, env, mut st, op, mut w)?
+            if count > st.most { st.endless |= 1 << p.which; return count }
+        }
+        it = fd.next_op_all(op)
+    }
+    st.mark(2)
+    count
+}
+/// Visit an op and record what is read.
+@inline(always)
+priv fn Pool.look<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, op: u32, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let code = fd.now.ops[op].code.to_u64()
+    // For some opcodes there is no rule at all.
+    if p.on[code * FACTS + st.facts[p.which].to_u64()] == 0 {
+        fd.track_pass(p.which, op)
+        st.mark(6)
+        if PROFILE { st.see(p.which * 75 + code.to_u32(), false, false) }
+        return 0
+    }
+    fd.track_open(p.which, op)
+    st.mark(3)
+    let tried = st.tried
+    let n = p.visit(mut fd, env, mut st, op, mut w)?
+    if PROFILE { st.see(p.which * 75 + code.to_u32(), st.tried != tried, n > 0) }
+    // The original tries the op again on the next pass, also if a rule only said that it did something.
+    if n > 0 { fd.track_again() }
+    fd.track_close()
+    st.mark(6)
+    n
+}
+priv fn Pool.tracked<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    st.mark(0)
+    st.mark(8)
+    if PROFILE { st.see(3 * 75, true, false) }
+    st.mark(9)
+    p.begin(mut fd, st.facts[p.which])
+    st.mark(1)
+    let at = fd.track_next(p.which, 0)
+    while at != ir.NONE {
+        let op = fd.track_op_at(at)
+        fd.track_skip(p.which, at)
+        if op != ir.NONE && fd.op_is_live(op) {
+            st.mark(2)
+            if fd.now.ops[op].is_dead() { fd.op_dead_and_gone(op)?; st.mark(7) } else { if p.clears && st.at_once && fd.track_clear(op) {
+                count += 1
+                st.applied += 1
+                st.mark(RULES + 1)
+            } else {
+                if fd.track_admits(p.which, op) {
+                    let n = p.look(mut fd, env, mut st, op, mut w)?
+                    if n > 0 { count += n; if count > st.most { st.endless |= 1 << p.which; return count } }
+                    at = fd.track_place(op)
+                } else { fd.track_sleep(p.which, op) }
+            } }
+        }
+        at = fd.track_next(p.which, at + 1)
+    }
+    st.mark(2)
+    count
+}
+/// `ActionPool::processOp` for an op that is alive.
+@inline(always)
+priv fn Pool.visit<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, op: u32, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let code = fd.now.ops[op].code
+    let from = EVERYTHING
+    st.visits += 1
+    st.work.sum.op = ir.NONE
+    loop {
+        let bits = p.likely(fd, op, code.to_u64(), st.facts[p.which], from)
+        st.mark(4)
+        let again = false
+        while bits != 0 {
+            let i = bits.trailing_zeros()
+            bits &= bits - 1
+            let rule = p.lists[code.to_u64() * MAX_RULES + i]
+            st.tried += 1
+            if (rule & 0xffff) == SUB2ADD && st.at_once && p.sums && ends_in_sum(fd, op) {
+                fd.sub_to_sum(op)?
+                st.mark(RULES + SUB2ADD.to_u64() * 2 + 1)
+                st.applied += 1
+                st.owed[p.which] += 1
+                st.at_once_done += 1
+                let _ = fd.track_new_ops()
+                // The sum has its turn in the next pass.
+                return count + 3
+            }
+            let n = apply(mut fd, env, mut st.work, rule, op)?
+            st.mark(RULES + (rule & 0xffff).to_u64() * 2 + (if n > 0 { 1 } else { 0 }))
+            if n <= 0 { continue }
+            st.work.sum.op = ir.NONE
+            count += n
+            st.applied += 1
+            st.recent = [st.recent[1], rule & 0xffff]
+            if st.log { st.applications.push((rule & 0xffff, op)) }
+            w.step(fd.now, env, "", rule & 0xffff, op, n)
+            // The op may be gone and others in its place, which have to be visited in this pass.
+            let _ = fd.track_new_ops()
+            if fd.now.ops[op].is_dead() || count > st.most { st.mark(5); return count }
+            let now = fd.now.ops[op].code
+            // The rules for the new opcode start over; otherwise the next ones have their turn.
+            from = if now != code || i == 63 { if now != code { EVERYTHING } else { NOTHING } } else { EVERYTHING << (i + 1) }
+            code = now
+            again = true
+            break
+        }
+        if !again { return count }
+        fd.track_count()
+        fd.track_room()
+        st.mark(5)
+    }
+}
+priv fn Pool.full<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let it = fd.begin_op_all()
+    while it != ir.NONE {
+        let op = it
+        if fd.now.ops[op].is_dead() {
+            it = fd.next_op_all(op)
+            fd.op_dead_and_gone(op)?
+            continue
+        }
+        st.visits += 1
+        st.work.sum.op = ir.NONE
+        let code = fd.now.ops[op].code
+        let i: u64 = 0
+        while i < p.all[code].popcount() {
+            let rule = p.lists[code.to_u64() * MAX_RULES + i]
+            i += 1
+            st.tried += 1
+            let n = apply(mut fd, env, mut st.work, rule, op)?
+            if n <= 0 { continue }
+            st.work.sum.op = ir.NONE
+            count += n
+            st.applied += 1
+            st.recent = [st.recent[1], rule & 0xffff]
+            if st.log { st.applications.push((rule & 0xffff, op)) }
+            w.step(fd.now, env, "", rule & 0xffff, op, n)
+            if count > st.most { st.endless |= 1 << p.which; return count }
+            if fd.now.ops[op].is_dead() { break }
+            if fd.now.ops[op].code != code { code = fd.now.ops[op].code; i = 0 }
+        }
+        it = fd.next_op_all(op)
+    }
+    count
+}
+priv fn Pool.checked<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, old: u32, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    p.begin(mut fd, st.facts[p.which])
+    fd.track_hashing(true)
+    let it = fd.begin_op_all()
+    while it != ir.NONE {
+        let op = it
+        if fd.now.ops[op].is_dead() {
+            if !fd.track_is_due(p.which, op) { fail ir.Lowlevel { why: "pool check: op ${op} died without becoming due" } }
+            it = fd.next_op_all(op)
+            fd.op_dead_and_gone(op)?
+            continue
+        }
+        let due = fd.track_is_due(p.which, op) || (old != ir.NONE && p.has_more(fd.now.ops[op].code, old, st.facts[p.which]))
+        while st.hashes.len() <= op.to_u64() * 3 + 2 { st.hashes.push(0) }
+        let slot = op.to_u64() * 3 + p.which.to_u64()
+        // An op that no rule is for has to be as good as one that no rule looks at.
+        let sleeps = !fd.track_admits(p.which, op)
+        if sleeps { due = false }
+        let asleep = sleeps || fd.track_sleeps(p.which, op)
+        fd.track_skip(p.which, fd.track_place(op))
+        fd.track_open(p.which, op)
+        fd.track_hash_reset()
+        let n = p.visit_all(mut fd, env, mut st, op, mut w)?
+        if n > 0 { fd.track_again() }
+        // A visit that had no room left for what it read is due again. What it has noted is only the beginning.
+        let hash = if n > 0 || asleep || fd.track_is_partial() { 0 } else { fd.track_hash() | 1 }
+        fd.track_close()
+        if !due {
+            if n > 0 { fail ir.Lowlevel { why: "pool check: rule ${p.last_name(st)} applied to op ${op}, which was not due" } }
+            if hash != 0 && st.hashes[slot] != 0 && st.hashes[slot] != hash { fail ir.Lowlevel { why: "pool check: a rule read something else about op ${op} (${ir.opc.NAMES[fd.now.ops[op].code]}) than before, but nothing it read had changed" } }
+        }
+        st.hashes[slot] = hash
+        if sleeps && n == 0 { fd.track_sleep(p.which, op) }
+        count += n
+        if count > st.most { st.endless |= 1 << p.which; break }
+        it = fd.next_op_all(op)
+    }
+    fd.track_hashing(false)
+    count
+}
+priv fn Pool.last_name(p: Pool, st: State) -> str {
+    let id = if st.applications.len() == 0 { ir.NONE } else { st.applications[st.applications.len() - 1].0 }
+    for row in rows(p.which) { if row.id == id { return row.name.clone() } }
+    "?"
+}
+/// Like `visit`, trying also the rules that the tables leave out.
+priv fn Pool.visit_all<W: ir.Watch>(p: Pool, mut fd: ir.Traced, env: ir.Env, mut st: State, op: u32, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let code = fd.now.ops[op].code
+    let i: u64 = 0
+    st.work.sum.op = ir.NONE
+    let bits = p.likely(fd, op, code.to_u64(), st.facts[p.which], EVERYTHING)
+    st.visits += 1
+    while i < p.all[code].popcount() {
+        let rule = p.lists[code.to_u64() * MAX_RULES + i]
+        let here = (bits >> i) & 1 != 0
+        i += 1
+        let visit = if here { 0 } else { fd.track_pause() }
+        let n = apply(mut fd, env, mut st.work, rule, op)?
+        // What was found without recording is no answer for a rule that is recorded.
+        if !here || n > 0 { st.work.sum.op = ir.NONE }
+        if !here { fd.track_resume(visit) } else {
+            st.tried += 1
+            let id = (rule & 0xffff).to_u64()
+            while st.tries.len() <= id { st.tries.push((0, 0)) }
+            st.tries[id].0 += 1
+            if n > 0 { st.tries[id].1 += 1 }
+        }
+        if n <= 0 { continue }
+        st.applied += 1
+        st.recent = [st.recent[1], rule & 0xffff]
+        st.applications.push((rule & 0xffff, op))
+        if !here { fail ir.Lowlevel { why: "pool check: rule ${p.last_name(st)} applied to op ${op} although its needs say it cannot" } }
+        count += n
+        w.step(fd.now, env, "", rule & 0xffff, op, n)
+        let _ = fd.track_new_ops()
+        if fd.now.ops[op].is_dead() || count > st.most { return count }
+        if fd.now.ops[op].code != code { code = fd.now.ops[op].code; i = 0 }
+        fd.track_count()
+        fd.track_room()
+        bits = p.likely(fd, op, code.to_u64(), st.facts[p.which], EVERYTHING)
+    }
+    count
+}
+
+/// The rules of each file: one line here, and one in `apply` with the same number.
+priv fn ports() -> Vec<Vec<Port>> { [common_ports(), compare_ports(), bits_ports(), pieces_ports(), divide_ports(), wide_ports()] }
+/// Try one rule on an op. The result is what Ghidra's `applyOp` returns.
+@inline
+priv fn apply(mut fd: ir.Traced, env: ir.Env, mut w: Work, rule: u32, op: u32) -> i32 fails { ir.Lowlevel } {
+    let id = rule & 0xffff
+    match rule >> 16 {
+        0 => common_apply(mut fd, env, mut w, id, op)?,
+        1 => compare_apply(mut fd, env, mut w, id, op)?,
+        2 => bits_apply(mut fd, env, mut w, id, op)?,
+        3 => pieces_apply(mut fd, env, mut w, id, op)?,
+        4 => divide_apply(mut fd, env, mut w, id, op)?,
+        _ => wide_apply(mut fd, env, mut w, id, op)?,
+    }
+}
+/// Try one rule by name, for tests. Fails if it is not ported.
+pub fn apply_named(mut fd: ir.Traced, env: ir.Env, mut w: Work, name: str, op: u32) -> i32 fails { ir.Lowlevel } {
+    let rule = find_rule(name)
+    if rule == ir.NONE { fail ir.Lowlevel { why: "rule $name is not ported" } }
+    w.sum.op = ir.NONE
+    apply(mut fd, env, mut w, rule, op)?
+}
+/// A rule as the pools know it, for `apply_rule`, or `NONE`.
+pub fn find_rule(name: str) -> u32 {
+    for which in 0..3u32 {
+        for row in rows(which) {
+            if row.name != name { continue }
+            let files = ports()
+            for f in 0..files.len() { for port in files[f] { if port.id == row.id { return (f.to_u32() << 16) | row.id } } }
+        }
+    }
+    ir.NONE
+}
+pub fn apply_rule(mut fd: ir.Traced, env: ir.Env, mut w: Work, rule: u32, op: u32) -> i32 fails { ir.Lowlevel } { w.sum.op = ir.NONE; apply(mut fd, env, mut w, rule, op)? }

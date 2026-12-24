@@ -1,0 +1,176 @@
+namespace flow
+
+// One copy instead of two for a jump through a pointer in read-only memory, as `jmp [__guard_dispatch_icall_fptr]`, that leads to `jmp rax`.
+//
+// The original makes a copy of the function and runs its passes on it, finds that the first jump has one address, reads the instruction
+// there, finds another indirect jump, and makes a second copy, which has just this one op more. In Bedrock 26.70 more than half of the functions
+// with an indirect jump are like that, and 98% of all copies after the first. What the first copy will say can be read from the program. So:
+//
+// - `look_ahead` takes the pointer's value for the address, if the one instruction there does nothing but jump, and flow goes on.
+// - Then the copy that is made is the original's second one, op for op. The first jump is asked about there too (`agrees`), and what comes out is
+//   kept as its table. It must be the same address.
+// - If anything is not so, `take_back` forgets the instruction and the tables, and all goes the original's way.
+//
+// That the first copy would have said the same is certain but for one thing: it did not have the second jump, so whatever only that reads was dead
+// there. The answer depends on that in one place, `is_thunk`, where nothing but jumps may be alive. So there has to be an op that nobody needs to read.
+//
+// `Work.long_way` does without this. `spot ... ahead` compares both for each function.
+
+/// What there was before flow went ahead.
+@derive(Default)
+pub struct Ahead {
+    on: bool = false
+    /// It was wrong in this function.
+    off: bool = false
+    ops: u64 = 0
+    vars: u64 = 0
+    runs: u64 = 0
+    seen: u64 = 0
+    jumps: u64 = 0
+    count: u32 = 0
+    notes: u64 = 0
+    low: ir.Addr = ir.Addr {}
+    high: ir.Addr = ir.Addr {}
+    to: ir.Addr = ir.Addr {}
+    tables: Vec<u32> = []
+    peek: sleigh.Pcode = sleigh.Pcode.new()
+    /// For checking that `take_back` does: never agree.
+    pub doubt: bool = false
+    /// Do without. The cases of tools/oracle/flow have every copy that the original makes.
+    pub never: bool = false
+    /// Functions in which it was right, and in which it had to be taken back.
+    pub right: u64 = 0
+    pub wrong: u64 = 0
+}
+/// How many ops to go back for the pointer.
+priv const BACK: u32 = 400
+/// The place in memory that a jump's target seems to come from: what was put into its register last, in the order of the list and whatever the way
+/// there is. This is only a guess, which `agrees` checks.
+priv fn Flow.pointer(f: Flow, env: ir.Env, op: u32) -> Option<sleigh.Var> {
+    let v = f.arg(op, 0)
+    let code = env.arch.machine.code
+    let x = op
+    let left = BACK
+    while v.space != code && x > 0 && left > 0 {
+        x -= 1
+        left -= 1
+        if f.gone(x) { continue }
+        let o = f.raw.code.ops[x]
+        if o.outs == 0 { continue }
+        let w = f.raw.code.vars[o.first]
+        if w.space != v.space || w.offset != v.offset { continue }
+        if w.size != v.size { return .None }
+        if o.code == num.COPY { v = f.arg(x, 0); continue }
+        if o.code != num.LOAD || f.arg(x, 1).space != 0 { return .None }
+        v = sleigh.Var { space: code, offset: f.arg(x, 1).offset, size: v.size }
+    }
+    if v.space == code && v.size == 8 { .Some(v) } else { .None }
+}
+/// Whether an op is there that stays whatever is read: the first copy must have one; see above.
+priv fn stays(code: u8) -> bool { code == num.STORE || code == num.CALL || code == num.CALLIND || code == num.CBRANCH || code == num.RETURN }
+
+/// Give all jumps in `f.tables` the one address that their pointer has, if the jumps there are to one instruction that only jumps on.
+fn Flow.look_ahead(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut found: Vec<u32>) -> bool {
+    let o = env.options.better
+    if w.long_way || w.ahead.never || w.ahead.off || w.ahead.on || w.slices || o.tables || o.whole || f.ends.on || f.overridden || !env.options.readonlypropagate { return false }
+    if f.raw.links.len() > 0 || (f.flags & FLOW_FORINLINE) != 0 || (fd.flags & ir.ff.JUMPTABLERECOVERY_DONT) != 0 || fd.overrides.multistage.len() > 0 { return false }
+    if f.addrs.len() > 0 || f.injects.len() > 0 || f.count + 1 >= f.max { return false }
+    let to = ir.Addr {}
+    for i in 0..f.tables.len() {
+        let op = f.tables[i]
+        let .Some(v) = f.pointer(env, op) else { return false }
+        if f.link_jump(mut fd, op) != ir.NONE || !(f.fails_early(env, op) is .Success) { return false }
+        let at = ir.Addr { space: v.space, offset: v.offset }
+        if (fd.query_properties(at, 8, f.op_at(op)).flags & ir.vf.READONLY) == 0 { return false }
+        let b = w.tools.bytes(env, at, 8)
+        if b.len() < 8 || fd.is_big_endian(v.space) { return false }
+        let a = ir.Addr { space: f.raw.space, offset: std.bytes.load_u64_le(b, 0) }
+        if i > 0 && a != to { return false }
+        to = a
+    }
+    if to.offset == 0 || to.lt(f.first) || f.last.lt(to) { return false }
+    let before = f.places.before(to.offset)
+    if before != ir.NONE && to.offset < f.seen[before].at.wrapping_add(f.seen[before].size.to_u64()) { return false }
+    // The instruction there.
+    w.ahead.peek.clear()
+    let r = try w.tools.lift(env, to, mut w.ahead.peek)
+    if r is .Err(_) || w.ahead.peek.ops.len() == 0 { return false }
+    let last = w.ahead.peek.ops.len() - 1
+    for i in 0..last { let c = w.ahead.peek.ops[i].code; if c >= num.LOAD && c <= num.RETURN { return false } }
+    if w.ahead.peek.ops[last].code != num.BRANCHIND { return false }
+    let kept = false
+    for i in 0..f.raw.code.ops.len() { if stays(f.raw.code.ops[i].code) && !f.gone(i.to_u32()) { kept = true; break } }
+    if !kept { return false }
+    w.ahead.on = true
+    w.ahead.ops = f.raw.code.ops.len()
+    w.ahead.vars = f.raw.code.vars.len()
+    w.ahead.runs = f.raw.runs.len()
+    w.ahead.seen = f.seen.len()
+    w.ahead.jumps = fd.jumps.len()
+    w.ahead.count = f.count
+    w.ahead.notes = fd.comments.len()
+    w.ahead.low = f.low
+    w.ahead.high = f.high
+    w.ahead.to = to
+    w.ahead.tables.clear()
+    for op in f.tables {
+        w.ahead.tables.push(op)
+        found.push(fd.jumps.len().to_u32())
+        let t = fd.spare_jump()
+        t.op = op
+        t.addr = f.op_at(op)
+        t.recover_count = 1
+        t.addresses.push(to)
+        fd.jumps.push(move t)
+    }
+    true
+}
+/// Ask about the first jumps in the copy with the second one, and take what comes out for their tables. False if it is not what was expected.
+fn Flow.agrees(f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut part: ir.Fd) -> bool {
+    if w.ahead.doubt || f.tables.len() != 1 || f.tables[0].to_u64() < w.ahead.ops || f.raw.links.len() > 0 { return false }
+    let kept = false
+    let x = part.begin_op_alive()
+    while x != ir.NONE && !kept { kept = stays(part.ops[x].code); x = part.next_in_state(x) }
+    if !kept { return false }
+    for i in 0..w.ahead.tables.len() {
+        let op = w.ahead.tables[i]
+        let x = if w.lean { w.jump.to[op] } else { op }
+        if x == ir.NONE || !part.op_is_live(x) || part.ops[x].is_dead() || part.ops[x].code != ir.opc.BRANCHIND || part.op_addr(x) != f.op_at(op) { return false }
+        if !part.vars[part.input(x, 0)].is_constant() { return false }
+        let t = fd.spare_jump()
+        t.recover_count = 1
+        t.collect_loads = (f.flags & RECORD_JUMPLOADS) != 0
+        t.op = x
+        t.addr = part.op_addr(x)
+        let notes = part.comments.len()
+        let r = try recover_addresses(mut t, mut part, env, mut w)
+        if !(r is .Ok(end) && end is .Success) || t.partial || t.addresses.len() != 1 || t.addresses[0] != w.ahead.to || part.comments.len() != notes { return false }
+        t.model.detach()
+        let j = w.ahead.jumps + i
+        fd.jumps[j].copy_partly(t)
+        fd.jumps[j].op = op
+        fd.jumps[j].addr = f.op_at(op)
+    }
+    true
+}
+/// As if flow had not gone ahead.
+fn Flow.take_back(mut f: Flow, mut fd: ir.Fd, mut w: Work) {
+    w.ahead.on = false
+    w.ahead.off = true
+    w.ahead.wrong += 1
+    f.raw.code.ops.truncate(w.ahead.ops)
+    f.raw.code.vars.truncate(w.ahead.vars)
+    f.raw.at.truncate(w.ahead.ops)
+    f.raw.flags.truncate(w.ahead.ops)
+    f.raw.runs.truncate(w.ahead.runs)
+    if f.raw.typed.to_u64() > w.ahead.vars { f.raw.typed = w.ahead.vars.to_u32() }
+    while f.seen.len() > w.ahead.seen { let s = f.seen[f.seen.len() - 1]; f.places.unset(s.at); f.seen.truncate(f.seen.len() - 1) }
+    fd.jumps.truncate(w.ahead.jumps)
+    // The copy shares them.
+    fd.comments.truncate(w.ahead.notes)
+    f.count = w.ahead.count
+    f.low = w.ahead.low
+    f.high = w.ahead.high
+    f.tables.clear()
+    for op in w.ahead.tables { f.tables.push(op) }
+}

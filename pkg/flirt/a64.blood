@@ -1,0 +1,131 @@
+namespace flirt
+
+// The same as walk.blood for ARM64. Every instruction has 4 bytes, so what the linker fills in is always a part of one: the distance of a call or a
+// jump, the page of `adrp`, and the lower 12 bits of an address in the instructions that use the page. Which those are is seen from the registers,
+// going through the code from its start to its end; the library's side is read by the same rule, so that both lose the same bits.
+//
+// A linker also makes instructions simpler when it sees that the target is near or in the same file:
+//
+//     adrp x0, cell; ldr x0, [x0, cell]     ->  adrp x0, thing; add x0, x0, thing
+//     adrp x0, thing; add x0, x0, thing     ->  nop; adr x0, thing
+//
+// All three count as the second line of the first, whose field then leads to the thing itself.
+
+/// What the program has at an address, for cells that hold addresses: where such cells are, and what they hold, both from the start of the program.
+pub struct Cells { pub from: u32 = 0, pub to: u32 = 0, pub d: Vec<u8> = [], pub base: u64 = 0 }
+fn Cells.at(c: Cells, rva: i64) -> i64 {
+    if rva < c.from.to_i64() || rva + 8 > c.to.to_i64() { return -1 }
+    let v = std.bytes.load_u64_le(c.d, (rva - c.from.to_i64()).to_u64())
+    if v < c.base || v - c.base > 0xffff_ffff { -1 } else { (v - c.base).to_i64() }
+}
+
+// Relocations of ARM64, by what is done with them here.
+pub const A64_JUMP: u32 = 100
+/// Of `adrp`, which has no field of its own.
+pub const A64_PAGE: u32 = 101
+pub const A64_LOW: u32 = 102
+/// Of a cell that the linker makes. `adrp` again, and the instruction that reads the cell.
+pub const A64_CELL: u32 = 103
+/// Something that belongs to a thread, which nothing here follows.
+pub const A64_THREAD: u32 = 104
+
+const NOWHERE: i64 = std.i64.MIN
+
+@inline
+fn signed(v: u32, bits: u32) -> i64 { let s = 64 - bits.to_u64(); (v.to_u64() << s).to_i64() >> s.to_i64() }
+
+/// See `Walk.run`. In an object `rva` is 0 and `fixed` has what the linker fills in; pages are then only marks, because the addresses are not there.
+pub fn Walk.run_a64(mut w: Walk, d: [u8], at: u64, limit: u32, known: u32, rva: u32, fixed: [Fix], cells: Cells) {
+    w.fields.clear()
+    w.ends.clear()
+    w.bad = false
+    let h: u64 = 0x5bd1e995
+    let weight: u32 = 0
+    let insns: u32 = 0
+    let page: [i64; 32] = [NOWHERE; 32]
+    let object = !fixed.is_empty()
+    let f: u64 = 0
+    let hi = fixed.len()
+    while f < hi { let mid = (f + hi) / 2; if fixed[mid].at.to_u64() < at { f = mid + 1 } else { hi = mid } }
+    let p: u32 = 0
+    while p + 4 <= limit {
+        let here = at + p.to_u64()
+        let v = std.bytes.load_u32_le(d, here)
+        if v >> 16 == 0 { if p == 0 { w.bad = true }; break }
+        let pc = rva.to_i64() + p.to_i64()
+        while f < fixed.len() && fixed[f].at.to_u64() < here { f += 1 }
+        let kind: u32 = if f < fixed.len() && fixed[f].at.to_u64() == here { fixed[f].kind } else { 0 }
+        let rd = v & 31
+        let rn = (v >> 5) & 31
+        let end = false
+        let keeps = v
+        let to = NOWHERE
+        let use_ = TAKES
+        if v & 0x7c00_0000 == 0x1400_0000 {
+            // b, bl
+            to = pc + signed(v, 26) * 4
+            use_ = if v >> 31 != 0 { CALLS } else { JUMPS }
+            keeps = v & 0xfc00_0000
+            if use_ == JUMPS { end = true } else { for r in 0..19u64 { page[r] = NOWHERE }; page[30] = NOWHERE }
+        } else if v & 0x9f00_0000 == 0x9000_0000 {
+            // adrp
+            keeps = v & 0x9f00_001f
+            page[rd] = if object { 0 } else { (pc & ~0xfff) + signed((v >> 5 & 0x7ffff) << 2 | (v >> 29 & 3), 21) * 4096 }
+        } else if v & 0x9f00_0000 == 0x1000_0000 {
+            // adr
+            to = pc + signed((v >> 5 & 0x7ffff) << 2 | (v >> 29 & 3), 21)
+            keeps = v & 0x9f00_001f
+            page[rd] = NOWHERE
+        } else if v == 0xd503_201f && p + 8 <= limit && std.bytes.load_u32_le(d, here + 4) & 0x9f00_0000 == 0x1000_0000 && !object {
+            // nop; adr
+            let a = std.bytes.load_u32_le(d, here + 4)
+            let r = a & 31
+            h = mix(h, (0x9000_0000 | r).to_u64())
+            weight += 2
+            insns += 1
+            p += 4
+            to = pc + 4 + signed((a >> 5 & 0x7ffff) << 2 | (a >> 29 & 3), 21)
+            keeps = 0x9100_0000 | r << 5 | r
+            page[r] = NOWHERE
+        } else if v & 0xffc0_0000 == 0x9100_0000 && page[rn] != NOWHERE {
+            // add xd, xn, low 12 bits
+            to = page[rn] + (v >> 10 & 0xfff).to_i64()
+            keeps = v & 0xffc0_03ff
+            page[rd] = NOWHERE
+        } else if v & 0x3b00_0000 == 0x3900_0000 && page[rn] != NOWHERE {
+            // ldr, str [xn, low 12 bits]
+            let vector = v >> 26 & 1 != 0
+            let size = v >> 30
+            let scale = if vector && size == 0 && v >> 23 & 1 != 0 { 4u32 } else { size }
+            to = page[rn] + ((v >> 10 & 0xfff) << scale).to_i64()
+            keeps = v & 0xffc0_03ff
+            use_ = TOUCHES
+            if v & 0xffc0_0000 == 0xf940_0000 {
+                // The cell of something in another file holds the made-up address that stands for it.
+                let cell = if object { if kind == A64_CELL || kind == A64_THREAD { 0 } else { -1 } } else { cells.at(to) }
+                if cell >= 0 { to = cell; use_ = TAKES; keeps = 0x9100_0000 | rn << 5 | rd }
+            }
+            if !vector && v >> 22 & 3 != 0 { page[rd] = NOWHERE }
+        } else {
+            // What it writes is no page any more.
+            let class = v >> 25 & 15
+            if class & 14 == 8 || class & 7 == 5 { page[rd] = NOWHERE }
+            else if class & 5 == 4 {
+                // Loads and stores: `ldp` writes two, and `[xn], #8` the base.
+                if v >> 26 & 1 == 0 { page[rd] = NOWHERE; if v & 0x3a00_0000 == 0x2800_0000 { page[v >> 10 & 31] = NOWHERE } }
+                if v & 0x3a80_0000 == 0x2880_0000 || (v & 0x3b20_0400 == 0x3800_0400) { page[rn] = NOWHERE }
+            }
+            // ret, br, brk
+            if v & 0xfe1f_0000 == 0xd61f_0000 && (v >> 21 & 3) != 1 { end = true }
+            else if v & 0xfe1f_0000 == 0xd61f_0000 || v & 0xffff_fc1f == 0xd63f_0000 { for r in 0..19u64 { page[r] = NOWHERE }; page[30] = NOWHERE }
+            else if v & 0xffe0_001f == 0xd420_0000 { end = true }
+        }
+        p += 4
+        insns += 1
+        if to != NOWHERE { w.fields.push(Field { at: p - 4, to: to - rva.to_i64(), kind: use_ }); weight += 1 } else { weight += if keeps == v { 4 } else { 2 } }
+        h = mix(h, keeps.to_u64())
+        if end || (use_ == CALLS && to != NOWHERE && (p + 4 > limit || std.bytes.load_u32_le(d, at + p.to_u64()) >> 16 == 0)) || p == known { w.ends.push(End { at: p, code: h, fields: w.fields.len().to_u32(), weight, insns }) }
+    }
+    w.len = p
+    if w.ends.is_empty() || w.ends[w.ends.len() - 1].at != p { w.ends.push(End { at: p, code: h, fields: w.fields.len().to_u32(), weight, insns }) }
+}

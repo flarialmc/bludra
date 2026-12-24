@@ -1,0 +1,480 @@
+namespace eh
+
+// What a handler does, worked out without decompiling it, for both engines.
+//
+// Most handlers are a few instructions: load a pointer from the parent's frame, or take the address of something there, and call a destructor, perhaps only if a
+// flag there is set. Such a handler is run on expressions: it begins with the address of the frame, and at each call the arguments are known as trees over
+// places in the frame (pkg/ir/weak.blood). What the function calls these places is for the engine to find out.
+//
+// There are four of these for each function of a C++ program that has any, so this has to be quick. `short.blood` decodes the few kinds of instructions that
+// they are made of. If one has anything else in it, all of it goes through pkg/sleigh, which gives the same in fifty times the time.
+
+/// A handler has no more instructions, and makes no more calls.
+priv const MOST_CODE: u32 = 60
+priv const MOST_CALLS: u32 = 8
+
+/// What a general register holds: all of it, and what its lowest `size` bytes hold since they were written alone. `NONE` if nobody has written there.
+@derive(Copy)
+struct Reg { all: u32 = ir.NONE, part: u32 = ir.NONE, size: u32 = 0 }
+/// What a temporary or a place in the frame holds. Later ones count.
+@derive(Copy)
+struct Held { space: u32, from: u64, size: u32, tree: u32 }
+
+@derive(Default)
+pub struct Runner {
+    code: Vec<sleigh.Pcode> = []
+    lifter: Vec<sleigh.Lifter> = []
+    /// The language that these belong to: the numbers of the operations LOCK and UNLOCK.
+    language: str = ""
+    lock: u64 = 0
+    unlock: u64 = 0
+    /// Decode with `short.blood`. It ends that for the handler at hand when it does not know an instruction.
+    short: bool = false
+    /// Never do: to compare.
+    pub slow: bool = false
+    regs: [Reg; 16] = [Reg {}; 16]
+    held: Vec<Held> = []
+    /// The code of the handler at hand, as far as it was fetched, and where that begins.
+    from: u64 = 0
+    have: u64 = 0
+    index: u64 = 0
+    /// Trees of the handler at hand; what its calls need is copied to whoever asked.
+    weak: ir.Weak = ir.Weak {}
+    made: Vec<ir.Told> = []
+    /// Of `run`: conditions that hold here, what was written since the first of them, objects whose count at some offset was taken one from, and the one
+    /// whose `shared_ptr` is known to be released here.
+    conds: Vec<u32> = []
+    arm: Vec<sleigh.Var> = []
+    counts: Vec<(u32, u64)> = []
+    shared: u32 = ir.NONE
+    copied: Vec<(u32, u32)> = []
+    /// Where a handler did something that a note cannot say, for whoever looks into it: which test, and the address.
+    pub stuck: u32 = 0
+    pub stuck_at: u64 = 0
+    /// The same for every such handler, if `noting`.
+    pub noting: bool = false
+    pub noted: Vec<(u32, u64, u64)> = []
+    /// How many handlers were run, and how many of them by the general decoder.
+    pub runs: u64 = 0
+    pub longs: u64 = 0
+}
+/// For the program at hand.
+priv fn Runner.prepare(mut u: Runner, env: ir.Env) {
+    if u.code.is_empty() { u.code.push(sleigh.Pcode.new()) }
+    u.have = 0
+    if u.language == env.arch.id && u.lifter.len() > 0 { return }
+    u.lifter.clear()
+    if env.code.len() > 0 {
+        u.lifter.push(sleigh.Lifter.new(env.code[0]))
+        for x in [("addrsize", 2u32), ("opsize", 1), ("longMode", 1)] { let _ = u.lifter[0].set_default(env.code[0], x.0, x.1) }
+    }
+    u.language = env.arch.id.clone()
+    u.lock = ~0u64
+    u.unlock = ~0u64
+    for i in 0..env.arch.userops.len() { if env.arch.userops[i].name == "LOCK" { u.lock = i } else if env.arch.userops[i].name == "UNLOCK" { u.unlock = i } }
+}
+/// The p-code of the instruction at an address, and its size; 0 if there is none.
+priv fn Runner.lift(mut u: Runner, env: ir.Env, at: u64, mut c: sleigh.Pcode) -> u32 {
+    // Temporaries of the last instruction are over.
+    if u.held.len() > 0 { let s = env.arch.machine.unique; u.held.retain { h => h.space != s } }
+    if at < u.from || at + 16 > u.from + u.have {
+        u.have = 0
+        for z in env.memory.zones { if z.space == env.arch.machine.code && at >= z.first && at - z.first < z.len { u.from = z.first; u.have = z.len; u.index = z.at } }
+        if u.have == 0 || at + 16 > u.from + u.have { return 0 }
+    }
+    let i = u.index + (at - u.from)
+    let d = env.memory.data.view_of()
+    if u.short { let n = u.lift_short(env, at, d[i..i + 16], mut c); if n == 0 { u.short = false; if u.noting { u.noted.push((0, at, at)) } }; return n }
+    if u.lifter.is_empty() { return 0 }
+    u.lifter[0].lift(env.code[0], at, std.bytes.load_u64_le(d, i), std.bytes.load_u64_le(d, i + 8), mut c) catch { _ => 0 }
+}
+
+/// What the handler of one state does, behind what is in `told`, with its trees in `into`. `depth`: how far the frame is below the stack pointer at the function's entry.
+pub fn Runner.tell(mut u: Runner, env: ir.Env, depth: u64, state: u32, how: Unwind, mut into: ir.Weak, mut told: Vec<ir.Told>) {
+    u.prepare(env)
+    u.runs += 1
+    u.weak.clear()
+    u.made.clear()
+    if how.how is .Code {
+        let c = std.mem.replace(mut u.code[0], sleigh.Pcode.new())
+        c.clear()
+        let ok = u.run_any(env, how.action, depth, mut c)
+        u.code[0] = move c
+        // Nothing of it stays but its name.
+        if !ok && u.noting { u.noted.push((u.stuck, u.stuck_at, how.action)) }
+        if !ok { u.made.clear(); u.made.push(ir.Told { how: .Handler, to: how.action }) }
+    } else {
+        // The destructor itself, with the address of the object, or the pointer to it.
+        let at = how.object.to_u64().wrapping_sub(depth)
+        let a = if how.how is .Pointer { let p = u.weak.place(at, 8); u.weak.put(ir.Tree { kind: .Place, v: p.to_u64(), size: 8 }) } else { u.weak.put(ir.Tree { kind: .Frame, v: at, size: 8 }) }
+        u.made.push(ir.Told { to: how.action, args: [a, ir.NONE, ir.NONE, ir.NONE], count: 1 })
+    }
+    u.copied.clear()
+    for m in u.made {
+        let x = m
+        x.state = state
+        x.action = how.action
+        x.guard = copy_tree(mut into, u.weak, mut u.copied, m.guard)
+        x.through = copy_tree(mut into, u.weak, mut u.copied, m.through)
+        for i in 0..4u64 { x.args[i] = copy_tree(mut into, u.weak, mut u.copied, m.args[i]) }
+        told.push(x)
+    }
+}
+/// A tree with all that it is made of, from one collection to another.
+priv fn copy_tree(mut to: ir.Weak, from: ir.Weak, mut copied: Vec<(u32, u32)>, k: u32) -> u32 {
+    if k == ir.NONE { return k }
+    for c in copied { if c.0 == k { return c.1 } }
+    let t = from.trees[k]
+    if t.kind is .Place { let p = from.places[t.v]; t.v = to.place(p.0, p.1).to_u64() }
+    t.a = copy_tree(mut to, from, mut copied, t.a)
+    t.b = copy_tree(mut to, from, mut copied, t.b)
+    let n = to.put(t)
+    copied.push((k, n))
+    n
+}
+
+// ---- Running a handler
+
+/// RCX, RDX, R8 and R9 by their numbers.
+priv const ARGUMENTS: [u64; 4] = [1, 2, 8, 9]
+
+/// Run a handler up to its RET and put its calls into `made`. False if it does something that a note cannot say.
+///
+/// Branches may only skip forward, to one place at a time: `if (p) f(p); if (q) g(q);`. All conditions since the last such place are in `conds`. What a register
+/// holds behind it that was written in between is not known.
+///
+/// `lock dec [p + 8]; jne` is the release of a `shared_ptr`, with 12 that of a `weak_ptr`: `counts` has them, and the branch behind adds no condition.
+/// With the short decoder, and with the general one if the handler has anything in it that the first does not know.
+priv fn Runner.run_any(mut u: Runner, env: ir.Env, action: u64, depth: u64, mut c: sleigh.Pcode) -> bool {
+    if !u.slow {
+        u.short = true
+        let ok = u.run(env, action, depth, mut c)
+        // It is switched off by an instruction that it does not know.
+        if u.short { return ok }
+        u.weak.clear()
+        u.made.clear()
+        c.clear()
+    }
+    u.short = false
+    u.longs += 1
+    u.run(env, action, depth, mut c)
+}
+priv fn Runner.run(mut u: Runner, env: ir.Env, action: u64, depth: u64, mut c: sleigh.Pcode) -> bool {
+    u.held.clear()
+    u.regs = [Reg {}; 16]
+    u.conds.clear()
+    u.counts.clear()
+    u.arm.clear()
+    u.shared = ir.NONE
+    let frame = u.weak.put(ir.Tree { kind: .Frame, v: 0u64.wrapping_sub(depth), size: 8 })
+    u.set(env, register(env, 2), frame)
+    let own = u.weak.put(ir.Tree { kind: .Own, size: 8 })
+    u.set(env, register(env, 4), own)
+    let at = ir.Addr { space: env.arch.machine.code, offset: action }
+    let over: u64 = 0
+    let locked = false
+    let counted = false
+    for n in 0..MOST_CODE {
+        let _ = n
+        c.clear()
+        let size = u.lift(env, at.offset, mut c)
+        if size == 0 { return u.no(1, at) }
+        if over != 0 && at.offset >= over {
+            // Nothing jumps over the end of an instruction.
+            if at.offset > over { return u.no(2, at) }
+            over = 0
+            u.conds.clear()
+            u.counts.clear()
+            u.shared = ir.NONE
+            for k in 0..u.arm.len() { let x = u.weak.put(ir.Tree {}); u.set(env, u.arm[k], x) }
+            u.arm.clear()
+        }
+        for i in 0..c.ops.len() {
+            let o = c.ops[i]
+            match o.code {
+                num.RETURN => return over == 0 && u.made.len() > 0 || u.no(9, at)
+                num.BRANCHIND => return u.no(20, at)
+                num.CALLOTHER => {
+                    let k = c.vars[o.first + o.outs.to_u32()].offset
+                    if k != u.lock && k != u.unlock { return u.no(21, at) }
+                    locked = k == u.lock
+                }
+                num.CBRANCH => {
+                    let v = c.vars[o.first]
+                    if v.space != env.arch.machine.code || v.offset <= at.offset || over != 0 && over != v.offset { return u.no(2, at) }
+                    over = v.offset
+                    if counted { counted = false; continue }
+                    let k = u.get(env, c.vars[o.first + 1])
+                    let no = u.weak.apply(num.BOOL_NEGATE, 1, k, ir.NONE)
+                    u.conds.push(no)
+                }
+                num.BRANCH => {
+                    // A handler can end with a jump to the last function that it calls.
+                    let v = c.vars[o.first]
+                    if over != 0 || v.space != env.arch.machine.code || env.facts.function_at(v.offset) == ir.NONE { return u.no(3, at) }
+                    return u.call(env, v.offset, ir.NONE) || u.no(4, at)
+                }
+                num.CALL | num.CALLIND => {
+                    let to: u64 = 0
+                    let through = ir.NONE
+                    if o.code == num.CALL {
+                        to = c.vars[o.first].offset
+                        if to == env.facts.dispatch[1] || to == env.facts.dispatch[2] || to == env.facts.dispatch[3] { to = 0; through = u.get(env, aimed(env)) }
+                    } else {
+                        through = u.get(env, c.vars[o.first])
+                        // `call [cell]`: the cell of the stub that goes to RAX, or an import.
+                        let x = u.weak.trees[through]
+                        if x.kind is .Cell && x.v != 0 && (x.v == env.facts.dispatch[0] || x.v == env.facts.dispatch[1] || x.v == env.facts.dispatch[2] || x.v == env.facts.dispatch[3]) { through = u.get(env, aimed(env)) }
+                    }
+                    if !u.call(env, to, through) { return u.no(5, at) }
+                    // Nothing comes back from this one.
+                    if over == 0 && to != 0 && ir.has_address(env.facts.dead, to) { return true }
+                    u.forget(env)
+                }
+                num.STORE => {
+                    let k = u.get(env, c.vars[o.first + 1])
+                    let a = u.weak.trees[k]
+                    let v = c.vars[o.first + 2]
+                    if a.kind is .Own { continue }
+                    if locked {
+                        let (b, off) = u.weak.parted(k)
+                        if v.size != 4 || off != 8 && off != 12 { return u.no(6, at) }
+                        // It has to be one less than what was there.
+                        let x = u.weak.trees[u.get(env, v)]
+                        if !(x.kind is .Op) || x.code != num.INT_ADD || !(u.weak.trees[x.b].kind is .Const) || u.weak.trees[x.b].v != 0xffff_ffff || u.weak.trees[x.a].code != num.LOAD || !u.weak.is_same(u.weak.trees[x.a].a, k) { return u.no(7, at) }
+                        u.counts.push((b, off))
+                        counted = true
+                        continue
+                    }
+                    if !(a.kind is .Frame) {
+                        // `p->x = 0` in what has just been destroyed: the note leaves that out.
+                        if u.made.len() > 0 && u.weak.trees[u.get(env, v)].kind is .Const { continue }
+                        return u.no(8, at)
+                    }
+                    let x = u.get(env, v)
+                    u.write(env, sleigh.Var { space: env.arch.machine.stack, offset: a.v, size: v.size }, x, over != 0)
+                }
+                _ => {
+                    if o.outs == 0 { continue }
+                    let out = c.vars[o.first]
+                    let k = u.result(env, c, o)
+                    u.write(env, out, k, over != 0)
+                }
+            }
+        }
+        at.offset += size.to_u64()
+    }
+    u.no(10, at)
+}
+/// Says why a handler is not understood. Always false.
+priv fn Runner.no(mut u: Runner, why: u32, at: ir.Addr) -> bool { u.stuck = why; u.stuck_at = at.offset; false }
+/// `maybe`: only if the conditions hold.
+priv fn Runner.write(mut u: Runner, env: ir.Env, v: sleigh.Var, tree: u32, maybe: bool) { if maybe { u.arm.push(v) }; u.set(env, v, tree) }
+/// What is in RAX at the end of a handler that does nothing else.
+pub fn Runner.gives(mut u: Runner, env: ir.Env, action: u64) -> Option<u64> {
+    let k = u.value_of(env, action, .None)
+    if k != ir.NONE && u.weak.trees[k].kind is .Const { .Some(u.weak.trees[k].v) } else { .None }
+}
+/// What a filter gives in EAX, with its trees in `into`; `None` if it does more than work out a value or call something once and pass that on: a branch, a write to somebody
+/// else's memory. It gets what `GetExceptionInformation()` gives, and the frame, which is `depth` below the stack pointer at the function's entry.
+pub fn Runner.filter(mut u: Runner, env: ir.Env, action: u64, depth: u64, mut into: ir.Weak) -> Option<ir.Filter> {
+    u.made.clear()
+    u.conds.clear()
+    u.counts.clear()
+    let k = u.value_of(env, action, .Some(depth))
+    if k == ir.NONE { return .None }
+    // The runtime looks at 32 bits, and for that `x == y` needs no conversion.
+    let t = u.weak.trees[k]
+    k = if t.kind is .Const { u.weak.constant(t.v, 4) } else if t.kind is .Op && t.code == num.INT_ZEXT { t.a } else { u.weak.apply(num.SUBPIECE, 4, k, u.weak.constant(0, 4)) }
+    let f = ir.Filter { args: [k, ir.NONE, ir.NONE, ir.NONE], count: 1 }
+    if u.made.len() == 1 {
+        let y = u.weak.trees[k]
+        let x = if y.kind is .Op && y.code == num.SUBPIECE { u.weak.trees[y.a] } else { y }
+        if !(x.kind is .Var) || !(u.made[0].how is .Call) || u.made[0].guard != ir.NONE { return .None }
+        f = ir.Filter { to: u.made[0].to, args: u.made[0].args, count: u.made[0].count }
+        // What the filter was given lies in RCX for the called function too, if that takes nothing.
+        let i = env.facts.function_at(f.to)
+        if f.count == 1 && f.args[0] == INFORMATION && i != ir.NONE && i.to_u64() < env.facts.takes.len() && env.facts.takes[i] & 0x101 == 0 { f.count = 0 }
+    }
+    u.copied.clear()
+    for i in 0..f.count.to_u64() { if f.args[i] == ir.NONE || !u.is_known(f.args[i], 0) { return .None } }
+    for i in 0..f.count.to_u64() { f.args[i] = copy_tree(mut into, u.weak, mut u.copied, f.args[i]) }
+    .Some(f)
+}
+/// The tree of what a filter gets in RCX: the second that `value_of` makes.
+priv const INFORMATION: u32 = 1
+priv fn Runner.is_known(u: Runner, k: u32, depth: u32) -> bool {
+    if k == ir.NONE { return true }
+    let t = u.weak.trees[k]
+    depth < 9 && !(t.kind is .Unknown | .Own | .Var) && (!(t.kind is .Op) || u.is_known(t.a, depth + 1) && u.is_known(t.b, depth + 1))
+}
+priv fn Runner.value_of(mut u: Runner, env: ir.Env, action: u64, depth: Option<u64>) -> u32 {
+    u.prepare(env)
+    u.short = false
+    u.weak.clear()
+    u.held.clear()
+    u.regs = [Reg {}; 16]
+    if depth is .Some(d) {
+        let frame = u.weak.put(ir.Tree { kind: .Frame, v: 0u64.wrapping_sub(d), size: 8 })
+        u.set(env, register(env, 2), frame)
+        let info = u.weak.put(ir.Tree { kind: .Info, size: 8 })
+        u.set(env, register(env, 1), info)
+    }
+    let own = u.weak.put(ir.Tree { kind: .Own, size: 8 })
+    u.set(env, register(env, 4), own)
+    let c = std.mem.replace(mut u.code[0], sleigh.Pcode.new())
+    let r = u.gives_with(env, action, depth is .Some(_), mut c)
+    u.code[0] = move c
+    r
+}
+priv fn Runner.gives_with(mut u: Runner, env: ir.Env, action: u64, filter: bool, mut c: sleigh.Pcode) -> u32 {
+    let at = ir.Addr { space: env.arch.machine.code, offset: action }
+    for n in 0..24u32 {
+        let _ = n
+        c.clear()
+        let size = u.lift(env, at.offset, mut c)
+        if size == 0 { return ir.NONE }
+        for i in 0..c.ops.len() {
+            let o = c.ops[i]
+            if o.code == num.RETURN { return u.get(env, register(env, 0)) }
+            if o.code == num.STORE { if u.weak.trees[u.get(env, c.vars[o.first + 1])].kind is .Own { continue }; return ir.NONE }
+            if o.code == num.CALL && filter && u.made.is_empty() {
+                if !u.call(env, c.vars[o.first].offset, ir.NONE) { return ir.NONE }
+                u.forget(env)
+                // What it gives.
+                let given = u.weak.put(ir.Tree { kind: .Var, size: 8 })
+                u.set(env, register(env, 0), given)
+                continue
+            }
+            if o.code >= num.BRANCH && o.code <= num.RETURN || o.outs == 0 { return ir.NONE }
+            let k = u.result(env, c, o)
+            u.set(env, c.vars[o.first], k)
+        }
+        at.offset += size.to_u64()
+    }
+    ir.NONE
+}
+/// What an op of a handler that has a result works out.
+priv fn Runner.result(mut u: Runner, env: ir.Env, c: sleigh.Pcode, o: sleigh.Op) -> u32 {
+    let size = c.vars[o.first].size
+    if o.ins == 0 || o.ins > 2 { return u.weak.put(ir.Tree {}) }
+    if o.code == num.LOAD { return u.load(env, c.vars[o.first + 2], size) }
+    // `xor eax, eax`, whatever was there.
+    if o.ins == 2 && (o.code == num.INT_XOR || o.code == num.INT_SUB) && c.vars[o.first + 1] == c.vars[o.first + 2] { return u.weak.constant(0, size) }
+    let a = u.get(env, c.vars[o.first + 1])
+    let b = if o.ins == 2 { u.get(env, c.vars[o.first + 2]) } else { ir.NONE }
+    u.weak.apply(o.code, size, a, b)
+}
+priv fn aimed(env: ir.Env) -> sleigh.Var { sleigh.Var { offset: env.facts.target.offset, space: env.facts.target.space, size: 8 } }
+/// The number of the general register that a varnode is the lowest part of, or 16.
+@inline
+priv fn register_of(env: ir.Env, v: sleigh.Var) -> u64 {
+    if v.space != env.facts.target.space { return 16 }
+    let n = v.offset.wrapping_sub(env.facts.target.offset)
+    if n & 7 != 0 { 16 } else if n < 0x40 { n >> 3 } else if n >= 0x80 && n < 0xc0 { (n - 0x40) >> 3 } else { 16 }
+}
+priv fn Runner.set(mut u: Runner, env: ir.Env, v: sleigh.Var, tree: u32) {
+    let r = register_of(env, v)
+    if r < 16 {
+        if v.size >= 8 { u.regs[r] = Reg { all: tree } } else if v.size >= u.regs[r].size { u.regs[r].part = tree; u.regs[r].size = v.size } else { u.regs[r] = Reg { all: u.weak.put(ir.Tree {}), part: tree, size: v.size } }
+        return
+    }
+    // What is written again is over.
+    let i = u.held.len()
+    while i > 0 { i -= 1; let h = u.held[i]; if h.space == v.space && h.from >= v.offset && h.from - v.offset + h.size.to_u64() <= v.size.to_u64() { let _ = try u.held.remove(i) } }
+    u.held.push(Held { space: v.space, from: v.offset, size: v.size, tree })
+}
+/// Nobody knows what is in a register any more.
+fn Runner.drop(mut u: Runner, r: u64) { u.regs[r] = Reg {} }
+/// What a varnode of the handler holds.
+priv fn Runner.get(mut u: Runner, env: ir.Env, v: sleigh.Var) -> u32 {
+    if v.space == 0 { return u.weak.constant(v.offset, v.size) }
+    if v.space == env.arch.machine.code { return u.weak.put(ir.Tree { kind: .Cell, v: v.offset, size: v.size }) }
+    u.find(env, v) ?? u.weak.put(ir.Tree {})
+}
+/// Nothing if nobody has written there; an unknown value if it is a mixture.
+priv fn Runner.find(mut u: Runner, env: ir.Env, v: sleigh.Var) -> Option<u32> {
+    let r = register_of(env, v)
+    if r == 16 { let n = u.held.len(); return u.find_before(n, v) }
+    let x = u.regs[r]
+    if x.size == 0 {
+        if x.all == ir.NONE { return .None }
+        return .Some(if v.size >= 8 { x.all } else { u.weak.apply(num.SUBPIECE, v.size, x.all, u.weak.constant(0, 4)) })
+    }
+    if x.size == v.size { return .Some(x.part) }
+    if x.size > v.size { return .Some(u.weak.apply(num.SUBPIECE, v.size, x.part, u.weak.constant(0, 4))) }
+    // `xor eax, eax; sete al`: the lower part of a number whose rest is 0.
+    if x.all != ir.NONE && u.weak.trees[x.all].kind is .Const && u.weak.trees[x.all].v >> (8 * x.size) == 0 { return .Some(u.weak.apply(num.INT_ZEXT, v.size, x.part, ir.NONE)) }
+    .Some(u.weak.put(ir.Tree {}))
+}
+priv fn Runner.find_before(mut u: Runner, end: u64, v: sleigh.Var) -> Option<u32> {
+    let i = end
+    while i > 0 {
+        i -= 1
+        let h = u.held[i]
+        if h.space != v.space || h.from >= v.offset.wrapping_add(v.size.to_u64()) || v.offset >= h.from.wrapping_add(h.size.to_u64()) { continue }
+        if h.from == v.offset && h.size == v.size { return .Some(h.tree) }
+        if h.from == v.offset && h.size > v.size { return .Some(u.weak.apply(num.SUBPIECE, v.size, h.tree, u.weak.constant(0, 4))) }
+        if h.from == v.offset && h.size < v.size && u.find_before(i, v) is .Some(k) && u.weak.trees[k].kind is .Const && u.weak.trees[k].v >> (8 * h.size) == 0 { return .Some(u.weak.apply(num.INT_ZEXT, v.size, h.tree, ir.NONE)) }
+        return .Some(u.weak.put(ir.Tree {}))
+    }
+    .None
+}
+priv fn Runner.load(mut u: Runner, env: ir.Env, from: sleigh.Var, size: u32) -> u32 {
+    let k = u.get(env, from)
+    let a = u.weak.trees[k]
+    if a.kind is .Own | .Unknown { return u.weak.put(ir.Tree {}) }
+    if a.kind is .Const { return u.weak.put(ir.Tree { kind: .Cell, v: a.v, size }) }
+    // The first word of what is told about an exception leads to its record, and that begins with the number.
+    if size == 4 && a.kind is .Op && a.code == num.LOAD && u.weak.trees[a.a].kind is .Info { return u.weak.put(ir.Tree { kind: .Code, size }) }
+    if !(a.kind is .Frame) { return u.weak.put(ir.Tree { kind: .Op, code: num.LOAD, size, a: k }) }
+    // Something that the handler itself has written there.
+    if u.find(env, sleigh.Var { space: env.arch.machine.stack, offset: a.v, size }) is .Some(x) { return x }
+    let p = u.weak.place(a.v, size)
+    u.weak.put(ir.Tree { kind: .Place, v: p.to_u64(), size })
+}
+/// A call with as many arguments as registers have been loaded for it.
+priv fn Runner.call(mut u: Runner, env: ir.Env, to: u64, through: u32) -> bool {
+    if u.made.len() >= MOST_CALLS { return false }
+    let t = ir.Told { to, through, how: if through == ir.NONE { .Call } else { .Through } }
+    for a in 0..4u64 {
+        // As wide as it was written last, such as DL.
+        let g = u.regs[ARGUMENTS[a]]
+        let x = if g.size != 0 { g.part } else { g.all }
+        if x == ir.NONE { continue }
+        // The frame itself is what the handler was called with: nobody hands that on.
+        if a == 1 && x == 0 { continue }
+        let y = u.weak.trees[x]
+        if y.kind is .Op && y.code == num.INT_ZEXT { x = y.a }
+        t.args[a] = x
+        t.count = a.to_u32() + 1
+    }
+    if t.count == 0 && to != 0 && ir.has_address(env.facts.dead, to) { t.how = .Ends; t.through = ir.NONE; u.made.push(t); return true }
+    if through != ir.NONE && u.weak.trees[through].kind is .Unknown { return false }
+    if u.counts.len() > 0 {
+        // The last user of a shared object calls entry 0 of its table, the last weak one entry 1.
+        let (object, at) = u.counts[u.counts.len() - 1]
+        if through == ir.NONE || t.count == 0 || t.args[0] == ir.NONE || !u.weak.is_same(t.args[0], object) || !u.weak.is_entry(through, object, if at == 8 { 0 } else { 8 }) { return false }
+        if u.shared != ir.NONE && u.weak.is_same(u.shared, object) { return at == 12 }
+        if at == 8 { u.shared = object }
+        t = ir.Told { how: .Named, to: if at == 8 { ir.idiom.SHARED_RELEASE } else { ir.idiom.WEAK_RELEASE }, args: [object, ir.NONE, ir.NONE, ir.NONE], count: 1 }
+    }
+    for k in u.conds {
+        if u.weak.trees[k].kind is .Unknown { return false }
+        // The release looks for that itself.
+        if t.how is .Named && u.weak.is_set(k, t.args[0]) { continue }
+        t.guard = if t.guard == ir.NONE { k } else { u.weak.apply(num.BOOL_AND, 1, t.guard, k) }
+    }
+    for i in 0..t.count.to_u64() { if t.args[i] == ir.NONE || u.weak.trees[t.args[i]].kind is .Unknown | .Own { return false } }
+    u.made.push(t)
+    true
+}
+/// After a call: only registers that it keeps, and the frame, hold what they held.
+priv fn Runner.forget(mut u: Runner, env: ir.Env) {
+    let _ = env
+    // RAX, RCX, RDX and R8 to R11.
+    for r in [0u64, 1, 2, 8, 9, 10, 11] { u.regs[r] = Reg {} }
+}
+/// A general register by its number in the instruction set, as wide as it is. RAX is where `Facts.target` says, the others lie behind it.
+@inline
+fn register(env: ir.Env, n: u64) -> sleigh.Var { sleigh.Var { offset: env.facts.target.offset + if n < 8 { 8 * n } else { 0x40 + 8 * n }, space: env.facts.target.space, size: 8 } }

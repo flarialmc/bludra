@@ -1,0 +1,357 @@
+namespace idioms
+
+// `shared_ptr` and `weak_ptr` of Microsoft's library. Both point to a control block with a table of functions, the number of uses at 8 and that of weak
+// references at 12. This works on the locked operations of `better.atomics`.
+//
+//   if (c != 0 && atomic_fetch_add(&c->uses, -1) == 1) {
+//     c->table[0](c);                                                        shared_ptr::release(c)
+//     if (atomic_fetch_add(&c->weaks, -1) == 1) c->table[1](c); }
+//
+// libc++, on Android: both counts have 8 bytes, at 8 and 16, and begin at 0. The weak half is a function of the library:
+//
+//   if (c != 0 && atomic_fetch_add(&c->uses, -1) == 0) { c->table[2](c); c->__release_weak(); }
+//
+// It is built from inside: the weak half, then what is around it, then the test for 0.
+
+/// The block that `a` goes to if a condition holds, and the other one. `cond` is the varnode it depends on, `flip` whether it is used the other way.
+fn branch_of(fd: ir.Fd, a: u32) -> Option<(u32, u32, u32)> {
+    let last = fd.block_last(a)
+    if last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH || fd.blocks[a].size_out() != 2 || fd.blocks[a].get_out(0) == fd.blocks[a].get_out(1) { return .None }
+    let cond = fd.input(last, 1)
+    let flip = fd.ops[last].is_boolean_flip()
+    while fd.vars[cond].is_written() && fd.ops[fd.vars[cond].def].code == ir.opc.BOOL_NEGATE { cond = fd.input(fd.vars[cond].def, 0); flip = !flip }
+    .Some((cond, if flip { fd.blocks[a].get_false_out() } else { fd.blocks[a].get_true_out() }, if flip { fd.blocks[a].get_true_out() } else { fd.blocks[a].get_false_out() }))
+}
+/// `a` tests whether a value is `k`: the way where it is, and the other.
+fn equals(fd: ir.Fd, a: u32, vn: u32, k: u64) -> Option<(u32, u32)> {
+    let .Some(b) = branch_of(fd, a) else { return .None }
+    if !fd.vars[b.0].is_written() { return .None }
+    let op = fd.vars[b.0].def
+    let c = fd.ops[op].code
+    if (c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL) || fd.input(op, 0) != vn || !fd.vars[fd.input(op, 1)].is_value(fd, k) { return .None }
+    if c == ir.opc.INT_EQUAL { .Some((b.1, b.2)) } else { .Some((b.2, b.1)) }
+}
+/// The next op of a block that does something.
+priv fn next_real(fd: ir.Fd, from: u32) -> u32 {
+    let op = from
+    while op != ir.NONE && (fd.ops[op].code == ir.opc.INDIRECT || is_passing(fd, op) || (is_pure(fd.ops[op]) && !fd.vars[fd.ops[op].out].is_addr_tied()) || fd.ops[op].code == ir.opc.LOAD) { op = fd.next_in_block(op) }
+    op
+}
+/// Whether `op` calls the function at `slot` of the table of the object `c`, with nothing but the object, and nobody uses what it gives.
+priv fn is_method(fd: ir.Fd, op: u32, c: u32, slot: u64) -> bool {
+    if op == ir.NONE || fd.ops[op].code != ir.opc.CALLIND || fd.num_input(op) != 2 || !same_value(fd, fd.input(op, 1), c) { return false }
+    let out = fd.ops[op].out
+    if out != ir.NONE && !fd.vars[out].has_no_descend() { return false }
+    let .Some(t) = table_entry(fd, fd.input(op, 0)) else { return false }
+    t.1 == slot && same_value(fd, t.0, c)
+}
+/// A locked addition of `n` to the 4 bytes, or `size`, at `far` from a pointer: the pointer.
+priv fn counts(fd: ir.Fd, op: u32, far: u64, n: u64, size: u32 = 4) -> u32 {
+    if fd.ops[op].code != ir.opc.CALLOTHER || fd.num_input(op) < 3 { return ir.NONE }
+    let id = fd.vars[fd.input(op, 0)].off(fd)
+    let k = fd.vars[fd.input(op, 2)]
+    if !k.is_constant() || k.size != size { return ir.NONE }
+    let mask = if size == 8 { ~0u64 } else { 0xffff_ffff }
+    let by = if id == ir.FETCH_ADD { k.off(fd) } else { if id == ir.FETCH_SUB { 0u64.wrapping_sub(k.off(fd)) & mask } else { return ir.NONE } }
+    if by != n & mask { return ir.NONE }
+    let vn = fd.input(op, 1)
+    let left: i32 = 4
+    // The step of `far` bytes may be in two parts, or be an index.
+    let want = sum_of(fd, vn)
+    if want.bad { return ir.NONE }
+    want.k = want.k.wrapping_sub(far)
+    while left > 0 && fd.vars[vn].is_written() {
+        left -= 1
+        let c = fd.ops[fd.vars[vn].def].code
+        if c != ir.opc.INT_ADD && c != ir.opc.PTRADD && c != ir.opc.PTRSUB && c != ir.opc.CAST { return ir.NONE }
+        vn = fd.input(fd.vars[vn].def, 0)
+        if want.is_before(sum_of(fd, vn), 0) { return vn }
+    }
+    ir.NONE
+}
+/// Whether everything is the same behind `body`, which only `a` leads to and which ends with `call`, as on the other way `t`, but for what calls in `body` may change.
+fn Work.goes_around(mut w: Work, fd: ir.Fd, a: u32, body: u32, t: u32, call: u32, zero: u32) -> bool {
+    if body == t || !only_from(fd, body, a) || fd.blocks[body].size_out() > 1 { return false }
+    if fd.blocks[body].size_out() == 0 {
+        if fd.blocks[t].size_out() != 0 { return false }
+        w.whole = true
+        let r = w.same_end(fd, fd.begin_op(t), fd.next_in_block(call), call, ir.NONE, ir.NONE)
+        w.whole = false
+        return r
+    }
+    let (j, past) = beyond_constants(fd, a, t)
+    if fd.blocks[body].get_out(0) != j || skip_marks(fd, fd.next_in_block(call)) != ir.NONE { return false }
+    let (x, y) = (fd.blocks[j].get_in_index(past).to_u64(), fd.blocks[j].get_in_index(body).to_u64())
+    let op = fd.begin_op(j)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        let p = unmade(fd, fd.input(op, x))
+        let q = fd.input(op, y)
+        op = fd.next_in_block(op)
+        // Where the pointer is 0, 0 and the pointer are the same.
+        if zero != ir.NONE && fd.vars[p].is_value(fd, 0) && (q == zero || before_block(fd, q, body) == before_block(fd, zero, body)) { continue }
+        if before_block(fd, p, body) != before_block(fd, q, body) { return false }
+    }
+    true
+}
+/// Nothing in `bl` but what leads to the ops `a` and `b`; nobody else needs its values.
+priv fn holds_only(fd: ir.Fd, bl: u32, a: u32, b: u32, last: u32) -> bool {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if op == last && o.is_call() { return true }
+        if op != a && op != b && o.code != ir.opc.INDIRECT && !is_passing(fd, op) {
+            if (!is_pure(o) && o.code != ir.opc.LOAD) || fd.vars[o.out].is_addr_tied() { return false }
+            let it = fd.begin_descend(o.out)
+            while it != ir.NONE { if fd.ops[fd.reader(it)].block != bl { return false }; it = fd.next_descend(it) }
+        } else if o.code == ir.opc.INDIRECT && fd.vars[o.out].is_extra_out() && !fd.vars[o.out].has_no_descend() { return false }
+        op = fd.next_in_block(op)
+    }
+    false
+}
+/// Let `op`, a call or a locked operation, do nothing any more: what it may have changed is what was there before.
+priv fn drop_op(mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    let ind = fd.prev_in_block(op)
+    while ind != ir.NONE && is_effect_of(fd, ind, op) {
+        let before = fd.prev_in_block(ind)
+        let out = fd.ops[ind].out
+        let old = fd.input(ind, 0)
+        if fd.vars[out].has_no_descend() { fd.op_destroy(ind) } else {
+            let forced = fd.vars[out].is_addr_force()
+            fd.total_replace(out, old)?
+            fd.op_destroy(ind)
+            if forced && fd.vars[old].is_written() { fd.set_addr_force(old) }
+        }
+        ind = before
+    }
+    if fd.ops[op].code == ir.opc.CALLIND || fd.ops[op].code == ir.opc.CALL { fd.delete_call_specs(op) }
+    let ins: [u32; 3] = [ir.NONE, ir.NONE, ir.NONE]
+    for i in 0..std.num.min(fd.num_input(op), 3) { ins[i] = fd.input(op, i) }
+    fd.op_destroy(op)
+    for x in ins { if x != ir.NONE && fd.vars[x].is_live() { drop_value(mut fd, x) } }
+}
+/// Make `op` the operation `which` of the pointer `c`.
+priv fn becomes(mut fd: ir.Fd, op: u32, which: u64, c: u32) fails { ir.Lowlevel } {
+    if fd.ops[op].code == ir.opc.CALLIND || fd.ops[op].code == ir.opc.CALL { fd.delete_call_specs(op) }
+    let out = fd.ops[op].out
+    if out != ir.NONE { fd.op_unset_output(op); fd.delete_unused(out)? }
+    let was: [u32; 3] = [ir.NONE, ir.NONE, ir.NONE]
+    for i in 0..std.num.min(fd.num_input(op), 3) { was[i] = fd.input(op, i) }
+    while fd.num_input(op) > 2 { fd.op_remove_input(op, fd.num_input(op) - 1) }
+    if fd.ops[op].code != ir.opc.CALLOTHER { fd.op_set_opcode(op, ir.opc.CALLOTHER) }
+    fd.op_set_input(op, fd.new_constant(4, which), 0)?
+    fd.op_set_input(op, c, 1)?
+    for x in was { if x != ir.NONE && x != c && fd.vars[x].is_live() { drop_value(mut fd, x) } }
+}
+/// Take the test at the end of `a` away and keep the way through `body`.
+fn Work.unfold(mut w: Work, mut fd: ir.Fd, a: u32, body: u32, t: u32) fails { ir.Lowlevel } {
+    let cond = fd.input(fd.block_last(a), 1)
+    fd.remove_branch_quietly(a, fd.blocks[a].get_out_index(t).to_u64())?
+    drop_value(mut fd, cond)
+    if fd.blocks[t].size_in() == 0 { w.remove_from(mut fd, t)? }
+    let next = if fd.blocks[body].size_out() == 1 { fd.blocks[body].get_out(0) } else { ir.NONE }
+    let _ = w.join(mut fd, body)?
+    if next != ir.NONE { let _ = w.join(mut fd, next)? }
+}
+
+/// Everything about the locked operation `op`. Gives how many operations were made.
+fn Work.shared(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32) -> i32 fails { ir.Lowlevel } {
+    if env.facts.library.exists {
+        let last = counts(fd, op, 8, MINUS, 8)
+        if last != ir.NONE { return if w.release_libcxx(mut fd, op, last)? { 1 } else { 0 } }
+        for x in [(8u64, ir.idiom.ADD_REF), (16, ir.idiom.ADD_WEAK)] {
+            let c = counts(fd, op, x.0, 1, 8)
+            if c != ir.NONE { return if w.add_ref(mut fd, env, op, c, x.1)? { 1 } else { 0 } }
+        }
+        return 0
+    }
+    let weak = counts(fd, op, 12, MINUS)
+    if weak != ir.NONE { return if w.release_weak(mut fd, op, weak)? { 1 } else { 0 } }
+    let one = counts(fd, op, 8, 1)
+    if one != ir.NONE { return if w.add_ref(mut fd, env, op, one, ir.idiom.ADD_REF)? { 1 } else { 0 } }
+    let two = counts(fd, op, 12, 1)
+    if two != ir.NONE { return if w.add_ref(mut fd, env, op, two, ir.idiom.ADD_WEAK)? { 1 } else { 0 } }
+    0
+}
+/// libc++: `op` takes one from the uses, and the last one calls entry 2 and then a function that gets nothing but the block: `__release_weak`.
+priv fn Work.release_libcxx(mut w: Work, mut fd: ir.Fd, op: u32, c: u32) -> bool fails { ir.Lowlevel } {
+    let a = fd.ops[op].block
+    let old = fd.ops[op].out
+    if old == ir.NONE { return false }
+    let .Some((d, t)) = equals(fd, a, old, 0) else { return false }
+    if next_real(fd, fd.next_in_block(op)) != fd.block_last(a) { return false }
+    let first = next_real(fd, fd.begin_op(d))
+    w.miss = 1
+    if !is_method(fd, first, c, 16) { return false }
+    let half = next_real(fd, fd.next_in_block(first))
+    if half == ir.NONE || fd.ops[half].code != ir.opc.CALL || fd.num_input(half) != 2 || !same_value(fd, fd.input(half, 1), c) { return false }
+    if fd.ops[half].out != ir.NONE && !fd.vars[fd.ops[half].out].has_no_descend() { return false }
+    w.miss = 2
+    if !(if fd.blocks[d].size_out() == 0 { holds_only(fd, d, first, half, half) } else { only_calls(fd, d, first, half) }) || !w.goes_around(fd, a, d, t, half, ir.NONE) { return false }
+    w.miss = 0
+    drop_op(mut fd, first)?
+    fd.op_set_input(half, c, 1)?
+    becomes(mut fd, half, ir.idiom.SHARED_RELEASE_SET, c)?
+    w.unfold(mut fd, a, d, t)?
+    drop_op(mut fd, op)?
+    w.done(fd, ir.idiom.SHARED_RELEASE_SET)
+    let _ = w.null_test(mut fd, half, c, ir.idiom.SHARED_RELEASE)?
+    true
+}
+/// The weak half: `op` takes one from the count at 12, and the last one calls entry 1.
+priv fn Work.release_weak(mut w: Work, mut fd: ir.Fd, op: u32, c: u32) -> bool fails { ir.Lowlevel } {
+    let a = fd.ops[op].block
+    let old = fd.ops[op].out
+    if old == ir.NONE { return false }
+    let .Some((d, t)) = equals(fd, a, old, 1) else { return false }
+    let end = next_real(fd, fd.next_in_block(op))
+    if end != fd.block_last(a) { return false }
+    let call = next_real(fd, fd.begin_op(d))
+    w.miss = 1
+    if !is_method(fd, call, c, 8) || !(if fd.blocks[d].size_out() == 0 { holds_only(fd, d, call, call, call) } else { only_calls(fd, d, call, call) }) { return false }
+    w.miss = 2
+    if !w.goes_around(fd, a, d, t, call, ir.NONE) { return false }
+    w.miss = 0
+    becomes(mut fd, call, ir.idiom.WEAK_RELEASE_SET, c)?
+    w.unfold(mut fd, a, d, t)?
+    drop_op(mut fd, op)?
+    w.done(fd, ir.idiom.WEAK_RELEASE_SET)
+    w.shared_around(mut fd, call, c)?
+    true
+}
+priv fn only_calls(fd: ir.Fd, bl: u32, a: u32, b: u32) -> bool {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if op != a && op != b && !o.is_branch() && !is_passing(fd, op) {
+            if o.code == ir.opc.INDIRECT { if fd.vars[o.out].is_extra_out() && !fd.vars[o.out].has_no_descend() { return false } }
+            else {
+                if (!is_pure(o) && o.code != ir.opc.LOAD) || fd.vars[o.out].is_addr_tied() { return false }
+                let it = fd.begin_descend(o.out)
+                while it != ir.NONE { if fd.ops[fd.reader(it)].block != bl { return false }; it = fd.next_descend(it) }
+            }
+        }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Around the weak half `half`: the strong one, and the test for 0.
+priv fn Work.shared_around(mut w: Work, mut fd: ir.Fd, half: u32, c0: u32) fails { ir.Lowlevel } {
+    let c = c0
+    let which = ir.idiom.WEAK_RELEASE
+    let body = fd.ops[half].block
+    let first = next_real(fd, fd.begin_op(body))
+    if is_method(fd, first, c, 0) && next_real(fd, fd.next_in_block(first)) == half && fd.blocks[body].size_in() == 1 {
+        let a = fd.blocks[body].get_in(0)
+        let end = fd.block_last(a)
+        // The strong count: the last op before the test.
+        let take = ir.NONE
+        let op = fd.begin_op(a)
+        while op != ir.NONE { if fd.ops[op].is_call() { take = op }; op = fd.next_in_block(op) }
+        if take != ir.NONE && fd.ops[take].out != ir.NONE && next_real(fd, fd.next_in_block(take)) == end {
+            let d = counts(fd, take, 8, MINUS)
+            if d != ir.NONE && same_value(fd, d, c) {
+                if equals(fd, a, fd.ops[take].out, 1) is .Some((yes, t)) {
+                    let ends = fd.blocks[body].size_out() == 0
+                    if yes == body && (if ends { holds_only(fd, body, first, half, half) } else { only_calls(fd, body, first, half) }) && w.goes_around(fd, a, body, t, half, ir.NONE) {
+                        drop_op(mut fd, first)?
+                        fd.op_set_input(half, d, 1)?
+                        becomes(mut fd, half, ir.idiom.SHARED_RELEASE_SET, d)?
+                        w.unfold(mut fd, a, body, t)?
+                        drop_op(mut fd, take)?
+                        w.done(fd, ir.idiom.SHARED_RELEASE_SET)
+                        which = ir.idiom.SHARED_RELEASE
+                        c = d
+                    }
+                }
+            }
+        }
+    }
+    let _ = w.null_test(mut fd, half, c, which)?
+}
+/// `if (c != 0) op(c)` where `op` is all that is done, to one that tests by itself.
+priv fn Work.null_test(mut w: Work, mut fd: ir.Fd, op: u32, c: u32, which: u64) -> bool fails { ir.Lowlevel } {
+    let body = fd.ops[op].block
+    if fd.blocks[body].size_in() != 1 || fd.blocks[body].is_entry_point() { return false }
+    let a = fd.blocks[body].get_in(0)
+    let .Some((zero, yes)) = equals(fd, a, c, 0) else { return false }
+    let ends = fd.blocks[body].size_out() == 0
+    if yes != body || !(if ends { holds_only(fd, body, op, op, op) } else { only_calls(fd, body, op, op) }) || !w.goes_around(fd, a, body, zero, op, c) { return false }
+    let n = fd.input(op, 1)
+    fd.op_set_input(op, fd.new_constant(4, which), 0)?
+    if n != c { fd.op_set_input(op, c, 1)?; if fd.vars[n].is_live() { drop_value(mut fd, n) } }
+    w.unfold(mut fd, a, body, zero)?
+    w.done(fd, which)
+    true
+}
+/// `if (c != 0) atomic_fetch_add(c + 8, 1)`, whose result nobody uses.
+priv fn Work.add_ref(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32, c: u32, which: u64) -> bool fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    if out != ir.NONE && !fd.vars[out].has_no_descend() { return false }
+    let body = fd.ops[op].block
+    if fd.blocks[body].size_in() != 1 || fd.blocks[body].is_entry_point() { return false }
+    let a = fd.blocks[body].get_in(0)
+    let .Some((zero, yes)) = equals(fd, a, c, 0) else { return false }
+    w.miss = 1
+    let ends = fd.blocks[body].size_out() == 0
+    if yes == body && !ends && w.read_again(mut fd, env, op, c, a, zero, which)? { return true }
+    if yes != body || !(if ends { holds_only(fd, body, op, op, op) } else { only_calls(fd, body, op, op) }) { return false }
+    w.miss = 2
+    if !w.goes_around(fd, a, body, zero, op, c) { return false }
+    w.miss = 0
+    becomes(mut fd, op, which, c)?
+    w.unfold(mut fd, a, body, zero)?
+    w.done(fd, which)
+    true
+}
+/// `c = *p; if (c != 0) { atomic_fetch_add(c + 8, 1); r = *p; } else r = 0;`: the pointer is read a second time, as it stands in memory.
+priv fn Work.read_again(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32, c: u32, a: u32, zero: u32, which: u64) -> bool fails { ir.Lowlevel } {
+    let body = fd.ops[op].block
+    let .Some(from) = where_is(fd, env, c) else { return false }
+    if from.load == ir.NONE || from.size != 8 { return false }
+    // The LOAD behind the locked operation.
+    let load = fd.next_in_block(op)
+    while load != ir.NONE && fd.ops[load].code != ir.opc.LOAD { load = fd.next_in_block(load) }
+    if load == ir.NONE || fd.vars[fd.ops[load].out].size != 8 || fd.vars[fd.ops[load].out].is_addr_tied() { return false }
+    let r = fd.ops[load].out
+    if !sum_of(fd, fd.input(from.load, 1)).is_before(sum_of(fd, fd.input(load, 1)), 0) { return false }
+    // Nothing else in the block, and the value goes nowhere but to where the two ways meet.
+    let x = fd.begin_op(body)
+    while x != ir.NONE {
+        let o = fd.ops[x]
+        if x != op && x != load && !o.is_branch() && !is_passing(fd, x) && o.code != ir.opc.INDIRECT {
+            if !is_pure(o) || fd.vars[o.out].is_addr_tied() { return false }
+            let it = fd.begin_descend(o.out)
+            while it != ir.NONE { if fd.ops[fd.reader(it)].block != body { return false }; it = fd.next_descend(it) }
+        }
+        x = fd.next_in_block(x)
+    }
+    let (j, past) = beyond_constants(fd, a, zero)
+    if fd.blocks[body].get_out(0) != j || past == body { return false }
+    let (y, z) = (fd.blocks[j].get_in_index(past).to_u64(), fd.blocks[j].get_in_index(body).to_u64())
+    let found = false
+    x = fd.begin_op(j)
+    while x != ir.NONE && fd.ops[x].code == ir.opc.MULTIEQUAL {
+        let p = unmade(fd, fd.input(x, y))
+        let q = fd.input(x, z)
+        x = fd.next_in_block(x)
+        if q == r { if !fd.vars[p].is_value(fd, 0) { return false }; found = true; continue }
+        if before_block(fd, p, body) != before_block(fd, q, body) { return false }
+    }
+    let it = fd.begin_descend(r)
+    while it != ir.NONE { let y = fd.reader(it); if fd.ops[y].block != j || fd.ops[y].code != ir.opc.MULTIEQUAL { return false }; it = fd.next_descend(it) }
+    if !found || !w.is_still(mut fd, env, from, op) { return false }
+    w.miss = 0
+    let made = if which == ir.idiom.ADD_WEAK { ir.idiom.COPY_WEAK } else { ir.idiom.COPY_REF }
+    let ptr = fd.input(from.load, 1)
+    let ty = fd.ty(r)
+    becomes(mut fd, op, made, ptr)?
+    let out = fd.new_unique_out(8, op)?
+    let _ = fd.update_type(out, ty)
+    fd.total_replace(r, out)?
+    let at = fd.input(load, 1)
+    fd.op_destroy(load)
+    if fd.vars[at].is_live() { drop_value(mut fd, at) }
+    w.unfold(mut fd, a, body, zero)?
+    w.done(fd, made)
+    true
+}

@@ -1,0 +1,215 @@
+namespace calls
+
+// The function's own prototype, its warnings, and prototypes found for indirect calls. Ported from coreaction.cc.
+
+/// `ActionNormalizeSetup`: forget what is known, so that everything is worked out again.
+pub fn normalize_setup(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    clear_params(mut fd)
+    fd.proto.flags &= ~(proto.VOID_INPUT_LOCK | proto.MODEL_LOCK)
+    fd.proto.lock_output(false)
+    0
+}
+
+/// `ActionPrototypeTypes`: locked parameters and return values become inputs of the function and of its RETURNs.
+pub fn prototype_types(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let eval = if env.arch.eval_current != ir.NONE { env.arch.eval_current } else { env.arch.default_model }
+    if !fd.proto.has(proto.MODEL_LOCK) && fd.proto.model != eval { fd.proto.set_model(env.arch, eval); fd.set_effects(env) }
+    // Not in the original. See signs.blood.
+    if env.options.better.signatures { sign_own(mut fd, env)? }
+    if fd.proto.has(proto.HAS_THIS) { fd.prepare_this_pointer(env)? }
+    // Where a RETURN goes is of no interest.
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        // One that is dead has no inputs any more.
+        if !fd.ops[op].is_dead() { let v = fd.vars[fd.input(op, 0)]; if !v.is_constant() { let zero = fd.new_constant(v.size, 0); fd.op_set_input(op, zero, 0)? } }
+        op = fd.next_op_code(op)
+    }
+    if !fd.proto.output_locked() { fd.start_output(env) } else {
+        if fd.proto.out.meta != types.TYPE_VOID {
+            let at = ir.addr_of(fd.proto.out.at)
+            op = fd.begin_op_code(ir.opc.RETURN)
+            while op != ir.NONE {
+                if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 {
+                    let vn = fd.new_varnode(fd.proto.out.size.to_u32(), at)?
+                    fd.op_insert_input(op, vn, fd.num_input(op))?
+                    let _ = fd.update_type_lock(vn, fd.proto.out.ty, fd.proto.out.meta != types.TYPE_UNKNOWN, true)
+                }
+                op = fd.next_op_code(op)
+            }
+        }
+    }
+    let code = env.arch.machine.code
+    let stack = env.arch.machine.stack
+    let cut = (fd.spaces[code].flags & ir.sf.TRUNCATED) != 0
+    let top = if fd.blocks[fd.flow].parts.len() > 0 { fd.blocks[fd.flow].parts[0] } else { ir.NONE }
+    if cut && stack != ir.NONE && top != ir.NONE {
+        // The program uses only the low part of the stack pointer. The whole of it is that part, extended.
+        for i in 0..fd.spaces[stack].bases.len() {
+            let part = fd.spaces[stack].bases[i]
+            let whole = env.arch.machine.spaces[stack].base_full
+            let vn = fd.new_varnode(part.size, ir.Addr { space: part.space, offset: part.offset })?
+            extend_at_start(mut fd, fd.set_input_varnode(vn)?, ir.opc.INT_ZEXT, whole, top)?
+        }
+    }
+    if fd.proto.input_locked() {
+        let pointer: i32 = if cut { fd.spaces[code].addr_size.to_i32() } else { 0 }
+        for i in 0..fd.proto.ins.len() {
+            let at = fd.proto.ins[i].at
+            let size = fd.proto.ins[i].size
+            let meta = fd.proto.ins[i].meta
+            let vn = fd.set_input_varnode(fd.new_varnode(size.to_u32(), ir.addr_of(at))?)?
+            fd.set_locked_input(vn)
+            if top != ir.NONE {
+                // `extendInput`.
+                let v = fd.vars[vn]
+                let x = env.arch.models[fd.proto.model].input.extension(env.arch.machine, v.at(fd).to_proto(), v.size.to_i32())
+                if x.0 != ir.opc.COPY { extend_at_start(mut fd, vn, if x.0 != ir.opc.PIECE { x.0 } else { if meta == types.TYPE_INT { ir.opc.INT_SEXT } else { ir.opc.INT_ZEXT } }, x.1, top)? }
+            }
+            if pointer > 0 && meta == types.TYPE_PTR && size == pointer { fd.set_ptr_flow(vn) }
+        }
+    }
+    0
+}
+priv fn extend_at_start(mut fd: ir.Fd, vn: u32, code: u8, to: proto.Loc, bl: u32) fails { ir.Lowlevel } {
+    let addr = fd.get_start(bl)
+    let op = fd.new_op(1, addr)
+    let _ = fd.new_varnode_out(to.size, ir.Addr { space: to.space, offset: to.offset }, op)?
+    fd.op_set_opcode(op, code)
+    fd.op_set_input(op, vn, 0)?
+    fd.op_insert_begin(op, bl)
+}
+
+/// Whether everything that the function returns is 0 or 1. Not in the original, which goes by the first RETURN: `return (bool)f();` makes 1 of
+/// what another function left in AL, and the machine hands that on as it is.
+priv fn returns_only_bools(mut fd: ir.Fd) -> bool {
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 && fd.num_input(op) > 1 {
+            let vn = fd.input(op, 1)
+            let v = fd.vars[vn]
+            if !(v.is_constant() && v.off(fd) < 2) { let ty = fd.high_type(vn); if fd.types.at(ty).meta != types.TYPE_BOOL { return false } }
+        }
+        op = fd.next_op_code(op)
+    }
+    true
+}
+/// `ActionOutputPrototype`: the type of the return value, from the first RETURN.
+pub fn output_prototype(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let locked = fd.proto.output_locked()
+    let high = fd.is_high_on()
+    if locked && (!fd.proto.out.has(proto.SIZE_LOCK) || !high) { return 0 }
+    let op = fd.get_first_return_op()
+    let found: Option<(proto.Addr, i32, u32)> = .None
+    if op != ir.NONE && fd.num_input(op) > 1 {
+        let vn = fd.input(op, 1)
+        let v = fd.vars[vn]
+        // Not even the type may be asked for in vain: that would work it out.
+        if locked && (v.at(fd).to_proto() != fd.proto.out.at || v.size.to_i32() != fd.proto.out.size) { return 0 }
+        let ty = if high { fd.high_type(vn) } else { fd.types.base(v.size.to_i32(), types.TYPE_UNKNOWN) }
+        if high && (env.options.better.tail_calls || env.options.better.signatures) && v.size == 1 && fd.types.at(ty).meta == types.TYPE_BOOL && !returns_only_bools(mut fd) { ty = fd.types.base(1, types.TYPE_UNKNOWN) }
+        found = .Some((v.at(fd).to_proto(), v.size.to_i32(), ty))
+    }
+    fd.proto.set_found_output(mut fd.types, found) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    fd.note_symbols()
+    0
+}
+
+/// `ActionPrototypeWarnings`.
+pub fn prototype_warnings(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    for i in 0..fd.overrides.delays.len() {
+        if fd.overrides.delays[i] < 0 { continue }
+        let name = fd.spaces[i].name.clone()
+        fd.warning_header("Restarted to delay deadcode elimination for space: $name")
+    }
+    if fd.proto.has(proto.ERROR_INPUT) { fd.warning_header("Cannot assign parameter locations for this function: Prototype may be inaccurate") }
+    if fd.proto.has(proto.ERROR_OUTPUT) { fd.warning_header("Cannot assign location of return value for this function: Return value may be inaccurate") }
+    if fd.proto.model != ir.NONE && env.arch.models[fd.proto.model].unknown {
+        let text = "Unknown calling convention"
+        if env.arch.models[fd.proto.model].printed { text.push(": "); text.push(env.arch.models[fd.proto.model].name) }
+        if !fd.proto.has(proto.CUSTOM_STORAGE) && (fd.proto.input_locked() || fd.proto.output_locked()) { text.push(" -- yet parameter storage is locked") }
+        fd.warning_header(text)
+    }
+    for i in 0..fd.calls.len() {
+        if !fd.calls[i].proto.has(proto.ERROR_INPUT | proto.ERROR_OUTPUT) { continue }
+        let at = fd.calls[i].entry
+        let name = if fd.calls[i].known { fd.calls[i].name.clone() } else { "<indirect>" }
+        if fd.calls[i].proto.has(proto.ERROR_INPUT) { fd.warning("Cannot assign parameter location for function $name: Prototype may be inaccurate", at) }
+        if fd.calls[i].proto.has(proto.ERROR_OUTPUT) { fd.warning("Cannot assign location of return value for function $name: Return value may be inaccurate", at) }
+    }
+    0
+}
+
+/// `ActionDeindirect`: indirect calls whose target has become known, or whose pointer has a prototype.
+pub fn deindirect(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    if w.exact || w.count != fd.calls.len() {
+        w.count = fd.calls.len()
+        w.indirect.clear()
+        for i in 0..fd.calls.len() { if fd.ops[fd.calls[i].op].code == ir.opc.CALLIND { w.indirect.push(i.to_u32()) } }
+    } else if w.checking {
+        let n: u64 = 0
+        for i in 0..fd.calls.len() { if fd.ops[fd.calls[i].op].code == ir.opc.CALLIND { if n >= w.indirect.len() || w.indirect[n] != i { fail ir.Lowlevel { why: "check: a call has become indirect" } }; n += 1 } }
+    }
+    let kept: u64 = 0
+    for at in 0..w.indirect.len() {
+        let k = w.indirect[at]
+        let i = k.to_u64()
+        let op = fd.calls[i].op
+        if fd.ops[op].code != ir.opc.CALLIND { continue }
+        w.indirect[kept] = k
+        kept += 1
+        let vn = fd.input(op, 0)
+        // Mostly the address is computed or in a global variable, and its type says nothing.
+        let u = fd.vars[vn]
+        if !u.is_constant() && !(u.is_persist() && u.is_external_ref()) && (u.def == ir.NONE || fd.ops[u.def].code != ir.opc.COPY) {
+            if (fd.flags & ir.ff.TYPERECOVERY_START) == 0 { continue }
+            let t = fd.types.at(fd.ty(vn))
+            if !t.has(types.T_NEEDS_RESOLUTION) {
+                if t.meta != types.TYPE_PTR { continue }
+                let to = fd.types.at(t.elem)
+                if to.meta != types.TYPE_CODE || to.proto.is_empty() { continue }
+            }
+        }
+        while fd.def_code(vn) == ir.opc.COPY { vn = fd.input(fd.vars[vn].def, 0) }
+        let v = fd.vars[vn]
+        let y = ir.NONE
+        if v.is_persist() && v.is_external_ref() {
+            fd.ask(symbols.ask.EXTERNAL, fd.syms.global_scope(), v.at(fd).to_proto(), 1)
+            y = fd.syms.query_external_function(fd.base, fd.syms.global_scope(), v.at(fd).to_proto())
+        } else {
+            if v.is_constant() {
+                let space = fd.addr.space
+                let off = v.off(fd).wrapping_mul(fd.spaces[space].word_size.to_u64())
+                // Low bits of a pointer that tell the kind of code.
+                let align = env.options.funcptr_align
+                if align != 0 { off = (off >> (align & 63).to_u64()) << (align & 63).to_u64() }
+                if w.exact || w.checking || w.nowhere != .Some(off) {
+                    fd.ask(symbols.ask.FUNCTION, fd.syms.global_scope(), proto.Addr { space, offset: off }, 1)
+                    y = fd.syms.query_function(fd.base, fd.syms.global_scope(), proto.Addr { space, offset: off })
+                    if w.checking && y != ir.NONE && w.nowhere == .Some(off) { fail ir.Lowlevel { why: "check: there is a function now" } }
+                    if y == ir.NONE { w.nowhere = .Some(off) }
+                }
+            }
+        }
+        if y != ir.NONE {
+            let to = ir.addr_of(fd.syms.entry(fd.base, fd.syms.symbol(fd.base, y).first).addr())
+            let g = fd.known_function(env, to)
+            if g != ir.NONE { make_direct(mut fd, env, mut w, k, env.function(g))? } else {
+                if to != fd.addr { fail ir.Lowlevel { why: NO_PROTOTYPE } }
+                make_direct(mut fd, env, mut w, k, ir.KnownFunction { entry: to, name: fd.name.clone(), proto: fd.proto.clone(), store: fd.store.clone() })?
+            }
+            count += 1
+            continue
+        }
+        if (fd.flags & ir.ff.TYPERECOVERY_START) == 0 || fd.calls[i].proto.input_locked() { continue }
+        let t = fd.types.at(fd.read_type(fd.input(op, 0), op))
+        if t.meta != types.TYPE_PTR || fd.types.at(t.elem).meta != types.TYPE_CODE || fd.types.at(t.elem).proto.is_empty() { continue }
+        let f = proto.Func.of_types(env.arch, fd.types, mut fd.storage.joins, fd.types.at(t.elem).proto[0]) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+        force_proto(mut fd, env, mut w, k, f, ir.Store { kind: .Internal })?
+        count += 1
+    }
+    w.indirect.truncate(kept)
+    // A new prototype may look for inputs.
+    if count != 0 { w.settled = false }
+    count
+}

@@ -1,0 +1,319 @@
+namespace ir
+
+// Numbers and labels of the flow graph after a change: order, spanning tree, loops, dominators. `structure_loops` and
+// `calc_forward_dominator` in `block` are the original's way and good for every graph. Nearly all graphs have one root, and then one walk
+// over small records is enough: `lay_out`. After a block without effect was taken out, or two were joined, not even that: the walk would
+// find the same tree without that block, so the numbers only have to close up: `close_gap`. `Fd.check_graph` does it the long way as
+// well and compares.
+
+/// What is known since the last change of the graph.
+@derive(Default)
+struct Layout {
+    /// `Track.edges` after `structure_reset`, if the graph has one root. Otherwise 0.
+    version: u64 = 0
+    /// By block: what `find_irreducible` leaves in `copy_map`. The head of a loop around the block or, without one, itself. For a block
+    /// that is a head this is not always the next loop: the original looks up only one step, so it depends on who leads where.
+    heads: Vec<u32> = []
+    /// The first block of the structured graph and the one after the last, if `put_structure` made it.
+    structured: u32 = 0
+    structured_end: u32 = 0
+    /// There is a structured graph, but its blocks are not written yet: `Fd.owe_structure`.
+    owed: bool = false
+    // The rest is for `lay_out`, and only grows.
+    /// By position in the list as it was before.
+    spots: Vec<Spot> = []
+    /// Blocks being walked through, and the next exit to take.
+    stack: Vec<(u32, u32)> = []
+    preorder: Vec<u32> = []
+    /// By new position: old position.
+    order: Vec<u32> = []
+    reach: Vec<u32> = []
+}
+@derive(Copy)
+struct Spot {
+    bl: u32 = NONE
+    visit: i32 = -1
+    desc: i32 = 1
+    /// New position, -1 while the block is being walked through.
+    index: i32 = -1
+    /// By new position, not by old.
+    idom: u32 = NONE
+    head: u32 = 0
+    /// Whether an edge that closes a loop enters it, and a mark.
+    closes: bool = false
+    mark: bool = false
+}
+const LAYOUT: u32 = ef.IRREDUCIBLE | ef.TREE_EDGE | ef.FORWARD_EDGE | ef.CROSS_EDGE | ef.BACK_EDGE | ef.LOOP_EDGE | ef.LOOP_EXIT_EDGE
+
+/// Exchange the labels of `LAYOUT` at both ends of an edge.
+@inline
+priv fn relabel(mut blocks: [Block], from: u32, slot: u64, label: u32) {
+    let e = blocks[from].outs[slot]
+    let now = (e.label & ~LAYOUT) | label
+    if now != e.label { blocks[from].outs[slot].label = now }
+    let old = blocks[e.block].ins[e.reverse].label
+    now = (old & ~LAYOUT) | label
+    if now != old { blocks[e.block].ins[e.reverse].label = now }
+}
+/// Sort and label the flow graph. False if it has more than one root; then everything has to be done anew.
+fn Fd.lay_out(mut fd: Fd) -> bool {
+    let w = std.mem.take(mut fd.layout)
+    let parts = std.mem.take(mut fd.blocks[fd.flow].parts)
+    let n = parts.len()
+    while w.spots.len() < n { w.spots.push(Spot {}); w.stack.push((0, 0)); w.preorder.push(0); w.order.push(0) }
+    while w.heads.len() < fd.block_count { w.heads.push(NONE) }
+    let entered: u32 = 0
+    let done = n > 0 && sort_blocks(mut fd.blocks, mut parts, mut w.spots, mut w.stack, mut w.preorder, mut w.order, mut w.heads, mut w.reach, mut entered)
+    fd.blocks[fd.flow].parts = move parts
+    fd.layout = move w
+    if done && entered > 0 { fd.calc_loop(fd.flow) }
+    done
+}
+/// `entered` is how many edges lead into the middle of a loop.
+priv fn sort_blocks(mut blocks: [Block], mut parts: [u32], mut spots: [Spot], mut stack: [(u32, u32)], mut preorder: [u32], mut order: [u32], mut heads: [u32], mut reach: Vec<u32>, mut entered: u32) -> bool {
+    let n = parts.len()
+    let root: u32 = 0
+    let roots: u32 = 0
+    for i in 0..n {
+        let bl = parts[i]
+        // Its old position for now, to find it by.
+        blocks[bl].index = i.to_i32()
+        if blocks[bl].ins.len() == 0 { root = i.to_u32(); roots += 1 }
+        spots[i] = Spot { bl, head: i.to_u32() }
+    }
+    if roots > 1 { return false }
+
+    // Walk through it and label the edges.
+    let loops = false
+    let seen: u32 = 1
+    let post = n
+    let top: u64 = 0
+    stack[0] = (root, 0)
+    spots[root].visit = 0
+    preorder[0] = root
+    loop {
+        let at = stack[top].0
+        let i = stack[top].1
+        let bl = spots[at].bl
+        if i.to_u64() < blocks[bl].outs.len() {
+            stack[top].1 = i + 1
+            let to = blocks[blocks[bl].outs[i].block].index.to_u32()
+            let label = ef.TREE_EDGE
+            if spots[to].visit == -1 {
+                spots[to].visit = seen.to_i32()
+                preorder[seen] = to
+                seen += 1
+                top += 1
+                stack[top] = (to, 0)
+            } else { if spots[to].index == -1 {
+                label = ef.BACK_EDGE | ef.LOOP_EDGE
+                spots[to].closes = true
+                loops = true
+            } else { label = if spots[at].visit < spots[to].visit { ef.FORWARD_EDGE } else { ef.CROSS_EDGE } } }
+            relabel(mut blocks, bl, i.to_u64(), label)
+            continue
+        }
+        post -= 1
+        spots[at].index = post.to_i32()
+        order[post] = at
+        if top == 0 { break }
+        top -= 1
+        let up = stack[top].0
+        spots[up].desc += spots[at].desc
+    }
+    if seen.to_u64() < n { return false }
+    if loops && !find_heads(mut blocks, mut spots, preorder[0..n], mut reach, mut entered) { return false }
+
+    // Dominators. In this order all ways into a block but those that close a loop come from blocks before it, so one round is enough,
+    // unless a loop is entered in the middle.
+    for i in 0..n {
+        let from = i.to_u32()
+        for e in blocks[spots[order[i]].bl].outs {
+            let to = blocks[e.block].index.to_u32()
+            if spots[to].index <= from.to_i32() { continue }
+            let a = spots[to].idom
+            spots[to].idom = if a == NONE { from } else { common(spots, order, a, from) }
+        }
+    }
+    while entered > 0 {
+        let same = true
+        for i in 1..n {
+            let at = order[i]
+            let now = NONE
+            for e in blocks[spots[at].bl].ins {
+                let from = spots[blocks[e.block].index.to_u32()].index.to_u32()
+                now = if now == NONE { from } else { common(spots, order, now, from) }
+            }
+            if now != spots[at].idom { spots[at].idom = now; same = false }
+        }
+        if same { break }
+    }
+
+    for i in 0..n {
+        let s = spots[order[i]]
+        let head = spots[s.head].bl
+        heads[s.bl] = head
+        parts[i] = s.bl
+        let idom = if s.idom == NONE { NONE } else { spots[order[s.idom]].bl }
+        blocks[s.bl].take_place(i.to_i32(), s, idom, head)
+    }
+    true
+}
+@inline
+priv fn Block.take_place(mut b: Block, index: i32, s: Spot, idom: u32, head: u32) {
+    b.index = index
+    b.visit = s.visit
+    b.desc = s.desc
+    b.idom = idom
+    b.copy_map = head
+}
+/// The closest block that dominates both, all by new position.
+@inline
+priv fn common(spots: [Spot], order: [u32], x: u32, y: u32) -> u32 {
+    let a = x
+    let b = y
+    while a != b {
+        while a > b { a = spots[order[a]].idom }
+        while b > a { b = spots[order[b]].idom }
+    }
+    a
+}
+/// The head of a loop around each block, and edges that enter loops elsewhere, by Tarjan's method. `find_irreducible`. False if such an
+/// edge is one of the tree, which cannot be with one root.
+priv fn find_heads(mut blocks: [Block], mut spots: [Spot], preorder: [u32], mut reach: Vec<u32>, mut entered: u32) -> bool {
+    let k = preorder.len()
+    while k > 0 {
+        k -= 1
+        let x = preorder[k]
+        if !spots[x].closes { continue }
+        let first = spots[x].visit
+        let end = first + spots[x].desc
+        reach.clear()
+        for e in blocks[spots[x].bl].ins {
+            if (e.label & ef.BACK_EDGE) == 0 { continue }
+            let from = blocks[e.block].index.to_u32()
+            if from != x { reached(mut spots, mut reach, spots[from].head) }
+        }
+        let q: u64 = 0
+        while q < reach.len() {
+            let t = spots[reach[q]].bl
+            q += 1
+            for i in 0..blocks[t].ins.len() {
+                let e = blocks[t].ins[i]
+                if (e.label & ef.IRREDUCIBLE) != 0 { continue }
+                let y = spots[blocks[e.block].index.to_u32()].head
+                let v = spots[y].visit
+                if first > v || end <= v {
+                    if (e.label & ef.TREE_EDGE) != 0 { return false }
+                    entered += 1
+                    relabel(mut blocks, e.block, e.reverse.to_u64(), (e.label & LAYOUT & ~(ef.CROSS_EDGE | ef.FORWARD_EDGE)) | ef.IRREDUCIBLE)
+                } else { if y != x { reached(mut spots, mut reach, y) } }
+            }
+        }
+        for s in reach { spots[s].mark = false; spots[s].head = x }
+    }
+    true
+}
+@inline
+priv fn reached(mut spots: [Spot], mut reach: Vec<u32>, y: u32) { if !spots[y].mark { spots[y].mark = true; reach.push(y) } }
+
+// ---- Without a walk
+
+// When the heads of loops stay right. `find_heads` starts at the ends of a loop's back edges and goes from each block to the blocks before it,
+// looking up the head of each, one step up. A block that is no head is gone through once, for the innermost loop around it. Then what comes
+// before a removed block is found from its target in the same step instead, with the same head looked up. A head is gone through again for loops
+// further out, when the heads of others have changed. So:
+//   - a head cannot go, and nothing can be joined to one;
+//   - if the target is a head, what comes before the removed block must have the same head as that;
+//   - no edge into the middle of a loop is near.
+
+/// A block that is about to go, with what is needed to close the gap.
+@derive(Copy)
+struct Gap {
+    bl: u32
+    index: i32
+    visit: i32
+    /// Who dominates what it dominated.
+    idom: u32
+    /// Where its only exit led, the label of that, and how many ways in will go there instead. `NONE` if it is joined to the one before.
+    to: u32 = NONE
+    label: u32 = 0
+    ways: u64 = 0
+}
+/// Whether an edge that closes a loop enters the block.
+priv fn Fd.is_loop_head(fd: Fd, bl: u32) -> bool { for e in fd.blocks[bl].ins { if (e.label & ef.BACK_EDGE) != 0 { return true } }; false }
+/// Whether an edge has nothing to do with a loop that is entered in the middle.
+priv fn is_plain(label: u32) -> bool { (label & ef.IRREDUCIBLE) == 0 && ((label & ef.LOOP_EDGE) == 0 || (label & ef.BACK_EDGE) != 0) }
+/// Before `remove_do_nothing_block`.
+fn Fd.gap_of(fd: Fd, bl: u32) -> Option<Gap> {
+    let b = fd.blocks[bl]
+    if fd.layout.version != fd.track.edges || b.index == 0 || b.outs.len() != 1 || b.outs[0].block == bl || fd.is_loop_head(bl) { return .None }
+    if !is_plain(b.outs[0].label) { return .None }
+    let same = fd.is_loop_head(b.outs[0].block)
+    for e in b.ins { if !is_plain(e.label) || (same && fd.layout.heads[e.block] != fd.layout.heads[bl]) { return .None } }
+    .Some(Gap { bl, index: b.index, visit: b.visit, idom: b.idom, to: b.outs[0].block, label: b.outs[0].label, ways: b.ins.len() })
+}
+/// Before `to`, which only `bl` leads to, is joined to it.
+fn Fd.gap_after(fd: Fd, bl: u32, to: u32) -> Option<Gap> {
+    let b = fd.blocks[to]
+    if fd.layout.version != fd.track.edges || b.index == 0 || !is_plain(b.ins[0].label) || fd.is_loop_head(bl) { return .None }
+    for e in b.outs { if !is_plain(e.label) { return .None } }
+    .Some(Gap { bl: to, index: b.index, visit: b.visit, idom: bl })
+}
+/// Close it. False if everything has to be done anew.
+fn Fd.close_gap(mut fd: Fd, g: Gap) -> bool {
+    // Ways into it lead to where it led. All numbers are still the old ones, and their order does not change.
+    if g.to != NONE {
+        let n = fd.blocks[g.to].ins.len()
+        if n < g.ways { return false }
+        let v = fd.blocks[g.to].visit
+        for i in n - g.ways..n {
+            let e = fd.blocks[g.to].ins[i]
+            let from = fd.blocks[e.block].visit
+            let inside = v <= from && from < v + fd.blocks[g.to].desc
+            let label = if (e.label & ef.BACK_EDGE) != 0 { ef.BACK_EDGE | ef.LOOP_EDGE } else {
+                if (e.label & ef.TREE_EDGE) != 0 && (g.label & ef.TREE_EDGE) != 0 { ef.TREE_EDGE } else {
+                if (g.label & ef.BACK_EDGE) != 0 && inside { ef.BACK_EDGE | ef.LOOP_EDGE } else {
+                if from < v { ef.FORWARD_EDGE } else { ef.CROSS_EDGE } } } }
+            relabel(mut fd.blocks, e.block, e.reverse.to_u64(), label)
+        }
+    }
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[i]
+        let head = fd.layout.heads[bl]
+        fd.blocks[bl].move_up(i.to_i32(), g, head)
+    }
+    true
+}
+@inline
+priv fn Block.move_up(mut b: Block, index: i32, g: Gap, head: u32) {
+    b.index = index
+    if b.visit > g.visit { b.visit -= 1 } else { if g.visit < b.visit + b.desc { b.desc -= 1 } }
+    if b.idom == g.bl { b.idom = g.idom }
+    b.copy_map = head
+}
+
+// ---- Checking
+
+/// So that `close_gap` is tried also on the first change of a graph that was loaded.
+fn Fd.know_layout(mut fd: Fd) { if fd.check_graph && fd.layout.version != fd.track.edges && fd.lay_out() { fd.layout.version = fd.track.edges } }
+
+/// Everything that `structure_reset` decides about the flow graph.
+priv fn Fd.show_layout(fd: Fd) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for bl in fd.blocks[fd.flow].parts {
+        let b = fd.blocks[bl]
+        for x in [bl, b.index.to_u32(), b.visit.to_u32(), b.desc.to_u32(), b.idom, b.copy_map] { out.push(x) }
+        for e in b.ins { out.push(e.label); out.push(e.block); out.push(e.reverse) }
+        for e in b.outs { out.push(e.label); out.push(e.block); out.push(e.reverse) }
+    }
+    move out
+}
+/// Do it the original's way and fail if anything comes out differently.
+fn Fd.check_layout(mut fd: Fd) fails { Lowlevel } {
+    let mine = fd.show_layout()
+    let roots: Vec<u32> = []
+    fd.structure_loops(fd.flow, mut roots)?
+    fd.calc_forward_dominator(fd.flow, roots)?
+    if roots.len() > 1 || !(fd.show_layout() == mine) { fail Lowlevel { why: "structure check: the short way to sort the flow graph is wrong" } }
+}

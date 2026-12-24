@@ -1,0 +1,348 @@
+namespace ir
+
+/// A function with a constant space, code, temporaries and references to ops, and `blocks` basic blocks.
+priv fn small(blocks: u32) -> Fd {
+    let fd = Fd.new()
+    fd.set_spaces([
+        Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        Space { name: "ram", kind: sk.PROCESSOR, flags: sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        Space { name: "unique", kind: sk.INTERNAL, flags: sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+        Space { name: "iop", kind: sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+    ])
+    fd.unique_next = 0x1000
+    fd.addr = ram(0x100)
+    for i in 0..blocks {
+        let b = fd.new_block_basic(fd.flow)
+        fd.set_basic_block_range(b, ram(0x100 + 16 * i.to_u64()), ram(0x10f + 16 * i.to_u64()))
+    }
+    move fd
+}
+priv fn ram(offset: u64) -> Addr { Addr { space: 1, offset } }
+priv fn at(fd: Fd, i: u64) -> u32 { fd.blocks[fd.flow].parts[i] }
+/// A COPY of `vn` to a new temporary, at the end of a block.
+priv fn copy(mut fd: Fd, bl: u32, vn: u32) -> u32 fails { Lowlevel } {
+    let op = fd.new_op(1, fd.get_start(bl))
+    fd.op_set_opcode(op, opc.COPY)
+    let _ = fd.new_unique_out(4, op)?
+    fd.op_set_input(op, vn, 0)?
+    fd.op_insert_end(op, bl)
+    op
+}
+
+test "varnodes at one place come input first, then written by address of the op, then free" {
+    let fd = small(1)
+    let a = fd.new_varnode(4, ram(8))?
+    let b = fd.new_varnode(4, ram(8))?
+    let late = fd.new_op(1, ram(0x104))
+    let early = fd.new_op(1, ram(0x100))
+    let x = fd.new_varnode_out(4, ram(8), late)?
+    let y = fd.new_varnode_out(4, ram(8), early)?
+    let i = fd.set_input_varnode(b)?
+    let got: Vec<u32> = []
+    let it = fd.begin_loc_size(4, ram(8))
+    while it != fd.end_loc_size(4, ram(8)) { got.push(it); it = fd.next_loc(it) }
+    assert got == [i, y, x, a]
+    assert fd.begin_loc_flag(4, ram(8), vf.WRITTEN) == y
+    assert fd.find_written(4, ram(8), ram(0x104), NONE) == x
+    assert fd.next_loc(x) == a && fd.prev_loc(a) == x && fd.next_loc(a) == NONE
+}
+
+test "an iterator survives changes to the element it has passed" {
+    let fd = small(1)
+    for i in 0..200u64 { let _ = fd.new_varnode(4, ram(4 * (i * 7 % 200)))? }
+    let seen: u64 = 0
+    let last: u64 = 0
+    let it = fd.begin_loc_all()
+    while it != NONE {
+        let vn = it
+        it = fd.next_loc(it)
+        assert seen == 0 || fd.vars[vn].offset > last
+        last = fd.vars[vn].offset
+        seen += 1
+        if seen % 3 == 0 { fd.delete_unused(vn)? } else { let _ = fd.set_input_varnode(vn)? }
+    }
+    assert seen == 200 && fd.var_count == 134
+    assert fd.end_def_flag(vf.INPUT) == NONE
+}
+
+test "a free varnode can have one reader, a constant is copied for the second" {
+    let fd = small(1)
+    let c = fd.new_constant(4, 7)
+    let p = copy(mut fd, at(fd, 0), c)?
+    let q = copy(mut fd, at(fd, 0), c)?
+    assert fd.input(p, 0) == c
+    assert fd.input(q, 0) != c && fd.vars[fd.input(q, 0)].constant_match(7)
+    let v = fd.new_varnode(4, ram(0))?
+    let r = copy(mut fd, at(fd, 0), v)?
+    assert fd.lone_descend(v) == r
+    let again = try copy(mut fd, at(fd, 0), v)
+    assert again.is_err()
+}
+
+test "replacing a value moves its readers in order and marks covers stale" {
+    let fd = small(1)
+    let a = fd.set_input_varnode(fd.new_varnode(4, ram(0))?)?
+    let b = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    let p = copy(mut fd, at(fd, 0), a)?
+    let q = copy(mut fd, at(fd, 0), a)?
+    fd.vars[b].flags &= ~vf.COVERDIRTY
+    fd.total_replace(a, b)?
+    assert fd.vars[a].has_no_descend()
+    assert fd.readers(b) == [p, q]
+    assert (fd.vars[b].flags & vf.COVERDIRTY) != 0
+}
+
+test "order values are renumbered when there is no room between two ops" {
+    let fd = small(1)
+    let bl = at(fd, 0)
+    let c = fd.new_constant(4, 1)
+    let first = copy(mut fd, bl, c)?
+    let last = copy(mut fd, bl, c)?
+    for i in 0..60u32 {
+        let _ = i
+        let op = fd.new_op(1, ram(0x100))
+        fd.op_set_opcode(op, opc.COPY)
+        fd.op_insert(op, bl, last)
+    }
+    let n: u32 = 0
+    let it = fd.begin_op(bl)
+    let before: u32 = 0
+    while it != NONE {
+        assert fd.ops[it].order > before
+        before = fd.ops[it].order
+        n += 1
+        it = fd.next_in_block(it)
+    }
+    assert n == 62 && fd.begin_op(bl) == first
+}
+
+test "dominators and loop labels of a loop with a way round it" {
+    // 0 -> 1 -> 2 -> 1, 2 -> 3, 0 -> 3
+    let fd = small(4)
+    let b: Vec<u32> = fd.blocks[fd.flow].parts.clone()
+    fd.add_edge(b[0], b[1])
+    fd.add_edge(b[0], b[3])
+    fd.add_edge(b[1], b[2])
+    fd.add_edge(b[2], b[1])
+    fd.add_edge(b[2], b[3])
+    fd.set_start_block(fd.flow, b[0])
+    fd.structure_reset()?
+    assert fd.blocks[b[0]].idom == NONE
+    assert fd.blocks[b[1]].idom == b[0] && fd.blocks[b[2]].idom == b[1] && fd.blocks[b[3]].idom == b[0]
+    assert fd.blocks[b[2]].is_back_edge_out(0) && fd.blocks[b[2]].is_loop_out(0)
+    assert !fd.has_unreachable_blocks()
+    assert fd.dominates(b[1], b[2]) && !fd.dominates(b[1], b[3])
+    assert fd.find_common_block(b[2], b[3]) == b[0]
+}
+
+test "a cover runs from the definition to the last read, through every block between" {
+    let fd = small(3)
+    let b: Vec<u32> = fd.blocks[fd.flow].parts.clone()
+    fd.add_edge(b[0], b[1])
+    fd.add_edge(b[1], b[2])
+    fd.set_start_block(fd.flow, b[0])
+    fd.structure_reset()?
+    let c = fd.new_constant(4, 1)
+    let def = copy(mut fd, b[0], c)?
+    let use_op = copy(mut fd, b[2], fd.ops[def].out)?
+    let cover: Vec<CoverBlock> = []
+    fd.cover_of(fd.ops[def].out, mut cover)
+    assert cover == [CoverBlock { block: 0, start: def, stop: COVER_END }, CoverBlock { block: 1, start: COVER_NULL, stop: COVER_END }, CoverBlock { block: 2, start: COVER_NULL, stop: use_op }]
+    let other: Vec<CoverBlock> = []
+    fd.cover_of(fd.ops[use_op].out, mut other)
+    assert fd.cover_intersect(cover, other) == 1
+}
+
+test "removing a block that does nothing keeps the values its successor merges" {
+    // 0 -> 1 -> 2, 0 -> 2
+    let fd = small(3)
+    let b: Vec<u32> = fd.blocks[fd.flow].parts.clone()
+    fd.add_edge(b[0], b[1])
+    fd.add_edge(b[0], b[2])
+    fd.add_edge(b[1], b[2])
+    fd.set_start_block(fd.flow, b[0])
+    fd.structure_reset()?
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(0))?)?
+    let y = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    let phi = fd.new_op(2, ram(0x120))
+    fd.op_set_opcode(phi, opc.MULTIEQUAL)
+    let _ = fd.new_varnode_out(4, ram(0), phi)?
+    fd.op_set_all_input(phi, [x, y])?
+    fd.op_insert_begin(phi, b[2])
+    let _ = fd.remove_do_nothing_block(b[1])?
+    assert !fd.blocks[b[1]].live
+    assert fd.input(phi, 0) == x && fd.input(phi, 1) == y && fd.num_input(phi) == 2 && fd.blocks[b[2]].ins.len() == 2
+}
+
+test "a snapshot survives loading, and damage is reported with its line" {
+    let fd = small(2)
+    let b: Vec<u32> = fd.blocks[fd.flow].parts.clone()
+    fd.add_edge(b[0], b[1])
+    fd.set_start_block(fd.flow, b[0])
+    fd.structure_reset()?
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(0))?)?
+    let op = copy(mut fd, b[1], x)?
+    let _ = fd.new_indirect_op(op, ram(16), 4, 0)?
+    fd.set_high_level()
+    fd.update_cover(fd.ops[op].out)
+    fd.name = "a b%é"
+    let env = Env.blank()
+    let text = fd.dump(env)
+    let back = Fd.new()
+    back.load(text, env)?
+    assert back.name == "a b%é"
+    assert back.dump(env).view_of().eq(text.view_of())
+    let line = try { back.load(b"S 0 const 0 0 ff 8 1 0 0 - -\nV 0 0 zz\n", env)?; 0 } catch { BadSnapshot { line, .. } => line }
+    assert line == 2
+    let edge = try back.load(b"B 0 2 0 0 - - - - - 0 0 0 0:5:0 - - - - -\nR 0 -\n", env)
+    assert edge.is_err()
+    // A graph that does not exist, and one that is its own part.
+    let bad: [[u8]; 2] = [b"B 0 2 0 0 - - - - - 0 0 0 - - - - - -\nR 0 1\n", b"B 0 2 0 0 - - - - - 0 0 0 - - 0 - - -\nR 0 -\n"]
+    for b in bad {
+        let r = try back.load(b, env)
+        assert r.is_err()
+    }
+}
+
+test "records nobody knows are written back where they were" {
+    let text = b"F f - 0 0 0 0 0 0 0 0 0 0\nD -\nA -\nB 0 2 0 0 - - - - - 0 0 0 - - - - - -\nB 1 2 0 0 - - - - - 0 0 0 - - - - - -\nR 0 1\nN 0 0 0 0\n? anything at all\nX - - 0 0 -1 0 - - - -\nh 1 2 -\nG - - 0 -\n?\n"
+    let env = Env.blank()
+    let fd = Fd.new()
+    fd.load(text, env)?
+    assert fd.unknown.len() == 2
+    assert fd.dump(env).view_of().eq(text)
+}
+
+/// Build a loop with calls, merges and copies, run what passes run, and forget it.
+priv fn whole_life(mut fd: Fd) fails { Lowlevel } {
+    fd.addr = ram(0x100)
+    fd.unique_next = 0x1000
+    for i in 0..6u64 {
+        let b = fd.new_block_basic(fd.flow)
+        fd.set_basic_block_range(b, ram(0x100 + 16 * i), ram(0x10f + 16 * i))
+    }
+    let edges: [(u64, u64); 7] = [(0, 1), (1, 2), (1, 3), (2, 4), (3, 4), (4, 1), (4, 5)]
+    for e in edges { fd.add_edge(at(fd, e.0), at(fd, e.1)) }
+    fd.set_start_block(fd.flow, at(fd, 0))
+    fd.structure_reset()?
+    let x = fd.set_input_varnode(fd.new_varnode(8, ram(0x8000))?)?
+    for i in 0..60u64 {
+        let bl = at(fd, i % 6)
+        let call = fd.new_op(5, fd.get_start(bl))
+        fd.op_set_opcode(call, opc.CALLIND)
+        for k in 0..5u64 { fd.op_set_input(call, x, k)? }
+        fd.op_insert_end(call, bl)
+        fd.op_insert_input(call, fd.new_constant(8, i), 5)?
+        fd.op_remove_input(call, 1)
+        let op = copy(mut fd, bl, x)?
+        let _ = fd.new_indirect_op(op, ram(16 * i), 4, 0)?
+        if i % 3 == 0 { x = fd.ops[op].out }
+    }
+    fd.set_high_level()
+    fd.calc_nz_mask()
+    for vn in 0..fd.num_vars() { if fd.vars[vn].is_live() { fd.update_cover(vn) } }
+    fd.build_copy(fd.structure, fd.flow)
+    let _ = fd.new_block_if(fd.structure, fd.blocks[fd.structure].parts[0], fd.blocks[fd.structure].parts[1])
+    fd.structure_reset()?
+    let it = fd.begin_loc_all()
+    while it != NONE { it = fd.next_loc_all(it) }
+    fd.reset()
+}
+
+test "a second function of the same size allocates nothing" {
+    let fd = small(0)
+    whole_life(mut fd)?
+    whole_life(mut fd)?
+    let before = std.perf.heap_allocs()
+    whole_life(mut fd)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "inputs keep their order as an op outgrows and regains its inline slots" {
+    let fd = small(1)
+    let op = fd.new_op(0, ram(0x100))
+    fd.op_set_opcode(op, opc.CALL)
+    let v: Vec<u32> = []
+    for i in 0..12u64 { v.push(fd.set_input_varnode(fd.new_varnode(4, ram(0x1000 + 8 * i))?)?) }
+    for i in 0..12u64 { fd.op_insert_input(op, v[i], i / 2)? }
+    let want: Vec<u32> = []
+    for i in 0..12u64 { let _ = try want.insert(i / 2, v[i]) }
+    assert fd.inputs_of(op).to_vec() == want
+    while want.len() > 0 {
+        let k = want.len() / 3
+        fd.op_remove_input(op, k)
+        let _ = try want.remove(k)
+        assert fd.inputs_of(op).to_vec() == want
+    }
+}
+
+test "loading the same snapshot again allocates nothing" {
+    let text = b"S 0 const 0 0 ffffffffffffffff 8 1 0 0 - -\nS 1 ram 1 2 ffffffffffffffff 8 1 0 0 - -\nF f 1 100 10 0 0 0 0 1000 2 1 ffffffff\nV 0 1 8 4 28 0 0 - - - 0 ffffffffffffffff ffffffff 0\nV 1 1 10 4 30 0 0 0 - - 0 ffffffffffffffff ffffffff -\nO 0 1 0 0 1 100 2 1 1 0\nD -\nA 0\nQ 0 0 callee 1 200 0 0 0 -1 0 f 4,-1\nJ 0 0 1 100 ffffffffffffffff -1 -1 0 0 7 1:200,1:300 0:0,1:1 5,6 1:400:8:2\nB 0 2 0 0 - - - - - 0 0 0 - - 1 - - -\nB 1 1 0 0 0 - - - - 0 0 0 - - - 0 1:100:10f -\nB 2 2 0 0 - - - - - 0 0 0 - - - - - -\nR 0 2\nN 1 0 0 0\nT 0 uint4 uint4 d 10 1 4 4 4 c000000000000001 - base\nX - - 0 0 -1 0 - - - -\nX 0 - 0 0 -1 0 - - - -\nZ 0 in 2 -1 0 0 f 29:1:38:8:1:!:0:-1\nZ 0 out 0 -1 0 0 0 -\nj 0 0 trivial 2\nh 1 0 0\nm 1 8 4 0\ni 1 0 0 0 7\na 0 1 0 - -\nG 0 - 0 -\nr 1 0 0 0 0 1 0\nl 1 8 10 10 114\nw 1 100 0 10 short\ns 1 500 0 616200\n"
+    let env = Env.blank()
+    let fd = Fd.new()
+    for i in 0..2 { let _ = i; fd.load(text, env)? }
+    assert fd.dump(env).view_of().eq(text)
+    let heap = std.perf.heap_allocs()
+    for i in 0..20 { let _ = i; fd.load(text, env)? }
+    assert std.perf.heap_allocs() == heap
+}
+
+test "a value of a locked bool has one bit, any other all of them" {
+    let fd = small(1)
+    let bool = fd.types.base(1, types.TYPE_BOOL)
+    let vn = fd.new_varnode_typed(1, ram(0), bool)?
+    assert fd.nz_mask_unwritten(vn) == 0xff
+    fd.set_flags(vn, vf.TYPELOCK)
+    assert fd.nz_mask_unwritten(vn) == 1
+}
+test "Var.a varnode takes 32 bytes, and what records its readers nothing" {
+    // pins.blood: `PinMark` and `Pins` are empty in a normal build.
+    assert std.mem.size_of<Var>() == 32
+    assert std.mem.size_of<PinMark>() == 0
+    assert std.mem.size_of<Pins>() == 0
+}
+
+/// The varnode that byte `k` of `vn`, counted from the least, comes from, and which byte of it. `NONE` if some op has sizes that do not fit.
+priv fn source_of(fd: Fd, vn: u32, k: u32) -> (u32, u32) {
+    let def = fd.vars[vn].def
+    if k >= fd.vars[vn].size { return (NONE, k) }
+    if def == NONE || fd.ops[def].code == opc.INT_ADD { return (vn, k) }
+    let a = fd.input(def, 0)
+    if fd.ops[def].code == opc.COPY { return if fd.vars[a].size == fd.vars[vn].size && fd.vars[a].is_input() { (vn, k) } else { source_of(fd, a, k) } }
+    if fd.ops[def].code == opc.SUBPIECE { return source_of(fd, a, k + fd.vars[fd.input(def, 1)].passed_on().to_u32()) }
+    let b = fd.input(def, 1)
+    if fd.ops[def].code != opc.PIECE || fd.vars[a].size + fd.vars[b].size != fd.vars[vn].size || fd.vars[a].size == 0 || fd.vars[b].size == 0 { return (NONE, k) }
+    if k < fd.vars[b].size { source_of(fd, b, k) } else { source_of(fd, a, k - fd.vars[b].size) }
+}
+priv fn from_least(fd: Fd, vn: u32, k: u32, big: bool) -> u32 { if big { fd.vars[vn].size - 1 - k } else { k } }
+/// How many bytes of an 8-byte place at 16 are wrong after a write of `size` bytes at `from`.
+priv fn wrong_bytes(from: u64, size: u32, big: bool, right: bool) -> u32 fails { Lowlevel } {
+    let fd = small(1)
+    if big { fd.spaces[1].flags |= sf.BIG_ENDIAN }
+    let bl = at(fd, 0)
+    let x = fd.set_input_varnode(fd.new_varnode(8, ram(16))?)?
+    let write = fd.new_op(2, ram(0x104))
+    fd.op_set_opcode(write, opc.INT_ADD)
+    let a = fd.new_varnode_out(size, ram(from), write)?
+    fd.op_set_input(write, fd.new_constant(size, 1), 0)?
+    fd.op_set_input(write, fd.new_constant(size, 2), 1)?
+    fd.op_insert_end(write, bl)
+    let ind = fd.new_indirect_op(write, ram(16), 8, 0)?
+    fd.op_set_input(ind, x, 0)?
+    let b = fd.ops[ind].out
+    let reader = copy(mut fd, bl, b)?
+    fd.op_collapse_indirects_for_copy(write, right)?
+    let now = fd.input(reader, 0)
+    let n: u32 = 0
+    for i in 0..8u32 {
+        let there = 16 + i.to_u64()
+        let want = if there >= from && there < from + size.to_u64() { let k = (there - from).to_u32(); (a, from_least(fd, a, k, big)) } else { (x, from_least(fd, x, i, big)) }
+        if source_of(fd, now, from_least(fd, now, i, big)) != want { n += 1 }
+    }
+    n
+}
+test "a write into a bigger place leaves the bytes before and behind it as they were" {
+    for big in [false, true] { for size in [1u32, 2, 4, 8, 16] { for from in 1..26u64 { assert wrong_bytes(from, size, big, true)? == 0 } } }
+    // The original has it right only if as many bytes are in front as behind.
+    assert wrong_bytes(20, 1, false, false)? > 0 && wrong_bytes(22, 2, false, false)? > 0 && wrong_bytes(18, 4, false, false)? == 0
+}

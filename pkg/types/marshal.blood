@@ -1,0 +1,693 @@
+namespace types
+
+// Reading and writing Ghidra's element trees, in the packed binary form and as XML. Ported from marshal.cc and xml.cc.
+// A document is parsed whole. The original reads packed data as it goes, so a damaged stream fails earlier here.
+
+/// Why something was refused. The text is the original's.
+pub struct Bad { pub why: str }
+
+@derive(Copy)
+priv enum Shape { Text, Bool, Int, Uint, Space, Special }
+
+priv struct Attr { id: u32, name: str, shape: Shape, num: u64 = 0, text: str = "" }
+
+priv struct Elem {
+    id: u32
+    name: str = ""
+    attrs: u32 = 0
+    attr_count: u32 = 0
+    /// First child and next sibling.
+    kid: u32 = NONE
+    next: u32 = NONE
+    content: str = ""
+}
+
+@derive(Copy)
+priv struct Open { elem: u32, kid: u32 }
+
+/// A cursor over a parsed document, used the way Ghidra's Decoder is.
+pub struct Decoder {
+    elems: Vec<Elem>
+    attrs: Vec<Attr>
+    stack: Vec<Open>
+    root: u32 = 0
+    packed: bool
+    /// The next attribute of the open element, counted from its first, and the last one returned.
+    at: u32 = 0
+    cur: u32 = 0
+    spaces: Vec<Space>
+    regs: Map<str, Place>
+}
+
+fn space_named(spaces: Vec<Space>, name: str) -> u32 {
+    for i in 0..spaces.len() { if spaces[i].name == name { return i.to_u32() } }
+    NONE
+}
+
+// ---------------------------------------------------------------------------------------------------- packed
+
+priv struct Bytes { d: Vec<u8>, i: u64 = 0 }
+
+priv fn Bytes.next(mut b: Bytes) -> u8 fails { Bad } {
+    if b.i >= b.d.len() { fail Bad { why: "Unexpected end of stream" } }
+    b.i += 1
+    b.d[b.i - 1]
+}
+
+priv fn Bytes.id(mut b: Bytes, head: u8) -> u32 fails { Bad } {
+    let id = (head & 0x1f).to_u32()
+    if head & 0x20 != 0 { (id << 7) | (b.next()? & 0x7f).to_u32() } else { id }
+}
+
+priv fn Bytes.int(mut b: Bytes, n: u8) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..n { let _ = i; v = (v << 7) | (b.next()? & 0x7f).to_u64() }
+    v
+}
+
+priv fn Bytes.attr(mut b: Bytes, head: u8, spaces: Vec<Space>) -> Attr fails { Bad } {
+    let id = b.id(head)?
+    let name: str = if id.to_u64() < ATTRIBUTE_NAMES.len() { ATTRIBUTE_NAMES[id].clone() } else { "" }
+    let kind = b.next()?
+    let n = kind & 15
+    match kind >> 4 {
+        1 => Attr { id, name, shape: .Bool, num: if n != 0 { 1 } else { 0 } },
+        2 => Attr { id, name, shape: .Int, num: b.int(n)? },
+        3 => Attr { id, name, shape: .Int, num: 0u64.wrapping_sub(b.int(n)?) },
+        4 => Attr { id, name, shape: .Uint, num: b.int(n)? },
+        5 => Attr { id, name, shape: .Space, num: b.int(n)? },
+        6 => Attr { id, name, shape: .Special, num: n.to_u64() },
+        7 => {
+            let len = b.int(n)?
+            if len > b.d.len() - b.i { fail Bad { why: "Unexpected end of stream" } }
+            let text = std.text.from_utf8_lossy(b.d.view_of()[b.i..b.i + len])
+            b.i += len
+            Attr { id, name, shape: .Text, text }
+        }
+        _ => fail Bad { why: "Corrupt stream" },
+    }
+}
+
+/// Parse the packed form.
+pub fn Decoder.packed(data: [u8], arch: Arch) -> Decoder fails { Bad } {
+    let d = Decoder { elems: [], attrs: [], stack: [], packed: true, spaces: arch.spaces.clone(), regs: arch.regs.clone() }
+    let b = Bytes { d: data.to_vec() }
+    // Open elements, each with the last child seen.
+    let open: Vec<Open> = []
+    loop {
+        if b.i >= b.d.len() { if open.is_empty() { break }; fail Bad { why: "Unexpected end of stream" } }
+        let head = b.next()?
+        let id = 0u32
+        if head & 0xc0 == 0xc0 {
+            if open.is_empty() { fail Bad { why: "Corrupt stream" } }
+            let e = open[open.len() - 1]
+            if e.kid != NONE { fail Bad { why: "Corrupt stream" } }
+            let a = b.attr(head, arch.spaces)?
+            d.attrs.push(a)
+            d.elems[e.elem].attr_count += 1
+            continue
+        }
+        id = b.id(head)?
+        if head & 0xc0 == 0x40 {
+            let k = d.elems.len().to_u32()
+            d.elems.push(Elem { id, attrs: d.attrs.len().to_u32() })
+            let at = open.len()
+            if at > 0 {
+                let e = open[at - 1]
+                if e.kid == NONE { d.elems[e.elem].kid = k } else { d.elems[e.kid].next = k }
+                open[at - 1].kid = k
+            } else { if k != 0 { fail Bad { why: "Corrupt stream" } } }
+            open.push(Open { elem: k, kid: NONE })
+            continue
+        }
+        if head & 0xc0 != 0x80 || open.is_empty() { fail Bad { why: "Corrupt stream" } }
+        if d.elems[open[open.len() - 1].elem].id != id { fail Bad { why: "Did not see expected closing element" } }
+        open.truncate(open.len() - 1)
+        if open.is_empty() { break }
+    }
+    if d.elems.is_empty() { d.root = NONE }
+    move d
+}
+
+// ---------------------------------------------------------------------------------------------------- XML
+
+priv struct Xml { d: Vec<u8>, i: u64 = 0 }
+
+priv fn Xml.see(x: Xml, s: str) -> bool { x.i + s.len() <= x.d.len() && x.d.view_of()[x.i..x.i + s.len()].eq(s) }
+
+priv fn Xml.blank(mut x: Xml) { while x.i < x.d.len() && is_blank(x.d[x.i]) { x.i += 1 } }
+
+priv fn malformed() -> Bad { Bad { why: "syntax error" } }
+
+priv fn Xml.past(mut x: Xml, s: str) fails { Bad } {
+    while !x.see(s) { if x.i >= x.d.len() { fail malformed() }; x.i += 1 }
+    x.i += s.len()
+}
+
+priv fn Xml.name(mut x: Xml) -> str fails { Bad } {
+    let from = x.i
+    while x.i < x.d.len() {
+        let c = x.d[x.i]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.' || c == '-' || c >= 0x80) { break }
+        x.i += 1
+    }
+    if x.i == from { fail malformed() }
+    std.text.from_utf8_lossy(x.d.view_of()[from..x.i])
+}
+
+/// Expand the reference at `&`.
+priv fn Xml.reference(mut x: Xml, mut out: std.bytes.Bytes) fails { Bad } {
+    let from = x.i + 1
+    x.past(";")?
+    let t = x.d.view_of()[from..x.i - 1]
+    if t.len() > 1 && t[0] == '#' {
+        let v: u32 = 0
+        let hex = t[1] == 'x'
+        for i in (if hex { 2u64 } else { 1u64 })..t.len() {
+            let c = t[i]
+            let n: u8 = if c <= '9' { c - '0' } else { if c <= 'F' { c - 'A' + 10 } else { c - 'a' + 10 } }
+            v = v.wrapping_mul(if hex { 16 } else { 10 }).wrapping_add(n.to_u32())
+        }
+        // The original keeps only the low byte.
+        out.push_byte(v.to_u8())
+        return
+    }
+    let c: u8 = 0
+    if t.eq("lt") { c = '<' }
+    if t.eq("gt") { c = '>' }
+    if t.eq("amp") { c = '&' }
+    if t.eq("quot") { c = '"' }
+    if t.eq("apos") { c = '\'' }
+    if c == 0 { fail malformed() }
+    out.push_byte(c)
+}
+
+/// Skip comments, processing instructions and a document type. True if something was skipped.
+priv fn Xml.aside(mut x: Xml) -> bool fails { Bad } {
+    if x.see("<!--") { x.past("-->")?; return true }
+    if x.see("<?") { x.past("?>")?; return true }
+    if x.see("<!DOCTYPE") { x.past(">")?; return true }
+    false
+}
+
+priv fn number_of(names: [str], name: str, other: u32) -> u32 {
+    for i in 1..names.len() { if names[i] == name { return i.to_u32() } }
+    other
+}
+
+/// Parse XML text.
+pub fn Decoder.xml(text: [u8], arch: Arch) -> Decoder fails { Bad } {
+    let d = Decoder { elems: [], attrs: [], stack: [], packed: false, spaces: arch.spaces.clone(), regs: arch.regs.clone() }
+    let x = Xml { d: text.to_vec() }
+    let open: Vec<Open> = []
+    let words: Vec<std.bytes.Bytes> = []
+    loop {
+        if open.is_empty() {
+            x.blank()
+            if x.i >= x.d.len() { if d.elems.is_empty() { fail malformed() }; break }
+        } else { if x.i >= x.d.len() { fail malformed() } }
+        if x.aside()? { continue }
+        if x.see("<![CDATA[") && !open.is_empty() {
+            let from = x.i + 9
+            x.past("]]>")?
+            words[words.len() - 1].push_bytes(x.d.view_of()[from..x.i - 3])
+            continue
+        }
+        if x.see("</") {
+            x.i += 2
+            let _ = x.name()?
+            x.blank()
+            if !x.see(">") || open.is_empty() { fail malformed() }
+            x.i += 1
+            let last = open.len() - 1
+            d.elems[open[last].elem].content = std.text.from_utf8_lossy(words[last].view_of())
+            open.truncate(last)
+            words.truncate(last)
+            continue
+        }
+        if x.see("<") {
+            x.i += 1
+            if open.is_empty() && !d.elems.is_empty() { fail malformed() }
+            let name = x.name()?
+            let k = d.elems.len().to_u32()
+            let first = d.attrs.len().to_u32()
+            loop {
+                x.blank()
+                if x.see(">") || x.see("/>") { break }
+                let key = x.name()?
+                x.blank()
+                if !x.see("=") { fail malformed() }
+                x.i += 1
+                x.blank()
+                if x.i >= x.d.len() { fail malformed() }
+                let quote = x.d[x.i]
+                if quote != '"' && quote != '\'' { fail malformed() }
+                x.i += 1
+                let val = std.bytes.Bytes.new()
+                loop {
+                    if x.i >= x.d.len() || x.d[x.i] == '<' { fail malformed() }
+                    let c = x.d[x.i]
+                    if c == quote { break }
+                    if c == '&' { x.reference(mut val)? } else { val.push_byte(c); x.i += 1 }
+                }
+                x.i += 1
+                let id = number_of(ATTRIBUTE_NAMES, key, ATTRIB_UNKNOWN)
+                d.attrs.push(Attr { id, name: key, shape: .Text, text: std.text.from_utf8_lossy(val.view_of()) })
+            }
+            let id = number_of(ELEMENT_NAMES, name, ELEM_UNKNOWN)
+            d.elems.push(Elem { id, name, attrs: first, attr_count: d.attrs.len().to_u32() - first })
+            let at = open.len()
+            if at > 0 {
+                let e = open[at - 1]
+                if e.kid == NONE { d.elems[e.elem].kid = k } else { d.elems[e.kid].next = k }
+                open[at - 1].kid = k
+            }
+            if x.see("/>") { x.i += 2 } else { x.i += 1; open.push(Open { elem: k, kid: NONE }); words.push(std.bytes.Bytes.new()) }
+            continue
+        }
+        // Text. The original drops a run that is all white space.
+        if open.is_empty() { fail malformed() }
+        let last = words.len() - 1
+        if x.see("&") { x.reference(mut words[last])?; continue }
+        let from = x.i
+        let solid = false
+        while x.i < x.d.len() && x.d[x.i] != '<' && x.d[x.i] != '&' {
+            let c = x.d[x.i]
+            if !(c == ' ' || c == '\n' || c == '\r' || c == '\t') { solid = true }
+            x.i += 1
+        }
+        if solid { words[last].push_bytes(x.d.view_of()[from..x.i]) }
+    }
+    move d
+}
+
+// ---------------------------------------------------------------------------------------------------- walking
+
+priv fn Decoder.ahead(d: Decoder) -> u32 { if d.stack.is_empty() { d.root } else { d.stack[d.stack.len() - 1].kid } }
+
+/// The number of the next child element, or 0 when there is none.
+pub fn Decoder.peek(d: Decoder) -> u32 {
+    let e = d.ahead()
+    if e == NONE { 0 } else { d.elems[e].id }
+}
+
+/// Enter the next child element and return its number, or 0 when there is none.
+pub fn Decoder.open(mut d: Decoder) -> u32 {
+    let e = d.ahead()
+    if e == NONE { return 0 }
+    if d.stack.is_empty() { d.root = NONE } else { d.stack[d.stack.len() - 1].kid = d.elems[e].next }
+    d.stack.push(Open { elem: e, kid: d.elems[e].kid })
+    d.rewind()
+    d.elems[e].id
+}
+
+/// Enter the next child element, which must be `id`.
+pub fn Decoder.expect(mut d: Decoder, id: u32) fails { Bad } {
+    let want = ELEMENT_NAMES[id]
+    let e = d.ahead()
+    if d.packed {
+        let got = d.open()
+        if got == 0 { fail Bad { why: "Expecting <${want}> but did not scan an element" } }
+        if got != id { fail Bad { why: "Expecting <${want}> but id did not match" } }
+        return
+    }
+    if e == NONE {
+        if d.stack.is_empty() { fail Bad { why: "Expecting <${want}> but reached end of document" } }
+        fail Bad { why: "Expecting <${want}> but no remaining children in current element" }
+    }
+    if d.elems[e].name != want { fail Bad { why: "Expecting <${want}> but got <${d.elems[e].name}>" } }
+    let _ = d.open()
+}
+
+/// Leave the open element. Unread children are an error only in the packed form, as in the original.
+pub fn Decoder.close(mut d: Decoder) fails { Bad } {
+    let last = d.stack.len() - 1
+    if d.packed && d.stack[last].kid != NONE { fail Bad { why: "Expecting element close" } }
+    d.close_skipping()
+}
+
+/// Leave the open element and whatever is left in it.
+pub fn Decoder.close_skipping(mut d: Decoder) {
+    d.stack.truncate(d.stack.len() - 1)
+    d.at = 1000
+}
+
+/// Start again at the open element's first attribute.
+pub fn Decoder.rewind(mut d: Decoder) { d.at = 0; d.cur = 0 }
+
+priv fn Decoder.top(d: Decoder) -> u32 { d.stack[d.stack.len() - 1].elem }
+
+/// The number of the open element's next attribute, or 0 after the last. Read it with a `read_` function.
+pub fn Decoder.next_attr(mut d: Decoder) -> u32 {
+    let e = d.top()
+    if d.at >= d.elems[e].attr_count { return 0 }
+    d.cur = d.at
+    d.at += 1
+    d.attrs[d.elems[e].attrs + d.cur].id
+}
+
+/// For a numbered attribute such as `piece2`, the number of `id` plus the index. Anything else gives `ATTRIB_UNKNOWN`.
+pub fn Decoder.indexed(d: Decoder, id: u32) -> u32 fails { Bad } {
+    if d.packed { return ATTRIB_UNKNOWN }
+    let name: view str = d.attrs[d.elems[d.top()].attrs + d.cur].name
+    let base = ATTRIBUTE_NAMES[id]
+    if !name.starts_with(base) { return ATTRIB_UNKNOWN }
+    let v = read_unsigned(name[base.len()..].trim())
+    if v == 0 { fail Bad { why: "Bad indexed attribute: ${base}" } }
+    id + v.to_u32() - 1
+}
+
+priv fn Decoder.find(mut d: Decoder, id: u32) -> u32 fails { Bad } {
+    let e = d.top()
+    let first = d.elems[e].attrs
+    let want = ATTRIBUTE_NAMES[id]
+    if d.packed { d.rewind() }
+    for i in first..first + d.elems[e].attr_count {
+        if (if d.packed { d.attrs[i].id == id } else { d.attrs[i].name == want }) { return i }
+    }
+    fail Bad { why: if d.packed { "Attribute ${want} is not present" } else { "Attribute missing: ${want}" } }
+}
+
+priv fn Decoder.here(d: Decoder) -> u32 { d.elems[d.top()].attrs + d.cur }
+
+priv fn truth(s: str) -> bool { s.len() > 0 && (s.byte(0) == 't' || s.byte(0) == '1' || s.byte(0) == 'y') }
+
+priv fn Decoder.bool_at(d: Decoder, i: u32) -> bool fails { Bad } {
+    match d.attrs[i].shape {
+        .Bool => d.attrs[i].num != 0,
+        _ => { if d.packed { fail Bad { why: "Expecting boolean attribute" } }; truth(d.attrs[i].text) }
+    }
+}
+
+priv fn Decoder.int_at(d: Decoder, i: u32) -> i64 fails { Bad } {
+    match d.attrs[i].shape {
+        .Int => d.attrs[i].num.to_i64(),
+        _ => { if d.packed { fail Bad { why: "Expecting signed integer attribute" } }; read_signed(d.attrs[i].text) }
+    }
+}
+
+priv fn Decoder.uint_at(d: Decoder, i: u32) -> u64 fails { Bad } {
+    match d.attrs[i].shape {
+        .Uint => d.attrs[i].num,
+        _ => { if d.packed { fail Bad { why: "Expecting unsigned integer attribute" } }; read_unsigned(d.attrs[i].text) }
+    }
+}
+
+priv fn Decoder.str_at(d: Decoder, i: u32) -> str fails { Bad } {
+    if !(d.attrs[i].shape is .Text) { fail Bad { why: "Expecting string attribute" } }
+    d.attrs[i].text.clone()
+}
+
+priv fn Decoder.space_at(d: Decoder, i: u32) -> u32 fails { Bad } {
+    let k = match d.attrs[i].shape {
+        .Space => {
+            if d.attrs[i].num >= d.spaces.len() { fail Bad { why: "Invalid address space index" } }
+            d.attrs[i].num.to_u32()
+        }
+        .Special => {
+            if d.attrs[i].num > 1 { fail Bad { why: "Cannot marshal special address space" } }
+            let want: SpaceKind = if d.attrs[i].num == 0 { .Stack } else { .Join }
+            let at = NONE
+            for s in 0..d.spaces.len() { if d.spaces[s].kind == want { at = s.to_u32(); break } }
+            at
+        }
+        _ => {
+            if d.packed { fail Bad { why: "Expecting space attribute" } }
+            let s = space_named(d.spaces, d.attrs[i].text)
+            if s == NONE { fail Bad { why: "Unknown address space name: ${d.attrs[i].text}" } }
+            s
+        }
+    }
+    if k == NONE { fail Bad { why: "Unknown address space index" } }
+    k
+}
+
+// `read_` reads the attribute `next_attr` stopped at. `get_` finds one by number.
+pub fn Decoder.read_bool(d: Decoder) -> bool fails { Bad } { d.bool_at(d.here())? }
+pub fn Decoder.read_int(d: Decoder) -> i64 fails { Bad } { d.int_at(d.here())? }
+pub fn Decoder.read_uint(d: Decoder) -> u64 fails { Bad } { d.uint_at(d.here())? }
+pub fn Decoder.read_str(d: Decoder) -> str fails { Bad } { d.str_at(d.here())? }
+pub fn Decoder.read_space(d: Decoder) -> u32 fails { Bad } { d.space_at(d.here())? }
+pub fn Decoder.get_bool(mut d: Decoder, id: u32) -> bool fails { Bad } {
+    if id == ATTRIB_CONTENT && !d.packed { return truth(d.elems[d.top()].content) }
+    let i = d.find(id)?
+    d.bool_at(i)?
+}
+pub fn Decoder.get_int(mut d: Decoder, id: u32) -> i64 fails { Bad } {
+    if id == ATTRIB_CONTENT && !d.packed { return read_signed(d.elems[d.top()].content) }
+    let i = d.find(id)?
+    d.int_at(i)?
+}
+pub fn Decoder.get_uint(mut d: Decoder, id: u32) -> u64 fails { Bad } {
+    if id == ATTRIB_CONTENT && !d.packed { return read_unsigned(d.elems[d.top()].content) }
+    let i = d.find(id)?
+    d.uint_at(i)?
+}
+pub fn Decoder.get_str(mut d: Decoder, id: u32) -> str fails { Bad } {
+    if id == ATTRIB_CONTENT && !d.packed { return d.elems[d.top()].content.clone() }
+    let i = d.find(id)?
+    d.str_at(i)?
+}
+pub fn Decoder.get_space(mut d: Decoder, id: u32) -> u32 fails { Bad } {
+    let i = d.find(id)?
+    d.space_at(i)?
+}
+
+/// A signed integer, or `val` when the attribute holds the text `word`.
+pub fn Decoder.read_int_or(d: Decoder, word: str, val: i64) -> i64 fails { Bad } {
+    let i = d.here()
+    if !(d.attrs[i].shape is .Text) { return d.int_at(i)? }
+    if d.attrs[i].text == word { return val }
+    if d.packed { fail Bad { why: "Expecting string \"${word}\" but read \"${d.attrs[i].text}\"" } }
+    read_signed(d.attrs[i].text)
+}
+
+/// Read a storage location from the open element. `space` is `NONE` when there are no attributes.
+pub fn Decoder.place(mut d: Decoder) -> Place fails { Bad } {
+    loop {
+        let a = d.next_attr()
+        if a == 0 { return Place {} }
+        if a == ATTRIB_SPACE {
+            let space = d.read_space()?
+            d.rewind()
+            if d.spaces[space].kind is .Join { return d.joined(space)? }
+            let size: u32 = 0
+            let offset: Option<u64> = .None
+            loop {
+                let b = d.next_attr()
+                if b == 0 { break }
+                if b == ATTRIB_OFFSET { offset = .Some(d.read_uint()?) }
+                if b == ATTRIB_SIZE { size = d.read_int()?.to_u32() }
+            }
+            let .Some(at) = offset else { fail Bad { why: "Address is missing offset" } }
+            return Place { space, offset: at, size }
+        }
+        if a == ATTRIB_NAME {
+            let name = d.read_str()?
+            let .Some(r) = d.regs.get_view(name) else { fail Bad { why: "Unknown register name: ${name}" } }
+            return r.to_owned()
+        }
+    }
+}
+
+priv fn Decoder.joined(mut d: Decoder, space: u32) -> Place fails { Bad } {
+    let p = Place { space }
+    let logical: u32 = 0
+    loop {
+        let a = d.next_attr()
+        if a == 0 { break }
+        if a == ATTRIB_LOGICALSIZE { logical = d.read_uint()?.to_u32(); continue }
+        if a == ATTRIB_UNKNOWN { a = d.indexed(ATTRIB_PIECE)? }
+        if a < ATTRIB_PIECE || a - ATTRIB_PIECE > 64 { continue }
+        while p.pieces.len() <= (a - ATTRIB_PIECE).to_u64() { p.pieces.push(Piece {}) }
+        let text = d.read_str()?
+        let piece = Piece {}
+        let at = text.find(":") ?? text.len()
+        if at == text.len() {
+            let .Some(r) = d.regs.get_view(text) else { fail Bad { why: "Unknown register name: ${text}" } }
+            piece = Piece { space: r.space, offset: r.offset, size: r.size }
+        } else {
+            let end = text.find_from(":", at + 1) ?? text.len()
+            if end == text.len() { fail Bad { why: "join address piece attribute is malformed" } }
+            piece = Piece { space: space_named(d.spaces, text[..at]), offset: read_unsigned(text[at + 1..end]), size: read_unsigned(text[end + 1..]).to_u32() }
+        }
+        p.pieces[a - ATTRIB_PIECE] = piece
+        p.size += piece.size
+    }
+    if logical != 0 { p.size = logical }
+    move p
+}
+
+// ---------------------------------------------------------------------------------------------------- writing
+
+@derive(Copy)
+priv enum Tag { Start, Content, Stop }
+
+/// Writes elements in the packed form or as XML.
+pub struct Encoder { pub out: std.bytes.Bytes, packed: bool, indent: bool = false, tag: Tag = .Stop, depth: u64 = 0 }
+
+pub fn Encoder.packed() -> Encoder { Encoder { out: std.bytes.Bytes.new(), packed: true } }
+
+/// XML, on indented lines or all on one.
+pub fn Encoder.xml(indent: bool) -> Encoder { Encoder { out: std.bytes.Bytes.new(), packed: false, indent } }
+
+priv fn Encoder.head(mut e: Encoder, kind: u8, id: u32) {
+    if id > 0x1f {
+        e.out.push_byte(kind | 0x20 | (id >> 7).to_u8())
+        e.out.push_byte((id & 0x7f).to_u8() | 0x80)
+    } else { e.out.push_byte(kind | id.to_u8()) }
+}
+
+priv fn Encoder.int(mut e: Encoder, kind: u8, v: u64) {
+    let n: u8 = 0
+    while n < 10 && v >> (7 * n).to_u64() != 0 { n += 1 }
+    e.out.push_byte((kind << 4) | n)
+    while n > 0 { n -= 1; e.out.push_byte(((v >> (7 * n).to_u64()) & 0x7f).to_u8() | 0x80) }
+}
+
+priv fn Encoder.line(mut e: Encoder) {
+    if !e.indent { return }
+    e.out.push_byte('\n')
+    for i in 0..std.num.min(e.depth * 2, 24) { let _ = i; e.out.push_byte(' ') }
+}
+
+pub fn Encoder.open(mut e: Encoder, id: u32) {
+    if e.packed { e.head(0x40, id); return }
+    if e.tag is .Start { e.out.push_byte('>') } else { e.tag = .Start }
+    e.line()
+    e.out.push_byte('<')
+    e.out.push_str(ELEMENT_NAMES[id])
+    e.depth += 1
+}
+
+pub fn Encoder.close(mut e: Encoder, id: u32) {
+    if e.packed { e.head(0x80, id); return }
+    e.depth -= 1
+    if e.tag is .Start { e.out.push_str("/>"); e.tag = .Stop; return }
+    if e.tag is .Content { e.tag = .Stop } else { e.line() }
+    e.out.push_str("</")
+    e.out.push_str(ELEMENT_NAMES[id])
+    e.out.push_byte('>')
+}
+
+/// Write ` name="`, or for an element's content close its opening tag. True for content.
+priv fn Encoder.lead(mut e: Encoder, id: u32) -> bool {
+    if id == ATTRIB_CONTENT {
+        if e.tag is .Start { e.out.push_byte('>') }
+        e.tag = .Content
+        return true
+    }
+    e.out.push_byte(' ')
+    e.out.push_str(ATTRIBUTE_NAMES[id])
+    e.out.push_str("=\"")
+    false
+}
+
+priv fn Encoder.escaped(mut e: Encoder, s: [u8]) {
+    for c in s {
+        match c {
+            0 => return,
+            '<' => e.out.push_str("&lt;"),
+            '>' => e.out.push_str("&gt;"),
+            '&' => e.out.push_str("&amp;"),
+            '"' => e.out.push_str("&quot;"),
+            '\'' => e.out.push_str("&apos;"),
+            _ => e.out.push_byte(c),
+        }
+    }
+}
+
+pub fn Encoder.bool(mut e: Encoder, id: u32, v: bool) {
+    if e.packed { e.head(0xc0, id); e.out.push_byte(if v { 0x11 } else { 0x10 }); return }
+    let bare = e.lead(id)
+    e.out.push_str(if v { "true" } else { "false" })
+    if !bare { e.out.push_byte('"') }
+}
+
+pub fn Encoder.int_attr(mut e: Encoder, id: u32, v: i64) {
+    if e.packed {
+        e.head(0xc0, id)
+        if v < 0 { e.int(3, 0u64.wrapping_sub(v.to_u64())) } else { e.int(2, v.to_u64()) }
+        return
+    }
+    let bare = e.lead(id)
+    e.out.push_i64(v)
+    if !bare { e.out.push_byte('"') }
+}
+
+pub fn Encoder.uint_attr(mut e: Encoder, id: u32, v: u64) {
+    if e.packed { e.head(0xc0, id); e.int(4, v); return }
+    let bare = e.lead(id)
+    e.out.push_str("0x")
+    push_hex(mut e.out, v)
+    if !bare { e.out.push_byte('"') }
+}
+
+pub fn Encoder.str_attr(mut e: Encoder, id: u32, v: str) {
+    if e.packed { e.head(0xc0, id); e.int(7, v.len()); e.out.push_str(v); return }
+    let bare = e.lead(id)
+    e.escaped(v)
+    if !bare { e.out.push_byte('"') }
+}
+
+/// Text attribute number `index` of a numbered set such as `piece1`, `piece2`.
+pub fn Encoder.str_indexed(mut e: Encoder, id: u32, index: u32, v: str) {
+    if e.packed { e.head(0xc0, id + index); e.int(7, v.len()); e.out.push_str(v); return }
+    e.out.push_byte(' ')
+    e.out.push_str(ATTRIBUTE_NAMES[id])
+    e.out.push_u64(index.to_u64() + 1)
+    e.out.push_str("=\"")
+    e.escaped(v)
+    e.out.push_byte('"')
+}
+
+pub fn Encoder.space(mut e: Encoder, id: u32, arch: Arch, space: u32) {
+    let s = arch.spaces[space]
+    if !e.packed { e.str_attr(id, s.name); return }
+    e.head(0xc0, id)
+    match s.kind {
+        .Stack => e.out.push_byte(0x60),
+        .Join => e.out.push_byte(0x61),
+        .Fspec => e.out.push_byte(0x62),
+        .Iop => e.out.push_byte(0x63),
+        .Based => e.out.push_byte(0x64),
+        _ => e.int(5, space.to_u64()),
+    }
+}
+
+/// Lower-case hex without a prefix.
+fn push_hex(mut out: std.bytes.Bytes, v: u64) {
+    let sh: u64 = 60
+    while sh > 0 && v >> sh == 0 { sh -= 4 }
+    loop {
+        out.push_byte(std.enc.hex_digit_lower((v >> sh) & 15))
+        if sh == 0 { break }
+        sh -= 4
+    }
+}
+
+/// Write an `<addr>` element. With `size`, also the number of bytes.
+pub fn Place.encode(p: Place, mut e: Encoder, arch: Arch, size: Option<i32>) fails { Bad } {
+    e.open(ELEM_ADDR)
+    if p.space != NONE {
+        e.space(ATTRIB_SPACE, arch, p.space)
+        if arch.spaces[p.space].kind is .Join {
+            if p.pieces.len() > 64 { fail Bad { why: "Exceeded maximum pieces in one join address" } }
+            for i in 0..p.pieces.len() {
+                let q = p.pieces[i]
+                let t = std.bytes.Bytes.new()
+                t.push_str(arch.spaces[q.space].name)
+                t.push_str(":0x")
+                push_hex(mut t, q.offset)
+                t.push_byte(':')
+                t.push_u64(q.size.to_u64())
+                e.str_indexed(ATTRIB_PIECE, i.to_u32(), t.to_str() ?? "")
+            }
+            if p.pieces.len() == 1 { e.uint_attr(ATTRIB_LOGICALSIZE, p.size.to_u64()) }
+        } else {
+            e.uint_attr(ATTRIB_OFFSET, p.offset)
+            if size is .Some(n) { e.int_attr(ATTRIB_SIZE, n.to_i64()) }
+        }
+    }
+    e.close(ELEM_ADDR)
+}

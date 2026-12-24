@@ -1,0 +1,421 @@
+namespace sig
+
+// The steps of a resolver script, carried out as the resolver does it: what counts as a
+// reference, which one comes first, where a search ends, and what fails.
+
+pub enum Step {
+    /// The instruction that uses a text of .rdata. If there are fewer uses than the index says, the last one, as the resolver does.
+    StringAnchor { text: str, index: u64 }
+    SigAnchor { pattern: Pattern, index: u64 }
+    RvaAnchor { rva: u32 }
+    FunctionStart
+    ReferenceTo { index: u64 }
+    ScanFrom { pattern: Pattern, index: u64 }
+    ScanInFunction { pattern: Pattern }
+    /// Go forward to an instruction: `call jump anyJump jnz jz lea`.
+    Snap { what: Snap, index: u64 }
+    Follow
+    DataRef { index: u64 }
+    Deref
+    Slot { index: u64 }
+    Offset { by: i64 }
+}
+
+@derive(Copy, Eq)
+pub enum Snap { Call, Jump, AnyJump, Jnz, Jz, Lea }
+
+/// Where a step led. `of` is how many there were to choose from, 0 if that means nothing; `index` which one was taken.
+@derive(Copy)
+pub struct Mark { pub rva: u32, pub index: u64 = 0, pub of: u64 = 0 }
+
+/// A step that cannot be carried out, or an expression that cannot be read.
+pub struct BadStep { pub why: str }
+
+/// A program as the resolver sees it.
+pub struct Ground { pub db: view program.Db, text: [u8], text_rva: u32, rdata: [u8], rdata_rva: u32, table: [u8], strays: [(u32, u32)] }
+
+/// The section with this name: its bytes in the file and its address.
+fn part(db: program.Db, name: str) -> ([u8], u32) from { db } { for s in db.image.sections { if s.name == name { return (db.exe[s.at..s.at + s.stored.to_u64()], s.rva) } }; (db.exe[0..0], 0) }
+
+/// `strays` are those of `strays(db)`, made once for a program; without them a few uses are missing.
+pub fn Ground.of(db: program.Db, strays: [(u32, u32)]) -> Ground from { db, strays } {
+    let t = part(db, ".text")
+    let r = part(db, ".rdata")
+    let dir = db.image.dirs[program.EXCEPTIONS]
+    let x = db.image.bytes(db.exe, dir.rva)
+    Ground { db, text: t.0, text_rva: t.1, rdata: r.0, rdata_rva: r.1, table: x[0..std.num.min(x.len(), dir.size.to_u64()) / 12 * 12], strays }
+}
+
+/// Uses in what lies between the functions, as target and place, in order: the resolver reads that as code too.
+pub fn strays(db: program.Db) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let (d, rva) = part(db, ".text")
+    let end = rva.to_u64() + d.len()
+    let at = rva.to_u64()
+    let i: u64 = 0
+    let k: u64 = 0
+    loop {
+        // The next function or piece of one.
+        let f: (u64, u64) = (end, 0)
+        if i < db.functions() { let x = db.function(i); f = (x.rva.to_u64(), x.size.to_u64()) }
+        let p: (u64, u64) = (end, 0)
+        if k < db.pieces() { let x = db.piece(k); p = (x.rva.to_u64(), x.size.to_u64()) }
+        let next = if p.0 < f.0 { k += 1; p } else { i += 1; f }
+        let stop = std.num.min(next.0, end)
+        while at < stop {
+            let here = at - rva.to_u64()
+            let x = insn(d, here)
+            if x.rel || x.rip { let to = x.target(d, here) + rva.to_i64(); if to >= 0 && to < db.image.end.to_i64() { out.push((to.to_u32(), at.to_u32())) } }
+            at += x.len.to_u64()
+        }
+        if stop >= end { break }
+        at = std.num.max(at, next.0 + next.1)
+    }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    out
+}
+
+/// The bytes of .text, and where it starts.
+pub fn Ground.code(g: Ground) -> ([u8], u32) from { g } { (g.text, g.text_rva) }
+
+@inline
+fn Ground.in_text(g: Ground, rva: u32) -> bool { rva >= g.text_rva && (rva - g.text_rva).to_u64() < g.text.len() }
+
+/// The entry of the exception table that has `rva`: its first address and the one after its last. The last entry of the table is
+/// never found, and a part of a function that lies elsewhere has an entry of its own.
+pub fn Ground.entry(g: Ground, rva: u32) -> Option<(u32, u32)> {
+    let n = g.table.len() / 12
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; if std.bytes.load_u32_le(g.table, mid * 12) <= rva { lo = mid + 1 } else { hi = mid } }
+    if lo == n || lo == 0 { return .None }
+    let first = std.bytes.load_u32_le(g.table, lo * 12 - 12)
+    let end = std.bytes.load_u32_le(g.table, lo * 12 - 8)
+    if rva < end { .Some((first, end)) } else { .None }
+}
+
+/// Instructions that jump to, call or use `to` by its distance, in order.
+pub fn Ground.uses(g: Ground, to: u32, mut out: Vec<u32>) {
+    let r = g.db.refs_to(to, to.wrapping_add(1))
+    for k in r.0..r.1 {
+        let x = g.db.reference(k)
+        if x.1 != program.POINTER && g.names(x.0, to) && (out.is_empty() || out[out.len() - 1] != x.0) { out.push(x.0) }
+    }
+    // Jumps inside a function are not in the index.
+    let n = out.len()
+    let lo: u64 = 0
+    let hi = g.strays.len()
+    while lo < hi { let mid = (lo + hi) / 2; if g.strays[mid].0 < to { lo = mid + 1 } else { hi = mid } }
+    while lo < g.strays.len() && g.strays[lo].0 == to { if !out.contains(g.strays[lo].1) { out.push(g.strays[lo].1) }; lo += 1 }
+    g.own_jumps(to, mut out)
+    if out.len() > n { out.sort() }
+}
+
+fn Ground.own_jumps(g: Ground, to: u32, mut out: Vec<u32>) {
+    let f = g.db.at(to)
+    if f == program.NONE || !g.in_text(to) { return }
+    let w = g.db.function(f.to_u64())
+    let at = (w.rva - g.text_rva).to_u64()
+    let end = std.num.min(at + w.size.to_u64(), g.text.len())
+    while at < end {
+        let i = insn(g.text, at)
+        let here = g.text_rva + at.to_u32()
+        if (i.op == .Jump || i.op == .Branch) && i.target(g.text, at) + g.text_rva.to_i64() == to.to_i64() && !out.contains(here) { out.push(here) }
+        at += i.len.to_u64()
+    }
+}
+
+/// Whether the instruction at `from` has the distance to `to` in it.
+fn Ground.names(g: Ground, from: u32, to: u32) -> bool {
+    if !g.in_text(from) { return false }
+    let at = (from - g.text_rva).to_u64()
+    let i = insn(g.text, at)
+    i.op != .Bad && (i.rel || i.rip) && i.target(g.text, at) + g.text_rva.to_i64() == to.to_i64()
+}
+
+/// Uses of a text with a zero behind it, anywhere in .rdata, also as the end of a longer one.
+pub fn Ground.text_uses(g: Ground, text: str, until: u64) -> Vec<u32> needs { std.tasks.Tasks } fails { Late } {
+    let p = Pattern.new()
+    let b: [u8] = text
+    for c in b { p.push(c, true) }
+    p.push(0, true)
+    p.seal()
+    let f = Finder.new(move p, g.rdata)
+    let r = f.all(g.rdata, 0, 4096, until)?
+    let out: Vec<u32> = []
+    let one: Vec<u32> = []
+    for at in r.1 { one.clear(); g.uses(g.rdata_rva + at, mut one); out.append_copy(one) }
+    if r.1.len() > 1 { out.sort() }
+    out
+}
+
+/// The address that the file has at `rva` as a pointer into the program.
+pub fn Ground.pointer(g: Ground, rva: u32) -> Option<u32> {
+    let b = g.db.image.bytes(g.db.exe, rva)
+    if b.len() < 8 { return .None }
+    let v = std.bytes.load_u64_le(b, 0).wrapping_sub(g.db.image.base)
+    if v < g.db.image.end { .Some(v.to_u32()) } else { .None }
+}
+
+fn wrong(move why: str) -> BadStep { BadStep { why: move why } }
+
+/// How far a search for an instruction goes before it is given up.
+const FAR: u64 = 1 << 20
+
+/// Carry out one step from `at`. An anchor does not look at it.
+pub fn Ground.step(g: Ground, s: Step, at: u32, until: u64) -> Mark needs { std.tasks.Tasks } fails { BadStep, Late } {
+    match s {
+        .StringAnchor { text, index } => {
+            let v = g.text_uses(text, until)?
+            if v.is_empty() { fail wrong("no instruction uses this text by its distance, or it is not in .rdata as a whole") }
+            let i = std.num.min(index, v.len() - 1)
+            Mark { rva: v[i], index: i, of: v.len() }
+        }
+        .SigAnchor { pattern, index } => {
+            let f = Finder.new(pattern.clone(), g.text)
+            let r = f.all(g.text, index, 1, until)?
+            if r.1.is_empty() { fail wrong("the pattern has ${r.0} matches in .text") }
+            Mark { rva: g.text_rva + r.1[0], index, of: r.0 }
+        }
+        .RvaAnchor { rva } => Mark { rva }
+        .FunctionStart => {
+            let .Some(e) = g.entry(at) else { fail wrong("no entry of the exception table has this address") }
+            Mark { rva: e.0 }
+        }
+        .ReferenceTo { index } => {
+            let v: Vec<u32> = []
+            g.uses(at, mut v)
+            if index >= v.len() { fail wrong("${v.len()} instructions refer to it") }
+            Mark { rva: v[index], index, of: v.len() }
+        }
+        .ScanFrom { pattern, index } => {
+            if !g.in_text(at) { fail wrong("a search in code cannot start outside .text") }
+            let f = Finder.new(pattern.clone(), g.text)
+            let k = (at - g.text_rva).to_u64()
+            for i in 0..=index {
+                let x = f.first(g.text, k, g.text.len(), until)?
+                if x == NONE { fail wrong("$i matches from here to the end of .text") }
+                k = x.to_u64() + if i == index { 0 } else { 1 }
+            }
+            Mark { rva: g.text_rva + k.to_u32(), index }
+        }
+        .ScanInFunction { pattern } => {
+            let .Some(e) = g.entry(at) else { fail wrong("no entry of the exception table has this address") }
+            if !g.in_text(at) { fail wrong("a search in code cannot start outside .text") }
+            let x = first_in(g.text, pattern, (at - g.text_rva).to_u64(), std.num.min((e.1 - g.text_rva).to_u64(), g.text.len()))
+            if x == NONE { fail wrong("the pattern is not between here and the end of this function's entry") }
+            Mark { rva: g.text_rva + x }
+        }
+        .Snap { what, index } => {
+            if !g.in_text(at) { fail wrong("this is not in .text") }
+            let k = (at - g.text_rva).to_u64()
+            let limit = std.num.min(k + FAR, g.text.len())
+            let n: u64 = 0
+            while k < limit {
+                let i = insn(g.text, k)
+                if i.op == .Bad { fail wrong("no instruction at 0x${hex(g.db.image.base + g.text_rva.to_u64() + k)}, after $n of them") }
+                if snaps(what, i) { if n == index { return Mark { rva: g.text_rva + k.to_u32(), index } }; n += 1 }
+                k += i.len.to_u64()
+            }
+            fail wrong("no such instruction in the next megabyte")
+        }
+        .Follow => {
+            if !g.in_text(at) { fail wrong("this is not in .text") }
+            let k = (at - g.text_rva).to_u64()
+            let i = insn(g.text, k)
+            if !(i.op == .Call || i.op == .Jump || i.op == .Branch) || !(i.rel || i.rip) { fail wrong("this is no call or jump to a fixed place") }
+            let to = i.target(g.text, k) + g.text_rva.to_i64()
+            if to < 0 || to >= g.db.image.end.to_i64() { fail wrong("it leads out of the program") }
+            if i.rel { return Mark { rva: to.to_u32() } }
+            let .Some(p) = g.pointer(to.to_u32()) else { fail wrong("the cell it goes through has no address of this program in the file, as for an import") }
+            Mark { rva: p }
+        }
+        .DataRef { index } => {
+            if !g.in_text(at) { fail wrong("this is not in .text") }
+            let k = (at - g.text_rva).to_u64()
+            let limit = std.num.min(k + FAR, g.text.len())
+            let n: u64 = 0
+            while k < limit {
+                let i = insn(g.text, k)
+                if i.op == .Bad { fail wrong("no instruction at 0x${hex(g.db.image.base + g.text_rva.to_u64() + k)}") }
+                if i.rip && !(i.op == .Call || i.op == .Jump) {
+                    let to = i.target(g.text, k) + g.text_rva.to_i64()
+                    if to >= 0 && to < g.db.image.end.to_i64() { if n == index { return Mark { rva: to.to_u32(), index } }; n += 1 }
+                }
+                k += i.len.to_u64()
+            }
+            fail wrong("no such instruction in the next megabyte")
+        }
+        .Deref => { let .Some(p) = g.pointer(at) else { fail wrong("the file has no address of this program here") }; Mark { rva: p } }
+        .Slot { index } => {
+            let a = at.to_u64() + index * 8
+            if a >= g.db.image.end.to_u64() { fail wrong("the slot is outside the program") }
+            let .Some(p) = g.pointer(a.to_u32()) else { fail wrong("the file has no address of this program in that slot") }
+            Mark { rva: p, index }
+        }
+        .Offset { by } => { let v = at.to_i64() + by; if v < 0 || v > 0xffffffff { fail wrong("this leaves the program") }; Mark { rva: v.to_u32() } }
+    }
+}
+
+fn first_in(d: [u8], p: Pattern, from: u64, to: u64) -> u32 { for k in from..to { if p.fits(d, k) { return k.to_u32() } }; NONE }
+
+fn snaps(what: Snap, i: Insn) -> bool {
+    match what {
+        .Call => i.op == .Call
+        .Jump => i.op == .Jump
+        .Lea => i.op == .Lea
+        .Jnz => i.op == .Branch && i.cond == 5
+        .Jz => i.op == .Branch && i.cond == 4
+        .AnyJump => i.op == .Jump || (i.op == .Branch && (i.cond == 5 || i.cond == 4 || i.cond == 12 || i.cond == 14 || i.cond == 2 || i.cond == 6))
+    }
+}
+
+fn hex(v: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(v, 1, .Lower); b.to_str() ?? "" }
+
+/// A whole expression. The marks of the steps that worked are in `out`, also when one fails.
+pub fn Ground.run(g: Ground, steps: [Step], mut out: Vec<Mark>, until: u64) needs { std.tasks.Tasks } fails { BadStep, Late } {
+    out.clear()
+    let at: u32 = 0
+    for s in steps { let m = g.step(s, at, until)?; out.push(m); at = m.rva }
+}
+
+// Expressions as text.
+
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    for c in b { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"), '\t' => out.push_str("\\t"), '\r' => out.push_str("\\r"), _ => out.push_byte(c) } }
+    out.push_byte('"')
+}
+
+fn put_index(mut out: std.bytes.Bytes, first: bool, i: u64) { if i > 0 { if !first { out.push_str(", ") }; out.push_u64(i) } }
+
+/// Append a step as a script has it.
+pub fn Step.show(s: Step, mut out: std.bytes.Bytes) {
+    out.push_byte('.')
+    out.push_str(s.name())
+    out.push_byte('(')
+    match s {
+        .StringAnchor { text, index } => { put_text(mut out, text); put_index(mut out, false, index) }
+        .SigAnchor { pattern, index } | .ScanFrom { pattern, index } => { out.push_byte('"'); pattern.show(mut out); out.push_byte('"'); put_index(mut out, false, index) }
+        .ScanInFunction { pattern } => { out.push_byte('"'); pattern.show(mut out); out.push_byte('"') }
+        .RvaAnchor { rva } => { out.push_str("0x"); out.push_hex(rva.to_u64(), 1, .Lower) }
+        .ReferenceTo { index } | .DataRef { index } => put_index(mut out, true, index)
+        .Snap { what: _, index } => put_index(mut out, true, index)
+        .Slot { index } => out.push_u64(index)
+        .Offset { by } => out.push_i64(by)
+        _ => {}
+    }
+    out.push_byte(')')
+}
+
+pub fn Step.name(s: Step) -> str {
+    match s {
+        .StringAnchor { .. } => "stringAnchor", .SigAnchor { .. } => "sigAnchor", .RvaAnchor { .. } => "rvaAnchor", .FunctionStart => "functionStart"
+        .ReferenceTo { .. } => "referenceTo", .ScanFrom { .. } => "scanFrom", .ScanInFunction { .. } => "scanInFunction", .Follow => "follow"
+        .Snap { what, index: _ } => match what { .Call => "call", .Jump => "jump", .AnyJump => "anyJump", .Jnz => "jnz", .Jz => "jz", .Lea => "lea" }
+        .DataRef { .. } => "dataRef", .Deref => "deref", .Slot { .. } => "slot", .Offset { .. } => "offset"
+    }
+}
+
+/// What stands between the brackets of one step.
+struct Given { texts: Vec<str>, numbers: Vec<i64> }
+
+/// Read an expression, with or without `newResolver("...")` in front.
+pub fn parse_steps(s: str) -> Vec<Step> fails { BadStep } {
+    let d: [u8] = s
+    let out: Vec<Step> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '.' || c == ';' { i += 1; continue }
+        let from = i
+        while i < d.len() && ((d[i] | 32) >= 'a' && (d[i] | 32) <= 'z') { i += 1 }
+        let name = s[from..i].clone()
+        while i < d.len() && (d[i] == ' ' || d[i] == '\n') { i += 1 }
+        if name.is_empty() || i >= d.len() || d[i] != '(' { fail wrong("character ${i + 1}: a step looks like .functionStart() or .stringAnchor(\"text\")") }
+        i += 1
+        let g = Given { texts: [], numbers: [] }
+        arguments(d, mut i, mut g)?
+        if name == "newResolver" { continue }
+        if out.len() >= 64 { fail wrong("an expression has at most 64 steps") }
+        out.push(step_of(name, g)?)
+    }
+    if out.is_empty() { fail wrong("an expression has at least one step, such as .stringAnchor(\"text\")") }
+    match out[0] { .StringAnchor { .. } | .SigAnchor { .. } | .RvaAnchor { .. } => {}, _ => { fail wrong("the first step has to be .stringAnchor, .sigAnchor or .rvaAnchor") } }
+    out
+}
+
+fn arguments(d: [u8], mut i: u64, mut g: Given) fails { BadStep } {
+    while i < d.len() {
+        let c = d[i]
+        if c == ')' { i += 1; return }
+        if c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '"' {
+            let b = std.bytes.Bytes.new()
+            i += 1
+            loop {
+                if i >= d.len() { fail wrong("a text without an end") }
+                if d[i] == '"' { i += 1; break }
+                if d[i] != '\\' { b.push_byte(d[i]); i += 1; continue }
+                if i + 1 >= d.len() { fail wrong("a text without an end") }
+                match d[i + 1] {
+                    'n' => b.push_byte('\n'), 't' => b.push_byte('\t'), 'r' => b.push_byte('\r'), '0' => b.push_byte(0)
+                    'x' => {
+                        if i + 3 >= d.len() || digit(d[i + 2]) == 255 || digit(d[i + 3]) == 255 { fail wrong("\\x wants two hexadecimal digits") }
+                        b.push_byte(digit(d[i + 2]) << 4 | digit(d[i + 3]))
+                        i += 2
+                    }
+                    x => b.push_byte(x)
+                }
+                i += 2
+            }
+            g.texts.push(b.to_str() ?? { fail wrong("a text that is no UTF-8") })
+            continue
+        }
+        let minus = c == '-'
+        if minus { i += 1 }
+        let from = i
+        while i < d.len() && (digit(d[i]) != 255 || d[i] == 'x' || d[i] == 'X') { i += 1 }
+        let w = std.text.from_utf8_lossy(d[from..i])
+        let v: i64 = 0
+        if w.starts_with("0x") { for k in 2..w.len() { let x = digit(w.byte(k)); if x == 255 || v > 0xffffffff { fail wrong("`$w` is no number that fits") }; v = v * 16 + x.to_i64() } }
+        else { v = std.num.parse_i64(w) catch { _ => { fail wrong("character ${from + 1}: a text in quotes or a number is wanted here") } } }
+        if v > 0xffffffff { fail wrong("`$w` is too large") }
+        g.numbers.push(if minus { -v } else { v })
+    }
+    fail wrong("a step without its closing bracket")
+}
+
+fn step_of(name: str, g: Given) -> Step fails { BadStep } {
+    let n: i64 = if g.numbers.is_empty() { 0 } else { g.numbers[0] }
+    if n < 0 && name != "offset" { fail wrong(".$name takes no negative number") }
+    let index = n.to_u64()
+    if index > 0x100000 && (name == "referenceTo" || name == "scanFrom" || name == "slot") { fail wrong(".$name: the number is too large") }
+    if index > 1000 && name == "scanFrom" { fail wrong(".scanFrom takes a number up to 1000") }
+    let texts: u64 = match name { "stringAnchor" | "anchorString" | "sigAnchor" | "signatureAnchor" | "anchorSig" | "anchorSignature" | "scanFrom" | "scanInFunction" => 1, _ => 0 }
+    if g.texts.len() != texts { fail wrong(if texts == 1 { ".$name wants one text in quotes" } else { ".$name takes no text" }) }
+    let pattern = Pattern.new()
+    if texts == 1 && !(name == "stringAnchor" || name == "anchorString") { pattern = Pattern.parse(g.texts[0]) catch { BadPattern { why } => { fail wrong(why) } } }
+    match name {
+        "stringAnchor" | "anchorString" => { if g.texts[0].is_empty() || g.texts[0].len() > 4096 { fail wrong("a text of 1 to 4096 characters is wanted") }; .StringAnchor { text: g.texts[0].clone(), index } }
+        "sigAnchor" | "signatureAnchor" | "anchorSig" | "anchorSignature" => .SigAnchor { pattern: move pattern, index }
+        "rvaAnchor" | "anchorRva" => { if g.numbers.is_empty() { fail wrong(".rvaAnchor wants an address, counted from the image base") }; .RvaAnchor { rva: index.to_u32() } }
+        "functionStart" => .FunctionStart
+        "referenceTo" => .ReferenceTo { index }
+        "scanFrom" => .ScanFrom { pattern: move pattern, index }
+        "scanInFunction" => .ScanInFunction { pattern: move pattern }
+        "call" => .Snap { what: .Call, index }
+        "jump" => .Snap { what: .Jump, index }
+        "anyJump" => .Snap { what: .AnyJump, index }
+        "jnz" => .Snap { what: .Jnz, index }
+        "jz" => .Snap { what: .Jz, index }
+        "lea" => .Snap { what: .Lea, index }
+        "follow" => .Follow
+        "dataRef" => .DataRef { index }
+        "deref" => .Deref
+        "slot" => .Slot { index }
+        "offset" => .Offset { by: n }
+        _ => { fail wrong("no step .$name; there are stringAnchor sigAnchor rvaAnchor functionStart referenceTo scanFrom scanInFunction call jump anyJump jnz jz lea follow dataRef deref slot offset") }
+    }
+}

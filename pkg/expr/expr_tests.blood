@@ -1,0 +1,240 @@
+namespace expr
+
+priv const NIL: u32 = ir.NONE
+priv fn ram(offset: u64) -> ir.Addr { ir.Addr { space: 1, offset } }
+/// A function with `blocks` blocks of code.
+priv fn small(blocks: u64) -> ir.Fd {
+    let fd = ir.Fd.new()
+    fd.set_spaces([
+        ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+        ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+    ])
+    fd.unique_next = 0x1000
+    fd.addr = ram(0x100)
+    for i in 0..blocks {
+        let b = fd.new_block_basic(fd.flow)
+        fd.set_basic_block_range(b, ram(0x100 + 16 * i), ram(0x10f + 16 * i))
+    }
+    move fd
+}
+priv fn block(fd: ir.Fd, i: u64) -> u32 { fd.blocks[fd.flow].parts[i] }
+/// An input of the function.
+priv fn param(mut fd: ir.Fd, size: u32, at: u64) -> u32 fails { ir.Lowlevel } { let v = fd.new_varnode(size, ram(at))?; fd.set_input_varnode(v)? }
+/// An op at the end of the first block, with a new temporary of `size` bytes as output.
+priv fn add_op(mut fd: ir.Fd, code: u8, size: u32, inputs: [u32]) -> u32 fails { ir.Lowlevel } { let bl = block(fd, 0); add_to(mut fd, bl, code, size, inputs)? }
+priv fn add_to(mut fd: ir.Fd, bl: u32, code: u8, size: u32, inputs: [u32]) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(inputs.len(), fd.get_start(bl))
+    fd.op_set_opcode(op, code)
+    if size > 0 { let _ = fd.new_unique_out(size, op)? }
+    for i in 0..inputs.len() { fd.op_set_input(op, inputs[i], i)? }
+    fd.op_insert_end(op, bl)
+    if size > 0 { fd.ops[op].out } else { op }
+}
+
+test "two values are equal if the same operation makes them from equal inputs, in either order if that does not matter" {
+    let fd = small(1)
+    let x = param(mut fd, 4, 8)?
+    let y = param(mut fd, 4, 16)?
+    let a = add_op(mut fd, ir.opc.INT_ADD, 4, [x, y])?
+    let b = add_op(mut fd, ir.opc.INT_ADD, 4, [y, x])?
+    let c = add_op(mut fd, ir.opc.INT_SUB, 4, [x, y])?
+    let d = add_op(mut fd, ir.opc.INT_SUB, 4, [y, x])?
+    assert functional_equality(fd, a, b) && !functional_equality(fd, c, d)
+    let m = functional_equality_level(fd, c, d)
+    assert m.level == 2 && m.a[0] == x && m.b[0] == y && m.a[1] == y && m.b[1] == x
+    // A shared input leaves one question.
+    let e = add_op(mut fd, ir.opc.INT_ADD, 4, [a, x])?
+    let f = add_op(mut fd, ir.opc.INT_ADD, 4, [x, c])?
+    let n = functional_equality_level(fd, e, f)
+    assert n.level == 1 && n.a[0] == a && n.b[0] == c
+}
+
+test "x < 5 and 4 < x are opposites, but not where the constant wraps" {
+    let fd = small(1)
+    let x = param(mut fd, 1, 8)?
+    // The original adds 1 to the lower constant without cutting it to its size, and so misses `x < 0` beside `-1 < x`.
+    let pair = [(ir.opc.INT_LESS, 5u64, true), (ir.opc.INT_LESS, 0, false), (ir.opc.INT_SLESS, 0x81, true), (ir.opc.INT_SLESS, 0x80, false), (ir.opc.INT_SLESS, 0, false)]
+    for p in pair {
+        let high = fd.new_constant(1, p.1)
+        let low = fd.new_constant(1, p.1.wrapping_sub(1) & 0xff)
+        let a = add_op(mut fd, p.0, 1, [x, high])?
+        let b = add_op(mut fd, p.0, 1, [low, x])?
+        assert boolean_match(fd, a, b, 0) == (if p.2 { Correlation.Complementary } else { Correlation.Uncorrelated })
+        let n = add_op(mut fd, ir.opc.BOOL_NEGATE, 1, [b])?
+        assert boolean_match(fd, a, n, 0) == (if p.2 { Correlation.Same } else { Correlation.Uncorrelated })
+    }
+}
+
+test "terms of a sum are sorted by address, constants last" {
+    let fd = small(1)
+    let x = param(mut fd, 4, 8)?
+    let y = param(mut fd, 4, 16)?
+    let nine = fd.new_constant(4, 9)
+    let three = fd.new_constant(4, 3)
+    let a = add_op(mut fd, ir.opc.INT_ADD, 4, [nine, y])?
+    let scaled = add_op(mut fd, ir.opc.INT_MULT, 4, [x, three])?
+    let sum = add_op(mut fd, ir.opc.INT_ADD, 4, [a, scaled])?
+    let t = TermOrder {}
+    t.collect(fd, fd.vars[sum].def)
+    t.sort(fd)
+    assert t.terms.len() == 3 && t.terms[0].vn == scaled && t.terms[1].vn == y && t.terms[2].vn == nine
+}
+
+/// `for (i = 0; i < 10; i += 1) use(i)`: gives `i`, `i + 1` and the use.
+priv fn counting(mut fd: ir.Fd) -> (u32, u32, u32) fails { ir.Lowlevel } {
+    // Positions change when the graph is sorted.
+    let b = [block(fd, 0), block(fd, 1), block(fd, 2), block(fd, 3)]
+    for e in [(0u64, 1u64), (1, 3), (1, 2), (2, 1)] { fd.add_edge(b[e.0], b[e.1]) }
+    fd.set_start_block(fd.flow, b[0])
+    fd.structure_reset()?
+    let nothing = fd.new_constant(4, 0)
+    let zero = add_to(mut fd, b[0], ir.opc.COPY, 4, [nothing])?
+    let i = add_to(mut fd, b[1], ir.opc.MULTIEQUAL, 4, [zero, zero])?
+    let ten = fd.new_constant(4, 10)
+    let less = add_to(mut fd, b[1], ir.opc.INT_LESS, 1, [i, ten])?
+    let to = fd.new_code_ref(ram(0x120))
+    let _ = add_to(mut fd, b[1], ir.opc.CBRANCH, 0, [to, less])?
+    let use = add_to(mut fd, b[2], ir.opc.INT_NEGATE, 4, [i])?
+    let one = fd.new_constant(4, 1)
+    let next = add_to(mut fd, b[2], ir.opc.INT_ADD, 4, [i, one])?
+    fd.op_set_input(fd.vars[i].def, next, 1)?
+    (i, next, fd.vars[use].def)
+}
+
+test "a counter is known to stay below the limit of its loop" {
+    let fd = small(4)
+    let (i, next, use) = counting(mut fd)?
+    let s = Solver {}
+    s.establish(fd, [i], [use], NIL, false)
+    s.solve(fd, 10000, WIDEN_FULL)
+    let at_use = s.reads[s.read_of(use)].range
+    assert at_use.left == 0 && at_use.right == 10
+    assert s.sets[s.set_of(i)].range.max() == 10 && s.sets[s.set_of(next)].range.left == 1
+    // As in the original, a constant that only a MULTIEQUAL reads starts nothing.
+    let plain = fd.new_constant(4, 0)
+    fd.op_set_input(fd.vars[i].def, plain, 0)?
+    s.establish(fd, [i], [use], NIL, false)
+    s.solve(fd, 10000, WIDEN_FULL)
+    assert s.iterations == 0 && s.reads[s.read_of(use)].range.empty
+}
+
+test "a varnode is found again by its hash" {
+    let fd = small(1)
+    let x = param(mut fd, 4, 8)?
+    let h = DynamicHash {}
+    let all: Vec<u32> = []
+    // Three copies nothing tells apart, and one that is read.
+    for i in 0..4u64 { let _ = i; all.push(add_op(mut fd, ir.opc.COPY, 4, [x])?) }
+    let _ = add_op(mut fd, ir.opc.INT_NEGATE, 4, [all[3]])?
+    for vn in all {
+        h.unique(fd, vn)
+        assert h.hash != 0 && num.hash_total(h.hash) == (if vn == all[3] { 1 } else { 3 })
+        let at = h.addr
+        let hash = h.hash
+        assert h.find_varnode(fd, at, hash) == vn
+    }
+}
+
+test "a union read as floating point means its floating point field" {
+    let fd = small(1)
+    let int = fd.types.base(4, types.TYPE_INT)
+    let float = fd.types.base(4, types.TYPE_FLOAT)
+    let u = fd.types.r#union("both")?
+    fd.types.set_union_fields(u, [types.Field { name: "i", ty: int }, types.Field { name: "f", ty: float }], 4, 4, 0)?
+    let x = param(mut fd, 4, 8)?
+    let _ = fd.update_type(x, u)
+    let y = add_op(mut fd, ir.opc.FLOAT_ADD, 4, [x, x])?
+    let z = add_op(mut fd, ir.opc.INT_MULT, 4, [x, x])?
+    let w = UnionWork {}
+    let env = ir.Env.blank()
+    assert resolve_in_flow(mut fd, env, mut w, u, fd.vars[y].def, 0)? == float
+    // The choice is kept, for this edge only, and a locked one wins.
+    assert fd.read_type(x, fd.vars[y].def) == float && fd.read_type(x, fd.vars[z].def) == u
+    let c = make_choice(mut fd, u, 0)
+    c.lock = true
+    assert set_union_choice(mut fd, u, fd.vars[z].def, 0, c)
+    force_union_choice(mut fd, u, 1, fd.vars[z].def, 0)
+    assert fd.read_type(x, fd.vars[z].def) == int
+    // Trying the fields again allocates nothing.
+    let low = fd.new_constant(4, 0)
+    let part = add_op(mut fd, ir.opc.SUBPIECE, 2, [x, low])?
+    let before: u64 = 0
+    for round in 0..5 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for vn in [y, z, part] { let _ = w.score(mut fd, env, u, fd.vars[vn].def, 0)? }
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "nothing is allocated once warm" {
+    let fd = small(4)
+    let (i, next, use) = counting(mut fd)?
+    let s = Solver {}
+    let h = DynamicHash {}
+    let t = TermOrder {}
+    let before: u64 = 0
+    // Two lists change places in `unique`, so both have room only after the second round.
+    for round in 0..5 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        s.establish(fd, [i], [use], NIL, false)
+        s.solve(fd, 10000, WIDEN_NONE)
+        h.unique(fd, next)
+        t.collect(fd, fd.vars[next].def)
+        t.sort(fd)
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a constant that is shifted is written as a long up to the size at which C makes it one by itself" {
+    // CastStrategy::markExplicitLongSize with an int of 4 bytes: the highest bit set may be up to 31, for a negative number up to 30 of its complement.
+    let fd = small(1)
+    fd.types.sizes.int = 4
+    let by = param(mut fd, 1, 8)?
+    let signed = fd.types.base(8, types.TYPE_INT)
+    let unsigned = fd.types.base(8, types.TYPE_UINT)
+    let cases = [(0u64, unsigned, true), (1, unsigned, true), (0x8000_0000, unsigned, true), (0xffff_ffff, unsigned, true), (0x1_0000_0000, unsigned, false),
+        (0x8000_0000, signed, true), (0x1_0000_0000, signed, false),
+        (0xffff_ffff_8000_0000, signed, true), (0xffff_ffff_7fff_ffff, signed, false), (0xffff_ffff_ffff_ffff, signed, true), (0xffff_ffff_8000_0000, unsigned, false)]
+    let ops: Vec<u32> = []
+    for c in cases {
+        let k = fd.new_constant(8, c.0)
+        let _ = fd.update_type(k, c.1)
+        ops.push(fd.vars[add_op(mut fd, ir.opc.INT_LEFT, 8, [k, by])?].def)
+    }
+    // A number of the size of an int never is.
+    let k = fd.new_constant(4, 1)
+    let _ = fd.update_type(k, fd.types.base(4, types.TYPE_INT))
+    let short = fd.vars[add_op(mut fd, ir.opc.INT_LEFT, 4, [k, by])?].def
+    fd.set_high_level()
+    for i in 0..cases.len() { assert mark_long(mut fd, ops[i], 0) == cases[i].2 && !mark_long(mut fd, ops[i], 1) }
+    assert !mark_long(mut fd, short, 0)
+}
+
+test "the address of a variable that holds a pointer to a pointer is no pointer to that, unless somebody stated its type" {
+    let fd = small(1)
+    let env = ir.Env.blank()
+    let none = proto.Loc {}
+    env.arch.machine.add_space(0, proto.Space { name: "const", kind: .Constant, addr_size: 8, highest: std.u64.MAX, base: none, base_full: none })?
+    env.arch.machine.add_space(1, proto.Space { name: "ram", kind: .Processor, flags: proto.ADDRESSABLE_ALL, addr_size: 8, highest: std.u64.MAX, delay: 1, base: none, base_full: none })?
+    let letter = fd.types.base(1, types.TYPE_UINT)
+    let one = fd.types.pointer(8, letter, 1)
+    let two = fd.types.pointer(8, one, 1)
+    let scope = fd.types.spacebase(1, 0)
+    let all = fd.syms.add_scope(fd.base, 0, "", ir.NONE, .Nobody)?
+    fd.syms.add_range(fd.base, all, 1, 0, std.u64.MAX)
+    let entries: Vec<u32> = []
+    for x in [("text", one, 0x3000u64), ("list", two, 0x3010)] { entries.push(fd.syms.add_symbol(fd.base, env.arch, env.arch.joins, fd.types, all, x.0, x.1, proto.Addr { space: 1, offset: x.2 }, proto.Addr {})?) }
+    // `char *text`: its address is a `char **`.
+    let to_text = fd.types.pointer(8, one, 1)
+    assert level_address(mut fd, to_text, scope, 0x3000) == to_text
+    let to_list = fd.types.pointer(8, two, 1)
+    let word = fd.types.base(8, types.TYPE_UNKNOWN)
+    let some = fd.types.pointer(8, word, 1)
+    let less = fd.types.pointer(8, some, 1)
+    assert level_address(mut fd, to_list, scope, 0x3010) == less
+    let y = fd.syms.entry(fd.base, entries[1]).symbol
+    fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.TYPELOCK)
+    assert level_address(mut fd, to_list, scope, 0x3010) == to_list
+}

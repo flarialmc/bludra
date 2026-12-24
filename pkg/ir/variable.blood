@@ -1,0 +1,314 @@
+namespace ir
+
+// What a HighVariable knows of itself: flags, symbol, and the member that names it. All of it is worked out when somebody asks
+// and forgotten when a member changes. Ported from variable.cc. `h` is an index into `fd.highs`, as `fd.high(vn)` gives.
+// Types are in high.blood; covers, groups and merging in pkg/merge.
+
+// ---- The symbol table, as far as variables read it
+
+/// What a variable needs of a map entry.
+@derive(Copy)
+priv struct EntryFacts { symbol: u32, dynamic: bool, at: Addr, offset: i32, piece: bool }
+priv fn Fd.entry_facts(fd: Fd, entry: u32) -> EntryFacts {
+    let e = fd.syms.entry(fd.base, entry)
+    EntryFacts { symbol: e.symbol, dynamic: e.is_dynamic(), at: addr_of(e.addr()), offset: e.piece_at, piece: e.piece }
+}
+/// Type and category of a symbol. Category 1 is an equate.
+priv fn Fd.symbol_facts(fd: Fd, symbol: u32) -> (u32, i32) { (fd.syms.symbol(fd.base, symbol).ty, fd.syms.symbol(fd.base, symbol).category) }
+
+/// `Funcdata::issueDatatypeWarning`: what the types say about one of them goes to the head of the function.
+fn Fd.type_warning(mut fd: Fd, ty: u32) {
+    let text = fd.types.warning(ty)
+    if text.len() > 0 { fd.warning_header(text) }
+}
+
+// ---- Flags
+
+/// `HighVariable::updateFlags`.
+pub fn Fd.update_high_flags(mut fd: Fd, h: u32) {
+    if (fd.highs[h].highflags & hf.FLAGSDIRTY) == 0 { return }
+    let fl: u32 = 0
+    for vn in fd.highs[h].vars { fl |= fd.vars[vn].flags }
+    let keep = vf.MARK | vf.TYPELOCK
+    fd.highs[h].flags = (fd.highs[h].flags & keep) | (fl & ~(keep | vf.DIRECTWRITE))
+    fd.highs[h].highflags &= ~hf.FLAGSDIRTY
+}
+/// Flags of all members together. `vf.TYPELOCK` is only right after `high_type`, and `vf.MARK` is the variable's own.
+@inline
+pub fn Fd.high_flags(mut fd: Fd, h: u32) -> u32 {
+    if (fd.highs[h].highflags & hf.FLAGSDIRTY) != 0 { fd.update_high_flags(h) }
+    fd.highs[h].flags
+}
+/// Whether a member has one of these flags: `isPersist`, `isAddrTied`, `isInput` and the like.
+@inline
+pub fn Fd.high_is(mut fd: Fd, h: u32, fl: u32) -> bool { (fd.high_flags(h) & fl) != 0 }
+/// `HighVariable::hasCover`.
+@inline
+pub fn Fd.high_has_cover(mut fd: Fd, h: u32) -> bool { (fd.high_flags(h) & (vf.CONSTANT | vf.ANNOTATION | vf.INSERT)) == vf.INSERT }
+/// `HighVariable::isExtraOut`.
+@inline
+pub fn Fd.high_is_extra_out(mut fd: Fd, h: u32) -> bool { (fd.high_flags(h) & (vf.INDIRECT_CREATION | vf.ADDRTIED)) == vf.INDIRECT_CREATION }
+/// `HighVariable::isTypeLock`.
+@inline
+pub fn Fd.high_is_type_lock(mut fd: Fd, h: u32) -> bool {
+    if (fd.highs[h].highflags & hf.TYPEDIRTY) != 0 { fd.update_high_type(h) }
+    (fd.highs[h].flags & vf.TYPELOCK) != 0
+}
+@inline
+pub fn Fd.high_is_mark(fd: Fd, h: u32) -> bool { (fd.highs[h].flags & vf.MARK) != 0 }
+@inline
+pub fn Fd.high_set_mark(mut fd: Fd, h: u32) { fd.highs[h].flags |= vf.MARK }
+@inline
+pub fn Fd.high_clear_mark(mut fd: Fd, h: u32) { fd.highs[h].flags &= ~vf.MARK }
+
+/// The first member that is tied to its address: `getTiedVarnode`.
+pub fn Fd.high_tied(fd: Fd, h: u32) -> u32 fails { Lowlevel } {
+    for vn in fd.highs[h].vars { if fd.vars[vn].is_addr_tied() { return vn } }
+    fail Lowlevel { why: "Could not find address-tied varnode" }
+}
+/// The member that is an input of the function: `getInputVarnode`.
+pub fn Fd.high_input(fd: Fd, h: u32) -> u32 fails { Lowlevel } {
+    for vn in fd.highs[h].vars { if fd.vars[vn].is_input() { return vn } }
+    fail Lowlevel { why: "Could not find input varnode" }
+}
+/// Whether two variables are pieces of the same bigger one: `isSameGroup`.
+pub fn Fd.same_group(fd: Fd, a: u32, b: u32) -> bool {
+    let p = fd.highs[a].piece
+    let q = fd.highs[b].piece
+    p != NONE && q != NONE && fd.merge.pieces[p].group == fd.merge.pieces[q].group
+}
+
+// ---- Symbol
+
+/// Where the byte `skip` past `a` falls in a range that can be in the join space, or -1. `Address::overlapJoin`.
+/// Fails for a place in the join space without a record.
+pub fn Fd.addr_overlap_join(fd: Fd, a: Addr, skip: i32, b: Addr, size: u32) -> i32 fails { Lowlevel } {
+    if fd.space_kind(b.space) != sk.JOIN { return if a.space == b.space { fd.addr_overlap(a, skip, b, size) } else { -1 } }
+    let at = a
+    if a.space == b.space { at = fd.join_byte(a.offset, skip)? } else {
+        if fd.space_kind(a.space) == sk.CONSTANT { return -1 }
+        at.offset = fd.wrap(a.space, a.offset.wrapping_add(skip.to_i64().to_u64()))
+    }
+    let pieces = fd.join_pieces(b.offset)?
+    let n = pieces.len()
+    let sum: u32 = 0
+    for k in 0..n {
+        let p = pieces[if fd.is_big_endian(b.space) { k } else { n - 1 - k }]
+        if p.space == at.space && at.offset >= p.offset && at.offset - p.offset <= (p.size - 1).to_u64() {
+            let r = (at.offset - p.offset).to_u32() + sum
+            return if r >= size { -1 } else { r.to_i32() }
+        }
+        sum += p.size
+    }
+    -1
+}
+priv fn Fd.join_pieces(fd: Fd, offset: u64) -> [proto.Loc] fails { Lowlevel } {
+    let j = try { fd.storage.joins.find(offset)? } catch { proto.Bad { .. } => { fail Lowlevel { why: "Unlinked join address" } } }
+    fd.storage.joins.of(j)
+}
+/// The place of a byte of a join record: `JoinRecord::getEquivalentAddress`.
+priv fn Fd.join_byte(fd: Fd, offset: u64, skip: i32) -> Addr fails { Lowlevel } {
+    if skip < 0 { return Addr {} }
+    let pieces = fd.join_pieces(offset)?
+    let n = pieces.len()
+    let left = skip.to_u32()
+    for k in 0..n {
+        let p = pieces[if fd.is_big_endian(pieces[0].space) { k } else { n - 1 - k }]
+        if left < p.size { return Addr { space: p.space, offset: p.offset + left.to_u64() } }
+        left -= p.size
+    }
+    Addr {}
+}
+/// `Varnode::overlapJoin`: position of the least significant byte of `vn` within `other`, or -1.
+pub fn Fd.overlap_join(fd: Fd, vn: u32, other: u32) -> i32 fails { Lowlevel } {
+    let v = fd.v(vn)
+    let o = fd.v(other)
+    if !fd.is_big_endian(v.space) { return fd.addr_overlap_join(v.at(fd), 0, o.at(fd), o.size)? }
+    let over = fd.addr_overlap_join(v.at(fd), v.size.to_i32() - 1, o.at(fd), o.size)?
+    if over != -1 { o.size.to_i32() - 1 - over } else { -1 }
+}
+
+/// Take the symbol of member `vn`, which has one. `HighVariable::setSymbol`.
+pub fn Fd.set_high_symbol(mut fd: Fd, h: u32, vn: u32) fails { Lowlevel } {
+    let e = fd.entry_facts(fd.var_more[vn].symbol)
+    let had = fd.highs[h].symbol
+    if had != NONE && had != e.symbol && (fd.highs[h].highflags & hf.SYMBOLDIRTY) == 0 { fail Lowlevel { why: "Symbols assigned to the same variable" } }
+    fd.highs[h].symbol = e.symbol
+    let v = fd.vars[vn]
+    let (ty, category) = fd.symbol_facts(e.symbol)
+    let size = fd.types.at(ty).size
+    let p = fd.highs[h].piece
+    let at: i32 = -1
+    if v.is_proto_partial() && p != NONE { at = fd.merge.pieces[p].offset + fd.merge.groups[fd.merge.pieces[p].group].symbol_offset }
+    // Dynamic symbols and equates stand for the whole variable, and so does an entry that fits exactly.
+    else if !e.dynamic && category != 1 && !(size == v.size.to_i32() && e.at == v.at(fd) && !e.piece) {
+        at = fd.addr_overlap_join(v.at(fd), 0, e.at, size.to_u32())? + e.offset
+    }
+    fd.highs[h].symbol_offset = at
+    let old = fd.highs[h].ty
+    if old != NONE && fd.types.at(old).meta == types.TYPE_PARTIALUNION { fd.highs[h].highflags |= hf.TYPEDIRTY }
+    fd.highs[h].highflags &= ~hf.SYMBOLDIRTY
+}
+/// The same for a varnode that is alone in its variable, or has the symbol already, where nothing can go wrong.
+fn Fd.take_symbol(mut fd: Fd, h: u32, vn: u32) { let _ = try fd.set_high_symbol(h, vn) }
+/// Attach a symbol that the constant in `h` is the address of. `HighVariable::setSymbolReference`.
+pub fn Fd.set_high_symbol_reference(mut fd: Fd, h: u32, symbol: u32, offset: i32) {
+    fd.highs[h].symbol = symbol
+    fd.highs[h].symbol_offset = offset
+    fd.highs[h].highflags &= ~hf.SYMBOLDIRTY
+}
+pub fn Fd.high_symbol_dirty(mut fd: Fd, h: u32) { fd.highs[h].highflags |= hf.SYMBOLDIRTY }
+/// `HighVariable::getSymbol`: the symbol's number or `NONE`. Its offset is in `fd.highs[h].symbol_offset`.
+@inline
+pub fn Fd.high_symbol(mut fd: Fd, h: u32) -> u32 fails { Lowlevel } {
+    if (fd.highs[h].highflags & hf.SYMBOLDIRTY) != 0 { fd.update_high_symbol(h)? }
+    fd.highs[h].symbol
+}
+priv fn Fd.update_high_symbol(mut fd: Fd, h: u32) fails { Lowlevel } {
+    fd.highs[h].highflags &= ~hf.SYMBOLDIRTY
+    fd.highs[h].symbol = NONE
+    for i in 0..fd.highs[h].vars.len() {
+        let vn = fd.highs[h].vars[i]
+        if fd.var_more[vn].symbol != NONE { fd.set_high_symbol(h, vn)?; return }
+    }
+}
+/// The map entry that ties the symbol to the variable, or `NONE`. `HighVariable::getSymbolEntry`.
+pub fn Fd.high_symbol_entry(fd: Fd, h: u32) -> u32 {
+    for vn in fd.highs[h].vars { let e = fd.var_more[vn].symbol; if e != NONE && fd.entry_facts(e).symbol == fd.highs[h].symbol { return e } }
+    NONE
+}
+/// Settle the type as the symbol, or its part, has it. `HighVariable::finalizeDatatype`.
+pub fn Fd.finalize_datatype(mut fd: Fd, h: u32) {
+    let s = fd.highs[h].symbol
+    if s == NONE { return }
+    let off = fd.highs[h].symbol_offset
+    let size = fd.vars[fd.highs[h].vars[0]].size.to_i32()
+    let (whole, _) = fd.symbol_facts(s)
+    let ty = fd.types.exact_piece(whole, if off < 0 { 0 } else { off }, size)
+    if ty == NONE || fd.types.at(ty).meta == types.TYPE_UNKNOWN { return }
+    let ty = fd.strip_high_type(h, ty)
+    // A part of a symbol, whose type no varnode need have.
+    fd.types.see(ty)
+    fd.highs[h].ty = ty
+    fd.highs[h].highflags |= hf.TYPE_FINALIZED
+}
+/// Tell the group of a piece where it lies in the symbol. `HighVariable::establishGroupSymbolOffset`.
+pub fn Fd.establish_group_symbol_offset(mut fd: Fd, h: u32) fails { Lowlevel } {
+    let p = fd.highs[h].piece
+    let off = fd.highs[h].symbol_offset
+    let at = (if off < 0 { 0 } else { off }) - fd.merge.pieces[p].offset
+    if at < 0 { fail Lowlevel { why: "Symbol offset is incompatible with VariableGroup" } }
+    let g = fd.merge.pieces[p].group
+    fd.merge.groups[g].symbol_offset = at
+}
+
+// ---- Name
+
+/// Whether the name of `b` is better than that of `a`. `HighVariable::compareName`.
+pub fn Fd.name_overrides(fd: Fd, a: u32, b: u32) -> bool {
+    let x = fd.vars[a]
+    let y = fd.vars[b]
+    if x.is_name_lock() { return false }
+    if y.is_name_lock() { return true }
+    if x.is_unaffected() != y.is_unaffected() { return y.is_unaffected() }
+    if x.is_persist() != y.is_persist() { return y.is_persist() }
+    if x.is_input() != y.is_input() { return y.is_input() }
+    if x.is_addr_tied() != y.is_addr_tied() { return y.is_addr_tied() }
+    if x.is_proto_partial() != y.is_proto_partial() { return y.is_proto_partial() }
+    let p = fd.space_kind(x.space) == sk.INTERNAL
+    if p != (fd.space_kind(y.space) == sk.INTERNAL) { return p }
+    if x.is_written() != y.is_written() { return y.is_written() }
+    x.is_written() && y.def < x.def
+}
+/// The member that names the variable. `HighVariable::getNameRepresentative`.
+pub fn Fd.name_representative(mut fd: Fd, h: u32) -> u32 {
+    if (fd.highs[h].highflags & hf.NAMEREPDIRTY) == 0 { return fd.highs[h].name_rep }
+    fd.highs[h].highflags &= ~hf.NAMEREPDIRTY
+    let rep = fd.highs[h].vars[0]
+    for vn in fd.highs[h].vars { if vn != rep && fd.name_overrides(rep, vn) { rep = vn } }
+    fd.highs[h].name_rep = rep
+    rep
+}
+/// `HighVariable::hasName`.
+pub fn Fd.high_has_name(mut fd: Fd, h: u32) -> bool fails { Lowlevel } {
+    let indirect_only = true
+    let many = fd.highs[h].vars.len() > 1
+    for vn in fd.highs[h].vars {
+        let v = fd.vars[vn]
+        if !v.has_cover() { if many { fail Lowlevel { why: "Non-coverable varnode has been merged" } }; return false }
+        if v.is_implied() { if many { fail Lowlevel { why: "Implied varnode has been merged" } }; return false }
+        if !v.is_indirect_only() { indirect_only = false }
+    }
+    if !fd.high_is(h, vf.UNAFFECTED) { return true }
+    if !fd.high_is(h, vf.INPUT) || indirect_only { return false }
+    let v = fd.vars[fd.high_input(h)?]
+    v.is_illegal_input() || !v.is_spacebase()
+}
+
+// ---- Expressions
+
+/// Mark the variables that the expression at `vn` reads, up to the first explicit ones, and add them to `list`. The result has 1
+/// for a call in it and 2 for a LOAD. `HighVariable::markExpression`; clear the marks with `high_clear_mark`.
+pub fn Fd.mark_expression(mut fd: Fd, vn: u32, mut list: Vec<u32>) -> u32 {
+    let h = fd.high(vn)
+    fd.high_set_mark(h)
+    list.push(h)
+    if !fd.vars[vn].is_written() { return 0 }
+    let found: u32 = 0
+    let path = std.mem.take(mut fd.work.pairs)
+    path.clear()
+    path.push((fd.vars[vn].def, 0))
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let (op, slot) = path[top]
+        if slot == 0 {
+            if fd.ops[op].is_call() { found |= 1 }
+            if fd.ops[op].code == opc.LOAD { found |= 2 }
+        }
+        if slot.to_u64() >= fd.num_input(op) { path.truncate(top); continue }
+        path[top] = (op, slot + 1)
+        let at = fd.input(op, slot.to_u64())
+        let v = fd.vars[at]
+        if v.is_annotation() { continue }
+        if v.is_explicit() {
+            let h = fd.high(at)
+            if !fd.high_is_mark(h) { fd.high_set_mark(h); list.push(h) }
+        } else if v.is_written() { path.push((v.def, 0)) }
+    }
+    fd.work.pairs = move path
+    found
+}
+/// Move `op` to after `last`, a later op of its block, unless an op between them reads or writes what it needs.
+/// `Funcdata::moveRespectingCover`.
+pub fn Fd.move_respecting_cover(mut fd: Fd, op: u32, last: u32) -> bool {
+    if op == last { return true }
+    if fd.ops[op].is_call() { return false }
+    let before = NONE
+    if fd.ops[op].code == opc.CAST {
+        // A CAST within an expression takes the op before it along.
+        let v = fd.vars[fd.input(op, 0)]
+        if !v.is_explicit() {
+            if !v.is_written() || fd.ops[v.def].is_call() || fd.previous_op(op) != v.def { return false }
+            before = v.def
+        }
+    }
+    let root = fd.ops[op].out
+    let list = std.mem.take(mut fd.work.a)
+    list.clear()
+    let found = fd.mark_expression(root, mut list)
+    let at = op
+    while at != last {
+        let next = fd.next_op(at)
+        let o = fd.ops[next]
+        if (o.code != opc.COPY && o.code != opc.CAST) || fd.input(next, 0) == root { break }
+        if fd.high_is_mark(fd.high(o.out)) || (found != 0 && fd.vars[o.out].is_addr_tied()) { break }
+        at = next
+    }
+    for h in list { fd.high_clear_mark(h) }
+    fd.work.a = move list
+    if at != last { return false }
+    fd.op_uninsert(op)
+    fd.op_insert_after(op, last)
+    if before != NONE { fd.op_uninsert(before); fd.op_insert_after(before, last) }
+    true
+}

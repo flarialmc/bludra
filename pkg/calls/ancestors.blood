@@ -1,0 +1,621 @@
+namespace calls
+
+// Whether a value looks as if it was put somewhere to be passed to a call, or to be returned: where it comes from
+// (AncestorRealistic), and whether anything else uses it (onlyOpUse, ancestorOpUse). Ported from funcdata_varnode.cc.
+
+/// Ghidra's AncestorRealistic::State: input `slot` of `op` on the way back from the trial.
+@derive(Copy)
+struct Step {
+    op: u32 = ir.NONE
+    slot: u32 = 0
+    /// `SOLID0`, `SOLID1`, `KILL`.
+    flags: u32 = 0
+    /// Bytes that SUBPIECEs on the way cut off.
+    offset: i32 = 0
+}
+priv const SOLID0: u32 = 1
+priv const SOLID1: u32 = 2
+priv const KILL: u32 = 4
+
+/// What to do next: go into a new node, or go back with what was found.
+@derive(Copy, Eq)
+enum Go { Enter, Success, Solid, Fail, FailKill }
+
+/// Ghidra's AncestorRealistic, and the queue of onlyOpUse.
+@derive(Default)
+pub struct Ancestors {
+    stack: Vec<Step> = []
+    marked: Vec<u32> = []
+    /// MULTIEQUALs on the current path.
+    depth: i32 = 0
+    allow_fail: bool = false
+    /// `onlyOpUse`: varnodes the value flows to.
+    queue: Vec<Flow> = []
+    /// What was found out about varnodes since `renew`, by number. Not in the original, which walks everything again.
+    notes: Vec<Note> = []
+    epoch: u32 = 0
+    /// Varnodes with a smaller number can have a note. The list grows when one is written.
+    most: u32 = 0
+    trail: Vec<u32> = []
+    alikes: Vec<Alike> = []
+    /// Calls that walks passed, one sorted list after another: the block in the upper half, `order` in the lower one.
+    passed: Vec<u64> = []
+    /// Walk the original's way as well, and fail if that gives something else. Then notes count from the first step on.
+    pub checking: bool = false
+    /// The ops of all calls in their order, for `call_of`, if `listed` is the present epoch.
+    call_ops: Vec<u32> = []
+    listed: u32 = 0
+    /// A walk asked for a trial of the same call that has a smaller number and has not been looked at. What it found is worth nothing.
+    early: bool = false
+    /// Trials of a call are not looked at in the order of their numbers, which is the original's. Until then all with greater numbers
+    /// had not been looked at.
+    jumping: bool = false
+    /// Lean mode has left something out that is still there in the original. Then the readers of a value cannot be counted.
+    pub careful: bool = false
+    /// `ir.Options.better.arguments`, or `imports`. See better.blood.
+    better: bool = false
+    /// A branch that depends on the value is no use of it: see `is_only_tested`.
+    tests: bool = false
+}
+/// A varnode the value flows to: what lies on the way, as `expr.PATH_*`, and which one it comes from, or `NONE`. `cut` if it was
+/// the high half of a PIECE, which a walk that has lost the low half does not follow.
+@derive(Copy)
+struct Flow { vn: u32, path: u32, from: u32 = ir.NONE, cut: bool = false }
+
+/// Good while `epoch` is the present one. `end`: where a chain of INDIRECTs back from here ends, or `NONE`. `fate`: what a walk
+/// forward finds from here on. For `PASSES`, `alike` says for which calls, and `state` with which flags on the way. `now`: the
+/// flags of the walk that is going on.
+@derive(Copy)
+struct Note { epoch: u32 = 0, end: u32 = ir.NONE, fate: u8 = UNKNOWN, state: u32 = 0, alike: u32 = 0, now: u32 = 0 }
+priv const UNKNOWN: u8 = 0
+/// Neither a call, a RETURN nor a use.
+priv const HARMLESS: u8 = 1
+/// Something that uses the value, whoever asks.
+priv const USED: u8 = 2
+/// Nothing but calls of the same function that take the value in the same place.
+priv const PASSES: u8 = 3
+/// Reads that a walk looks at before it is worth a note.
+priv const SHORT: u64 = 16
+/// The flags that decide where a walk goes.
+priv const STATE: u32 = expr.PATH_LSB_TRUNCATED | expr.PATH_CONCAT_HIGH
+
+/// Calls of one function (`entry`, or `target` for an indirect one) that take a value in one place, for which a walk only passed
+/// others of their kind: those in `passed[from..to]`. It holds for each of them that has none of these before it in its block.
+@derive(Copy)
+struct Alike { code: u8 = 0, entry: ir.Addr = ir.Addr {}, target: u32 = ir.NONE, at: proto.Addr = proto.Addr {}, from: u32 = 0, to: u32 = 0 }
+priv fn alike_of(fd: ir.Fd, main: u32, at: proto.Addr) -> Alike {
+    let code = fd.ops[main].code
+    if code == ir.opc.CALL { return Alike { code, entry: fd.calls[fd.get_call_specs(main)].entry, at } }
+    Alike { code, target: if code == ir.opc.CALLIND { fd.input(main, 0) } else { ir.NONE }, at }
+}
+@inline
+priv fn call_key(fd: ir.Fd, op: u32) -> u64 { (fd.ops[op].block.to_u64() << 32) | fd.ops[op].order.to_u64() }
+
+/// Forget the notes. To be called when a pass begins: a pass here changes only inputs of calls and RETURNs, which no note is
+/// about, but rules change everything. `epoch` 0 means to use none.
+fn Ancestors.renew(mut a: Ancestors, fd: ir.Fd) {
+    a.epoch = if a.epoch == std.u32.MAX { a.notes.clear(); 1 } else { a.epoch + 1 }
+    a.most = fd.num_vars()
+    a.alikes.clear()
+    a.passed.clear()
+}
+@inline
+priv fn Ancestors.note(a: Ancestors, vn: u32) -> Note { if vn < a.notes.len() && a.notes[vn].epoch == a.epoch { a.notes[vn] } else { Note {} } }
+@inline
+priv fn Ancestors.set_note(mut a: Ancestors, vn: u32, n: Note) {
+    if a.epoch == 0 || vn >= a.most { return }
+    if vn >= a.notes.len() { a.notes.reserve(a.most.to_u64() - a.notes.len()); while a.notes.len() < a.most { a.notes.push(Note {}) } }
+    a.notes[vn] = Note { epoch: a.epoch, ..n }
+}
+/// Whether the note `n` says that a walk for the call `main` passes everything from there on.
+priv fn Ancestors.is_passing_for(a: Ancestors, fd: ir.Fd, n: Note, main: u32, at: proto.Addr, path: u32) -> bool {
+    if n.fate != PASSES || n.state != path & STATE { return false }
+    let x = a.alikes[n.alike]
+    let me = alike_of(fd, main, at)
+    if x.code != me.code || x.at != me.at || x.target != me.target || (x.code == ir.opc.CALL && x.entry != me.entry) { return false }
+    // The first of them in the block of `main`.
+    let key = call_key(fd, main)
+    let lo = x.from.to_u64()
+    let hi = x.to.to_u64()
+    while lo < hi { let mid = (lo + hi) / 2; if a.passed[mid] < (key >> 32 << 32) { lo = mid + 1 } else { hi = mid } }
+    lo == x.to.to_u64() || a.passed[lo] >= key || a.passed[lo] >> 32 != key >> 32
+}
+priv fn Ancestors.set_fate(mut a: Ancestors, vn: u32, fate: u8) { let n = a.note(vn); n.fate = fate; a.set_note(vn, n) }
+
+/// Whether the place holds something that was moved there, and not a leftover. Sets flags of the trial. With `allow_fail`, a
+/// path that brings a leftover is excused if a condition can explain it.
+fn Ancestors.realistic(mut a: Ancestors, mut fd: ir.Fd, op: u32, slot: u32, mut t: proto.Trial, allow_fail: bool) -> bool fails { ir.Lowlevel } {
+    if !a.checking || a.epoch == 0 {
+        if is_computed(fd, fd.input(op, slot.to_u64())) { t.flags |= proto.ANCESTOR_REALISTIC | proto.ANCESTOR_SOLID; return true }
+        return a.climb(mut fd, op, slot, mut t, allow_fail)
+    }
+    let plain = t
+    let (now, had) = (a.epoch, a.climb(mut fd, op, slot, mut t, allow_fail))
+    a.epoch = 0
+    let should = a.climb(mut fd, op, slot, mut plain, allow_fail)
+    a.epoch = now
+    if had != should || t != plain { fail ir.Lowlevel { why: "check: a chain of INDIRECTs was not what it was" } }
+    if is_computed(fd, fd.input(op, slot.to_u64())) && !(had && t.has(proto.ANCESTOR_SOLID)) { fail ir.Lowlevel { why: "check: a value that was computed is not solid" } }
+    had
+}
+/// Whether an op has made the value that settles the question by itself. This is what `climb` finds then.
+@inline
+priv fn is_computed(fd: ir.Fd, vn: u32) -> bool {
+    let def = fd.vars[vn].def
+    if def == ir.NONE { return false }
+    match fd.ops[def].code { ir.opc.INDIRECT | ir.opc.SUBPIECE | ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.PIECE => false, _ => true }
+}
+priv fn Ancestors.climb(mut a: Ancestors, mut fd: ir.Fd, op: u32, slot: u32, mut t: proto.Trial, allow_fail: bool) -> bool {
+    a.stack.clear()
+    a.marked.clear()
+    a.depth = 0
+    a.allow_fail = allow_fail
+    // An input of the function itself has not been moved. When it is looked at again, it may be.
+    if fd.vars[fd.input(op, slot.to_u64())].is_input() && !t.has(proto.CONDEXE_EFFECT) { return false }
+    a.stack.push(Step { op, slot })
+    let go: Go = .Enter
+    while a.stack.len() > 0 { go = if go is .Enter { a.enter(mut fd, mut t) } else { a.leave(fd, mut t, go) } }
+    for vn in a.marked { fd.clear_mark(vn) }
+    if go is .Success { t.flags |= proto.ANCESTOR_REALISTIC; return true }
+    if go is .Solid { t.flags |= proto.ANCESTOR_REALISTIC | proto.ANCESTOR_SOLID; return true }
+    false
+}
+
+/// Whether a copy is only a step on the way: into a temporary, or incidental.
+@inline
+priv fn is_passing(fd: ir.Fd, op: u32) -> bool {
+    fd.space_kind(fd.vars[fd.ops[op].out].space) == ir.sk.INTERNAL || fd.op_is_incidental_copy(op) || fd.vars[fd.input(op, 0)].is_incidental_copy()
+}
+
+/// `enterNode`.
+priv fn Ancestors.enter(mut a: Ancestors, mut fd: ir.Fd, mut t: proto.Trial) -> Go {
+    let s = a.stack[a.stack.len() - 1]
+    let vn = fd.input(s.op, s.slot.to_u64())
+    let v = fd.vars[vn]
+    // The first path to get here has the answer.
+    if v.is_mark() { return .Success }
+    if !v.is_written() {
+        if v.is_input() {
+            if v.is_unaffected() { return .Fail }
+            if v.is_persist() { return .Success }
+            if !v.is_direct_write() { return .Fail }
+        }
+        return .Success
+    }
+    a.marked.push(vn)
+    fd.set_mark(vn)
+    let op = v.def
+    match fd.ops[op].code {
+        ir.opc.INDIRECT => {
+            if fd.ops[op].is_indirect_creation() {
+                t.flags |= proto.INDCREATE_FORMED
+                return if fd.vars[fd.input(op, 0)].is_indirect_zero() { .FailKill } else { .Success }
+            }
+            if !fd.ops[op].is_indirect_store() && (v.is_return_address() || t.has(proto.KILLED_BY_CALL)) { return .Fail }
+            if a.epoch == 0 || t.has(proto.KILLED_BY_CALL) { a.stack.push(Step { op }); return .Enter }
+            // Every call has an INDIRECT for a place on the stack: go to the end of the chain. Two paths that meet on it share
+            // its end, so marking that is as good as marking all of it.
+            let end = a.chain_end(fd, vn)
+            if end != vn {
+                if fd.vars[end].is_mark() { return .Success }
+                a.marked.push(end)
+                fd.set_mark(end)
+            }
+            a.stack.push(Step { op: fd.vars[end].def })
+            .Enter
+        }
+        ir.opc.SUBPIECE => {
+            let cut = fd.vars[fd.input(op, 1)].off(fd).to_i32()
+            if is_passing(fd, op) || fd.overlap(vn, fd.input(op, 0)) == cut {
+                a.stack.push(Step { op, offset: s.offset.wrapping_add(cut) })
+                return .Enter
+            }
+            let at = op
+            while at != ir.NONE && (fd.ops[at].code == ir.opc.COPY || fd.ops[at].code == ir.opc.SUBPIECE) {
+                let x = fd.vars[fd.input(at, 0)]
+                if !x.is_mark() && x.is_input() && (x.is_unaffected() || !x.is_direct_write()) { return .Fail }
+                at = x.def
+            }
+            .Solid
+        }
+        ir.opc.COPY => {
+            if is_passing(fd, op) || v.is_same_place(fd, fd.vars[fd.input(op, 0)]) { a.stack.push(Step { op }); return .Enter }
+            let at = op
+            let from = fd.input(op, 0)
+            loop {
+                let x = fd.vars[from]
+                if !x.is_mark() && x.is_input() && !x.is_direct_write() { return .Fail }
+                if fd.op_is_store_unmapped(at) { return .Fail }
+                at = x.def
+                if at == ir.NONE { break }
+                let code = fd.ops[at].code
+                if code == ir.opc.COPY || code == ir.opc.SUBPIECE { from = fd.input(at, 0) } else { if code == ir.opc.PIECE { from = fd.input(at, 1) } else { break } }
+            }
+            .Solid
+        }
+        ir.opc.MULTIEQUAL => { a.depth += 1; a.stack.push(Step { op }); .Enter }
+        ir.opc.PIECE => {
+            if v.size.to_i32() > t.size {
+                // A SUBPIECE on the way took one half of this.
+                let hi = fd.vars[fd.input(op, 0)].size.to_i32()
+                let lo = fd.vars[fd.input(op, 1)].size.to_i32()
+                if s.offset == 0 && lo <= t.size { a.stack.push(Step { op, slot: 1 }); return .Enter }
+                if s.offset == lo && hi <= t.size { a.stack.push(Step { op }); return .Enter }
+                if fd.space_kind(v.space) != ir.sk.SPACEBASE { return .Fail }
+            }
+            .Solid
+        }
+        _ => .Solid,
+    }
+}
+
+/// The last varnode of the chain of INDIRECTs back from `vn` that `enter` just passes through if calls do not kill the place.
+priv fn Ancestors.chain_end(mut a: Ancestors, fd: ir.Fd, vn: u32) -> u32 {
+    a.trail.clear()
+    let at = vn
+    let short: u64 = if a.checking { 0 } else { 4 }
+    loop {
+        // Short chains do without notes, see SHORT.
+        if a.trail.len() >= short { let n = a.note(at); if n.end != ir.NONE { at = n.end; break } }
+        let next = fd.input(fd.vars[at].def, 0)
+        let x = fd.vars[next]
+        if !x.is_written() || fd.ops[x.def].code != ir.opc.INDIRECT || fd.ops[x.def].is_indirect_creation() { break }
+        if !fd.ops[x.def].is_indirect_store() && x.is_return_address() { break }
+        a.trail.push(at)
+        at = next
+    }
+    for i in short..a.trail.len() { let x = a.trail[i]; let n = a.note(x); n.end = at; a.set_note(x, n) }
+    at
+}
+
+/// `uponPop`.
+priv fn Ancestors.leave(mut a: Ancestors, fd: ir.Fd, mut t: proto.Trial, go: Go) -> Go {
+    let top = a.stack.len() - 1
+    let s = a.stack[top]
+    if fd.ops[s.op].code != ir.opc.MULTIEQUAL { a.stack.truncate(top); return go }
+    if go is .Fail { a.depth -= 1; a.stack.truncate(top); return .Fail }
+    let n = fd.num_input(s.op)
+    if go is .Solid && a.depth == 1 && n == 2 { a.stack[top - 1].flags |= if s.slot == 0 { SOLID0 } else { SOLID1 } } else { if go is .FailKill { a.stack[top - 1].flags |= KILL } }
+    a.stack[top].slot += 1
+    if a.stack[top].slot.to_u64() != n { return .Enter }
+    let seen = a.stack[top - 1].flags
+    a.depth -= 1
+    a.stack.truncate(top)
+    if seen & KILL == 0 { return .Success }
+    if seen & (SOLID0 | SOLID1) == 0 { return .FailKill }
+    // `checkConditionalExe`. The original asks the state of the MULTIEQUAL which side was solid, but that was noted in the one
+    // below, so the answer is always side 1.
+    let b = fd.blocks[fd.ops[s.op].block]
+    if !a.allow_fail || b.size_in() != 2 || fd.blocks[b.get_in(if s.flags & SOLID0 != 0 { 0 } else { 1 })].size_out() != 1 { return .Fail }
+    t.flags |= proto.CONDEXE_EFFECT
+    .Success
+}
+
+// ---- Whether something else uses the value
+
+/// `get_call_specs`. An indirect call does not say which one it is, and going through `fd.calls` for each is slow where there are many.
+priv fn Ancestors.call_of(mut a: Ancestors, fd: ir.Fd, op: u32) -> u32 {
+    if fd.ops[op].code == ir.opc.CALL || a.epoch == 0 { return fd.get_call_specs(op) }
+    if a.listed != a.epoch {
+        a.listed = a.epoch
+        a.call_ops.clear()
+        for i in 0..fd.calls.len() { a.call_ops.push(fd.calls[i].op) }
+    }
+    let i: u32 = 0
+    for x in a.call_ops { if x == op { return i }; i += 1 }
+    ir.NONE
+}
+/// Whether a second call may well take the same value too: `NO`, `ALIKE` if it calls the same function with it, or `MAYBE`, which
+/// can change with each trial that is checked. `checkCallDoubleUse`.
+priv const NO: u8 = 0
+priv const ALIKE: u8 = 1
+priv const MAYBE: u8 = 2
+priv const EARLY: u8 = 3
+/// `NO`, but only if the original has not more readers of the value than there are here.
+priv const DOUBT: u8 = 4
+priv fn Ancestors.double_use(mut a: Ancestors, fd: ir.Fd, main: u32, op: u32, vn: u32, path: u32, t: proto.Trial) -> u8 fails { ir.Lowlevel } {
+    let slot = fd.get_slot(op, vn).to_i32()
+    // The value is the address to call.
+    if slot <= 0 { return NO }
+    let k = a.call_of(fd, op)
+    if k == ir.NONE { fail ir.Lowlevel { why: "the original crashes: a call without a prototype" } }
+    let c = fd.calls[k]
+    let direct = fd.ops[main].code == ir.opc.CALL
+    if fd.ops[op].code == fd.ops[main].code && (if direct { fd.calls[fd.get_call_specs(main)].entry == c.entry } else { fd.input(op, 0) == fd.input(main, 0) }) {
+        // Copies may have been followed, so ask the trial for the original place.
+        if trial_at(c.input, slot)?.at == t.at && (fd.ops[op].block != fd.ops[main].block || fd.ops[main].order < fd.ops[op].order) { return ALIKE }
+    }
+    if !c.input_active { return NO }
+    let other = trial_at(c.input, slot)?
+    if op == main && a.jumping {
+        let i = c.input.for_input(slot)
+        let me = c.input.for_input(t.slot)
+        if i > me { other.flags &= ~proto.CHECKED } else if i < me && !other.has(proto.CHECKED) { return EARLY }
+    }
+    if other.has(proto.CHECKED) { return if other.has(proto.ACTIVE) { NO } else { MAYBE } }
+    if !expr.is_alternate_path_valid(fd, vn, path) { MAYBE } else { if expr.is_counting_readers(path) { DOUBT } else { NO } }
+}
+/// `getTrialForInputVarnode`.
+priv fn trial_at(a: proto.Active, slot: i32) -> proto.Trial fails { ir.Lowlevel } {
+    let i = a.for_input(slot)
+    if i < 0 || i.to_u64() >= a.trials.len() { fail ir.Lowlevel { why: "the original reads a trial that does not exist" } }
+    a.trials[i.to_u64()]
+}
+
+/// What the direct readers alone say, which is mostly enough and costs little: 0 if one surely uses the value, 1 if there is none but
+/// `main`, otherwise `NONE`. In which order readers are looked at makes no difference to the answer.
+priv fn first_look(fd: ir.Fd, vn: u32, main: u32, slot: u64) -> u32 {
+    let res: u32 = 1
+    let left: u32 = 16
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if op == main { if fd.input(op, slot) != vn { res = ir.NONE }; continue }
+        match fd.ops[op].code {
+            ir.opc.BRANCH | ir.opc.CBRANCH | ir.opc.BRANCHIND | ir.opc.LOAD | ir.opc.STORE => return 0,
+            ir.opc.CALL | ir.opc.CALLIND | ir.opc.RETURN | ir.opc.PIECE => {}
+            _ => { let out = fd.ops[op].out; if out != ir.NONE && fd.vars[out].is_persist() { return 0 } }
+        }
+        res = ir.NONE
+        left -= 1
+        if left == 0 { break }
+    }
+    res
+}
+/// Whether nothing but the call or RETURN `main` seems to use the value. `onlyOpUse`.
+priv fn Ancestors.is_only_use(mut a: Ancestors, mut fd: ir.Fd, vn: u32, main: u32, t: proto.Trial, path: u32) -> bool fails { ir.Lowlevel } {
+    let first = if a.epoch != 0 && !a.better { first_look(fd, vn, main, t.slot.to_u64()) } else { ir.NONE }
+    if !a.checking || a.epoch == 0 { return if first != ir.NONE { first == 1 } else { a.look_forward(mut fd, vn, main, t, path)? } }
+    let now = a.epoch
+    let had = a.look_forward(mut fd, vn, main, t, path)?
+    a.epoch = 0
+    let plain = try a.look_forward(mut fd, vn, main, t, path)
+    // Also if that failed, or old notes would count again.
+    a.epoch = now
+    let should = plain?
+    if had != should { fail ir.Lowlevel { why: "check: a value was used in another way before" } }
+    if first != ir.NONE && (first == 1) != should { fail ir.Lowlevel { why: "check: the direct readers do not decide" } }
+    had
+}
+priv fn Ancestors.look_forward(mut a: Ancestors, mut fd: ir.Fd, vn: u32, main: u32, t: proto.Trial, path: u32) -> bool fails { ir.Lowlevel } {
+    let first = a.passed.len()
+    let res = try a.walk(mut fd, vn, main, t, path)
+    // Only `keep_fates` leaves something there.
+    if a.alikes.len() == 0 || a.alikes[a.alikes.len() - 1].to.to_u64() <= first { a.passed.truncate(first) }
+    let .Some(found) = res? else {
+        // The order in which places are reached matters here: go the original's way.
+        let now = a.epoch
+        a.epoch = 0
+        let plain = try a.walk(mut fd, vn, main, t, path)
+        a.epoch = now
+        return plain? ?? false
+    }
+    found
+}
+priv fn Ancestors.walk(mut a: Ancestors, mut fd: ir.Fd, vn: u32, main: u32, t: proto.Trial, path: u32) -> Option<bool> fails { ir.Lowlevel } {
+    a.queue.clear()
+    a.queue.push(Flow { vn, path })
+    fd.set_mark(vn)
+    let res = try a.follow_uses(mut fd, main, t)
+    for q in a.queue { fd.clear_mark(q.vn) }
+    res?
+}
+/// Something certainly uses entry `i` of the queue, and so everything on the way to it.
+priv fn Ancestors.note_used(mut a: Ancestors, i: u64) {
+    let k = i
+    loop {
+        let q = a.queue[k]
+        a.set_fate(q.vn, USED)
+        if q.cut || q.from == ir.NONE { return }
+        k = q.from.to_u64()
+    }
+}
+/// Whether an op reads the value in one place only. Of several the original sees the first, and which that is changes when the pass
+/// takes the value away from a trial that has been ruled out.
+priv fn takes_once(fd: ir.Fd, op: u32, vn: u32) -> bool {
+    let n: u64 = 0
+    for i in 0..fd.num_input(op) { if fd.input(op, i) == vn { n += 1 } }
+    n == 1
+}
+/// What a walk that found no other use has met, for the first varnode and for the rest.
+@derive(Copy)
+struct Met {
+    /// Something whose answer may be another one the next time.
+    open: bool = false
+    /// A call like `main`, or a place where the flags decide.
+    alike: bool = false
+}
+/// The original may have readers of a value that lean mode never made. Do the function again with them.
+@inline(never)
+priv fn Ancestors.doubt(a: Ancestors, mut fd: ir.Fd) -> Option<bool> fails { ir.Lowlevel } {
+    let _ = a.careful
+    fd.unsure = true
+    fail ir.Lowlevel { why: "lean: the original may count more readers" }
+}
+/// `None` if a note would have been needed that is for other flags.
+priv fn Ancestors.follow_uses(mut a: Ancestors, mut fd: ir.Fd, main: u32, t: proto.Trial) -> Option<bool> fails { ir.Lowlevel } {
+    let slot = t.slot.to_u64()
+    // Notes cost cache misses, so none is read or made before a walk has turned out long.
+    let keep = false
+    let met = [Met {}, Met {}]
+    // The walk came round a loop to where it began; it came somewhere twice with different flags.
+    let round = false
+    let mixed = false
+    // The kind of call whose notes were used.
+    let used = ir.NONE
+    // Where on the walk `main` itself takes the value.
+    let mine: u64 = 2
+    let steps: u64 = 0
+    let short = if a.checking { 1 } else { SHORT }
+    let i: u64 = 0
+    while i < a.queue.len() {
+        let (vn, base) = (a.queue[i].vn, a.queue[i].path)
+        let part: u64 = if i == 0 { 0 } else { 1 }
+        i += 1
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            steps += 1
+            if steps == short && a.epoch != 0 {
+                let q = a.queue[0]
+                let n = a.note(q.vn)
+                if n.fate == USED { return .Some(false) }
+                if n.fate == PASSES && a.is_passing_for(fd, n, main, t.at, q.path) { return .Some(true) }
+                keep = true
+                for k in 1..a.queue.len() { let x = a.queue[k]; a.set_state(x.vn, x.path & STATE) }
+            }
+            if op == main && fd.input(op, slot) == vn {
+                met[part].alike = true
+                mine = part
+                continue
+            }
+            if a.better && is_no_use(fd, op) { continue }
+            let o = fd.ops[op]
+            let path = base
+            let cut = false
+            match o.code {
+                ir.opc.CBRANCH if a.tests => continue,
+                ir.opc.BRANCH | ir.opc.CBRANCH | ir.opc.BRANCHIND | ir.opc.LOAD | ir.opc.STORE => { if keep { a.note_used(i - 1) }; return .Some(false) }
+                ir.opc.CALL | ir.opc.CALLIND => {
+                    let how = a.double_use(fd, main, op, vn, path, t)?
+                    if how == NO { return .Some(false) }
+                    if how == DOUBT { if a.careful { return a.doubt(mut fd)? }; return .Some(false) }
+                    if how == EARLY { a.early = true; return .Some(false) }
+                    if how == ALIKE && a.epoch != 0 && takes_once(fd, op, vn) { met[part].alike = true; a.passed.push(call_key(fd, op)) } else { met[part].open = true }
+                    continue
+                }
+                ir.opc.INDIRECT => path |= expr.PATH_INDIRECT_ALT,
+                ir.opc.COPY => if fd.space_kind(fd.vars[o.out].space) != ir.sk.INTERNAL && !fd.op_is_incidental_copy(op) && !fd.vars[vn].is_incidental_copy() { path |= expr.PATH_ACTION_ALT },
+                ir.opc.RETURN => {
+                    met[part].open = true
+                    if fd.ops[main].code == ir.opc.RETURN { if fd.input(op, slot) == vn { continue } } else {
+                        // While the return value is still being looked for, only a likely one counts.
+                        if fd.output_active && fd.input(op, 0) != vn && !expr.is_alternate_path_valid(fd, vn, path) { continue }
+                        if a.careful && fd.output_active && fd.input(op, 0) != vn && expr.is_counting_readers(path) { return a.doubt(mut fd)? }
+                    }
+                    return .Some(false)
+                }
+                ir.opc.MULTIEQUAL | ir.opc.INT_SEXT | ir.opc.INT_ZEXT | ir.opc.CAST => {}
+                ir.opc.PIECE => if fd.input(op, 0) == vn {
+                    // The low bytes were cut off and replaced.
+                    if path & expr.PATH_LSB_TRUNCATED != 0 { met[part].alike = true; continue }
+                    cut = true
+                    path |= expr.PATH_CONCAT_HIGH
+                },
+                ir.opc.SUBPIECE => if !fd.vars[fd.input(op, 1)].equals(fd, 0) && path & expr.PATH_CONCAT_HIGH == 0 { path |= expr.PATH_LSB_TRUNCATED },
+                _ => path |= expr.PATH_ACTION_ALT,
+            }
+            if o.out == ir.NONE { continue }
+            let out = fd.vars[o.out]
+            if out.is_persist() { if keep && !cut { a.note_used(i - 1) }; return .Some(false) }
+            if !keep {
+                if !out.is_mark() { a.queue.push(Flow { vn: o.out, path, from: (i - 1).to_u32(), cut }); fd.set_mark(o.out); continue }
+                if a.epoch == 0 { continue }
+                if o.out == a.queue[0].vn { round = true }
+                for q in a.queue { if q.vn == o.out && q.path & STATE != path & STATE { mixed = true } }
+                continue
+            }
+            if out.is_mark() {
+                if o.out == a.queue[0].vn { round = true; if a.queue[0].path & STATE != path & STATE { mixed = true } } else { if !mixed && a.state_of(o.out) != path & STATE { mixed = true } }
+                continue
+            }
+            let n = a.note(o.out)
+            if n.fate == HARMLESS { continue }
+            if n.fate == USED { if !cut { a.note_used(i - 1) }; return .Some(false) }
+            if n.fate == PASSES {
+                if a.is_passing_for(fd, n, main, t.at, path) {
+                    if used != ir.NONE && used != n.alike { met[part].open = true }
+                    used = n.alike
+                    continue
+                }
+                // The original might have come here first from a place that was left out.
+                if used != ir.NONE { return .None }
+            }
+            a.set_state(o.out, path & STATE)
+            a.queue.push(Flow { vn: o.out, path, from: (i - 1).to_u32(), cut })
+            fd.set_mark(o.out)
+        }
+    }
+    if keep {
+        if mine < 2 && !takes_once(fd, main, fd.input(main, slot)) { met[mine].open = true }
+        a.passed.push(call_key(fd, main))
+        a.keep_fates(met, round, mixed, used, alike_of(fd, main, t.at))
+    }
+    .Some(true)
+}
+/// The flags with which this walk has come to a varnode.
+@inline
+priv fn Ancestors.state_of(a: Ancestors, vn: u32) -> u32 { a.note(vn).now }
+@inline
+priv fn Ancestors.set_state(mut a: Ancestors, vn: u32, state: u32) { let n = a.note(vn); n.now = state; a.set_note(vn, n) }
+/// Note what the walk in `queue` found out.
+priv fn Ancestors.keep_fates(mut a: Ancestors, met: [Met; 2], round: bool, mixed: bool, used: u32, me: Alike) {
+    let rest = met[1]
+    if round { rest.open = rest.open || met[0].open; rest.alike = true }
+    if rest.open { return }
+    if !rest.alike && used == ir.NONE { for k in 1..a.queue.len() { let x = a.queue[k].vn; a.set_fate(x, HARMLESS) } }
+    if mixed || me.code == ir.opc.RETURN { return }
+    // Lists of calls are not joined: a walk that has used one gives notes only if it passed no other call behind the first varnode.
+    let first = if a.alikes.len() == 0 { 0 } else { a.alikes[a.alikes.len() - 1].to }
+    let all = used == ir.NONE && !met[0].open
+    let kind = used
+    if used == ir.NONE {
+        if !all && !rest.alike { return }
+        std.slice.sort_unstable(mut a.passed[first.to_u64()..])
+        kind = a.alikes.len().to_u32()
+        let k = me
+        k.from = first
+        k.to = a.passed.len().to_u32()
+        a.alikes.push(k)
+    } else { if rest.alike { return } }
+    let state = a.queue[0].path & STATE
+    if all { let x = a.queue[0].vn; let n = a.note(x); n.fate = PASSES; n.state = state; n.alike = kind; a.set_note(x, n) }
+    if !rest.alike && used == ir.NONE { return }
+    for k in 1..a.queue.len() { let q = a.queue[k]; let n = a.note(q.vn); n.fate = PASSES; n.state = q.path & STATE; n.alike = kind; a.set_note(q.vn, n) }
+}
+
+/// Whether the value, or one that it is a copy of, is used for nothing but the call or RETURN `op`. `ancestorOpUse`.
+fn Ancestors.is_for(mut a: Ancestors, mut fd: ir.Fd, levels: i32, vn: u32, op: u32, mut t: proto.Trial, offset: i32, path: u32) -> bool fails { ir.Lowlevel } {
+    if levels == 0 { return false }
+    let v = fd.vars[vn]
+    if !v.is_written() {
+        // An input with a known type is as good as one that is written.
+        return v.is_input() && v.is_type_lock() && a.is_only_use(mut fd, vn, op, t, path)?
+    }
+    let def = v.def
+    match fd.ops[def].code {
+        ir.opc.INDIRECT => {
+            if fd.ops[def].is_indirect_creation() { return false }
+            return a.is_for(mut fd, levels - 1, fd.input(def, 0), op, mut t, offset, path | expr.PATH_INDIRECT)?
+        }
+        ir.opc.MULTIEQUAL => {
+            if fd.ops[def].is_mark() { return false }
+            fd.op_set_mark(def)
+            let found = false
+            for i in 0..fd.num_input(def) { if a.is_for(mut fd, levels - 1, fd.input(def, i), op, mut t, offset, path)? { found = true; break } }
+            fd.op_clear_mark(def)
+            return found
+        }
+        ir.opc.COPY => if is_passing(fd, def) { return a.is_for(mut fd, levels - 1, fd.input(def, 0), op, mut t, offset, path)? },
+        ir.opc.PIECE => {
+            // Follow the piece that a later SUBPIECE takes.
+            if offset == 0 { return a.is_for(mut fd, levels - 1, fd.input(def, 1), op, mut t, 0, path)? }
+            return offset == fd.vars[fd.input(def, 1)].size.to_i32() && a.is_for(mut fd, levels - 1, fd.input(def, 0), op, mut t, 0, path)?
+        }
+        ir.opc.SUBPIECE => {
+            let from = fd.input(def, 0)
+            let cut = fd.vars[fd.input(def, 1)].off(fd).to_i32()
+            if cut == 0 && fd.vars[from].is_written() {
+                // The remainder of a division, left behind in a register that looks like half of the value.
+                let code = fd.ops[fd.vars[from].def].code
+                if code == ir.opc.INT_REM || code == ir.opc.INT_SREM { t.flags |= proto.REM_FORMED }
+            }
+            if is_passing(fd, def) || fd.overlap(vn, from) == cut { return a.is_for(mut fd, levels - 1, from, op, mut t, offset + cut, path)? }
+        }
+        ir.opc.CALL | ir.opc.CALLIND => return false,
+        _ => {}
+    }
+    a.is_only_use(mut fd, vn, op, t, path)?
+}

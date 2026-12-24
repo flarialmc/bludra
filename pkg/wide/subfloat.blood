@@ -1,0 +1,217 @@
+namespace wide
+
+// A floating point value that is kept in a bigger format than it needs. Ported from SubfloatFlow in subflow.cc.
+
+@derive(Default)
+struct FloatFlow {
+    /// Size of the value in bytes, and how many ops take it in that size.
+    size: i32 = 0
+    ends: i32 = 0
+    work: Vec<u32> = []
+    /// `maxPrecisionMap`: precision by op.
+    known: OpMap
+    /// Ops being looked at: op, next input, precision so far.
+    stack: Vec<(u32, u32, i32)> = []
+}
+@inline
+priv fn min_size(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+/// What an op says about the precision of its output: a size, 0 for an op with two operands, or -1 to ask its inputs.
+priv fn precision_of(fd: ir.Traced, op: u32, size: i32) -> i32 {
+    match fd.o(op).code {
+        ir.opc.MULTIEQUAL | ir.opc.FLOAT_NEG | ir.opc.FLOAT_ABS | ir.opc.FLOAT_SQRT | ir.opc.FLOAT_CEIL | ir.opc.FLOAT_FLOOR | ir.opc.FLOAT_ROUND | ir.opc.COPY => -1,
+        ir.opc.FLOAT_ADD | ir.opc.FLOAT_SUB | ir.opc.FLOAT_MULT | ir.opc.FLOAT_DIV => 0,
+        ir.opc.FLOAT_FLOAT2FLOAT | ir.opc.FLOAT_INT2FLOAT => min_size(fd.v(fd.arg(op, 0)).size.to_i32(), size),
+        _ => size,
+    }
+}
+/// `maxPrecision`: roughly the best precision a value can have.
+priv fn FloatFlow.precision(mut s: FloatFlow, mut fd: ir.Traced, vn: u32) -> i32 {
+    let v = fd.v(vn)
+    if !v.is_written() { return v.size.to_i32() }
+    let own = precision_of(fd, v.def, v.size.to_i32())
+    if own != -1 { return own }
+    let old = s.known.get(v.def)
+    if old != ir.NONE { return old.to_i32() }
+    s.stack.clear()
+    s.stack.push((v.def, 0, 0))
+    fd.op_set_mark(v.def)
+    let max: i32 = 0
+    while s.stack.len() > 0 {
+        let top = s.stack.len() - 1
+        let (op, slot, best) = s.stack[top]
+        if slot.to_u64() >= fd.o(op).num_input() {
+            max = best
+            fd.op_clear_mark(op)
+            s.known.put(op, max.to_u32())
+            s.stack.truncate(top)
+            if top > 0 && s.stack[top - 1].2 < max { s.stack[top - 1].2 = max }
+            continue
+        }
+        s.stack[top].1 = slot + 1
+        let next = fd.v(fd.arg(op, slot.to_u64()))
+        let size = next.size.to_i32()
+        if next.is_written() {
+            // A loop adds nothing.
+            if fd.o(next.def).is_mark() { continue }
+            size = precision_of(fd, next.def, size)
+            if size == -1 {
+                let old = s.known.get(next.def)
+                if old != ir.NONE { size = old.to_i32() } else {
+                    fd.op_set_mark(next.def)
+                    s.stack.push((next.def, 0, 0))
+                    continue
+                }
+            }
+        }
+        if best < size { s.stack[top].2 = size }
+    }
+    max
+}
+/// `exceedsPrecision`: both operands are better than the value is taken to be.
+priv fn FloatFlow.exceeds(mut s: FloatFlow, mut fd: ir.Traced, op: u32) -> bool {
+    let a = s.precision(mut fd, fd.arg(op, 0))
+    let b = s.precision(mut fd, fd.arg(op, 1))
+    min_size(a, b) > s.size
+}
+/// `setReplacement`.
+priv fn FloatFlow.reach(mut s: FloatFlow, mut p: Plan, mut fd: ir.Traced, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let v = fd.v(vn)
+    if v.is_mark() { return p.get_piece(mut fd, vn, s.size * 8, 0)? }
+    if v.is_constant() {
+        let .Some(from) = num.FloatFormat.of(v.size) else { return ir.NONE }
+        let .Some(to) = num.FloatFormat.of(s.size.to_u32()) else { return ir.NONE }
+        return p.new_constant(s.size, to.convert(v.off(fd.plain()), from))
+    }
+    let same = v.size.to_i32() == s.size
+    if v.is_free() || (v.is_addr_force() && !same) || locked_other(fd, vn, s.size.to_u32()) || (v.is_input() && !same) { return ir.NONE }
+    fd.set_mark(vn)
+    if same { return p.new_existing(mut fd, vn) }
+    let i = p.new_piece(mut fd, vn, s.size * 8, 0)
+    s.work.push(i)
+    i
+}
+/// `traceForward`.
+priv fn FloatFlow.forward(mut s: FloatFlow, mut p: Plan, mut fd: ir.Traced, v: u32) -> bool fails { ir.Lowlevel } {
+    let vn = p.vars[v].vn
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let at = it
+        let op = fd.reader(at)
+        it = fd.next_descend(at)
+        let o = fd.o(op)
+        if o.out != ir.NONE && fd.v(o.out).is_mark() { continue }
+        let c = o.code
+        match c {
+            ir.opc.FLOAT_ADD | ir.opc.FLOAT_SUB | ir.opc.FLOAT_MULT | ir.opc.FLOAT_DIV | ir.opc.MULTIEQUAL | ir.opc.COPY | ir.opc.FLOAT_CEIL | ir.opc.FLOAT_FLOOR | ir.opc.FLOAT_ROUND | ir.opc.FLOAT_NEG | ir.opc.FLOAT_ABS | ir.opc.FLOAT_SQRT => {
+                if is_float_pair(c) && s.exceeds(mut fd, op) { return false }
+                let n = p.replace_op(o.num_input(), c, op)
+                let out = s.reach(mut p, mut fd, o.out)?
+                if out == ir.NONE { return false }
+                p.set_input(n, v, fd.get_slot(op, vn))
+                p.set_output(n, out)
+            }
+            ir.opc.FLOAT_FLOAT2FLOAT => {
+                let size = fd.v(o.out).size.to_i32()
+                if size < s.size { return false }
+                p.set_input(p.change_op(1, if size == s.size { ir.opc.COPY } else { c }, op), v, 0)
+                s.ends += 1
+            }
+            ir.opc.FLOAT_EQUAL | ir.opc.FLOAT_NOTEQUAL | ir.opc.FLOAT_LESS | ir.opc.FLOAT_LESSEQUAL => {
+                if s.exceeds(mut fd, op) { return false }
+                let slot = fd.get_slot(op, vn)
+                let other = s.reach(mut p, mut fd, fd.arg(op, other_slot(slot)))?
+                if other == ir.NONE { return false }
+                if other == v { slot = fd.get_repeat_slot(op, vn, slot, at).to_u64() }
+                // `preexistingGuard`: an op that both values lead to is planned once, from its first input.
+                if slot != 0 && (p.vars[other].kind == PIECE || p.vars[other].kind == PIECE_TEMP) { continue }
+                let n = p.change_op(2, c, op)
+                p.set_input(n, v, slot)
+                p.set_input(n, other, other_slot(slot))
+                s.ends += 1
+            }
+            ir.opc.FLOAT_TRUNC | ir.opc.FLOAT_NAN => {
+                p.set_input(p.change_op(1, c, op), v, 0)
+                s.ends += 1
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+@inline
+priv fn is_float_pair(c: u8) -> bool { c == ir.opc.FLOAT_ADD || c == ir.opc.FLOAT_SUB || c == ir.opc.FLOAT_MULT || c == ir.opc.FLOAT_DIV }
+/// `traceBackward`.
+priv fn FloatFlow.backward(mut s: FloatFlow, mut p: Plan, mut fd: ir.Traced, v: u32) -> bool fails { ir.Lowlevel } {
+    let op = fd.v(p.vars[v].vn).def
+    if op == ir.NONE { return true }
+    let o = fd.o(op)
+    let c = o.code
+    match c {
+        ir.opc.FLOAT_ADD | ir.opc.FLOAT_SUB | ir.opc.FLOAT_MULT | ir.opc.FLOAT_DIV | ir.opc.COPY | ir.opc.FLOAT_CEIL | ir.opc.FLOAT_FLOOR | ir.opc.FLOAT_ROUND | ir.opc.FLOAT_NEG | ir.opc.FLOAT_ABS | ir.opc.FLOAT_SQRT | ir.opc.MULTIEQUAL => {
+            if is_float_pair(c) && s.exceeds(mut fd, op) { return false }
+            let n = p.vars[v].def
+            if n == ir.NONE {
+                n = p.replace_op(o.num_input(), c, op)
+                p.set_output(n, v)
+            }
+            for i in 0..o.num_input() {
+                if p.input(n, i) != ir.NONE { continue }
+                let x = s.reach(mut p, mut fd, fd.arg(op, i))?
+                if x == ir.NONE { return false }
+                p.set_input(n, x, i)
+            }
+            true
+        }
+        ir.opc.FLOAT_INT2FLOAT => {
+            let from = fd.arg(op, 0)
+            if !fd.v(from).is_constant() && fd.v(from).is_free() { return false }
+            let n = p.replace_op(1, c, op)
+            p.set_output(n, v)
+            p.set_input(n, p.get_existing(mut fd, from), 0)
+            true
+        }
+        ir.opc.FLOAT_FLOAT2FLOAT => {
+            let from = fd.arg(op, 0)
+            let x = fd.v(from)
+            let same = x.size.to_i32() == s.size
+            let now = ir.NONE
+            if x.is_constant() {
+                now = if same { p.new_constant(s.size, x.off(fd.plain())) } else { s.reach(mut p, mut fd, from)? }
+                if now == ir.NONE { return false }
+            } else {
+                if x.is_free() { return false }
+                now = p.get_existing(mut fd, from)
+            }
+            let n = p.replace_op(1, if x.is_constant() || same { ir.opc.COPY } else { c }, op)
+            p.set_output(n, v)
+            p.set_input(n, now, 0)
+            true
+        }
+        _ => false,
+    }
+}
+/// A conversion between formats: do everything around it in the smaller one, if nothing there needs the bigger.
+pub fn rule_subfloat_convert(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let from = fd.arg(op, 0)
+    let to = fd.o(op).out
+    let a = fd.v(from).size
+    let b = fd.v(to).size
+    let size = if b > a { a } else { b }
+    if num.FloatFormat.of(size) is .None { return 0 }
+    w.plan.start(true)
+    w.flow.size = size.to_i32()
+    w.flow.ends = 0
+    w.flow.work.clear()
+    w.flow.known.list.clear()
+    let _ = w.flow.reach(mut w.plan, mut fd, if b > a { to } else { from })?
+    let good = true
+    while good && w.flow.work.len() > 0 {
+        let v = w.flow.work[w.flow.work.len() - 1]
+        w.flow.work.truncate(w.flow.work.len() - 1)
+        good = w.flow.backward(mut w.plan, mut fd, v)? && w.flow.forward(mut w.plan, mut fd, v)?
+    }
+    w.plan.clear_marks(mut fd)
+    if !good || w.flow.ends == 0 { return 0 }
+    w.plan.apply(mut fd, env)?
+    1
+}

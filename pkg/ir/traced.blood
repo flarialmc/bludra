@@ -1,0 +1,758 @@
+namespace ir
+
+// A function and the record of what rules read of it, and which ops have to be looked at again when some of that changes. Rules get a
+// `Traced` and never the function itself, so what they read without its being noted does not compile, but for `fd.now`, which
+// tools/oracle/rules/lint.sh watches. docs/INCREMENTAL.md has the idea, docs/status/rules.md the use.
+//
+// There is a list of watchers for each *kind* of state of each object:
+//
+//     varnode  core (flags, additional flags, `def`, symbol), type, nzm, consumed, readers (which ops read it, in order),
+//              unread (only whether there are any)
+//     op       core (opcode, flags, number of inputs, output, block and order), inputs
+//     block    its ops (which, and their order, so also the neighbours of each, and the `IMMED_COPY` label of its edges)
+//     function control flow (all blocks and edges), symbols, state (function flags and the like)
+//
+// A list holds *entries*: the op that was looked at, the pool that did, and the next entry. Entries are only ever added at the
+// end of one array, which makes everything else cheap:
+//
+// - The number of an entry says when it was made. A visit of an op remembers the number at which it began, so an entry counts
+//   only while it is at least that: a later visit invalidates all entries of the one before without touching them.
+// - The head of a list is its newest entry, so a second read in the same visit is seen by comparing the head with the start.
+// - What an op itself is needs no entry in its own visits: when that changes, the op is due.
+//
+// Changes are news in `Fd` until a pool hears of them (`track_hear`): when it starts, and when a visit ends. Each takes its whole
+// list, once, so the work of changes is bounded by that of recording. Ops to look at are bits in a set by position, where positions follow
+// Ghidra's order of address and time and leave room for the ops an instruction may still get.
+//
+// An op for which a pool can have no rule *sleeps*: when its turn comes, `track_admits` says so from its opcode, whether its output is unread,
+// and the type of that; the pools tell what they have rules for (`track_asks`). Nothing is read and noted then. It is due again when it changes
+// itself, when its output gets its first reader or loses its last, or another type. Most INDIRECTs and MULTIEQUALs sleep for good.
+//
+// The getters take the `Traced` by shared reference, because `fd.v(fd.arg(op, 1))` would not compile otherwise. That is why the lists are
+// atomics: relaxed ones, which are ordinary loads and stores. They must stay out of `Fd`: the compiler takes every function that is handed
+// something with an atomic inside for one that may write, and loads all its pointers again after each call.
+
+pub struct Traced {
+    /// The function. Passes take `mut t.now`. In a rule this is for what never changes, such as types and spaces, and for what a
+    /// `see_*` was called for.
+    pub now: Fd
+    notes: Notes = Notes {}
+}
+pub fn Traced.new(move fd: Fd) -> Traced { Traced { now: move fd } }
+/// Change places with another function, and forget what was noted.
+pub fn Traced.swap(mut t: Traced, mut fd: Fd) { t.now.track.seal = 0; std.mem.swap(mut t.now, mut fd); t.now.track.seal = 0 }
+
+/// Kinds of a varnode's state, and those in a list of their own because few rules look at them.
+const CORE: u32 = 0
+const READS: u32 = 1
+const EMPTY: u32 = 2
+const NZM: u32 = 3
+const TYPE: u32 = 0
+const CONSUME: u32 = 1
+/// Kind of an op's state, beside `CORE`.
+const ARGS: u32 = 2
+/// Kinds of the function's own state, after two counters.
+priv const USED: u64 = 0
+priv const MISSED: u64 = 1
+const FLOW: u64 = 2
+const SYMBOLS: u64 = 3
+const STATE: u64 = 4
+/// With `hashing`: a hash of what the visit read, in order.
+priv const HASH: u64 = 5
+/// Seats per op: where its last visit began for each of three pools, and its position.
+priv const PLACE_SEAT: u64 = 3
+/// Start of a visit that is no longer valid, or never was. Larger than any entry.
+priv const DUE: u32 = NONE
+/// In place of that start: the op sleeps in this pool. Larger than any entry as well.
+priv const ASLEEP: u32 = 0xffff_fffe
+
+/// Watchers and ops to look at again.
+struct Notes {
+    /// Of the function that this is about, `Track.seal`. Each new one gets the next number, so another function that was put in `now`, or the
+    /// same after a `reset`, does not have it.
+    life: u64 = 0
+    /// How many varnodes, ops and blocks may have watchers.
+    top_var: u64 = 0
+    top_op: u64 = 0
+    top_block: u64 = 0
+    /// First entry of the visit going on, or 0.
+    visit: u32 = 0
+    /// Op and pool being visited, as entries hold them: `pool << 30 | op`.
+    who: u32 = 0
+    hashing: bool = false
+    /// Newest entry of each list, 0 if it is empty.
+    vars: Vec<std.sync.Atomic<u32>> = []
+    rare: Vec<std.sync.Atomic<u32>> = []
+    ops: Vec<std.sync.Atomic<u32>> = []
+    blocks: Vec<std.sync.Atomic<u32>> = []
+    own: Vec<std.sync.Atomic<u32>> = []
+    /// Entries: the next one in the upper half, `who` in the lower.
+    entries: Vec<std.sync.Atomic<u64>> = []
+    /// Entries at which a full array is cleaned instead of growing.
+    clean_at: u32 = 0
+    remap: Vec<u32> = []
+    /// While it is cleaned: how many entries before each one stay, and 1.
+    rank: Vec<u32> = []
+    seats: Vec<[u32; 4]> = []
+    /// The op at each position, and the ops due in each pool, one bit per position.
+    line: Vec<u32> = []
+    due: Vec<[u64; 4]> = []
+    /// For each opcode what the pools look at, three bits, one for each pool: ops as they are; those with an unread output; and those whose output
+    /// has a type with bit fields or stands for several. For each pool only one of the three is set. And which pool said so.
+    asks: Vec<u32> = []
+    asked: [u32; 3] = [0, 0, 0]
+    /// A visit has begun and not ended. Still so when the next function begins: a rule has failed in it.
+    open: bool = false
+    /// Positions in use, and words of `due`. The arrays are longer.
+    end: u32 = 0
+    words: u64 = 0
+    /// How many positions `shift_up` has moved since the last `line_up`.
+    moved: u64 = 0
+    /// The function state at the start of the last pool; see `pool_state`.
+    seen: u64 = 0
+}
+
+impl Reader for Traced {
+    @inline(always)
+    fn note_read(fd: Self, lists: u32, at: u64) {
+        if lists == IN_VARS { fd.see(fd.notes.vars.view_of(), at, 0) }
+        if lists == IN_OPS { fd.see(fd.notes.ops.view_of(), at, 1) }
+        if lists == IN_OWN { fd.see(fd.notes.own.view_of(), at, 2) }
+        if lists == IN_RARE { fd.see(fd.notes.rare.view_of(), at, 3) }
+        if lists == IN_BLOCKS { fd.see(fd.notes.blocks.view_of(), at, 4) }
+    }
+    @inline(always)
+    fn noting(fd: Self) -> bool { true }
+    @inline(always)
+    fn plain(fd: Self) -> view Fd { fd.now }
+
+    // The same as above, once more: these have to be in line, and only here one can say so.
+    @inline(always)
+    fn see_var(fd: Self, vn: u32, kind: u32) { fd.note_read(IN_VARS, vn.to_u64() * 4 + kind.to_u64()) }
+    /// What the op is that a pool is looking at needs no note: when that changes it is due by itself; see `gather`.
+    @inline(always)
+    fn see_op(fd: Self, op: u32, kind: u32) { if kind == CORE && op == (fd.notes.who & 0x3fff_ffff) { return }; fd.note_read(IN_OPS, op.to_u64() * 4 + kind.to_u64()) }
+    @inline(always)
+    fn see_rare(fd: Self, vn: u32, kind: u32) { fd.note_read(IN_RARE, vn.to_u64() * 2 + kind.to_u64()) }
+    @inline(always)
+    fn see_own(fd: Self, kind: u64) { fd.note_read(IN_OWN, kind) }
+    @inline(always)
+    fn see_block_ops(fd: Self, bl: u32) { fd.note_read(IN_BLOCKS, bl.to_u64()) }
+    @inline(always)
+    fn see_core(fd: Self, vn: u32) { fd.see_var(vn, CORE) }
+    @inline(always)
+    fn see_readers(fd: Self, vn: u32) { fd.see_var(vn, READS) }
+    @inline(always)
+    fn see_nzm(fd: Self, vn: u32) { fd.see_var(vn, NZM) }
+    @inline(always)
+    fn see_consumed(fd: Self, vn: u32) { fd.see_rare(vn, CONSUME) }
+    @inline(always)
+    fn see_unread(fd: Self, vn: u32) { fd.see_var(vn, EMPTY) }
+    @inline(always)
+    fn see_type(fd: Self, vn: u32) { fd.see_rare(vn, TYPE) }
+    @inline(always)
+    fn see_op_core(fd: Self, op: u32) { fd.see_op(op, CORE) }
+    @inline(always)
+    fn see_args(fd: Self, op: u32) { fd.see_op(op, ARGS) }
+    @inline(always)
+    fn see_neighbours(fd: Self, op: u32) {
+        let bl = fd.now.ops[op].block
+        if bl == NONE { fd.see_op_core(op) } else { fd.see_block_ops(bl) }
+    }
+    @inline(always)
+    fn see_flow(fd: Self) { fd.see_own(FLOW) }
+    @inline(always)
+    fn v(fd: Self, vn: u32) -> Var {
+        fd.see_var(vn, CORE)
+        let v = fd.plain().vars[vn]
+        if fd.noting() { v.readers.first = UNASKED }
+        v
+    }
+    @inline(always)
+    fn o(fd: Self, op: u32) -> Op { fd.see_op(op, CORE); fd.plain().ops[op] }
+    @inline(always)
+    fn arg(fd: Self, op: u32, i: u64) -> u32 { fd.see_op(op, ARGS); fd.plain().input(op, i) }
+    @inline(always)
+    fn nzm(fd: Self, vn: u32) -> u64 { fd.see_nzm(vn); fd.plain().pin_mask(vn); fd.plain().nzm[vn] }
+    @inline(always)
+    fn consumed(fd: Self, vn: u32) -> u64 { fd.see_consumed(vn); fd.plain().consumed[vn] }
+    @inline(always)
+    fn ty(fd: Self, vn: u32) -> u32 { fd.see_type(vn); fd.plain().var_more[vn].ty }
+    @inline(always)
+    fn symbol(fd: Self, vn: u32) -> u32 { fd.see_core(vn); fd.plain().var_more[vn].symbol }
+    @inline(always)
+    fn begin_descend(fd: Self, vn: u32) -> u32 { fd.see_readers(vn); fd.plain().vars[vn].readers.first }
+    @inline(always)
+    fn lone_descend(fd: Self, vn: u32) -> u32 {
+        let bare = fd.plain()
+        fd.see_readers(vn)
+        let r = bare.vars[vn].readers
+        if r.first == NONE || r.first != r.last { NONE } else { bare.reads[r.first].op }
+    }
+    @inline(always)
+    fn no_descend(fd: Self, vn: u32) -> bool { fd.see_unread(vn); fd.plain().vars[vn].readers.first == NONE }
+    @inline(always)
+    fn begin_op(fd: Self, bl: u32) -> u32 { let bare = fd.plain(); fd.see_block_ops(bl); bare.blocks[bl].ops.first }
+    @inline(always)
+    fn block_last(fd: Self, bl: u32) -> u32 { let bare = fd.plain(); fd.see_block_ops(bl); bare.blocks[bl].ops.last }
+    @inline(always)
+    fn next_in_block(fd: Self, op: u32) -> u32 { fd.see_neighbours(op); fd.plain().in_block[op].next }
+    @inline(always)
+    fn prev_in_block(fd: Self, op: u32) -> u32 { fd.see_neighbours(op); fd.plain().in_block[op].prev }
+    @inline(always)
+    fn def_code(fd: Self, vn: u32) -> u8 { if fd.v(vn).is_written() { fd.o(fd.v(vn).def).code } else { 0 } }
+    @inline(always)
+    fn get_slot(fd: Self, op: u32, vn: u32) -> u64 {
+        let bare = fd.plain()
+        fd.see_op_core(op)
+        fd.see_args(op)
+        let n = bare.num_input(op)
+        for i in 0..n { if bare.input(op, i) == vn { return i } }
+        n
+    }
+    @inline(always)
+    fn idom(fd: Self, bl: u32) -> u32 { let bare = fd.plain(); fd.see_flow(); bare.blocks[bl].idom }
+    @inline(always)
+    fn count_in(fd: Self, bl: u32) -> u64 { let bare = fd.plain(); fd.see_flow(); bare.blocks[bl].ins.len() }
+    @inline(always)
+    fn count_out(fd: Self, bl: u32) -> u64 { let bare = fd.plain(); fd.see_flow(); bare.blocks[bl].outs.len() }
+    @inline(always)
+    fn in_edge(fd: Self, bl: u32, i: u64) -> Edge { let bare = fd.plain(); fd.see_flow(); bare.blocks[bl].ins[i] }
+}
+/// A block with its edges, for `fd.now.blocks[bl]`. Any change of control flow anywhere counts as a change of it.
+@inline(always)
+pub fn Traced.b(fd: Traced, bl: u32) -> view Block { fd.see_own(FLOW); fd.now.blocks[bl] }
+/// All inputs of an op.
+@inline
+pub fn Traced.inputs_of(fd: Traced, op: u32) -> [u32] { fd.see_op_core(op); fd.see_args(op); fd.now.inputs_of(op) }
+
+/// Add an entry to a list, unless this visit has one there. Outside a visit nothing is less than 0, so nothing is noted. With no room for
+/// an entry the op is simply due again; see `track_close`.
+@inline(always)
+priv fn Traced.see(fd: Traced, heads: [std.sync.Atomic<u32>], i: u64, tag: u64) {
+    if i >= heads.len() { fd.track_missed(); return }
+    let head = heads[i].load(.Relaxed)
+    if head >= fd.notes.visit { return }
+    let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of()
+    let entries: [std.sync.Atomic<u64>] = fd.notes.entries.view_of()
+    let n = own[USED].load(.Relaxed)
+    if n >= entries.len() { fd.track_missed(); return }
+    entries[n].store((head.to_u64() << 32) | fd.notes.who.to_u64(), .Relaxed)
+    heads[i].store(n, .Relaxed)
+    own[USED].store(n + 1, .Relaxed)
+    if fd.notes.hashing { fd.track_mix(i * 8 + tag) }
+}
+@inline(never)
+priv fn Traced.track_missed(fd: Traced) { if fd.notes.visit != 0 { set_cell(fd.notes.own.view_of(), MISSED, 1) } }
+@inline(never)
+priv fn Traced.track_mix(fd: Traced, x: u64) {
+    let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of()
+    own[HASH].store((own[HASH].load(.Relaxed) ^ x.to_u32()).wrapping_mul(0x9e37_79b1).rotate_left(13), .Relaxed)
+}
+
+// ---- Waking
+
+@inline(always)
+priv fn take(heads: [std.sync.Atomic<u32>], i: u64) -> u32 {
+    if i >= heads.len() { return 0 }
+    let h = heads[i].load(.Relaxed)
+    if h != 0 { heads[i].store(0, .Relaxed) }
+    h
+}
+@inline(always)
+priv fn Traced.make_due(mut fd: Traced, op: u32, pool: u32) {
+    fd.notes.seats[op][pool & 3] = DUE
+    let place = fd.track_place(op)
+    if place != NONE { fd.notes.due[place >> 6][pool & 3] |= 1u64 << (place & 63).to_u64() }
+}
+/// Take the news: every op that read something which has changed since is due again.
+@inline(always)
+pub fn Traced.track_hear(mut fd: Traced) { if fd.now.track.news.any() { fd.track_hear_now() } }
+@inline(never)
+priv fn Traced.track_hear_now(mut fd: Traced) {
+    hear(mut fd.now.track.news, fd.notes.asks, fd.now.ops, fd.now.vars, fd.now.var_more, fd.now.types, fd.notes.vars.view_of(), fd.notes.rare.view_of(), fd.notes.ops.view_of(), fd.notes.blocks.view_of(), fd.notes.own.view_of(), fd.notes.entries.view_of(), mut fd.notes.seats, mut fd.notes.due)
+}
+priv fn hear(mut n: News, asks: Vec<u32>, ops_now: Vec<Op>, values: Vec<Var>, more: Vec<VarMore>, f: types.Factory, vars: [std.sync.Atomic<u32>], rare: [std.sync.Atomic<u32>], ops: [std.sync.Atomic<u32>], blocks: [std.sync.Atomic<u32>], own: [std.sync.Atomic<u32>], entries: [std.sync.Atomic<u64>], mut seats: Vec<[u32; 4]>, mut due: Vec<[u64; 4]>) {
+    for x in n.list {
+        let id = (x & ID).to_u64()
+        let from = id * 4
+        let heads = vars
+        let kinds: u32 = 0
+        if x < NEWS_OP {
+            kinds = n.vars[id].to_u32()
+            n.vars[id] = 0
+            // The op that writes it may sleep because of this. Most opcodes never do.
+            if (kinds & (VAR_EMPTY | VAR_TYPE)) != 0 {
+                let by = values[id].def
+                if by != NONE {
+                    let w = reasons(asks[ops_now[by].code], values, more, f, id.to_u32())
+                    if w != 0 { due_in(mut seats, mut due, by.to_u64(), w) }
+                }
+            }
+        } else {
+            if x < NEWS_BLOCK {
+                kinds = n.ops[id].to_u32()
+                n.ops[id] = 0
+                heads = ops
+                // An op that changed itself is due, whether it has read anything or not.
+                if (kinds & OP_CORE) != 0 { due_now(mut seats, mut due, id) }
+            } else { kinds = 1; n.blocks[id] = 0; heads = blocks; from = id }
+        }
+        while kinds != 0 {
+            let k = kinds.trailing_zeros().to_u64()
+            kinds &= kinds - 1
+            let head = if k < 4 { take(heads, from + k) } else { take(rare, id * 2 + k - 4) }
+            if head != 0 { wake(entries, mut seats, mut due, head) }
+        }
+    }
+    n.list.clear()
+    if n.own != 0 { for k in FLOW..STATE + 1 { if (n.own >> k.to_u32()) & 1 != 0 { let head = take(own, k); if head != 0 { wake(entries, mut seats, mut due, head) } } } }
+    n.own = 0
+}
+/// Pools that look at an op with this output for one of the two special reasons, as three bits; `w` is what they ask for its opcode.
+@inline(always)
+priv fn reasons(w: u32, vars: Vec<Var>, more: Vec<VarMore>, f: types.Factory, out: u32) -> u32 {
+    let r: u32 = 0
+    if (w & 0x38) != 0 && vars[out].readers.first == NONE { r = (w >> 3) & 7 }
+    if (w & 0x1c0) != 0 && f.at(more[out].ty).has(types.T_BITFIELDS | types.T_NEEDS_RESOLUTION) { r |= w >> 6 }
+    r
+}
+/// An op is due in some pools.
+priv fn due_in(mut seats: Vec<[u32; 4]>, mut due: Vec<[u64; 4]>, op: u64, pools: u32) {
+    if op >= seats.len() { return }
+    let place = seats[op][PLACE_SEAT]
+    for k in 0..3u64 {
+        if (pools >> k.to_u32()) & 1 == 0 || seats[op][k] == DUE { continue }
+        seats[op][k] = DUE
+        if place != NONE { due[place >> 6][k] |= 1u64 << (place & 63).to_u64() }
+    }
+}
+/// An op is due in every pool in which it is not.
+@inline(always)
+priv fn due_now(mut seats: Vec<[u32; 4]>, mut due: Vec<[u64; 4]>, op: u64) {
+    if op >= seats.len() { return }
+    let s = seats[op]
+    if (s[0] & s[1] & s[2]) == DUE { return }
+    seats[op] = [DUE, DUE, DUE, s[PLACE_SEAT]]
+    if s[PLACE_SEAT] == NONE { return }
+    let bit = 1u64 << (s[PLACE_SEAT] & 63).to_u64()
+    let w = due[s[PLACE_SEAT] >> 6]
+    due[s[PLACE_SEAT] >> 6] = [w[0] | bit, w[1] | bit, w[2] | bit, 0]
+}
+/// Every op that these entries still speak for is due again.
+@inline
+priv fn wake(entries: [std.sync.Atomic<u64>], mut seats: Vec<[u32; 4]>, mut due: Vec<[u64; 4]>, head: u32) {
+    let at = head
+    while at != 0 {
+        let e = entries[at].load(.Relaxed)
+        let who = e.to_u32()
+        let op = (who & 0x3fff_ffff).to_u64()
+        let pool = (who >> 30).to_u64()
+        if seats[op][pool] <= at {
+            seats[op][pool] = DUE
+            let place = seats[op][PLACE_SEAT]
+            if place != NONE { due[place >> 6][pool] |= 1u64 << (place & 63).to_u64() }
+        }
+        at = (e >> 32).to_u32()
+    }
+}
+/// Forget all watchers and positions: this is another function. The memory stays, and only what was used is cleared.
+@inline(never)
+priv fn Traced.track_forget_all(mut fd: Traced) {
+    fd.notes.life += 1
+    fd.now.track.seal = fd.notes.life
+    fd.now.track.news.clear()
+    fd.notes.visit = 0
+    fd.notes.seen = 0
+    fd.notes.clean_at = 0
+    // Until a pool says something else, all look at everything.
+    if fd.notes.asks.len() == 0 { fd.notes.asks = Vec.filled(256, 7) }
+    if fd.notes.own.len() == 0 { return }
+    // What a visit makes is counted when it ends. If it failed, nobody knows how far its notes go, and one that is left would be taken for a note of
+    // the next function: then what that reads there is not recorded. A function that has to start over comes here that way.
+    if fd.notes.open { fd.notes.top_var = NONE.to_u64(); fd.notes.top_op = NONE.to_u64(); fd.notes.top_block = NONE.to_u64(); fd.notes.open = false }
+    zero(fd.notes.vars.view_of(), fd.notes.top_var * 4)
+    zero(fd.notes.rare.view_of(), fd.notes.top_var * 2)
+    zero(fd.notes.ops.view_of(), fd.notes.top_op * 4)
+    zero(fd.notes.blocks.view_of(), fd.notes.top_block)
+    zero(fd.notes.own.view_of(), 8)
+    set_cell(fd.notes.own.view_of(), USED, 1)
+    fd.notes.seats.clear()
+    for i in 0..fd.notes.words { fd.notes.due[i] = [0, 0, 0, 0] }
+    fd.notes.words = 0
+    fd.notes.end = 0
+    fd.notes.top_var = 0
+    fd.notes.top_op = 0
+    fd.notes.top_block = 0
+}
+
+// ---- For the pools of pkg/rules only, but `track_again`
+
+priv fn grown32(old: [std.sync.Atomic<u32>], n: u64) -> Vec<std.sync.Atomic<u32>> {
+    let now = Vec.zeroed_atomic_u32(n + n / 2 + 64)
+    let to: [std.sync.Atomic<u32>] = now.view_of()
+    for i in 0..old.len() { to[i].store(old[i].load(.Relaxed), .Relaxed) }
+    move now
+}
+/// There may be new varnodes, ops and blocks: make room for their lists, and hear of changes to them from now on. For the start of a pool, and
+/// after a visit or a rule in one that changed something.
+@inline(always)
+pub fn Traced.track_count(mut fd: Traced) {
+    let vars = fd.now.vars.len()
+    let ops = fd.now.ops.len()
+    if vars == fd.notes.top_var && ops == fd.notes.top_op && fd.now.block_count.to_u64() == fd.notes.top_block { return }
+    fd.notes.top_var = vars
+    fd.notes.top_op = ops
+    fd.notes.top_block = fd.now.block_count.to_u64()
+    fd.now.track.news.listen(vars.to_u32(), ops.to_u32(), fd.now.block_count)
+    if vars * 4 > fd.notes.vars.len() || ops * 4 > fd.notes.ops.len() || fd.now.block_count.to_u64() > fd.notes.blocks.len() { fd.track_widen() }
+}
+@inline(never)
+priv fn Traced.track_widen(mut fd: Traced) {
+    if fd.notes.vars.len() < fd.now.vars.len() * 4 { fd.notes.vars = grown32(fd.notes.vars.view_of(), fd.now.vars.len() * 4); fd.notes.rare = grown32(fd.notes.rare.view_of(), fd.now.vars.len() * 2) }
+    if fd.notes.ops.len() < fd.now.ops.len() * 4 { fd.notes.ops = grown32(fd.notes.ops.view_of(), fd.now.ops.len() * 4) }
+    if fd.notes.blocks.len() < fd.now.block_count { fd.notes.blocks = grown32(fd.notes.blocks.view_of(), fd.now.block_count.to_u64()) }
+}
+/// Make room for the entries of one more visit.
+@inline(always)
+pub fn Traced.track_room(mut fd: Traced) { if fd.track_used() + 2048 > fd.notes.entries.len().to_u32() { fd.track_grow() } }
+@inline(always)
+fn Traced.track_used(fd: Traced) -> u32 {
+    let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of()
+    if own.len() == 0 { 0 } else { own[USED].load(.Relaxed) }
+}
+@inline(never)
+priv fn Traced.track_grow(mut fd: Traced) {
+    if fd.notes.own.len() == 0 {
+        fd.notes.own = Vec.zeroed_atomic_u32(8)
+        set_cell(fd.notes.own.view_of(), USED, 1)
+    }
+    if fd.track_used() + 2048 <= fd.notes.entries.len().to_u32() { return }
+    if fd.track_used() >= std.num.max(fd.notes.clean_at, CLEAN_FROM) {
+        fd.track_clean()
+        fd.notes.clean_at = fd.track_used() * 2
+    }
+    let used = fd.track_used()
+    if used * 2 + 2048 <= fd.notes.entries.len().to_u32() { return }
+    let now = Vec.zeroed_atomic_u64(used.to_u64() * 2 + 0x4000)
+    let from: [std.sync.Atomic<u64>] = fd.notes.entries.view_of()
+    let to: [std.sync.Atomic<u64>] = now.view_of()
+    for i in 1..used { to[i].store(from[i].load(.Relaxed), .Relaxed) }
+    fd.notes.entries = move now
+}
+/// With fewer entries than this a full array grows without being cleaned.
+const CLEAN_FROM: u32 = 0x10_0000
+/// Drop the entries that no longer count. The rest keep their order, so nothing else changes.
+priv fn Traced.track_clean(mut fd: Traced) {
+    let used = fd.track_used()
+    let entries: [std.sync.Atomic<u64>] = fd.notes.entries.view_of()
+    // Where each entry goes, or for one that is dropped, where the next one of its list that stays goes.
+    fd.notes.remap.clear()
+    fd.notes.remap.push(0)
+    fd.notes.rank.clear()
+    fd.notes.rank.push(1)
+    let n: u32 = 1
+    for i in 1..used {
+        let e = entries[i].load(.Relaxed)
+        let who = e.to_u32()
+        let next = fd.notes.remap[e >> 32]
+        fd.notes.rank.push(n)
+        if fd.notes.seats[who & 0x3fff_ffff][(who >> 30).to_u64()] <= i {
+            entries[n].store((next.to_u64() << 32) | who.to_u64(), .Relaxed)
+            fd.notes.remap.push(n)
+            n += 1
+        } else { fd.notes.remap.push(next) }
+    }
+    fd.notes.rank.push(n)
+    remap_heads(fd.notes.vars.view_of(), fd.notes.remap, 0, fd.now.vars.len() * 4)
+    remap_heads(fd.notes.rare.view_of(), fd.notes.remap, 0, fd.now.vars.len() * 2)
+    remap_heads(fd.notes.ops.view_of(), fd.notes.remap, 0, fd.now.ops.len() * 4)
+    remap_heads(fd.notes.blocks.view_of(), fd.notes.remap, 0, fd.now.block_count.to_u64())
+    remap_heads(fd.notes.own.view_of(), fd.notes.remap, FLOW, HASH)
+    // A visit began before as many of those that stay as there are in front of it.
+    for s in 0..fd.notes.seats.len() { for k in 0..3u64 { if fd.notes.seats[s][k] < ASLEEP { fd.notes.seats[s][k] = fd.notes.rank[fd.notes.seats[s][k]] } } }
+    set_cell(fd.notes.own.view_of(), USED, n)
+}
+@inline(always)
+priv fn set_cell(cells: [std.sync.Atomic<u32>], i: u64, v: u32) { cells[i].store(v, .Relaxed) }
+priv fn remap_heads(heads: [std.sync.Atomic<u32>], remap: Vec<u32>, from: u64, to: u64) {
+    for i in from..std.num.min(to, heads.len()) { heads[i].store(remap[heads[i].load(.Relaxed)], .Relaxed) }
+}
+priv fn zero(heads: [std.sync.Atomic<u32>], n: u64) { for i in 0..std.num.min(n, heads.len()) { heads[i].store(0, .Relaxed) } }
+
+/// Give ops made since the last call a position. All of them are due. Returns true if every position changed.
+pub fn Traced.track_new_ops(mut fd: Traced) -> bool {
+    let known = fd.notes.seats.len()
+    let count = fd.now.ops.len()
+    if known == count { return false }
+    while fd.notes.seats.len() < count { fd.notes.seats.push([DUE, DUE, DUE, NONE]) }
+    if fd.notes.words == 0 || (count - known > 64 && count - known > known / 16) { fd.line_up(); return true }
+    for i in known..count {
+        let op = i.to_u32()
+        if !fd.now.op_is_live(op) { continue }
+        // Ops of one instruction are in the order they were made, so the room is after the op before it. Ops around it can be
+        // new as well and have no position yet; they get theirs next.
+        let prev = fd.now.by_seq[op].prev
+        while prev != NONE && fd.track_place(prev) == NONE { prev = fd.now.by_seq[prev].prev }
+        let at = if prev == NONE { 0 } else { fd.track_place(prev) + 1 }
+        // A call can have thousands of INDIRECTs and then has no gap in it. If moving the ops of the next ones up has cost as much as a new line, make that.
+        if fd.notes.end.to_u64() + 1 >= fd.notes.line.len() || fd.notes.moved > count + 4096 { fd.line_up(); return true }
+        let next = fd.placed_after(op)
+        if next == NONE { if at >= fd.notes.end { fd.notes.end = at + 1; fd.notes.words = (fd.notes.end / 64).to_u64() + 1 } } else { if fd.track_place(next) == at { fd.shift_up(next, at) } }
+        let pools = fd.track_welcome(op).to_u64()
+        fd.put_place(op, at, pools)
+        fd.notes.seats[i] = new_seat(pools, at)
+    }
+    false
+}
+/// The next op that has a position.
+@inline
+priv fn Traced.placed_after(fd: Traced, op: u32) -> u32 {
+    let it = fd.now.by_seq[op].next
+    while it != NONE && fd.track_place(it) == NONE { it = fd.now.by_seq[it].next }
+    it
+}
+/// Move `first`, which is at position `from`, and the ops right behind it up by one, as far as the next gap. There is one behind
+/// every instruction, so it is not far, and positions elsewhere stay.
+priv fn Traced.shift_up(mut fd: Traced, first: u32, from: u32) {
+    let op = first
+    let at = from
+    let due = fd.due_at(at)
+    loop {
+        let next = fd.placed_after(op)
+        at += 1
+        let taken = next != NONE && fd.track_place(next) == at
+        let old = if taken { fd.due_at(at) } else { 0 }
+        if at >= fd.notes.end { fd.notes.end = at + 1; fd.notes.words = (fd.notes.end / 64).to_u64() + 1 }
+        fd.put_place(op, at, due)
+        fd.notes.moved += 1
+        if !taken { return }
+        op = next
+        due = old
+    }
+}
+/// In which pools the op at a position is due, as three bits.
+@inline
+priv fn Traced.due_at(fd: Traced, at: u32) -> u64 {
+    let r: u64 = 0
+    for k in 0..3u64 { r |= ((fd.notes.due[at >> 6][k] >> (at & 63).to_u64()) & 1) << k }
+    r
+}
+@inline
+priv fn Traced.put_place(mut fd: Traced, op: u32, at: u32, due: u64) {
+    fd.notes.seats[op][PLACE_SEAT] = at
+    fd.notes.line[at] = op
+    let to = (at & 63).to_u64()
+    let off = ~(1u64 << to)
+    let w = fd.notes.due[at >> 6]
+    fd.notes.due[at >> 6] = [(w[0] & off) | ((due & 1) << to), (w[1] & off) | (((due >> 1) & 1) << to), (w[2] & off) | (((due >> 2) & 1) << to), 0]
+}
+/// An op that nobody has looked at is due where a pool may have a rule for it, and sleeps elsewhere.
+@inline(always)
+priv fn new_seat(pools: u64, at: u32) -> [u32; 4] {
+    let p = pools.to_u32()
+    [ASLEEP + (p & 1), ASLEEP + ((p >> 1) & 1), ASLEEP + ((p >> 2) & 1), at]
+}
+/// Give every op a position, with room for more behind each instruction. Positions without an op are never looked at.
+priv fn Traced.line_up(mut fd: Traced) {
+    let most = fd.now.ops.len() * 5 + 64
+    if fd.notes.line.len() < most {
+        fd.notes.line = Vec.filled(most + most / 2, NONE)
+        fd.notes.due = Vec.filled((most + most / 2) / 64 + 1, [0, 0, 0, 0])
+    }
+    for i in 0..fd.notes.words { fd.notes.due[i] = [0, 0, 0, 0] }
+    let it = fd.now.seq.first
+    let at: u32 = 0
+    let start: u32 = 0
+    while it != NONE {
+        let s = fd.notes.seats[it]
+        fd.notes.line[at] = it
+        let w = (at >> 6).to_u64()
+        let pools = 0u64
+        if (s[0] & s[1] & s[2]) == DUE {
+            // As are all in the first pass.
+            pools = fd.track_welcome(it).to_u64()
+            fd.notes.seats[it] = new_seat(pools, at)
+        } else {
+            s[PLACE_SEAT] = at
+            if s[0] == DUE || s[1] == DUE || s[2] == DUE {
+                pools = fd.track_welcome(it).to_u64()
+                for k in 0..3u64 { if s[k] != DUE { pools &= ~(1u64 << k) } else { if (pools >> k) & 1 == 0 { s[k] = ASLEEP } } }
+            }
+            fd.notes.seats[it] = s
+        }
+        if pools != 0 {
+            let to = (at & 63).to_u64()
+            let x = fd.notes.due[w]
+            fd.notes.due[w] = [x[0] | ((pools & 1) << to), x[1] | (((pools >> 1) & 1) << to), x[2] | (((pools >> 2) & 1) << to), 0]
+        }
+        at += 1
+        let next = fd.now.by_seq[it].next
+        if next == NONE { break }
+        let x = fd.now.op_more[it]
+        let y = fd.now.op_more[next]
+        if x.offset != y.offset || x.space != y.space { at += (at - start) / 2 + 3; start = at }
+        it = next
+    }
+    fd.notes.moved = 0
+    fd.notes.end = at + (at - start) / 2 + 3
+    fd.notes.words = (fd.notes.end / 64).to_u64() + 1
+}
+/// Make every op due again in every pool.
+pub fn Traced.track_forget(mut fd: Traced) {
+    for i in 0..fd.notes.seats.len() { fd.notes.seats[i] = [DUE, DUE, DUE, fd.notes.seats[i][PLACE_SEAT]] }
+    fd.line_up()
+}
+/// The first op due in a pool at position `from` or later, as its position; `NONE` if there is none.
+@inline
+pub fn Traced.track_next(fd: Traced, pool: u32, from: u32) -> u32 {
+    let w = (from >> 6).to_u64()
+    let n = fd.notes.words
+    if w >= n { return NONE }
+    let bits = fd.notes.due[w][pool & 3] & (0xffff_ffff_ffff_ffff << (from & 63).to_u64())
+    while bits == 0 {
+        w += 1
+        if w >= n { return NONE }
+        bits = fd.notes.due[w][pool & 3]
+    }
+    (w * 64 + bits.trailing_zeros()).to_u32()
+}
+@inline(always)
+pub fn Traced.track_op_at(fd: Traced, place: u32) -> u32 { fd.notes.line[place] }
+@inline(always)
+pub fn Traced.track_place(fd: Traced, op: u32) -> u32 { fd.notes.seats[op][PLACE_SEAT] }
+@inline
+pub fn Traced.track_is_due(fd: Traced, pool: u32, op: u32) -> bool { fd.notes.seats[op][pool & 3] == DUE }
+/// The pools that may have a rule for the op as it is, as three bits. One that is dead has to be cleared away by the next pool, whichever that is.
+@inline(always)
+priv fn Traced.track_welcome(fd: Traced, op: u32) -> u32 {
+    let o = fd.now.ops[op]
+    if o.is_dead() { return 7 }
+    let w = fd.notes.asks[o.code]
+    if w < 8 || o.out == NONE { w & 7 } else { (w & 7) | reasons(w, fd.now.vars, fd.now.var_more, fd.now.types, o.out) }
+}
+/// Whether the pool may have a rule for the op as it is, which is not dead. If not, `track_sleep`.
+@inline(always)
+pub fn Traced.track_admits(fd: Traced, pool: u32, op: u32) -> bool {
+    let o = fd.now.ops[op]
+    let w = fd.notes.asks[o.code]
+    if (w >> pool) & 1 != 0 { return true }
+    w >= 8 && o.out != NONE && (reasons(w, fd.now.vars, fd.now.var_more, fd.now.types, o.out) >> pool) & 1 != 0
+}
+/// The pool passes over the op until something about it changes. Its bit has to be off.
+@inline(always)
+pub fn Traced.track_sleep(mut fd: Traced, pool: u32, op: u32) { fd.notes.seats[op][pool & 3] = ASLEEP }
+@inline
+pub fn Traced.track_sleeps(fd: Traced, pool: u32, op: u32) -> bool { fd.notes.seats[op][pool & 3] == ASLEEP }
+/// What a pool has rules for, by opcode: 1 for ops as they are, 2 for those with an unread output, 4 for those whose output has bit fields. `id` is a number
+/// that no pool with other rules has, not 0. After `track_begin`.
+@inline
+pub fn Traced.track_asks(mut fd: Traced, pool: u32, id: u32, what: view Vec<u8>) { if fd.notes.asked[pool] != id { fd.track_asks_now(pool, id, what) } }
+@inline(never)
+priv fn Traced.track_asks_now(mut fd: Traced, pool: u32, id: u32, what: view Vec<u8>) {
+    for i in 0..fd.notes.asks.len() {
+        let x = if i < what.len() { what[i].to_u32() } else { 0 }
+        // One reason is enough.
+        if x & 1 != 0 { x = 1 }
+        fd.notes.asks[i] = (fd.notes.asks[i] & ~(0x49 << pool)) | (((x & 1) | ((x & 2) << 2) | ((x & 4) << 4)) << pool)
+    }
+    // Ops that slept because of another pool with this number.
+    for i in 0..fd.notes.seats.len() { if fd.notes.seats[i][pool & 3] == ASLEEP { fd.make_due(i.to_u32(), pool) } }
+    fd.notes.asked[pool] = id
+}
+/// The op at a position needs no visit for now.
+@inline(always)
+pub fn Traced.track_skip(mut fd: Traced, pool: u32, place: u32) { fd.notes.due[place >> 6][pool & 3] &= ~(1u64 << (place & 63).to_u64()) }
+/// `earlyremoval` for an op whose turn it is, without a visit: nobody has to know what it read, because it is gone. The original clears it away in
+/// the next pass; until then no rule can come across it. False if the rule does not apply.
+@inline(always)
+pub fn Traced.track_clear(mut fd: Traced, op: u32) -> bool {
+    let o = fd.now.ops[op]
+    if o.out == NONE || fd.now.vars[o.out].readers.first != NONE { return false }
+    fd.track_clear_now(op)
+}
+@inline(never)
+priv fn Traced.track_clear_now(mut fd: Traced, op: u32) -> bool {
+    let o = fd.now.ops[op]
+    let v = fd.now.vars[o.out]
+    if o.is_call() || o.is_indirect_source() || v.is_auto_live() { return false }
+    if fd.now.spaces[v.space].flags & sf.DOES_DEADCODE != 0 && !fd.now.dead_removal_allowed_seen(v.space) { return false }
+    fd.now.op_destroy_unread(op)
+    fd.now.delete_op(op)
+    fd.track_hear()
+    true
+}
+/// Record what is read from now on as reasons to look at `op` again. Its bit has to be off; see `track_skip`.
+@inline(always)
+pub fn Traced.track_open(mut fd: Traced, pool: u32, op: u32) {
+    fd.track_room()
+    fd.notes.visit = fd.track_used()
+    fd.notes.open = true
+    fd.notes.who = (pool << 30) | op
+    fd.now.track.near = op
+    fd.notes.seats[op][pool & 3] = fd.notes.visit
+}
+/// The op needs no visit until it changes itself: no rule of the pool is for its opcode.
+@inline(always)
+pub fn Traced.track_pass(mut fd: Traced, pool: u32, op: u32) {
+    fd.notes.seats[op][pool & 3] = fd.track_used()
+}
+/// Stop recording.
+@inline(always)
+pub fn Traced.track_close(mut fd: Traced) {
+    let who = fd.notes.who
+    fd.track_hear()
+    fd.notes.visit = 0
+    fd.notes.open = false
+    fd.now.track.near = NONE
+    // Also after the last visit: what is made now has to be cleared for the next function.
+    fd.track_count()
+    let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of()
+    if own[MISSED].load(.Relaxed) != 0 {
+        // Something had no room, so be careful and come back.
+        fd.track_retry(who)
+    }
+}
+@inline(never)
+priv fn Traced.track_retry(mut fd: Traced, who: u32) {
+    set_cell(fd.notes.own.view_of(), MISSED, 0)
+    // Next time there is room for everything, so that the visit counts and can be checked.
+    if fd.track_used() >= fd.notes.entries.len().to_u32() { fd.track_grow() }
+    fd.make_due(who & 0x3fff_ffff, who >> 30)
+}
+/// Look at the op again on the next pass even if nothing changes: for a rule that leaves a trace each time it declines.
+pub fn Traced.track_again(fd: Traced) { if fd.notes.visit != 0 { set_cell(fd.notes.own.view_of(), MISSED, 1) } }
+/// Run something without recording it.
+@inline
+pub fn Traced.track_pause(mut fd: Traced) -> u32 { let v = fd.notes.visit; fd.notes.visit = 0; v }
+@inline
+pub fn Traced.track_resume(mut fd: Traced, visit: u32) { fd.notes.visit = visit }
+/// For the checking mode: hash what each visit reads.
+pub fn Traced.track_hashing(mut fd: Traced, on: bool) { fd.notes.hashing = on }
+pub fn Traced.track_hash(fd: Traced) -> u32 { let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of(); own[HASH].load(.Relaxed) }
+/// Whether the visit had no room for all it read, or asked to be repeated. Then the hash says nothing, and the op is due again.
+pub fn Traced.track_is_partial(fd: Traced) -> bool { let own: [std.sync.Atomic<u32>] = fd.notes.own.view_of(); own[MISSED].load(.Relaxed) != 0 }
+pub fn Traced.track_hash_reset(mut fd: Traced) { set_cell(fd.notes.own.view_of(), HASH, 0) }
+/// At the start of a pool: compare the function's own state with what it was at the last start.
+pub fn Traced.track_begin(mut fd: Traced) {
+    if fd.now.track.seal == 0 || fd.notes.life != fd.now.track.seal { fd.track_forget_all() }
+    fd.track_count()
+    fd.track_room()
+    let now = fd.pool_state()
+    if now != fd.notes.seen { fd.notes.seen = now; fd.now.note_state() }
+    fd.track_hear()
+    let _ = fd.track_new_ops()
+}
+/// What `see_state` stands for, as one number. No rule changes any of it, so it is enough to look at the start of a pool.
+priv fn Traced.pool_state(fd: Traced) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    h = mix(h, fd.now.flags.to_u64())
+    h = mix(h, fd.now.clean_up_index.to_u64())
+    h = mix(h, fd.now.high_level_index.to_u64())
+    h = mix(h, fd.now.jumps.len())
+    h = mix(h, fd.now.heritage.pass.to_i64().to_u64())
+    for x in fd.now.heritage.info { h = mix(h, x.dead_delay.to_i64().to_u64()) }
+    h
+}
+@inline
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) }

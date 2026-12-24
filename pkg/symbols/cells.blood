@@ -1,0 +1,533 @@
+namespace symbols
+
+// Records by address, in one space. Ported from rangemap.hh.
+//
+// Overlapping records cut each other into pieces, so that two pieces either cover the same addresses or have none in common.
+// Pieces are sorted by where they end, then by the start of the code range for which the record holds (`use_space`,
+// `use_offset`; zero for "everywhere"). Among equal ones the order depends on what was added when, and it decides which of
+// two equal records a search finds. So this does step by step what the original does. Two of its slips matter:
+//
+// - A record that ends where an earlier one ends gets its last piece twice, once before and once after equal ones.
+// - `drop` can join pieces across a place where another record starts, which then seems to start earlier. When that record is
+//   dropped in turn, the original misses the piece in front of it, which is left pointing to freed memory. Here it goes too.
+//
+// Storage. The pieces are in chunks, and pieces with the same end are never in different chunks. A map is one of:
+// - `Own`: it can change. Most have one chunk.
+// - `Sealed`: it belongs to the program and does not change any more. The pieces are in one array, with a table that leads
+//   from an address almost directly to its piece.
+// - `Over`: lies over a sealed one, and has its own copies of the chunks that it changed. Every function takes the lower map as
+//   `b`. For the other kinds `b` is not looked at.
+
+/// A piece `[first, last]` of the record `entry`, which covers `[from, to]`.
+@derive(Copy, Eq)
+struct Cell {
+    last: u64 = 0
+    first: u64 = 0
+    use_offset: u64 = 0
+    use_space: u32 = 0
+    entry: u32 = NONE
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// A place among the pieces: chunk and position in it. The end is `(chunks, 0)`.
+@derive(Copy, Eq)
+struct At { chunk: u64 = 0, i: u64 = 0 }
+
+/// A chunk that an `Over` map replaced: it holds pieces that end after `above` and at or before `top`.
+@derive(Copy, Eq)
+priv struct Patch { above: u64, top: u64, chunk: u32, pool: u32 }
+
+/// Chunks are split when they reach this.
+const FULL: u64 = 96
+priv const SEALED: u64 = 64
+const MAX: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Eq)
+struct Map {
+    /// `Own`: the greatest end that belongs in each chunk, and where the chunk is stored.
+    tops: Vec<u64> = []
+    order: Vec<u32> = []
+    pool: Vec<Vec<Cell>> = []
+    /// How much of `pool` was handed out, and what came back.
+    used: u32 = 0
+    spare: Vec<u32> = []
+    /// `Sealed`: the pieces, where each chunk starts (and the end), and for each page of `1 << shift` addresses from `base`
+    /// on the first piece that ends in it or later.
+    flat: Vec<Cell> = []
+    starts: Vec<u32> = []
+    pages: Vec<u32> = []
+    base: u64 = 0
+    shift: u64 = 0
+    /// `Over`.
+    over: bool = false
+    /// One bit for each eight addresses, modulo 512, that records cover. A register without a variable is seen at once.
+    covered: u64 = 0
+    /// Some record holds for more than one code address without holding everywhere, or began to hold everywhere after it was
+    /// added. Otherwise `idle` can pass over records.
+    wide: bool = false
+    /// Some piece may start before its record does.
+    skewed: bool = false
+    patches: Vec<Patch> = []
+    /// First and last record in the original's list, which `Table.links` holds.
+    ends: Ends = Ends {}
+}
+
+fn Map.clear(mut m: Map) {
+    m.tops.clear()
+    m.order.clear()
+    m.used = 0
+    m.spare.clear()
+    m.patches.clear()
+    m.over = false
+    m.skewed = false
+    m.wide = false
+    m.covered = 0
+    m.ends = Ends {}
+    if m.starts.len() > 0 { m.flat.clear(); m.starts.clear(); m.pages.clear() }
+}
+
+/// Make an empty map lie over a sealed one.
+fn Map.lay_over(mut m: Map, b: Map) { m.over = b.starts.len() > 0; m.skewed = b.skewed; m.wide = b.wide; m.covered = b.covered; m.ends = b.ends }
+
+@inline
+priv fn Map.chunks(m: Map, b: Map) -> u64 {
+    if m.over { return b.starts.len() - 1 }
+    if m.starts.len() > 0 { m.starts.len() - 1 } else { m.order.len() }
+}
+
+/// Is there nothing in it?
+fn Map.is_empty(m: Map, b: Map) -> bool { m.at_end(b, m.settle(b, At {})) }
+
+/// The pieces of a chunk.
+@inline
+fn Map.chunk(m: Map, b: Map, d: u64) -> [Cell] {
+    if m.over {
+        for p in m.patches { if p.chunk == d { return m.pool[p.pool] } }
+        return b.flat.view_of()[b.starts[d]..b.starts[d + 1]]
+    }
+    if m.starts.len() > 0 { return m.flat.view_of()[m.starts[d]..m.starts[d + 1]] }
+    m.pool[m.order[d]]
+}
+
+@inline
+fn Map.cell(m: Map, b: Map, p: At) -> Cell { let c = m.chunk(b, p.chunk); c[p.i] }
+@inline
+fn Map.at_end(m: Map, b: Map, p: At) -> bool { p.chunk >= m.chunks(b) }
+
+/// A place after the last piece of a chunk is the first place of the next.
+@inline
+priv fn Map.settle(m: Map, b: Map, p: At) -> At {
+    let n = m.chunks(b)
+    let d = p.chunk
+    let i = p.i
+    while d < n && i >= m.chunk(b, d).len() { d += 1; i = 0 }
+    At { chunk: d, i }
+}
+
+fn Map.next(m: Map, b: Map, p: At) -> At { m.settle(b, At { chunk: p.chunk, i: p.i + 1 }) }
+
+/// The place before `p`, or `.None` at the beginning.
+fn Map.before(m: Map, b: Map, p: At) -> Option<At> {
+    if p.i > 0 { return .Some(At { chunk: p.chunk, i: p.i - 1 }) }
+    let d = p.chunk
+    while d > 0 {
+        d -= 1
+        let n = m.chunk(b, d).len()
+        if n > 0 { return .Some(At { chunk: d, i: n - 1 }) }
+    }
+    .None
+}
+
+/// Does the piece come before the key `(last, space, offset)`, or with `after`, before or at it?
+@inline
+priv fn Cell.below(c: Cell, last: u64, space: u32, offset: u64, after: bool) -> bool {
+    if c.last != last { return c.last < last }
+    // The original compares these as signed, but no index is negative.
+    if c.use_space != space { return c.use_space < space }
+    if after { c.use_offset <= offset } else { c.use_offset < offset }
+}
+
+@inline
+priv fn seek(c: [Cell], from: u64, to: u64, last: u64, space: u32, offset: u64, after: bool) -> u64 {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c[mid].below(last, space, offset, after) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first piece from `from` on, before `to`, that ends at `last` or later. It halves without a branch that depends on what it
+/// finds, because nobody can predict that one.
+@inline
+priv fn first_from(c: [Cell], from: u64, to: u64, last: u64) -> u64 {
+    let lo = from
+    let n = to - from
+    while n > 1 {
+        let half = n / 2
+        lo += if c[lo + half - 1].last < last { half } else { 0u64 }
+        n -= half
+    }
+    if n == 1 && c[lo].last < last { lo + 1 } else { lo }
+}
+
+/// `Sealed`: where to look in `flat` for the first piece that ends at `last` or later.
+@inline
+priv fn Map.page(m: Map, last: u64) -> (u64, u64) {
+    if last < m.base || m.pages.is_empty() { return (0, 0) }
+    let p = (last - m.base) >> m.shift
+    let n = m.pages.len()
+    if p >= n - 1 { return (m.pages[n - 1].to_u64(), m.flat.len()) }
+    (m.pages[p].to_u64(), m.pages[p + 1].to_u64())
+}
+
+/// `Sealed`: the first piece that ends at `last` or later.
+@inline
+priv fn Map.flat_seek(m: Map, last: u64) -> u64 { let (lo, hi) = m.page(last); first_from(m.flat, lo, hi, last) }
+
+/// `Sealed`: the chunk of a piece.
+priv fn Map.chunk_of(m: Map, i: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = m.starts.len() - 1
+    // The last chunk also takes what comes after all pieces.
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if m.starts[mid].to_u64() <= i { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The chunk where pieces that end at `last` belong. There has to be one.
+@inline
+priv fn Map.holder(m: Map, b: Map, last: u64) -> u64 {
+    if m.over {
+        for p in m.patches { if last <= p.top && (last > p.above || p.chunk == 0) { return p.chunk.to_u64() } }
+        return b.chunk_of(b.flat_seek(last))
+    }
+    if m.starts.len() > 0 { return m.chunk_of(m.flat_seek(last)) }
+    let lo: u64 = 0
+    let hi = m.tops.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.tops[mid] < last { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first piece at or after the key, or with `after`, the first after it.
+fn Map.find(m: Map, b: Map, last: u64, space: u32, offset: u64, after: bool) -> At {
+    if m.chunks(b) == 0 { return At {} }
+    let d = m.holder(b, last)
+    let c = m.chunk(b, d)
+    m.settle(b, At { chunk: d, i: seek(c, 0, c.len(), last, space, offset, after) })
+}
+
+/// Is there surely no record with this address?
+@inline
+fn Map.misses(m: Map, point: u64) -> bool { (m.covered >> ((point >> 3) & 63)) & 1 == 0 }
+
+/// The pieces from the first that ends at `point` or later, up to the end of its chunk.
+@inline
+fn Map.around(m: Map, b: Map, point: u64) -> [Cell] {
+    let d: u64 = 0
+    if m.over {
+        let hit = NONE
+        for p in m.patches { if point <= p.top && (point > p.above || p.chunk == 0) { hit = p.pool; d = p.chunk.to_u64(); break } }
+        if hit == NONE { return b.flat.view_of()[b.flat_seek(point)..] }
+        let i = first_from(m.pool[hit], 0, m.pool[hit].len(), point)
+        if i < m.pool[hit].len() { return rest(m.pool[hit], i) }
+    } else {
+        if m.starts.len() > 0 { return m.flat.view_of()[m.flat_seek(point)..] }
+        if m.tops.is_empty() { return m.flat }
+        if m.tops.len() > 1 { d = m.holder(b, point) }
+        let k = m.order[d]
+        let i = first_from(m.pool[k], 0, m.pool[k].len(), point)
+        if i < m.pool[k].len() || m.tops.len() == 1 { return rest(m.pool[k], i) }
+    }
+    // Everything in this chunk ends before the point, so the next piece is in a later one.
+    let p = m.settle(b, At { chunk: d + 1, i: 0 })
+    if m.at_end(b, p) { return m.flat.view_of()[m.flat.len()..] }
+    m.chunk(b, p.chunk)
+}
+@inline
+priv fn rest(c: [Cell], from: u64) -> [Cell] { c[from..] }
+
+/// How many of the pieces that `around` gives lie around `point` and belong to records that hold for code up to
+/// `(space, offset)`.
+@inline
+fn span(c: [Cell], point: u64, space: u32, offset: u64) -> u64 {
+    if c.len() == 0 || point < c[0].first { return 0 }
+    let last = c[0].last
+    let n: u64 = 0
+    // Rarely more than one or two. A register can hold hundreds of variables, though.
+    while n < c.len() && c[n].below(last, space, offset, true) {
+        n += 1
+        if n == 8 { return seek(c, n, c.len(), last, space, offset, true) }
+    }
+    n
+}
+
+/// A search goes back through the pieces that `span` counted and meets one of a record that holds only somewhere else in the
+/// code. All before it do too, down to those that hold everywhere, which come first: how many of these there are. A register
+/// that holds hundreds of variables, one after another, would take long otherwise.
+@inline
+fn idle(c: [Cell], hi: u64) -> u64 {
+    let n: u64 = 0
+    while n < hi && c[n].use_space == 0 { n += 1 }
+    n
+}
+/// Does the record hold only at another code address than this?
+@inline
+fn Cell.is_idle(c: Cell, space: u32, offset: u64) -> bool { c.use_space != 0 && (c.use_offset != offset || c.use_space != space) }
+
+// ---- Changing
+
+/// A chunk that can be changed, as a position in `pool`.
+priv fn Map.open(mut m: Map, b: Map, d: u64) -> u64 {
+    if !m.over { return m.order[d].to_u64() }
+    for p in m.patches { if p.chunk == d { return p.pool.to_u64() } }
+    let at = m.storage()
+    for i in b.starts[d]..b.starts[d + 1] { m.pool[at].push(b.flat[i]) }
+    let above = if d == 0 { 0u64 } else { b.flat[b.starts[d] - 1].last }
+    let top = if d + 1 == b.starts.len() - 1 { MAX } else { b.flat[b.starts[d + 1] - 1].last }
+    m.patches.push(Patch { above, top, chunk: d.to_u32(), pool: at.to_u32() })
+    at
+}
+
+/// An empty vector from the pool.
+fn Map.storage(mut m: Map) -> u64 {
+    let at = m.spare.try_pop() ?? NONE
+    if at == NONE {
+        at = m.used
+        m.used += 1
+        if m.pool.len() < m.used { m.pool.push([]) }
+    }
+    m.pool[at].clear()
+    at.to_u64()
+}
+
+/// Add a piece: before all that are equal, or after them.
+priv fn Map.put(mut m: Map, b: Map, c: Cell, after: bool) {
+    let d = m.holder(b, c.last)
+    let at = m.open(b, d)
+    let i = seek(m.pool[at], 0, m.pool[at].len(), c.last, c.use_space, c.use_offset, after)
+    let _ = try m.pool[at].insert_copy(i, c)
+}
+
+/// Cut the pieces around `at`, the first of which is at `p`, into two after address `at`.
+priv fn Map.cut(mut m: Map, b: Map, at: u64, p: At) {
+    if m.cell(b, p).last == at { return }
+    // They all end at one place, so they are in one chunk. The lower halves go right before the first of the upper ones, in the
+    // same order. They may belong in an earlier chunk, and then after all that is there.
+    let own = m.open(b, p.chunk)
+    let to = m.holder(b, at)
+    let other = m.open(b, to)
+    let i = p.i
+    while i < m.pool[own].len() && m.pool[own][i].first <= at {
+        let c = m.pool[own][i]
+        m.pool[own][i].first = at + 1
+        c.last = at
+        if other == own {
+            let k = seek(m.pool[own], 0, i, at, c.use_space, c.use_offset, true)
+            let _ = try m.pool[own].insert_copy(k, c)
+            i += 1
+        } else { m.pool[other].push(c) }
+        i += 1
+    }
+}
+
+/// Add a record that covers `[from, to]`. Returns the record that it comes before in the list, or `NONE` for the end.
+fn Map.add(mut m: Map, b: Map, entry: u32, from: u64, to: u64, use_space: u32, use_offset: u64) -> u32 {
+    m.covered |= if to >= from && to - from < 448 { let n = (to >> 3) - (from >> 3); (if n == 63 { MAX } else { (1u64 << (n + 1)) - 1 }).rotate_left((from >> 3) & 63) } else { MAX }
+    let new = Cell { last: to, first: from, use_offset, use_space, entry, from, to }
+    if m.chunks(b) == 0 { let at = m.storage(); m.pool[at].push(new); m.tops.push(MAX); m.order.push(at.to_u32()); return NONE }
+    let p = m.find(b, from, 0, 0, false)
+    let free = m.at_end(b, p) || m.cell(b, p).first > to
+    let spot = p
+    if !free {
+        if m.cell(b, p).first < from { m.cut(b, from - 1, p) }
+        spot = m.find(b, to, use_space, use_offset, false)
+    }
+    let ahead = if m.at_end(b, spot) { NONE } else { m.cell(b, spot).entry }
+    if !free { new.first = m.fill(b, new) }
+    m.put(b, new, true)
+    m.split(b, to)
+    ahead
+}
+
+/// Lay pieces of a record over those that are there, up to where the rest is free. Returns where the rest starts.
+priv fn Map.fill(mut m: Map, b: Map, whole: Cell) -> u64 {
+    let f = whole.first
+    loop {
+        let p = m.find(b, f, 0, 0, false)
+        if m.at_end(b, p) { return f }
+        let c = m.cell(b, p)
+        if c.first > whole.to { return f }
+        let new = whole
+        if f < c.first {
+            new.first = f
+            new.last = c.first - 1
+            m.put(b, new, false)
+            f = c.first
+        }
+        if c.last > whole.to { m.cut(b, whole.to, m.find(b, f, 0, 0, false)); return f }
+        new.first = f
+        new.last = c.last
+        m.put(b, new, false)
+        // The original does not move on here, so its last step adds this piece again.
+        if c.last == whole.to { return f }
+        f = c.last + 1
+    }
+}
+
+/// Split the chunk with this end if it is full.
+priv fn Map.split(mut m: Map, b: Map, last: u64) {
+    if m.over { return }
+    let d = m.holder(b, last)
+    let at = m.order[d]
+    let n = m.pool[at].len()
+    if n < FULL { return }
+    // Appending in order is common, so leave the full chunk alone then.
+    let k = if d + 1 == m.order.len() && m.pool[at][n - 1].last == last { n - 1 } else { n / 2 }
+    while k < n && m.pool[at][k - 1].last == m.pool[at][k].last { k += 1 }
+    if k == n { k = n - 1; while k > 0 && (k == n || m.pool[at][k - 1].last == m.pool[at][k].last) { k -= 1 } }
+    if k == 0 { return }
+    let half = m.storage()
+    for i in k..n { let c = m.pool[at][i]; m.pool[half].push(c) }
+    m.pool[at].truncate(k)
+    let top = m.pool[at][k - 1].last
+    let _ = try m.tops.insert_copy(d, top)
+    let _ = try m.order.insert_copy(d + 1, half.to_u32())
+}
+
+/// Give an empty chunk back.
+priv fn Map.tidy(mut m: Map, b: Map, last: u64) {
+    if m.over { return }
+    let d = m.holder(b, last)
+    let at = m.order[d]
+    if m.order.len() < 2 || m.pool[at].len() > 0 { return }
+    let _ = try m.order.remove_copy(d)
+    if d == m.order.len() { let _ = try m.tops.remove_copy(d - 1) } else { let _ = try m.tops.remove_copy(d) }
+    m.spare.push(at)
+}
+
+/// Remove the boundary after address `at`, where the piece at `p` ends.
+@overflow(wrap)
+priv fn Map.sew(mut m: Map, b: Map, at: u64) {
+    let p = m.find(b, at, 0, 0, false)
+    if m.at_end(b, p) { return }
+    let first = m.cell(b, p).first
+    loop {
+        if m.at_end(b, p) { return }
+        if m.cell(b, p).last != at { break }
+        let own = m.open(b, p.chunk)
+        let _ = try m.pool[own].remove_copy(p.i)
+        p = m.settle(b, p)
+    }
+    while !m.at_end(b, p) && m.cell(b, p).first == at + 1 {
+        let own = m.open(b, p.chunk)
+        m.pool[own][p.i].first = first
+        if m.pool[own][p.i].from > first { m.skewed = true; m.covered = MAX }
+        p = m.next(b, p)
+    }
+}
+
+/// Take out a record that covers `[from, to]`.
+@overflow(wrap)
+fn Map.drop(mut m: Map, b: Map, entry: u32, from: u64, to: u64) {
+    let left_sew = true
+    let right_sew = true
+    let left_over = false
+    let right_over = false
+    let p = m.find(b, from, 0, 0, false)
+    // A wrong join can have taken all pieces of a record. The original then reads past the end.
+    if m.at_end(b, p) { return }
+    // Mostly nothing else is there, and then there is nothing to join.
+    let alone = m.cell(b, p)
+    if alone.entry == entry && alone.first == from && alone.last == to && !m.skewed {
+        let n = m.next(b, p)
+        if m.at_end(b, n) || m.cell(b, n).first > to {
+            let own = m.open(b, p.chunk)
+            let _ = try m.pool[own].remove_copy(p.i)
+            m.tidy(b, to)
+            return
+        }
+    }
+    let q = p
+    while m.before(b, q) is .Some(o) {
+        q = o
+        let c = m.cell(b, q)
+        if c.last != from - 1 { break }
+        if c.to == from - 1 { left_sew = false; break }
+    }
+    loop {
+        let c = m.cell(b, p)
+        if c.entry == entry {
+            let own = m.open(b, p.chunk)
+            let _ = try m.pool[own].remove_copy(p.i)
+            p = m.settle(b, p)
+        } else {
+            if c.from < from { left_over = true } else { if c.from == from { left_sew = false } }
+            if to < c.to { right_over = true } else { if c.to == to { right_sew = false } }
+            p = m.next(b, p)
+        }
+        if m.at_end(b, p) || m.cell(b, p).first > to { break }
+    }
+    if !m.at_end(b, p) { if m.cell(b, p).from - 1 == to { right_sew = false } }
+    if m.skewed { m.purge(b, entry) }
+    if left_sew && left_over { m.sew(b, from - 1) }
+    if right_sew && right_over { m.sew(b, to) }
+    m.tidy(b, to)
+    if !m.over && m.order.len() > 1 { m.tidy(b, from) }
+}
+
+/// Where record `n` ends, by its first piece.
+fn Map.end_of(m: Map, b: Map, n: u32, e: Entry) -> u64 {
+    let p = m.find(b, e.offset, 0, 0, false)
+    while !m.at_end(b, p) { let c = m.cell(b, p); if c.entry == n { return c.to }; p = m.next(b, p) }
+    e.end()
+}
+
+/// Take out what is left of a record.
+priv fn Map.purge(mut m: Map, b: Map, entry: u32) {
+    let p = m.settle(b, At {})
+    while !m.at_end(b, p) {
+        if m.cell(b, p).entry != entry { p = m.next(b, p); continue }
+        let own = m.open(b, p.chunk)
+        let _ = try m.pool[own].remove_copy(p.i)
+        p = m.settle(b, p)
+    }
+}
+
+/// Turn an `Own` map into a `Sealed` one.
+fn Map.seal(mut m: Map) {
+    if m.starts.len() > 0 || m.order.is_empty() { return }
+    m.flat.clear()
+    m.starts.push(0)
+    for at in m.order {
+        for c in m.pool[at] {
+            let n = m.flat.len()
+            if n - m.starts[m.starts.len() - 1].to_u64() >= SEALED && m.flat[n - 1].last != c.last { m.starts.push(n.to_u32()) }
+            m.flat.push(c)
+        }
+    }
+    m.starts.push(m.flat.len().to_u32())
+    m.tops.clear()
+    m.order.clear()
+    m.pool.clear()
+    m.used = 0
+    m.spare.clear()
+    let n = m.flat.len()
+    if n == 0 { m.starts.clear(); return }
+    m.base = m.flat[0].last
+    let span = m.flat[n - 1].last - m.base
+    m.shift = 0
+    while (span >> m.shift) >= 2 * n + 64 { m.shift += 1 }
+    let i: u64 = 0
+    for p in 0..(span >> m.shift) + 1 {
+        while m.flat[i].last - m.base < (p << m.shift) { i += 1 }
+        m.pages.push(i.to_u32())
+    }
+}

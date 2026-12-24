@@ -1,0 +1,177 @@
+namespace serve
+
+// Whoever has a program open hears of changes without asking: GET /v1/news stays open and gets a line for every name, comment and type that is written, by whomever, and who else is there and where.
+// It is the form that browsers and others know as server-sent events: `id`, `event` and `data` lines, and an empty one behind each. Everything about one thing is one JSON object in one `data` line.
+//
+// An event has the size of the log after it as its number. That only grows, also over a restart, so whoever was away says the last number they had, and gets what they missed, or `reset` if that is
+// more than is kept: then they ask again for what they show. Nothing here is on disk.
+
+/// Events that are kept for whoever was away for a moment.
+const KEPT: u64 = 2000
+/// Of one person at once, and of all.
+const LISTENING_EACH: u64 = 16
+const LISTENING: u64 = 400
+/// A sign of life, in ms. Whoever hears nothing for twice as long is no longer connected.
+const LIFE: u64 = 15_000
+/// Somebody who does not read is cut off, and begins again with the last number they have.
+const BEHIND: u64 = 1 << 20
+
+/// The key of a line about something written, among the news of the desk. What follows is the number, a tab, and one JSON object.
+const CHANGED: u64 = 0x6368_616e_6765_0001
+
+struct Event { n: u64, kind: str, data: str }
+struct Board { events: Vec<Event>, last: u64, lost: u64, here: Vec<Here> }
+/// Where somebody is. `on` is how many connections of theirs are open.
+struct Here { who: str, program: str, at: str, on: u64 }
+
+fn Board.new() -> Board { Board { events: [], last: 0, lost: 0, here: [] } }
+
+/// Something was written. A number that is not larger than the last one means that the log is another one, put in place from a copy: nobody's number holds then.
+fn Board.add(mut n: Board, number: u64, data: str) {
+    if number < n.last { n.events.clear(); n.lost = std.u64.MAX }
+    n.last = number
+    if n.events.len() >= KEPT { let from = KEPT / 4; n.lost = std.num.max(n.lost, n.events[from - 1].n); n.events = [n.events[i].clone() for i in from..n.events.len()] }
+    n.events.push(Event { n: number, kind: "change", data: data.clone() })
+}
+
+/// The log was opened, or programs came or went: whoever has an older number begins anew.
+fn Board.begin(mut n: Board, number: u64) { if number != n.last { n.events.clear(); n.last = number; n.lost = number } }
+
+/// One event as it goes over the wire. `data` is JSON and so has no line end.
+fn put_event(mut b: std.bytes.Bytes, number: u64, kind: str, data: str) {
+    if number > 0 { b.push_str("id: "); b.push_u64(number); b.push_byte('\n') }
+    b.push_str("event: ")
+    b.push_str(kind)
+    b.push_str("\ndata: ")
+    // Whatever is in it was cleaned like every answer.
+    match plain.clean(std.bytes.of_str(data), true) { .Some(x) => b.push_bytes(x), .None => b.push_str(data) }
+    b.push_str("\n\n")
+}
+
+/// Who listens. `told` is the number up to which they have everything, `token` empty for a person.
+struct Listener { who: str, login: str, token: str, told: u64, alive: u64 }
+
+fn json_of(ps: [(str, str)]) -> str { let b = std.bytes.Bytes.new(); for i in 0..ps.len() { b.push_str(if i == 0 { "{" } else { "," }); query.quote(mut b, ps[i].0, true); b.push_byte(':'); query.quote(mut b, ps[i].1, true) }; b.push_byte('}'); b.to_str() ?? "{}" }
+
+/// The head of the answer that never ends.
+const STREAM: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nGbd-Interface: 2\r\nConnection: close\r\n\r\n"
+
+/// What the version of this interface is: it goes up by one when something is added. Nothing is ever taken away or changed, so a program that knows an older one goes on working.
+pub const INTERFACE: u64 = 2
+
+fn Hall.greeting(h: Hall) -> str {
+    let g = h.enter()
+    let ids = std.sync.Shared.with(g, { x => std.text.join(all_ids(x), ",") })
+    leave(move g)
+    let last = h.news.with { mut n => n.last }
+    "{\"interface\":$INTERFACE,\"last\":$last,\"programs\":[${std.text.join([quoted_json(w) for w in ids.split(",") if !w.is_empty()], ",")}]}"
+}
+fn quoted_json(s: str) -> str { let b = std.bytes.Bytes.new(); query.quote(mut b, s, true); b.to_str() ?? "\"\"" }
+
+/// May this request listen? The first bytes for it, or what to say instead.
+fn Hall.listen(h: Hall, r: Request, front: bool, now: i64, open: u64, mine: |str| -> u64) -> Result<(Listener, std.bytes.Bytes), Reply> {
+    let known: Result<Who, Refusal> = h.access.with { mut a => try a.who(r, front, h.ours, now) }
+    let who = match known { .Ok(x) => x, .Err(e) => { let _ = h.strangers.fetch_add(1, .Relaxed); return .Err(Reply.wrong(e.status, e.why)) } }
+    if !(r.method is .Get) { return .Err(Reply.wrong(405, "news come with GET")) }
+    let since: Option<u64> = .None
+    let named = r.field("last-event-id")
+    if !named.is_empty() { since = .Some(std.num.parse_u64(named) catch { _ => return .Err(Reply.wrong(400, "Last-Event-ID wants the number of an event")) }) }
+    for (k, v) in parameters(r.query) ?? { return .Err(Reply.wrong(400, "the parameters cannot be read")) } {
+        if k != "since" { return .Err(Reply.wrong(400, "news takes since, not ${shown(k)}")) }
+        since = .Some(std.num.parse_u64(v ?? "") catch { _ => return .Err(Reply.wrong(400, "since wants the number of an event")) })
+    }
+    if mine(who.login) >= LISTENING_EACH { return .Err(Reply.wrong(429, "${who.login} listens $LISTENING_EACH times already. Close one")) }
+    if open >= LISTENING { return .Err(Reply.wrong(503, "too many listen already. Ask again later")) }
+    let name = if who.label.is_empty() { who.login.clone() } else { "${who.login}/${who.label}" }
+    let b = std.bytes.Bytes.new()
+    b.push_str(STREAM)
+    put_event(mut b, 0, "hello", h.greeting())
+    let told = h.news.with { mut n =>
+        let from = since ?? n.last
+        // From a time before what is kept, or of another log.
+        if from < n.lost || from > n.last && n.last > 0 { put_event(mut b, n.last, "reset", "{}"); from = n.last }
+        for x in n.here { put_event(mut b, 0, "here", x.json()) }
+        from
+    }
+    .Ok((Listener { who: name, login: who.login, token: who.token, told, alive: millis() }, move b))
+}
+
+fn Here.json(x: Here) -> str { json_of([("who", x.who.clone()), ("program", x.program.clone()), ("at", x.at.clone())]) }
+
+/// Is this still somebody who may ask? A token that was taken back listens no longer.
+fn Access.still(a: Access, login: str, token: str, now: i64) -> bool {
+    if !a.rights(login).read { return false }
+    if token.is_empty() { return true }
+    for t in a.tokens { if t.id == token { return t.owner == login && t.rights.read && (t.until == 0 || now < t.until) } }
+    false
+}
+
+/// Everything that `l` has not heard yet.
+fn Board.tell(n: Board, mut l: Listener, mut b: std.bytes.Bytes) {
+    if l.told == n.last { return }
+    if l.told < n.lost { put_event(mut b, n.last, "reset", "{}") } else {
+        let k = n.events.len()
+        while k > 0 && n.events[k - 1].n > l.told { k -= 1 }
+        for i in k..n.events.len() { put_event(mut b, n.events[i].n, n.events[i].kind, n.events[i].data) }
+    }
+    l.told = n.last
+}
+
+fn Board.has(n: Board, who: str) -> bool { for x in n.here { if x.who == who { return true } }; false }
+/// Somebody opened or closed a connection, or went somewhere. What to tell all others, if that is anything.
+fn Board.came(mut n: Board, who: str) { for i in 0..n.here.len() { if n.here[i].who == who { n.here[i].on += 1; return } }; n.here.push(Here { who: who.clone(), program: "", at: "", on: 1 }) }
+fn Board.left(mut n: Board, who: str) -> bool { for i in 0..n.here.len() { if n.here[i].who == who { n.here[i].on -= 1; if n.here[i].on == 0 { let _ = try n.here.remove(i); return true }; return false } }; false }
+fn Board.went(mut n: Board, who: str, program: str, at: str) -> bool { for i in 0..n.here.len() { if n.here[i].who == who { if n.here[i].program == program && n.here[i].at == at { return false }; n.here[i].program = program.clone(); n.here[i].at = at.clone(); return true } }; false }
+
+/// GET /v1/here: who listens and where they are. POST with JSON: somebody who listens says where they are now, for all others: then `who` and `told` are for them.
+struct Went { reply: Reply, who: str, told: str }
+fn Hall.went(h: Hall, r: Request, front: bool, now: i64) -> Went {
+    let known: Result<Who, Refusal> = h.access.with { mut a => try a.who(r, front, h.ours, now) }
+    let .Ok(who) = known else {
+        let _ = h.strangers.fetch_add(1, .Relaxed)
+        if known is .Err(e) { return Went { reply: Reply.wrong(e.status, e.why), who: "", told: "" } }
+        return Went { reply: Reply.wrong(401, "who is asking?"), who: "", told: "" }
+    }
+    let name = if who.label.is_empty() { who.login.clone() } else { "${who.login}/${who.label}" }
+    if r.method is .Get {
+        let b = std.bytes.Bytes.new()
+        h.news.with { mut n => for x in n.here { b.push_str(x.json()); b.push_byte('\n') } }
+        return Went { reply: as_known(Reply.of(200, JSON, b)), who: "", told: "" }
+    }
+    let got = try h.go(r, name)
+    match move got {
+        .Ok(told) => Went { reply: as_known(Reply.of(200, JSON, "{}\n")), who: name, told }
+        .Err(e) => Went { reply: as_known(Reply.wrong(if e.code == CONFLICT { 409 } else if e.code == REFUSED { 415 } else { 400 }, e.why)), who: "", told: "" }
+    }
+}
+/// What to tell the others. Empty if they know it.
+fn Hall.go(h: Hall, r: Request, name: str) -> str fails { query.Stop } {
+    if !(r.method is .Post) || !is_json(r) { fail query.Stop { code: REFUSED, why: "where somebody is comes with POST and Content-Type: application/json: {\"program\":\"26.70\",\"at\":\"0x140001000\"}" } }
+    let x = place_in(r.body)?
+    let there = h.news.with { mut n => n.has(name) }
+    if !there { fail query.Stop { code: CONFLICT, why: "only who listens to /v1/news is somewhere" } }
+    let moved = h.news.with { mut n => n.went(name, x.program, x.at) }
+    if !moved { return "" }
+    Here { who: name.clone(), program: x.program.clone(), at: x.at.clone(), on: 0 }.json()
+}
+fn place_in(d: [u8]) -> Here fails { query.Stop } {
+    let out = Here { who: "", program: "", at: "", on: 0 }
+    let ps = json_members(d)?
+    for x in ps {
+        let w: str = if x.1 is .Some(y) { y.clone() } else { "" }
+        match x.0 { "program" => { out.program = w }, "at" => { out.at = w }, _ => { fail no("here takes program and at, not ${shown(x.0)}") } }
+    }
+    // Others see these words: only what can be an id and an address.
+    let fine = (out.program.is_empty() || good_id(out.program)) && is_address_word(out.at)
+    if !fine { fail no("program is an id and at an address, such as 0x140001000") }
+    out
+}
+fn as_known(move x: Reply) -> Reply { let y = move x; y.known = true; y }
+fn json_members(d: [u8]) -> Vec<(str, Option<str>)> fails { query.Stop } { let v = std.json.Value.parse_bytes(d) catch { std.json.Bad { .. } => { fail no("the body is no JSON") } }; members(v)? }
+/// Nothing, or 0x and up to 16 digits.
+fn is_address_word(s: str) -> bool {
+    if s.is_empty() { return true }
+    if s.len() > 18 || s.len() < 3 || !s.starts_with("0x") { return false }
+    for c in std.bytes.of_str(s[2..]) { if hex_of_one(c) == 255 { return false } }
+    true
+}

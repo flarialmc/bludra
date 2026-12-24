@@ -1,0 +1,245 @@
+namespace prove
+
+// Calls that throw. With `Machine.throws.on`, one call in four that is in a block of the exception tables ends with an exception instead of coming back,
+// after it has done everything else that it does. One of the handlers that the runtime could choose takes it: inner blocks first, then those around
+// them. The machine then does what the runtime does, and the event of the call says which handler it was, counted the same way. The C has to
+// go to the handler that is there in its text.
+//
+// What is destroyed on the way is not run: the C has it as a note, and nobody compares it. A handler that gets a whole object is not chosen,
+// because nothing here says how big that is.
+
+/// Where a handler returns to: the runtime.
+const RUNTIME: u64 = 0x7ff6_5678_0000
+priv const CHANCE: u64 = 0x7468_726f_7721
+
+@derive(Default)
+pub struct Throws {
+    pub on: bool = false
+    data: eh.Data = eh.Data {}
+    /// The frame register, by its place in the file of registers, or 0, and how far it is above the frame.
+    register: u64 = 0
+    above: u64 = 0
+    /// The function that throws, or 0: it always does.
+    thrower: u64 = 0
+    /// Calls that the C has behind the block. They are taken not to throw.
+    late: Vec<u64> = []
+    /// How often it happened, and how often no handler could be chosen.
+    pub thrown: u64 = 0
+    pub avoided: u64 = 0
+}
+/// Before the first run of a function, whose finished graph is `fd`.
+pub fn Machine.know_throws(mut m: Machine, env: view ir.Env, fd: view ir.Fd, entry: u64, on: bool) {
+    m.throws.on = false
+    if !on { return }
+    // Blocks that are left as branches cannot be followed in the text.
+    for c in fd.comments { if c.text.contains("Not shown as a try block") || c.text.contains("goes on after this handler") { return } }
+    if fd.tries.blocks.is_empty() { return }
+    let thrower = 0u64
+    for c in fd.calls { if c.entry.space == env.arch.machine.code && eh.goes_to(env, c.entry.offset, eh.THROWER) { thrower = c.entry.offset } }
+    m.let_throw(env, entry, thrower)
+    if m.throws.on { m.throws.late.append_copy(fd.tries.late) }
+}
+/// The same for C that shows every block of the tables. `thrower`: which of the called functions is the one that throws, or 0.
+pub fn Machine.let_throw(mut m: Machine, env: view ir.Env, entry: u64, thrower: u64) {
+    m.throws.on = false
+    if !m.throws.data.read(env, entry) || m.throws.data.tries.is_empty() || m.throws.data.kind is .Scopes { return }
+    m.throws.late.clear()
+    m.throws.register = 0
+    if eh.frame_register(env, entry) is .Some(r) { m.throws.register = if r.0 < 8 { r.0.to_u64() * 8 } else { 0x80 + (r.0.to_u64() - 8) * 8 }; m.throws.above = r.1 }
+    m.throws.thrower = thrower
+    m.throws.on = true
+}
+/// The C has the call at this address outside of the block, and says so.
+pub fn Machine.does_not_throw(mut m: Machine, at: u64) { m.throws.late.push(at) }
+priv fn Machine.set_register(mut m: Machine, w: World, g: Ground, offset: u64, v: u64) { m.put(w, g, sleigh.Var { offset, space: g.register, size: 8 }, v) }
+
+/// Whether the call that is the last event throws; `next` is where it would come back. The address of the handler, or 0. `always`: it cannot come back.
+fn Machine.raises(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, next: u64, always: bool) -> u64 {
+    let n = log.events.len() - 1
+    let r = mix(w.seed ^ CHANCE, n)
+    if !always && r & 3 != 0 { return 0 }
+    for x in m.throws.late { if x < next && next - x <= 15 { return 0 } }
+    let k = m.throws.data.block_at(next)
+    if k == ir.NONE { return 0 }
+    // The last entry of the table says nothing about a handler that lies behind the function.
+    let i = m.throws.data.place_at(next)
+    for c in m.throws.data.catches { if next > c.handler && next - c.handler < 0x1_0000 && g.facts.function_at(c.handler) != ir.NONE && next <= c.handler + g.facts.sizes[g.facts.function_at(c.handler)].to_u64() && m.throws.data.places[i].at < c.handler { return 0 } }
+    // Blocks outwards, handler in it, position in `catches`.
+    let able: Vec<(u32, u32, u32)> = []
+    let level: u32 = 0
+    while k != ir.NONE {
+        let t = m.throws.data.tries[k]
+        let all = false
+        for i in 0..t.count {
+            let c = m.throws.data.catches[t.first + i]
+            if c.type == 0 { all = true }
+            if c.object == 0 || eh.caught_size(env, c) != 0 { able.push((level, i, t.first + i)) }
+        }
+        if all { break }
+        k = m.throws.data.around(k)
+        level += 1
+    }
+    if able.is_empty() { m.throws.avoided += 1; return 0 }
+    let y = able[(r >> 8) % able.len()]
+    let c = m.throws.data.catches[y.2]
+    m.throws.thrown += 1
+    let frame = STACK - m.throws.data.depth
+    m.set_register(w, g, 0x20, frame - 8)
+    m.set_register(w, g, 0x10, frame)
+    m.mem.write(w, g, frame - 8, 8, RUNTIME)
+    let v: u64 = 0
+    if c.object != 0 {
+        let size = eh.caught_size(env, c)
+        v = if size == 8 { object(r >> 20) + 8 * ((r >> 50) & 3) } else { (r >> 20) % 1000 & ones(size) }
+        m.mem.write(w, g, frame.wrapping_add(c.object.to_u64()), size, v)
+    }
+    log.events[n].threw = (y.0 << 8) | (y.1 + 1)
+    log.events[n].caught = v
+    c.handler
+}
+/// A handler returns: where the function goes on, or 0 if that is nowhere. The runtime sets the stack pointer and the frame register.
+fn Machine.goes_on(mut m: Machine, w: World, g: Ground, env: view ir.Env) -> u64 {
+    let to = m.regs.w[0]
+    let frame = STACK - m.throws.data.depth
+    let inside = to >= m.own.from && to < m.own.to
+    for i in 0..g.facts.parts.len() { if to >= g.facts.parts[i].0 && to < g.facts.parts[i].1 { inside = true } }
+    if inside {
+        m.set_register(w, g, 0x20, frame)
+        if m.throws.register != 0 { m.set_register(w, g, m.throws.register, frame + m.throws.above) }
+        return to
+    }
+    // Into the handler of a block around this one.
+    for c in m.throws.data.catches {
+        let k = g.facts.function_at(c.handler)
+        if k == ir.NONE || to < c.handler || to >= c.handler + g.facts.sizes[k].to_u64() { continue }
+        m.set_register(w, g, 0x20, frame - 8 - (eh.depth_of(env, c.handler) ?? 0))
+        return to
+    }
+    0
+}
+
+// ---- The text
+
+/// A block of the C: its first step and the one behind it, and its handlers, in `Text.hands`.
+@derive(Copy)
+struct Tried { first: u32 = 0, end: u32 = 0, from: u32 = 0, count: u32 = 0 }
+/// Where a handler begins, and the variable for what it catches, or `NONE`. `address`: that is a reference.
+@derive(Copy)
+struct Hand { step: u32 = 0, name: u32 = ir.NONE, address: bool = false }
+
+/// `try` and its handlers. The word `try` is next, or `__try`, whose handler nobody ever enters: faults are not made.
+fn Text.tried(mut t: Text, fd: view ir.Fd, env: view ir.Env, mut loops: Vec<Loop>) fails { Unread } {
+    t.p += 1
+    let x = Tried { first: t.steps.len().to_u32() }
+    t.statement(fd, env, mut loops)?
+    // It runs at the normal end, too, and that is the only way here.
+    if t.sees_name("__finally") { t.p += 1; t.statement(fd, env, mut loops)?; return }
+    x.end = t.steps.len().to_u32()
+    let after = t.label()
+    t.step(Step { k: S_JUMP, to: after })
+    let mine: Vec<Hand> = []
+    while t.sees_name("catch") || t.sees_name("__except") {
+        t.p += 1
+        t.need('(')?
+        let h = Hand {}
+        // `T &e`, `T e`, `T` or `...`: only the name counts, and it is one that the function gives to what it catches.
+        let from = t.p
+        let depth: u64 = 1
+        let last = ir.NONE.to_u64()
+        loop {
+            let w = t.word()
+            if w.kind is .End { fail Unread { why: "no end of `catch (`" } }
+            if t.sees('(') { depth += 1 }
+            if t.sees(')') { depth -= 1; if depth == 0 { break } }
+            if w.kind is .Name { last = t.p }
+            t.p += 1
+        }
+        if last != ir.NONE.to_u64() && last + 1 == t.p && last > from {
+            let name = t.spelled(t.words[last])
+            for c in fd.tries.caught {
+                if c.name != name { continue }
+                h.address = c.address
+                let ty = t.tys.plain(T_BYTES, 1)
+                if !c.address {
+                    let end = t.p
+                    t.p = from
+                    if t.type_here(fd) is .Some(base) { let shown = ""; ty = t.declarator(fd, base, mut shown)? } else { ty = t.tys.plain(T_BYTES, 8) }
+                    t.p = end
+                }
+                t.names.push(Name { name: name.clone(), ty })
+                h.name = t.names.len().to_u32() - 1
+                t.by_name.insert(name.clone(), h.name)
+                if !c.address { t.settle(h.name) }
+                break
+            }
+        }
+        t.need(')')?
+        h.step = t.steps.len().to_u32()
+        t.statement(fd, env, mut loops)?
+        t.step(Step { k: S_JUMP, to: after })
+        mine.push(h)
+    }
+    t.put(after)
+    x.from = t.hands.len().to_u32()
+    x.count = mine.len().to_u32()
+    t.hands.append_copy(mine)
+    t.tried.push(x)
+}
+/// `throw *(T *)p;`, `throw (T)x;` or `throw;`: a call of the runtime's function with the address of the object and what it is told about the type. Which function,
+/// and where that stands, the C does not say; it is what the program has for this type. The word `throw` is next.
+fn Text.throws(mut t: Text, fd: view ir.Fd, env: view ir.Env) fails { Unread } {
+    t.p += 1
+    let type = ""
+    let e = ir.NONE
+    if !t.sees(';') {
+        let deref = t.takes('*')
+        t.need('(')?
+        let depth: u64 = 1
+        let from = t.p
+        loop {
+            if t.word().kind is .End { fail Unread { why: "no end of the type behind `throw`" } }
+            if t.sees('(') { depth += 1 }
+            if t.sees(')') { depth -= 1; if depth == 0 { break } }
+            t.p += 1
+        }
+        let (a, b) = (t.words[from].at.to_u64(), t.word().at.to_u64())
+        for i in a..b { if t.src[i] != ' ' && t.src[i] != '\n' { type.push(std.text.from_utf8_lossy(t.src[i..i + 1])) } }
+        if deref { if !type.ends_with("*") { fail Unread { why: "`throw *(...)` of something that is no pointer" } }; type = type[0..type.len() - 1].clone() }
+        t.p += 1
+        e = t.unary(fd, env)?
+        if !deref { if !t.can_assign(e) { fail Unread { why: "`throw` of something that has no address" } }; t.reach(e); e = t.node(N { k: K_ADDRESS, ty: t.tys.pointer(t.nodes[e].ty), a: e }) }
+    }
+    t.need(';')?
+    let k = ir.NONE
+    for i in 0..fd.tries.thrown.len() { if fd.tries.thrown[i].type.replace(" ", "") == type { k = i.to_u32(); break } }
+    if k == ir.NONE { fail Unread { why: "`throw` of a type that the program does not throw here" } }
+    let p = t.tys.pointer(0)
+    let zero = t.node(N { k: K_CONST, ty: p, v: 0 })
+    let info = t.node(N { k: K_CONST, ty: p, v: fd.tries.thrown[k].info })
+    let to = t.node(N { k: K_CONST, ty: p, v: fd.tries.thrown[k].to })
+    let c = t.called(to, [if e == ir.NONE { zero } else { e }, info].to_vec())
+    t.step(Step { k: S_DO, e: c })
+}
+/// The call that was met last has thrown: the step to go on with, or `NONE` and a finding if the text has no such handler here.
+fn Text.catches(mut t: Text, c: Case) -> u32 {
+    let e = c.log.events[t.f.n - 1]
+    let level = e.threw >> 8
+    let at = t.now.to_u32()
+    t.f.thrown = false
+    t.f.done = false
+    // Inner blocks have fewer steps.
+    let least: u32 = 0
+    let found = Tried {}
+    for n in 0..level + 1 {
+        let _ = n
+        found = Tried {}
+        for x in t.tried { let size = x.end - x.first; if at >= x.first && at < x.end && size > least && (found.end == 0 || size < found.end - found.first) { found = x } }
+        if found.end == 0 { t.f.part(c, .NotCaught, "the machine goes to a handler ${level + 1} blocks out, the C has fewer around this call"); return ir.NONE }
+        least = found.end - found.first
+    }
+    let k = (e.threw & 255) - 1
+    if k >= found.count { t.f.part(c, .NotCaught, "the machine goes to handler ${k + 1}, the C has ${found.count}"); return ir.NONE }
+    let h = t.hands[found.from + k]
+    if h.name != ir.NONE { if h.address { t.names[h.name].home = e.caught } else { t.put_own(t.names[h.name].slot.to_u64(), 0, t.tys.list[t.names[h.name].ty].size, Value.of(e.caught)) } }
+    h.step
+}

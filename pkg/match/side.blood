@@ -1,0 +1,298 @@
+namespace twin
+
+// What is compared of one program: for every function its size, hashes of its code, a bag of what it does, and the addresses it uses.
+
+/// A place in a function that mentions an address outside of it. `key` has the kind in its three low bits, above it a hash of the
+/// instructions around.
+@derive(Copy)
+struct Use { at: u32, to: u32, of: u32, key: u32 }
+
+const CALLS: u32 = 0
+const JUMPS: u32 = 1
+/// The address is taken.
+const TAKES: u32 = 2
+/// The memory there is used.
+const TOUCHES: u32 = 3
+
+/// Things a mention can be, when it is nothing that can be recognised in another program.
+const SOME_FUNCTION: u64 = 1
+const SOME_CODE: u64 = 2
+const SOME_DATA: u64 = 3
+const SOME_POINTER: u64 = 4
+
+/// A bag keeps so many different things of a function; of a larger one it is a sample that both programs choose alike.
+const BAG: u64 = 256
+
+/// Lists for every function, one behind the other: `first[i]..first[i + 1]`.
+struct Side {
+    n: u64
+    /// Instructions, branches and calls.
+    insns: Vec<u32>
+    branches: Vec<u32>
+    /// Hashes of the code without addresses, and of what it does without registers.
+    exact: Vec<u64>
+    loose: Vec<u64>
+    /// Sorted. Hash in the upper 26 bits; how much it tells in the lower 6, in half bits.
+    bag_first: Vec<u32>
+    bag: Vec<u32>
+    use_first: Vec<u32>
+    uses: Vec<Use>
+    /// Which functions call or take a function: positions, each once.
+    caller_first: Vec<u32>
+    callers: Vec<u32>
+    /// The functions and the data that each function uses, each once and in order.
+    callee_first: Vec<u32>
+    callees: Vec<u32>
+    data_first: Vec<u32>
+    data: Vec<u32>
+    /// Functions that are no funclets, by address, and the place of each function among them (`NONE` for a funclet).
+    main: Vec<u32>
+    rank: Vec<u32>
+}
+
+fn Side.size_bag(s: Side, i: u64) -> u64 { (s.bag_first[i + 1] - s.bag_first[i]).to_u64() }
+
+/// What one thread collects.
+struct Part { insns: Vec<u32>, branches: Vec<u32>, exact: Vec<u64>, loose: Vec<u64>, bag_len: Vec<u32>, bag: Vec<u32>, use_len: Vec<u32>, uses: Vec<Use> }
+
+struct Work { tokens: Vec<u32>, ops: Vec<u32>, where_: Vec<u32>, bag: Vec<u32> }
+
+fn hash_bytes(b: [u8]) -> u64 { std.hash.xxh64(b, 7) | 0x100 }
+
+/// Texts are the best evidence, and so the best test: with `hide` every such-and-such text is not looked at, and the functions that use
+/// it show whether the rest was enough. 0 hides none; `n + 256 * k` hides those with number `k` of `n`.
+fn hidden(b: [u8], hide: u32) -> bool { hide != 0 && std.hash.xxh64(b, 99) % (hide & 255).to_u64() == hide >> 8 }
+
+/// What is at an address, in words that mean the same in another version.
+fn mention(db: program.Db, to: u32, o: Op, hide: u32) -> u64 {
+    let k = db.name_at(to)
+    if k != NONE { let n = db.name(k.to_u64()); return hash_bytes(n.2) }
+    let si = db.image.section(to)
+    if si == NONE { return SOME_DATA }
+    let flags = db.image.sections[si].flags
+    if flags & program.EXECUTE != 0 { return if o.rel_kind() { SOME_FUNCTION } else { SOME_CODE } }
+    let t = db.text_at(to)
+    if t != NONE { let x = db.text(t.to_u64()); let b = db.image.bytes(db.exe, to); let w = b[0..std.num.min(std.num.min(x.size.to_u64(), 256), b.len())]; return if hidden(w, hide) { SOME_DATA } else { hash_bytes(w) } }
+    if flags & program.WRITE != 0 || o.lea { return SOME_DATA }
+    let b = db.image.bytes(db.exe, to)
+    let size = operand_size(o)
+    if b.len() < 16 { return SOME_DATA }
+    let v = std.bytes.load_u64_le(b, 0)
+    if v.wrapping_sub(db.image.base) < db.image.end { return SOME_POINTER }
+    if size == 4 { return mix(0x4444, v & 0xffffffff) | 0x100 }
+    if size == 8 { return mix(0x8888, v) | 0x100 }
+    mix(mix(0x1616, v), std.bytes.load_u64_le(b, 8)) | 0x100
+}
+
+@inline
+fn Op.rel_kind(o: Op) -> bool { o.flow is .Call | .Jump | .Branch }
+
+fn operand_size(o: Op) -> u32 {
+    let map = (o.code >> 8) & 15
+    if map == 0 { return if o.code & WIDE_OP != 0 { 8 } else { 4 } }
+    if o.code & PF3 != 0 { return 4 }
+    if o.code & PF2 != 0 { return 8 }
+    16
+}
+
+fn Part.add(mut p: Part, mut w: Work, db: program.Db, pieces: [program.Piece], f: program.Function, hide: u32) {
+    w.tokens.clear()
+    w.ops.clear()
+    w.where_.clear()
+    let insns: u32 = 0
+    let branches: u32 = 0
+    let h0: u64 = 0x1111
+    let h1: u64 = 0x2222
+    let first_use = p.uses.len()
+    let n = pieces.len() + 1
+    for k in 0..n {
+        let rva = if k == 0 { f.rva } else { pieces[k - 1].rva }
+        let size = (if k == 0 { f.size } else { pieces[k - 1].size }).to_u64()
+        let b = db.image.bytes(db.exe, rva)
+        let room = if b.len() > 32 { b.len() - 32 } else { 0 }
+        size = std.num.min(size, room)
+        let at: u64 = 0
+        while at < size {
+            let o = read_op(b, at)
+            if o.len == 0 { at += 1; h0 = mix(h0, 0xbad); continue }
+            let here = rva + at.to_u32()
+            let next = here + o.len
+            insns += 1
+            let m: u64 = 0
+            let field = o.field.to_u64()
+            if o.field != 0 {
+                let rel = if o.field_size == 1 { b[at + field].to_i8().to_i32().to_u32() } else { std.bytes.load_u32_le(b, at + field) }
+                let to = next.wrapping_add(rel)
+                let own = to >= f.rva && to - f.rva < f.size
+                if o.flow is .Branch | .Jump && own { h0 = mix(h0, rel.to_u64()) }
+                else if o.flow is .Call && own && to != f.rva { h0 = mix(h0, rel.to_u64()) }
+                else if !(o.flow is .Branch && in_piece(pieces, to)) && to < db.image.end {
+                    m = mention(db, to, o, hide)
+                    let kind = if o.flow is .Call { CALLS } else if o.flow is .Jump | .Branch { JUMPS } else if o.lea { TAKES } else if (o.code & 0xfff) == 0xff { if o.code >> 12 & 7 == 2 { CALLS } else if o.code >> 12 & 7 == 4 { JUMPS } else { TOUCHES } } else { TOUCHES }
+                    p.uses.push(Use { at: here, to, of: NONE, key: kind })
+                    w.where_.push(w.ops.len().to_u32())
+                }
+            }
+            if o.flow is .Branch | .Jump { branches += 1 }
+            // The bytes, without the address.
+            let q: u64 = 0
+            let word: u64 = 0
+            let from = field
+            let to = field + o.field_size.to_u64()
+            while q < o.len.to_u64() { if o.field == 0 || q < from || q >= to { word = (word << 8) ^ (word >> 56) ^ b[at + q].to_u64() }; q += 1; if q == 8 { h0 = mix(h0, word); word = 0 } }
+            h0 = mix(h0, word ^ (o.len.to_u64() << 56))
+            if m != 0 { h0 = mix(h0, m) }
+            let t = token(o, m)
+            h1 = mix(h1, t.to_u64())
+            w.ops.push(op_token(o))
+            w.tokens.push(t)
+            if m > 0xff { w.tokens.push((mix(m, 0x7e7e) >> 32).to_u32()) }
+            at += o.len.to_u64()
+        }
+    }
+    for k in 0..w.where_.len() {
+        let u = p.uses[first_use + k]
+        let i = w.where_[k].to_u64()
+        let h: u64 = 0x3333
+        let from = if i >= 2 { i - 2 } else { 0 }
+        for j in from..std.num.min(i + 3, w.ops.len()) { h = mix(h, w.ops[j].to_u64() ^ (if j == i { 1 << 40 } else { 0 })) }
+        p.uses[first_use + k].key = u.key | ((h >> 32).to_u32() & ~7u32)
+    }
+    p.insns.push(insns)
+    p.branches.push(branches)
+    p.exact.push(h0)
+    p.loose.push(h1)
+    p.use_len.push((p.uses.len() - first_use).to_u32())
+    p.bag_len.push(fill_bag(mut w, mut p.bag))
+}
+
+fn in_piece(pieces: [program.Piece], to: u32) -> bool { for p in pieces { if to >= p.rva && to - p.rva < p.size { return true } }; false }
+
+/// The things in `tokens` in the order of their hash, each occurrence a thing of its own, and only the first `BAG` of them.
+fn fill_bag(mut w: Work, mut out: Vec<u32>) -> u32 {
+    w.tokens.sort_unstable()
+    w.bag.clear()
+    let run: u32 = 0
+    for i in 0..w.tokens.len() {
+        run = if i > 0 && w.tokens[i] == w.tokens[i - 1] { run + 1 } else { 0 }
+        // Many of the same tell little more than some.
+        if run >= 32 { continue }
+        w.bag.push((mix(w.tokens[i].to_u64(), 0xb000 + run.to_u64()) >> 32).to_u32() & ~63u32)
+    }
+    w.bag.sort_unstable()
+    let n: u32 = 0
+    let last: u32 = 1
+    for x in w.bag { if x == last { continue }; last = x; out.push(x); n += 1; if n == BAG.to_u32() { break } }
+    n
+}
+
+/// The pieces of each function, which `program.Db` has by address only. Make it once for a program and share it.
+pub struct Pieces { first: Vec<u32>, list: Vec<program.Piece> }
+
+pub fn Pieces.of(db: program.Db) -> Pieces {
+    let list: Vec<program.Piece> = []
+    let count: Vec<u32> = Vec.filled(db.functions(), 0)
+    for i in 0..db.pieces() { let p = db.piece(i); list.push(p); count[p.of] += 1 }
+    list.sort_by { a, b => if a.of != b.of { a.of.cmp(b.of) } else { a.rva.cmp(b.rva) } }
+    Pieces { first: sums(count), list: move list }
+}
+
+fn Pieces.at(p: Pieces, i: u64) -> [program.Piece] from { p } { p.list.view_of()[p.first[i].to_u64()..p.first[i + 1].to_u64()] }
+
+@derive(Copy)
+struct Stretch { from: u64, to: u64 }
+
+/// About equal shares of all functions, by their size.
+fn stretches(db: program.Db) -> Vec<Stretch> needs { std.tasks.Tasks } {
+    let n = db.functions()
+    let total: u64 = 0
+    for i in 0..n { total += db.function(i).size.to_u64() + 64 }
+    let want = std.num.max(total / (std.tasks.Tasks.width() * 8), 1 << 14)
+    let out: Vec<Stretch> = []
+    let from: u64 = 0
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += db.function(i).size.to_u64() + 64
+        if sum >= want || i + 1 == n { out.push(Stretch { from, to: i + 1 }); from = i + 1; sum = 0 }
+    }
+    move out
+}
+
+fn sums(v: [u32]) -> Vec<u32> { let out: Vec<u32> = Vec.with_capacity(v.len() + 1); let s: u32 = 0; out.push(0); for x in v { s += x; out.push(s) }; move out }
+
+fn Side.read(db: program.Db, hide: u32) -> Side needs { std.tasks.Tasks } {
+    let n = db.functions()
+    let pieces = Pieces.of(db)
+    let parts = std.tasks.par_map_dynamic(stretches(db), 1) { s =>
+        let p = Part { insns: [], branches: [], exact: [], loose: [], bag_len: [], bag: [], use_len: [], uses: [] }
+        let w = Work { tokens: [], ops: [], where_: [], bag: [] }
+        for i in s.from..s.to { p.add(mut w, db, pieces.at(i), db.function(i), hide) }
+        move p
+    }
+    let s = Side { n, insns: Vec.with_capacity(n), branches: Vec.with_capacity(n), exact: Vec.with_capacity(n), loose: Vec.with_capacity(n), bag_first: [], bag: [], use_first: [], uses: [], caller_first: [], callers: [], callee_first: [], callees: [], data_first: [], data: [], main: [], rank: Vec.filled(n, NONE) }
+    let bag_len: Vec<u32> = Vec.with_capacity(n)
+    let use_len: Vec<u32> = Vec.with_capacity(n)
+    let bags: u64 = 0
+    let uses: u64 = 0
+    for p in parts { bags += p.bag.len(); uses += p.uses.len() }
+    s.bag.reserve(bags)
+    s.uses.reserve(uses)
+    for p in parts {
+        s.insns.append_copy(p.insns)
+        s.branches.append_copy(p.branches)
+        s.exact.append_copy(p.exact)
+        s.loose.append_copy(p.loose)
+        s.bag.append_copy(p.bag)
+        s.uses.append_copy(p.uses)
+        bag_len.append_copy(p.bag_len)
+        use_len.append_copy(p.use_len)
+    }
+    s.bag_first = sums(bag_len)
+    s.use_first = sums(use_len)
+    for i in 0..n { if db.function(i).kind < program.UNWIND { s.rank[i] = s.main.len().to_u32(); s.main.push(i.to_u32()) } }
+    s.link(db)
+    move s
+}
+
+/// The lower halves of sorted pairs, each once, and where those of each upper half start.
+fn lists(pairs: [u64], n: u64, mut first: Vec<u32>, mut out: Vec<u32>) {
+    let count: Vec<u32> = Vec.filled(n, 0)
+    let last: u64 = 0xffffffff_ffffffff
+    out.reserve(pairs.len())
+    for p in pairs { if p == last { continue }; last = p; out.push(p.to_u32()); count[p >> 32] += 1 }
+    first = sums(count)
+}
+
+/// Which function each use means, and who uses what.
+fn Side.link(mut s: Side, db: program.Db) {
+    // A table from address to function: each address asks it many times.
+    let starts: Map<u32, u32> = Map.new()
+    for i in 0..s.n { starts.insert(db.function(i).rva, i.to_u32()) }
+    let to: Vec<u64> = []
+    let from: Vec<u64> = []
+    let data: Vec<u64> = []
+    for i in 0..s.n {
+        for k in s.use_first[i]..s.use_first[i + 1] {
+            let u = s.uses[k]
+            if !db.image.is_code(u.to) { data.push((i << 32) | u.to.to_u64()); continue }
+            if starts.get_view(u.to) is .Some(g) { let f = g.to_owned(); s.uses[k].of = f; if f != i { to.push((i << 32) | f.to_u64()); from.push((f.to_u64() << 32) | i) } }
+        }
+    }
+    to.sort_unstable()
+    from.sort_unstable()
+    data.sort_unstable()
+    lists(from, s.n, mut s.caller_first, mut s.callers)
+    lists(to, s.n, mut s.callee_first, mut s.callees)
+    lists(data, s.n, mut s.data_first, mut s.data)
+}
+
+@inline
+fn part(v: [u32], first: [u32], i: u64) -> [u32] from { v } { v[first[i].to_u64()..first[i + 1].to_u64()] }
+
+/// Whether a sorted list has `x`.
+fn has(v: [u32], x: u32) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo < v.len() && v[lo] == x
+}

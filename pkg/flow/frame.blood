@@ -1,0 +1,208 @@
+namespace flow
+
+// Which registers point where in the stack frame, for slices whose jump depends on the stack. See slice.blood. A forward walk over raw
+// p-code: a register or temporary is nothing special, or the stack pointer at the function's start plus a constant, or some address in
+// the frame that is not known (odd). Only additions of constants and copies are followed, as the passes do too.
+//
+// What the original makes of a stack slot at a call depends on the lowest address in the frame that escapes: everything from there up
+// may be changed. Whether the original sees an escape is never certain here: dead code passes may remove it first, and a pointer that comes
+// out of the frame may point into it. So the lowest address that perhaps escapes is noted, and the slice is asked with and without it.
+
+/// What a varnode holds: nothing special, the stack pointer of the start plus something, some address in the frame, a constant.
+@derive(Copy, Eq)
+enum Hold { Plain, Frame(i64), Odd, Fixed(u64) }
+
+const TRACKED: u64 = 24
+/// Registers at one point, by their place in `FrameWork.names`.
+@derive(Copy)
+struct Regs { held: [Hold; 24] = [.Plain; 24] }
+
+@derive(Default)
+pub struct FrameWork {
+    /// Offsets of the registers that ever pointed into the frame, the stack pointer first; their space and size.
+    names: Vec<u64> = []
+    space: u32 = ir.NONE
+    size: u32 = 0
+    at: Vec<Regs> = []
+    seen: Vec<bool> = []
+    todo: Vec<u32> = []
+    waiting: Vec<bool> = []
+    /// Temporaries of the instruction.
+    temps: Vec<(u64, Hold)> = []
+    /// By op, what the pointer of a LOAD or STORE holds.
+    points: Vec<Hold> = []
+    /// Lowest address in the frame that perhaps escapes. Some STORE.
+    by: u32 = ir.NONE
+    doubt: Option<i64> = .None
+    full: bool = false
+    /// Frame addresses that are stored in the frame, at which slot; and slots that are loaded, with their sizes.
+    kept: Vec<(i64, i64)> = []
+    loads: Vec<(i64, u32)> = []
+    /// Constant addresses that something is stored at, with sizes.
+    stores: Vec<(u64, u32)> = []
+    why: u32 = 0
+}
+priv fn FrameWork.reg(mut w: FrameWork, v: sleigh.Var, mut now: Regs) -> Hold {
+    for i in 0..w.names.len() {
+        let a = w.names[i]
+        if v.offset == a && v.size == w.size { return now.held[i] }
+        if v.offset < a + w.size.to_u64() && a < v.offset + v.size.to_u64() && !(now.held[i] is .Plain) { return .Odd }
+    }
+    .Plain
+}
+priv fn FrameWork.get(mut w: FrameWork, env: ir.Env, v: sleigh.Var, mut now: Regs) -> Hold {
+    if v.space == w.space { return w.reg(v, mut now) }
+    if v.space != env.arch.machine.unique { return .Plain }
+    for t in w.temps { if t.0 == v.offset { return t.1 } }
+    .Plain
+}
+priv fn FrameWork.set(mut w: FrameWork, env: ir.Env, v: sleigh.Var, x: Hold, mut now: Regs) {
+    if v.space == env.arch.machine.unique {
+        for t in mut w.temps { if t.0 == v.offset { t.1 = x; return } }
+        if !(x is .Plain) { w.temps.push((v.offset, x)) }
+        return
+    }
+    if v.space != w.space { return }
+    let found = false
+    for i in 0..w.names.len() {
+        let a = w.names[i]
+        if v.offset == a && v.size == w.size { now.held[i] = x; found = true; continue }
+        if v.offset < a + w.size.to_u64() && a < v.offset + v.size.to_u64() && (!(now.held[i] is .Plain) || !(x is .Plain)) { now.held[i] = if v.size > w.size { .Plain } else { .Odd } }
+    }
+    if found || x is .Plain { return }
+    // A vector register with an address in it: it can go anywhere from there.
+    if v.size != w.size { if !(x is .Fixed(_)) { w.doubt = .Some(std.i64.MIN); w.why = 1 }; return }
+    if w.names.len() == TRACKED { w.full = true; w.why = 2; return }
+    now.held[w.names.len()] = x
+    w.names.push(v.offset)
+}
+priv fn lower(mut to: Option<i64>, x: i64) { to = .Some(if to is .Some(y) { if y < x { y } else { x } } else { x }) }
+
+/// One op. With `note`, also write down pointers and escapes.
+priv fn FrameWork.step(mut w: FrameWork, f: Flow, env: ir.Env, op: u32, mut now: Regs, note: bool) {
+    let o = f.raw.code.ops[op]
+    let ins = o.ins.to_u32()
+    match o.code {
+        num.COPY => { let v = f.arg(op, 0); let x: Hold = if v.space == 0 { .Fixed(v.offset) } else { w.get(env, v, mut now) }; w.set(env, f.raw.code.vars[o.first], x, mut now) }
+        num.INT_ADD | num.INT_SUB => {
+            let a = f.arg(op, 0)
+            let b = f.arg(op, 1)
+            let x = w.get(env, a, mut now)
+            let y = w.get(env, b, mut now)
+            let r: Hold = .Plain
+            if x is .Fixed(c) && b.space == 0 { r = .Fixed(if o.code == num.INT_ADD { c.wrapping_add(b.offset) } else { c.wrapping_sub(b.offset) }) } else { if x is .Frame(c) && b.space == 0 { let d = b.offset.to_i64(); r = .Frame(if o.code == num.INT_ADD { c.wrapping_add(d) } else { c.wrapping_sub(d) }) } else {
+                if y is .Frame(c) && a.space == 0 && o.code == num.INT_ADD { r = .Frame(c.wrapping_add(a.offset.to_i64())) } else {
+                    if x is .Frame(_) || x is .Odd || y is .Frame(_) || y is .Odd {
+                        r = .Odd
+                        // Something is added to the address: it counts itself.
+                        if note { if x is .Frame(c) { lower(mut w.doubt, c) }; if y is .Frame(c) { lower(mut w.doubt, c) }; w.why = 7 }
+                    }
+                }
+            } }
+            w.set(env, f.raw.code.vars[o.first], r, mut now)
+        }
+        num.LOAD => { if note { let p = w.get(env, f.arg(op, 1), mut now); w.points[op] = p; if p is .Frame(at) { w.loads.push((at, f.raw.code.vars[o.first].size)) } }; w.set(env, f.raw.code.vars[o.first], .Plain, mut now) }
+        num.STORE => {
+            let p = w.get(env, f.arg(op, 1), mut now)
+            let x = w.get(env, f.arg(op, 2), mut now)
+            if !note { return }
+            w.points[op] = p
+            w.by = op
+            if p is .Fixed(a) { w.stores.push((a, f.arg(op, 2).size)) }
+            if x is .Frame(c) {
+                match p {
+                    .Plain | .Fixed(_) => lower(mut w.doubt, c)
+                    // It counts if somebody loads it again; see `run`.
+                    .Frame(at) => w.kept.push((at, c))
+                    .Odd => { lower(mut w.doubt, c); w.why = 5 }
+                }
+            }
+            if x is .Odd { w.doubt = .Some(std.i64.MIN); w.why = 3 }
+        }
+        num.CALL | num.CALLIND => {
+            let m = env.arch.models[env.arch.default_model]
+            for i in 0..w.names.len() {
+                if i == 0 {
+                    if now.held[0] is .Frame(c) { now.held[0] = if m.extrapop == proto.EXTRAPOP_UNKNOWN { .Odd } else { .Frame(c + m.extrapop.to_i64()) } }
+                } else { if m.effect(env.arch.machine, proto.Addr { space: w.space, offset: w.names[i] }, w.size.to_i32()) != proto.UNAFFECTED { now.held[i] = .Plain } }
+            }
+        }
+        // The low byte of a sum, for the parity flag, which nobody reads.
+        num.INT_AND if f.arg(op, 1).space == 0 && f.arg(op, 1).offset <= 0xff => w.set(env, f.raw.code.vars[o.first], .Plain, mut now)
+        _ => {
+            let odd = false
+            for i in 0..ins {
+                let x = w.get(env, f.arg(op, i), mut now)
+                if x is .Plain || x is .Fixed(_) { continue }
+                odd = true
+                if note && x is .Frame(c) && (o.outs == 0 || f.raw.code.vars[o.first].size >= 4) { lower(mut w.doubt, c); w.why = 6 }
+            }
+            if o.outs != 0 { let v = f.raw.code.vars[o.first]; w.set(env, v, if odd && v.size >= 4 { .Odd } else { .Plain }, mut now) }
+        }
+    }
+}
+/// Meet: what holds on both ways. True if `a` changes.
+priv fn Regs.meet(mut a: Regs, b: Regs) -> bool {
+    let changed = false
+    for i in 0..TRACKED {
+        let x = a.held[i]
+        let y = b.held[i]
+        if x == y || x is .Odd { continue }
+        // Two constants are no constant. An address in the frame on one way only may be one.
+        let to: Hold = if x is .Frame(_) || y is .Frame(_) || y is .Odd { .Odd } else { .Plain }
+        if x != to { a.held[i] = to; changed = true }
+    }
+    changed
+}
+/// Work out everything for a function whose blocks are in `s`. False if it is too much.
+fn FrameWork.run(mut w: FrameWork, f: Flow, fd: ir.Fd, env: ir.Env, s: SliceWork, base: ir.Place) -> bool {
+    let n = s.blocks.len()
+    w.names.clear()
+    w.names.push(base.offset)
+    w.space = base.space
+    w.size = base.size
+    w.by = ir.NONE
+    w.doubt = .None
+    w.full = false
+    w.why = 0
+    w.kept.clear()
+    w.loads.clear()
+    w.stores.clear()
+    w.at.clear()
+    w.seen.clear()
+    w.waiting.clear()
+    for i in 0..n { let _ = i; w.at.push(Regs {}); w.seen.push(false); w.waiting.push(false) }
+    w.points.clear()
+    w.points.reserve(f.raw.at.len())
+    for i in 0..f.raw.at.len() { let _ = i; w.points.push(.Plain) }
+    for c in fd.calls { if c.proto.model != ir.NONE && c.proto.model != env.arch.default_model { w.why = 4; return false } }
+    w.at[0].held[0] = .Frame(0)
+    w.seen[0] = true
+    w.todo.clear()
+    w.todo.push(0)
+    while w.todo.try_pop() is .Some(b) {
+        w.waiting[b] = false
+        let now = w.at[b]
+        w.block(f, env, s, b, mut now, false)
+        for i in s.outs[b]..s.outs[b + 1] {
+            let t = s.out_list[i]
+            let go = if w.seen[t] { w.at[t].meet(now) } else { w.seen[t] = true; w.at[t] = now; true }
+            if go && !w.waiting[t] { w.waiting[t] = true; w.todo.push(t) }
+        }
+    }
+    for b in 0..n { if w.seen[b] { let now = w.at[b]; w.block(f, env, s, b.to_u32(), mut now, true) } }
+    for k in w.kept { for l in w.loads { if l.0 < k.0 + w.size.to_i64() && k.0 < l.0 + l.1.to_i64() { lower(mut w.doubt, k.1); w.why = 8 } } }
+    !w.full
+}
+priv fn FrameWork.block(mut w: FrameWork, f: Flow, env: ir.Env, s: SliceWork, b: u32, mut now: Regs, note: bool) {
+    let op = s.blocks[b].first
+    let last = s.blocks[b].last
+    let at = f.raw.at[op]
+    w.temps.clear()
+    loop {
+        if f.raw.at[op] != at { at = f.raw.at[op]; w.temps.clear() }
+        w.step(f, env, op, mut now, note)
+        if op == last { return }
+        op = f.raw.next(op)
+    }
+}

@@ -1,0 +1,303 @@
+namespace locals
+
+// Laying out the stack: symbols for the variables the hints speak of. Ported from ScopeLocal in varmap.cc.
+//
+// The symbols are made anew every time, as in the original, and so every run uses up numbers for symbols and entries.
+
+/// What the passes of this package keep from one run to the next. Give each thread one.
+@derive(Default)
+pub struct Work {
+    map: StackMap = StackMap {}
+    /// Not in the original: offsets of locked symbols on the stack that pkg/idioms made. Behind them others of the same kind may lie, as in an array, so what a
+    /// pointer reaches does not end with them.
+    pub open: Vec<u64> = []
+    scan: Scan = Scan {}
+    plan: Vec<symbols.Planned> = []
+    fakes: Vec<symbols.Planned> = []
+    /// Do the work that would be skipped too, and fail if it makes a difference.
+    pub checked: bool = false
+    /// With this many varnodes on the stack it is worth to remember them for the next run.
+    pub many: u64 = 256
+    check: StackMap = StackMap {}
+    hash: expr.DynamicHash = expr.DynamicHash {}
+    list: Vec<u32> = []
+    suggestions: Vec<Suggestion> = []
+    turns: Vec<Turn> = []
+}
+
+fn bad(why: str) -> ir.Lowlevel { ir.Lowlevel { why: why.clone() } }
+@inline
+fn stack_addr(space: u32, off: u64) -> proto.Addr { proto.Addr { space, offset: off } }
+
+/// `addSymbol` in the function's scope.
+fn add_symbol(mut fd: ir.Fd, env: ir.Env, name: str, ty: u32, at: proto.Addr, using: proto.Addr) -> u32 fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, s, name, ty, at, using) catch { symbols.Bad { why } => fail bad(why) }
+}
+fn clear_unlocked(mut fd: ir.Fd, category: i32) fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    fd.syms.clear_unlocked_category(fd.base, mut fd.types, s, category) catch { symbols.Bad { why } => fail bad(why) }
+}
+
+/// `adjustFit` and `createEntry`: a symbol for a hint, if there is room. It must stay in the range and off other symbols. With `plan` it is not
+/// made but only noted, and `fakes` are the others.
+@overflow(wrap)
+priv fn place(mut fd: ir.Fd, env: ir.Env, m: StackMap, wanted: Hint, plan: bool, fakes: Vec<symbols.Planned>, mut out: Vec<symbols.Planned>) fails { ir.Lowlevel } {
+    let h = wanted
+    if h.size == 0 || h.flags & LOCKED != 0 { return }
+    let size = h.size
+    let at = stack_addr(m.space, h.start)
+    let s = fd.syms.local_scope()
+    let least = fd.types.at(h.ty).size
+    // Where hints may be there is room for variables.
+    let room = if m.is_inside(h.start, size) { size.to_i64().to_u64() } else { fd.syms.scope(fd.base, s).ranges.longest_fit(at, size.to_i64().to_u64()) }
+    if room == 0 { return }
+    if room < size.to_i64().to_u64() { if room < least.to_i64().to_u64() { return }; size = room.to_i32() }
+    let from: u64 = 0
+    let met = false
+    if plan {
+        // The first that ends at the start or later. They do not overlap.
+        let end: u64 = 0
+        for x in fakes {
+            let last = x.offset + (x.size - 1).to_i64().to_u64()
+            if last < h.start || x.offset > h.start + (size - 1).to_i64().to_u64() || (met && last >= end) { continue }
+            met = true
+            end = last
+            from = x.offset
+        }
+    } else {
+        let other = fd.syms.find_overlap(fd.base, s, at, size)
+        if other != ir.NONE { met = true; from = fd.syms.entry(fd.base, other).offset }
+    }
+    if met {
+        if from <= h.start { return }
+        if from - h.start < least.to_i64().to_u64() { return }
+        size = (from - h.start).to_i32()
+    }
+    // Not in the original: single bytes that are no more than one value, left where a structure is cut short by what lies behind it.
+    if env.options.better.whole_types && size > 1 { let v = Hint { size, ..h }; v.be_value(mut fd.types); h = v }
+    let ty = fd.types.concretize(h.ty) catch { types.Bad { why } => fail bad(why) }
+    let n = size / fd.types.at(ty).align_size
+    if n > 1 { ty = fd.types.array(n, ty) catch { types.Bad { why } => fail bad(why) } }
+    if !plan { let _ = add_symbol(mut fd, env, "", ty, at, proto.Addr {})?; return }
+    if fd.types.at(ty).has(types.T_HAS_STRIPPED) { ty = fd.types.at(ty).stripped }
+    let bytes = fd.types.at(ty).size
+    if bytes < 1 { fail bad("symbol created with zero size type") }
+    out.push(symbols.Planned { offset: h.start, ty, size: bytes })
+}
+
+/// `restructure`: join the hints into variables that do not overlap, and make their symbols, or with `plan` only note them in `out`.
+@overflow(wrap)
+fn lay_out(mut fd: ir.Fd, env: ir.Env, m: StackMap, plan: bool, fakes: Vec<symbols.Planned>, mut out: Vec<symbols.Planned>) fails { ir.Lowlevel } {
+    if !m.some { return }
+    let cur = m.hints[0]
+    for i in 1..m.hints.len() {
+        let next = m.hints[i]
+        if next.at < cur.at + cur.size.to_i64() {
+            if env.options.better.whole_types && cur.keeps_structure(next, fd.types) { continue }
+            let sure = std.num.max(cur.size, next.size + (next.at - cur.at).to_i32())
+            cur.merge(next, mut fd.types)?
+            if sure > cur.size && env.options.better.keeps_wide() { cur.keep_size(sure, mut fd.types) }
+            continue
+        }
+        if cur.join(mut next, fd.types) { continue }
+        if cur.shape is .Open {
+            cur.size = (next.at - cur.at).to_i32()
+            // The greatest size a type can have.
+            if cur.size < 0 { cur.size = 0x7fff_ffff }
+        }
+        place(mut fd, env, m, cur, plan, fakes, mut out)?
+        cur = next
+    }
+    // The last one is only the end.
+}
+
+/// `fakeInputSymbols`: symbols for inputs on the stack that are no parameters of the prototype.
+@overflow(wrap)
+priv fn cover_inputs(mut fd: ir.Fd, env: ir.Env, space: u32) fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    let params = fd.syms.category_size(fd.base, s, symbols.cat.PARAMETER)
+    let i: u64 = 0
+    // Inputs are in order of space and offset.
+    while i < fd.inputs.len() {
+        let v = fd.vars[fd.inputs[i]]
+        let last = i
+        i += 1
+        if v.space != space || !params_of(fd, env).has(stack_addr(space, v.off(fd)), 1) { continue }
+        let locked = v.is_type_lock()
+        let end = v.off(fd) + v.size.to_u64() - 1
+        // Take together all that overlap.
+        while i < fd.inputs.len() {
+            let w = fd.vars[fd.inputs[i]]
+            last = i
+            if w.space != space || end < w.off(fd) { break }
+            let e = w.off(fd) + w.size.to_u64() - 1
+            if end < e { end = e }
+            if w.is_type_lock() { locked = true }
+            i += 1
+        }
+        if locked { continue }
+        // A locked parameter of unknown type leaves the varnode unlocked. The original asks about the varnode it looked at last,
+        // which can be the one after these.
+        if params != 0 {
+            let w = fd.vars[fd.inputs[last]]
+            fd.ask(symbols.ask.SYMBOL, s, w.at(fd).to_proto(), w.size.to_i32())
+            let e = fd.syms.query_properties(fd.base, s, w.at(fd).to_proto(), w.size.to_i32(), proto.Addr {}).entry
+            if e != ir.NONE && fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol).category == symbols.cat.PARAMETER { continue }
+        }
+        let ty = fd.types.base((end - v.off(fd)).to_i32() + 1, types.TYPE_UNKNOWN)
+        let e = add_symbol(mut fd, env, "", ty, stack_addr(space, v.off(fd)), proto.Addr {}) catch { ir.Lowlevel { why } => { fd.warning_header(why); continue } }
+        fd.syms.set_category(fd.base, fd.syms.entry(fd.base, e).symbol, symbols.cat.FAKE_INPUT, -1)
+    }
+}
+
+priv fn is_open(open: [u64], at: u64) -> bool { for x in open { if x == at { return true } }; false }
+/// `markUnaliased`: note which symbols no pointer reaches. Whatever lies behind the start of a pointer counts as reached, up to
+/// a gap in the range, a great distance, or a locked type of a kind that `alias_block_level` trusts.
+@overflow(wrap)
+priv fn mark_unreached(mut fd: ir.Fd, env: ir.Env, m: StackMap, open: [u64]) {
+    let s = fd.syms.local_scope()
+    let level = env.options.alias_block_level
+    let on = false
+    let from: u64 = 0
+    let i: u64 = 0
+    let r: u64 = 0
+    let e = fd.syms.first_in(fd.base, s, m.space)
+    while e != ir.NONE {
+        let (y, end) = { let x = fd.syms.entry(fd.base, e); (x.symbol, x.offset + (x.size - 1).to_i64().to_u64()) }
+        e = fd.syms.next_in(fd.base, e)
+        while i < m.reached.len() && m.reached[i] <= end { on = true; from = m.reached[i]; i += 1 }
+        while r < fd.syms.scope(fd.base, s).ranges.list.len() {
+            let x = fd.syms.scope(fd.base, s).ranges.list[r]
+            if x.space == m.space {
+                if x.first > from && end >= x.first { on = false }
+                if x.last >= end { break }
+                if x.last > from { on = false }
+            }
+            r += 1
+        }
+        if on && end - from > 0xffff { on = false }
+        if !on { fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NOLOCALALIAS) }
+        if level != 0 && fd.syms.symbol(fd.base, y).is_type_locked() && !is_open(open, end - 31) {
+            let k = fd.types.at(fd.syms.symbol(fd.base, y).ty).meta
+            if level == 3 || k == types.TYPE_STRUCT || (k == types.TYPE_ARRAY && level > 1) { on = false }
+        }
+    }
+}
+
+/// `checkUnaliasedReturn`: a value returned on the stack is no variable, unless a pointer leads to it.
+@overflow(wrap)
+priv fn free_return(mut fd: ir.Fd, m: StackMap) fails { ir.Lowlevel } {
+    let op = fd.get_first_return_op()
+    if op == ir.NONE || fd.num_input(op) < 2 { return }
+    let v = fd.vars[fd.input(op, 1)]
+    if v.space != m.space { return }
+    let a: [u64] = m.reached
+    let lo: u64 = 0
+    let hi = a.len()
+    while lo < hi { let mid = (lo + hi) / 2; if a[mid] < v.off(fd) { lo = mid + 1 } else { hi = mid } }
+    if lo < a.len() && a[lo] <= v.off(fd) + v.size.to_u64() - 1 { return }
+    fd.mark_not_mapped(m.space, v.off(fd), v.size.to_i32(), false)
+}
+
+/// `annotateRawStackPtr`: where the bare stack pointer is used for anything but a sum, it means the variable at offset 0. Say so
+/// with a PTRSUB.
+priv fn annotate_stack_pointer(mut fd: ir.Fd, env: ir.Env, space: u32, mut list: Vec<u32>) fails { ir.Lowlevel } {
+    if fd.flags & ir.ff.TYPERECOVERY_START == 0 { return }
+    let sp = fd.find_spacebase_input(space)
+    if sp == ir.NONE { return }
+    list.clear()
+    let raw = false
+    let it = fd.begin_descend(sp)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.get_eval_type() == ir.of.SPECIAL && !o.is_call() { continue }
+        if o.code == ir.opc.PTRSUB { if fd.vars[fd.input(op, 1)].equals(fd, 0) { raw = true }; continue }
+        if o.code == ir.opc.INT_ADD || o.code == ir.opc.PTRADD { continue }
+        list.push(op)
+        raw = true
+    }
+    if raw && fd.syms.query_container(fd.base, fd.syms.local_scope(), stack_addr(space, 0), 1, proto.Addr {}) == ir.NONE {
+        let ty = fd.unknown_type(1)
+        let _ = add_symbol(mut fd, env, "", ty, stack_addr(space, 0), proto.Addr {})?
+    }
+    for op in list {
+        let slot = fd.get_slot(op, sp)
+        let size = fd.vars[sp].size
+        let zero = fd.new_constant(size, 0)
+        let sub = fd.new_op_before(op, ir.opc.PTRSUB, sp, zero, ir.NONE)?
+        let out = fd.ops[sub].out
+        fd.op_set_input(op, out, slot)?
+    }
+}
+
+/// `restructureVarnode` and `syncVarnodesWithSymbols`: find the variables on the stack, and tell the varnodes. With `reach`, also
+/// which of them no pointer reaches. True if a varnode changed. With `anew` this
+/// is the function's first run.
+fn restructure(mut fd: ir.Fd, env: ir.Env, mut w: Work, reach: bool, anew: bool) -> bool fails { ir.Lowlevel } {
+    errdefer w.scan.kept = false
+    let space = fd.syms.local.space
+    w.map.begin(fd)
+    w.map.scan(mut fd, env, mut w.scan, anew, true)
+    let found = w.map.hints.len()
+    w.map.alias.gather(mut fd, env, space, false)
+    w.map.gather_open(mut fd, env)
+    w.map.gather_symbols(mut fd, env)
+    // Without varnodes everything comes in the original's order anyway.
+    if w.map.settle(mut fd) && (w.scan.odd || w.scan.tied) && found != 0 || w.scan.tied {
+        w.map.begin(fd)
+        w.map.scan_in_order(mut fd, env, mut w.scan)
+        w.map.gather_open(mut fd, env)
+        w.map.gather_symbols(mut fd, env)
+        let _ = w.map.settle(mut fd)
+    }
+    fd.syms.local.open_params = w.map.hit_params
+    // The original would note overlaps that it could not reconcile, but its test always says no.
+    fd.syms.local.overlaps = false
+    if w.checked { check_hints(mut fd, env, mut w)? }
+    build(mut fd, env, mut w)?
+    let reached = w.map.alias.alias.len() > 0
+    if reached && (reach || at_zero(w.map.alias.alias)) { w.map.reached.clear(); for x in w.map.alias.alias { w.map.reached.push(x) }; w.map.reached.sort() } else { w.map.reached.clear() }
+    if reach {
+        mark_unreached(mut fd, env, w.map, w.open)
+        free_return(mut fd, w.map)?
+    }
+    if reached && w.map.reached.len() > 0 && w.map.reached[0] == 0 { annotate_stack_pointer(mut fd, env, space, mut w.list)? }
+    let changed = w.scan.sync(mut fd, false, reach)
+    w.scan.keep(fd, w.many)
+    // What was just done to the varnodes is no news, and new PTRSUBs are not on the stack.
+    if w.scan.kept { fd.drop_changes(ir.on.LOCALS) }
+    if w.checked && sync(mut fd, false, reach) { fail bad("check of restructure_varnode: a varnode on the stack was left out") }
+    changed
+}
+priv fn at_zero(offsets: Vec<u64>) -> bool { for x in offsets { if x == 0 { return true } }; false }
+
+/// Make the symbols anew from the hints.
+priv fn build(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    let v = fd.syms.survey(fd.base, w.map.space, mut w.fakes)
+    let same = false
+    if v.simple {
+        w.plan.clear()
+        lay_out(mut fd, env, w.map, true, w.fakes, mut w.plan)?
+        same = fd.syms.is_laid(v, w.plan)
+        if w.checked { check_layout(mut fd, env, mut w, v)? } else { fd.syms.relay(fd.base, v, w.map.space, w.plan) }
+    } else {
+        one_by_one(mut fd, env, mut w)?
+    }
+    let first = fd.syms.next_symbol()
+    cover_inputs(mut fd, env, w.map.space)?
+    if fd.syms.category_size(fd.base, s, symbols.cat.PARAMETER) != 0 { fd.refresh_params() }
+    // New numbers alone are no news.
+    if !same || v.inputs != 0 || fd.syms.next_symbol() != first { fd.note_symbols() }
+}
+
+/// What the original does, for a stack with symbols that stay.
+fn one_by_one(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    clear_unlocked(mut fd, symbols.cat.NO)?
+    lay_out(mut fd, env, w.map, false, w.fakes, mut w.plan)?
+    clear_unlocked(mut fd, symbols.cat.PARAMETER)?
+    fd.syms.clear_category(fd.base, fd.syms.local_scope(), symbols.cat.FAKE_INPUT)
+}

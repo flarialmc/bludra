@@ -1,0 +1,179 @@
+namespace heritage
+
+// Lean heritage: not making what the first dead code pass would remove again. Technique 5 of docs/INCREMENTAL.md.
+//
+// The original carries every range through every call that may change it, and joins it wherever two ways meet. Most of that is
+// never read. Here the reads and writes of a range, those of calls and returns included, say first where the range is *live*: where
+// a way leads to a read without a write before it. An INDIRECT after which the range is not live and a MULTIEQUAL in a block at
+// whose start it is not live would die at once, so they are not made.
+//
+// This is only right for ranges that dead code removal looks at right after this pass, that no symbol keeps alive, and that no
+// earlier pass has linked. For memory everything is made as in the original.
+//
+// A place on the stack is kept alive through calls, because somebody may have its address. But dead code removal takes that back where
+// the value comes from no real write, only from what was there when the function began (`directwrite`). That is so where registers are
+// saved. If nothing else is ever written to a place, it can be treated as a register. To find out for other places which calls a real
+// write reaches would be right too, but it was tried and costs more than it saves.
+
+/// Whether dead code removal looks at a space right after this pass, and the space is not the program's memory or the stack.
+fn Work.dies_soon(w: Work, fd: ir.Fd, space: u32) -> bool {
+    let s = fd.spaces[space]
+    if (s.flags & ir.sf.DOES_DEADCODE) == 0 { return false }
+    if s.kind != ir.sk.INTERNAL && (s.kind != ir.sk.PROCESSOR || space == w.data_space) { return false }
+    s.dead_delay <= 0 && fd.dead_code_delay(space) <= 0
+}
+/// Whether nothing passes on dead values of a range whose accesses are all in `events`.
+priv fn Work.can_die(w: Work, fd: ir.Fd) -> bool {
+    // A marker is from an earlier pass, or passes on what is not linked yet.
+    for e in w.events { if (e.slot != WRITE && (e.key & END) != 0) || fd.ops[e.op].is_marker() { return false } }
+    true
+}
+/// Find out where the range is live. False if everything has to be made.
+fn Work.find_live(mut w: Work, mut fd: ir.Fd, at: ir.Addr, fl: u32) -> bool {
+    if fl != 0 || w.removed.len() > 0 || !w.dies_soon(fd, at.space) { return false }
+    w.meet(mut fd, at)
+    if !w.can_die(fd) { return false }
+    w.lives.clear()
+    for e in w.events { w.lives.push((e.key, e.op)) }
+    w.live_ways(fd, at)
+}
+/// Whether a varnode has only what a register held when the function began and no caller passes on purpose: `directwrite` does not count
+/// it, nor copies of it. The usual case is a register that is saved.
+priv fn is_kept_value(fd: ir.Fd, env: ir.Env, vn: u32, depth: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_input() && env.options.better.keeps_moves() && fd.space_kind(v.space) == ir.sk.SPACEBASE { return false }
+    if v.is_input() { return !v.is_persist() && !v.is_spacebase() && !fd.proto.possible_input(env.arch, v.at(fd).to_proto(), v.size.to_i32()) }
+    if depth == 0 || !v.is_written() || v.is_persist() || fd.ops[v.def].code != ir.opc.COPY { return false }
+    is_kept_value(fd, env, fd.input(v.def, 0), depth - 1)
+}
+/// Whether an op does nothing but compute a value that nobody reads. Dead code removal takes it away with what it reads. The usual case is
+/// a saved register that is restored.
+@inline
+priv fn gives_nothing(fd: ir.Fd, op: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code != ir.opc.COPY || o.out == ir.NONE { return false }
+    let v = fd.vars[o.out]
+    v.has_no_descend() && !v.is_auto_live() && !v.is_persist() && !v.is_addr_tied() && loses_dead_code(fd, v.space)
+}
+/// Whether dead code of a space is removed after this pass. The delay is longer in functions that were started again because of it.
+@inline
+priv fn loses_dead_code(fd: ir.Fd, space: u32) -> bool { (fd.spaces[space].flags & ir.sf.DOES_DEADCODE) != 0 && fd.heritage.pass + 1 > fd.dead_code_delay(space) }
+/// `find_live` for a place on the stack, which only what registers held at the start is written to.
+fn Work.find_stack(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: ir.Addr, size: u32, fl: u32) -> bool {
+    // First what is quick to find out and mostly so.
+    for vn in w.active { if fd.vars[vn].def != ir.NONE && !is_kept_value(fd, env, vn, 4) { return false } }
+    if !loses_dead_code(fd, at.space) || fd.proto.possible_input(env.arch, at.to_proto(), size.to_i32()) { return false }
+    if (fl & ir.vf.PERSIST) != 0 || w.removed.len() > 0 || w.astray || w.others.len() > 0 || w.messy == at.space || !w.all_reached { return false }
+    // Loads through an index get copies of the places they may reach, and these improvements ask more of a place.
+    if fd.heritage.load_guards.len() > 0 || w.atomics || env.options.better.keeps_wide() || env.options.better.stack_fields { return false }
+    for e in w.effects { if !(e.output is .No) { return false } }
+    for c in fd.calls { if c.stack_output_lock { return false } }
+    w.meet(mut fd, at)
+    if !w.can_die(fd) { return false }
+    w.lives.clear()
+    for e in w.events { if e.slot == WRITE || !gives_nothing(fd, e.op) { w.lives.push((e.key, e.op)) } }
+    w.live_ways(fd, at)
+}
+/// The same from `lives`, which has all accesses: keys as in `Event`, sorted, and the op. The last bit is set for a write.
+fn Work.live_ways(mut w: Work, fd: ir.Fd, at: ir.Addr) -> bool {
+    let own = w.lives.len()
+    if fd.space_kind(at.space) != ir.sk.INTERNAL {
+        for i in 0..fd.calls.len() {
+            let e = w.effects[w.kind_of[i]]
+            let reads = fd.calls[i].input_active && !(e.input is .No)
+            if !reads && e.effect != proto.KILLED { continue }
+            let k = w.key_of(fd, fd.calls[i].op)
+            if k == NOWHERE { return false }
+            if reads { w.lives.push((k, fd.calls[i].op)) }
+            if e.effect == proto.KILLED { w.lives.push((k | 1, fd.calls[i].op)) }
+        }
+        if fd.output_active && w.returned {
+            let op = fd.begin_op_code(ir.opc.RETURN)
+            while op != ir.NONE { if !fd.ops[op].is_dead() { let k = w.key_of(fd, op); if k == NOWHERE { return false }; w.lives.push((k, op)) }; op = fd.next_op_code(op) }
+        }
+        if w.lives.len() > own { sort_keyed(mut w.lives, mut w.other) }
+    }
+    w.spread_back(fd)
+}
+/// The second half: `lives` has everything and is sorted.
+fn Work.spread_back(mut w: Work, fd: ir.Fd) -> bool {
+    for s in w.touched { w.first_at[s] = ir.NONE; w.live_at[s] = false }
+    w.touched.clear()
+    // Two ops can have the same order. Then their events may be the wrong way round.
+    for i in 1..w.lives.len() { if (w.lives[i - 1].0 >> 1) == (w.lives[i].0 >> 1) && w.lives[i - 1].1 != w.lives[i].1 { return false } }
+    w.todo.clear()
+    let before = ir.NONE
+    for i in 0..w.lives.len() {
+        let s = (w.lives[i].0 >> STEP).to_u32()
+        if s == before { continue }
+        before = s
+        w.first_at[s] = i.to_u32()
+        w.touched.push(s)
+        if (w.lives[i].0 & 1) == 0 { w.live_at[s] = true; w.todo.push(s) }
+    }
+    while w.todo.try_pop() is .Some(s) {
+        let bl = w.walk[s]
+        for i in 0..fd.blocks[bl].size_in() {
+            let p = w.step_of[fd.blocks[bl].get_in(i)]
+            if p == ir.NONE || w.live_at[p] || w.first_at[p] != ir.NONE { continue }
+            w.live_at[p] = true
+            w.touched.push(p)
+            w.todo.push(p)
+        }
+    }
+    true
+}
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+/// Where the walk meets an op.
+fn Work.key_of(w: Work, fd: ir.Fd, op: u32) -> u64 {
+    let o = fd.ops[op]
+    if o.block == ir.NONE || w.step_of[o.block] == ir.NONE { return NOWHERE }
+    (w.step_of[o.block].to_u64() << STEP) | (o.order.to_u64() << 1)
+}
+/// Whether something reads the range after `op`, before anything writes it.
+fn Work.live_after(w: Work, fd: ir.Fd, op: u32) -> bool {
+    let k = w.key_of(fd, op) | 1
+    let s = (k >> STEP).to_u32()
+    if w.first_at[s] != ir.NONE {
+        let lo = w.first_at[s].to_u64()
+        let hi = w.lives.len()
+        while lo < hi { let mid = (lo + hi) / 2; if w.lives[mid].0 <= k { lo = mid + 1 } else { hi = mid } }
+        if lo < w.lives.len() && (w.lives[lo].0 >> STEP) == s.to_u64() { return (w.lives[lo].0 & 1) == 0 }
+    }
+    let bl = w.walk[s]
+    for i in 0..fd.blocks[bl].size_out() { let t = w.step_of[fd.blocks[bl].get_out(i)]; if t != ir.NONE && w.live_at[t] { return true } }
+    false
+}
+/// Blocks may have got new orders since `lives` was filled, because an op was put where there was no room. All ops are still one behind the other as they were:
+/// only the keys are old. For `quiet_calls`, where an INDIRECT too many is not only a waste: it stays, and reads what no MULTIEQUAL was made for.
+fn Work.renew(mut w: Work, fd: ir.Fd) {
+    if fd.renumbered == w.stamp { return }
+    w.stamp = fd.renumbered
+    // Where a block ends does not change.
+    for i in 0..w.lives.len() { let x = w.lives[i]; if (x.0 & END) == 0 { w.lives[i].0 = w.key_of(fd, x.1) | (x.0 & 1) } }
+}
+/// Whether the range is live where a block starts.
+@inline
+fn Work.live_in(w: Work, bl: u32) -> bool { w.live_at[w.step_of[bl]] }
+
+/// Something of this space was left out. The dead code pass would have noted that it removed it.
+fn Work.prune(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) {
+    // The original notes when it makes a varnode of a vector register, for `lanedivide`, also if it dies at once. Copied raw p-code, as in
+    // a partial function for a jump table, does not say so (5c944c0).
+    fd.check_laned(size, at)
+    w.pruned |= 1u64 << (at.space & 63).to_u64()
+}
+/// Ops are about to be put before `op` without keeping orders apart.
+@inline
+fn Work.loosen(mut w: Work, fd: ir.Fd, op: u32) { if w.lean { w.loosen_block(fd.ops[op].block) } }
+fn Work.loosen_block(mut w: Work, bl: u32) {
+    let s = w.step_of[bl]
+    if w.loose_at[s] { return }
+    w.loose_at[s] = true
+    w.loosened.push(bl)
+}
+/// Give all ops of those blocks orders of their own.
+fn Work.tighten(mut w: Work, mut fd: ir.Fd) {
+    for bl in w.loosened { fd.renumber(bl); w.loose_at[w.step_of[bl]] = false }
+    w.loosened.clear()
+}

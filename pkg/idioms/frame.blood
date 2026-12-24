@@ -1,0 +1,235 @@
+namespace idioms
+
+// What compilers keep on the stack for themselves: the state variable of exception handling, which only the handlers read, and the cookie
+// that a function compares before it returns.
+
+/// Where the frame of the function at `at` has the variable that its exception data names (`dispUnwindHelp` of Microsoft's FuncInfo), counted from
+/// the stack pointer at the entry. Read from the program: .pdata, the unwind codes, FuncInfo.
+priv fn state_offset(env: ir.Env, at: ir.Addr) -> Option<u64> {
+    let f = env.facts
+    let rva = at.offset.wrapping_sub(f.base)
+    let lo: u64 = 0
+    let hi = f.unwinds
+    while lo < hi { let mid = (lo + hi) / 2; if word(env, at.space, f.unwind + mid * 12, 4)? < rva { lo = mid + 1 } else { hi = mid } }
+    if lo == f.unwinds || word(env, at.space, f.unwind + lo * 12, 4)? != rva { return .None }
+    let info = f.base + word(env, at.space, f.unwind + lo * 12 + 8, 4)?
+    let head = word(env, at.space, info, 4)?
+    let flags = (head >> 3) & 31
+    // A handler, and no chain.
+    if flags & 3 == 0 || flags & 4 != 0 { return .None }
+    let count = (head >> 16) & 0xff
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let c = word(env, at.space, info + 4 + 2 * i, 2)?
+        let more = c >> 12
+        i += 1
+        match (c >> 8) & 15 {
+            0 => size += 8,
+            1 => if more == 0 { size += word(env, at.space, info + 4 + 2 * i, 2)? * 8; i += 1 } else { size += word(env, at.space, info + 4 + 2 * i, 4)?; i += 2 },
+            2 => size += more * 8 + 8,
+            3 => {}
+            4 | 8 => i += 1,
+            5 | 9 => i += 2,
+            6 => i += 0,
+            _ => return .None,
+        }
+    }
+    // Behind the codes: the handler, and for that of C++ the address of FuncInfo.
+    let data = info + 4 + 2 * ((count + 1) & ~1u64) + 4
+    let func = f.base + word(env, at.space, data, 4)?
+    let magic = word(env, at.space, func, 4)? & 0x1fff_ffff
+    if magic < 0x1993_0520 || magic > 0x1993_0522 { return .None }
+    let disp = word(env, at.space, func + 0x1c, 4)?.to_u32().to_i32().to_i64()
+    if disp <= 0 || disp.to_u64() >= size { return .None }
+    .Some(disp.to_u64().wrapping_sub(size))
+}
+priv fn word(env: ir.Env, space: u32, at: u64, size: u32) -> Option<u64> { env.read_number(ir.Addr { space, offset: at }, size) }
+
+/// Remove all that has to do with 8 bytes on the stack, at `at`, that nobody reads. `first` is the op that writes them, and the only one that does; or the one
+/// that made the value, if the write itself is gone and only what calls leave shows it.
+priv fn Work.drop_slot(mut w: Work, mut fd: ir.Fd, first: u32, space: u32, at: u64) -> bool fails { ir.Lowlevel } {
+    let made = fd.ops[first].out
+    let there = fd.vars[made].space == space
+    w.walk.clear()
+    let it = near_stack(mut fd, space, at)
+    while it != ir.NONE {
+        let vn = it
+        let v = fd.vars[vn]
+        if is_behind(v.off(fd), at, 8) { break }
+        it = fd.next_loc(it)
+        if !touches(v.off(fd), v.size, at, 8) { continue }
+        if v.off(fd) != at || v.size != 8 { return false }
+        w.walk.push(vn)
+    }
+    // Every one of them is only passed on: to another, or nowhere. Where Ghidra joined blocks, a temporary may stand between.
+    let i: u64 = 0
+    while i < w.walk.len() {
+        let vn = w.walk[i]
+        i += 1
+        if w.walk.len() > 20000 { return false }
+        let r = fd.begin_descend(vn)
+        while r != ir.NONE {
+            let op = fd.reader(r)
+            r = fd.next_descend(r)
+            let o = fd.ops[op]
+            if o.code != ir.opc.COPY && o.code != ir.opc.MULTIEQUAL && (o.code != ir.opc.INDIRECT || fd.input(op, 0) != vn) { return false }
+            if !w.joins_slot(fd, o.out, space, at) { return false }
+        }
+        if fd.vars[vn].is_written() && fd.vars[vn].def != first {
+            let op = fd.vars[vn].def
+            let c = fd.ops[op].code
+            if c != ir.opc.INDIRECT && c != ir.opc.COPY && c != ir.opc.MULTIEQUAL { return false }
+            let n = if c == ir.opc.MULTIEQUAL { fd.num_input(op) } else { 1 }
+            for x in 0..n { if fd.input(op, x) != made && !w.joins_slot(fd, fd.input(op, x), space, at) { return false } }
+        }
+    }
+    let base = fd.find_spacebase_input(space)
+    // Nobody has its address either.
+    if base != ir.NONE {
+        let r = fd.begin_descend(base)
+        while r != ir.NONE {
+            let op = fd.reader(r)
+            r = fd.next_descend(r)
+            if fd.num_input(op) == 2 && fd.vars[fd.input(op, 1)].is_constant() && fd.vars[fd.input(op, 1)].is_value(fd, at) { return false }
+        }
+    }
+    w.dropped.push(at)
+    if w.keeping { w.kept.take_slot(at) }
+    let list = std.mem.take(mut w.walk)
+    for vn in list { if fd.vars[vn].is_written() { let op = fd.vars[vn].def; if op != first { for i in 0..fd.num_input(op) { fd.op_unset_input(op, i) } } } }
+    for vn in list { if fd.vars[vn].is_live() && fd.vars[vn].is_written() && fd.vars[vn].def != first { fd.op_destroy(fd.vars[vn].def) } }
+    if !there { w.walk = move list; w.again = true; drop_value(mut fd, made); return true }
+    let value = fd.input(first, 0)
+    let other = if fd.num_input(first) > 1 { fd.input(first, 1) } else { ir.NONE }
+    fd.op_destroy(first)
+    drop_value(mut fd, value)
+    if other != ir.NONE && fd.vars[other].is_live() { drop_value(mut fd, other) }
+    w.walk = move list
+    w.again = true
+    true
+}
+
+/// Whether a varnode is of the slot, or a temporary that holds what is in it; that is added to those to look at.
+priv fn Work.joins_slot(mut w: Work, fd: ir.Fd, vn: u32, space: u32, at: u64) -> bool {
+    let v = fd.vars[vn]
+    if v.space == space { return v.off(fd) == at && v.size == 8 }
+    if v.size != 8 || v.is_addr_tied() || !v.is_written() || fd.space_kind(v.space) != ir.sk.INTERNAL { return false }
+    if !w.walk.contains(vn) { w.walk.push(vn) }
+    true
+}
+/// `state = -2`, where the exception data has the state.
+fn Work.state(mut w: Work, mut fd: ir.Fd, env: ir.Env, copy: u32) -> bool fails { ir.Lowlevel } {
+    let .Some(at) = state_offset(env, fd.addr) else { return false }
+    if !fd.vars[fd.ops[copy].out].equals(fd, at) { return false }
+    w.miss = 1
+    let addr = fd.op_addr(copy).offset
+    if !w.drop_slot(mut fd, copy, env.arch.machine.stack, at)? { return false }
+    w.anchor = addr
+    w.miss = 0
+    w.done(fd, ir.idiom.STATE)
+    true
+}
+
+/// `cookie ^ frame`, or `slot ^ frame` as it was read again: the other operand.
+priv fn from_frame(fd: ir.Fd, env: ir.Env, vn: u32) -> Option<(u32, u64)> {
+    if !fd.vars[vn].is_written() || fd.ops[fd.vars[vn].def].code != ir.opc.INT_XOR { return .None }
+    let op = fd.vars[vn].def
+    for i in 0..2u64 {
+        if fd.input(op, i) != fd.input(op, 1 - i) { if stack_at(fd, env, fd.input(op, i)) is .Some(s) { return .Some((fd.input(op, 1 - i), s)) } }
+    }
+    .None
+}
+/// What a varnode of a place on the stack was when it was written, if only INDIRECTs and copies to the same place are between.
+fn Work.written(mut w: Work, fd: ir.Fd, vn: u32) -> u32 {
+    w.walk.clear()
+    w.walk.push(vn)
+    let found = ir.NONE
+    let i: u64 = 0
+    while i < w.walk.len() {
+        let v = w.walk[i]
+        i += 1
+        if !fd.vars[v].is_written() || w.walk.len() > 4000 { return ir.NONE }
+        let op = fd.vars[v].def
+        if fd.ops[op].code == ir.opc.INDIRECT || is_passing(fd, op) {
+            let n = if fd.ops[op].code == ir.opc.MULTIEQUAL { fd.num_input(op) } else { 1 }
+            for k in 0..n { let x = fd.input(op, k); if !w.walk.contains(x) { w.walk.push(x) } }
+        } else { if found != ir.NONE && found != op { return ir.NONE }; found = op }
+    }
+    found
+}
+/// The check in front of a return: `a` ends with `if ((slot ^ frame) != cookie) report(slot ^ frame);`.
+fn Work.cookie(mut w: Work, mut fd: ir.Fd, env: ir.Env, a: u32) -> bool fails { ir.Lowlevel } {
+    let last = fd.block_last(a)
+    if fd.blocks[a].size_out() != 2 || last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH { return false }
+    let cond = fd.input(last, 1)
+    if !fd.vars[cond].is_written() { return false }
+    let asks = fd.vars[cond].def
+    let c = fd.ops[asks].code
+    if c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL { return false }
+    let x = fd.input(asks, 0)
+    if !is_place(fd, env, x, env.facts.cookie) { x = fd.input(asks, 1); if !is_place(fd, env, x, env.facts.cookie) { return false } }
+    let y = if x == fd.input(asks, 0) { fd.input(asks, 1) } else { fd.input(asks, 0) }
+    w.miss = 1
+    let .Some((slot, frame)) = from_frame(fd, env, y) else { return false }
+    if fd.vars[slot].size != 8 { return false }
+    // The slot still has what was put there at the beginning: the cookie and the same frame. Without a call in between it need not have been read again.
+    let store = if fd.vars[slot].space == env.arch.machine.stack { w.written(fd, slot) } else if fd.vars[slot].is_written() && fd.ops[fd.vars[slot].def].code == ir.opc.INT_XOR { fd.vars[slot].def } else { ir.NONE }
+    if store == ir.NONE { return false }
+    let put = if fd.ops[store].code == ir.opc.COPY { fd.input(store, 0) } else { fd.ops[store].out }
+    let .Some((value, begin)) = from_frame(fd, env, put) else { return false }
+    if begin != frame || !is_place(fd, env, value, env.facts.cookie) { return false }
+    // The other way reports and never comes back.
+    w.miss = 2
+    let equal = (c == ir.opc.INT_EQUAL) != fd.ops[last].is_boolean_flip()
+    let z = if equal { fd.blocks[a].get_false_out() } else { fd.blocks[a].get_true_out() }
+    if !ends_program(fd, env, z, y, slot) { return false }
+    w.miss = 0
+    fd.remove_branch_quietly(a, fd.blocks[a].get_out_index(z).to_u64())?
+    drop_value(mut fd, cond)
+    if fd.blocks[z].size_in() == 0 { w.remove_from(mut fd, z)? }
+    if fd.vars[y].is_live() { drop_value(mut fd, y) }
+    let next = fd.blocks[a].get_out(0)
+    let _ = w.join(mut fd, next)?
+    let known = false
+    for x in w.slots { if x.0 == store { known = true } }
+    // Where it lies: the slot that was compared, or the one that this value goes to.
+    let at = if fd.vars[slot].is_live() && fd.vars[slot].space == env.arch.machine.stack { slot } else { ir.NONE }
+    let made = fd.ops[store].out
+    if at == ir.NONE && made != ir.NONE {
+        let r = fd.begin_descend(made)
+        while r != ir.NONE { let o = fd.ops[fd.reader(r)]; r = fd.next_descend(r); if o.out != ir.NONE && fd.vars[o.out].space == env.arch.machine.stack && fd.vars[o.out].size == 8 && (o.code == ir.opc.COPY || o.code == ir.opc.INDIRECT || o.code == ir.opc.MULTIEQUAL) { at = o.out } }
+    }
+    if !known && at != ir.NONE { w.slots.push((store, fd.vars[at].off(fd))) }
+    if at == ir.NONE && made != ir.NONE { drop_value(mut fd, made) }
+    w.done(fd, ir.idiom.COOKIE)
+    true
+}
+priv fn is_place(fd: ir.Fd, env: ir.Env, vn: u32, cell: u64) -> bool { if where_is(fd, env, vn) is .Some(x) { x.size == 8 && x.space == env.arch.machine.data && x.offset == cell } else { false } }
+/// One call that gets nothing but the value that was wrong, and no way on.
+priv fn ends_program(fd: ir.Fd, env: ir.Env, z: u32, y: u32, slot: u32) -> bool {
+    if fd.blocks[z].is_entry_point() { return false }
+    let calls: i32 = 0
+    let op = fd.begin_op(z)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if o.code == ir.opc.CALL || o.code == ir.opc.CALLIND {
+            if calls > 0 { return false }
+            calls += 1
+            // The program's own report never comes back when the cookie is wrong, whatever it gets and whatever stands behind the call.
+            if env.facts.cookie_report != 0 && fd.ops[op].code == ir.opc.CALL { let k = fd.get_call_specs(op); if k != ir.NONE && fd.calls[k].entry.offset == env.facts.cookie_report { return true } }
+            if fd.num_input(op) < 2 { return false }
+            let vn = fd.input(op, 1)
+            if vn != y && !(fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.INT_XOR && (fd.input(fd.vars[vn].def, 0) == slot || fd.input(fd.vars[vn].def, 1) == slot)) { return false }
+        } else if o.code == ir.opc.RETURN { return calls == 1 && o.get_halt_type() != 0 }
+        else if o.code == ir.opc.STORE || o.is_call() { return false }
+        op = fd.next_in_block(op)
+    }
+    false
+}
+/// The slots of cookies that are not compared any more.
+fn Work.cookie_slots(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let list = std.mem.take(mut w.slots)
+    for x in list { if !fd.ops[x.0].is_dead() { let _ = w.drop_slot(mut fd, x.0, env.arch.machine.stack, x.1)? } }
+    w.slots = move list
+}

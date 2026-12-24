@@ -1,0 +1,604 @@
+namespace heritage
+
+// The first pass over a function in which nothing is linked yet. It has to look at every op, so it does that twice, block by block
+// along the dominator tree, and sorts nothing: the first walk notes all accesses of each address, and a second one links them, as
+// Heritage::rename does. Everything in between is about one range after the other, as in later passes.
+//
+// Blocks have numbers from the walk, so a value that does not reach a block is recognised and dropped when somebody asks for it.
+// The original pops what a block has pushed when it leaves the block.
+
+const UNSEEN: u32 = 0xffff_fffd
+
+/// Where to look for an address in `table` first.
+@inline(always)
+priv fn slot_for(offset: u64, space: u32) -> u32 { ((offset ^ (space.to_u64() << 60)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40).to_u32() }
+/// Note all accesses of the spaces whose turn it is. False if something is linked already.
+fn Work.note_all(mut w: Work, fd: ir.Fd) -> bool {
+    while w.ranks.len() < fd.spaces.len() { w.ranks.push([]) }
+    for l in mut w.ranks { l.clear() }
+    let vars = fd.vars.len()
+    // Room for as many groups as there can be; what is in them does not matter.
+    while w.groups.len() < vars { w.groups.push(Group {}) }
+    while w.accesses.len() < vars { w.accesses.push(Access {}) }
+    while w.group_of.len() < vars { w.group_of.push(ir.NONE) }
+    if w.table.len() == 0 { fill(mut w.table, 256, ir.NONE) }
+    w.noted = fd.renumbered
+    w.first_op = fd.num_ops()
+    w.ranked = 0
+    let n: i64 = 0
+    let seen: u32 = 0
+    loop {
+        std.slice.fill(mut w.group_of.items.slice_mut(0, vars), UNSEEN)
+        let r = note_ops(fd, fd.vars, fd.ops, fd.neighbours(), w.walk, w.lowest, w.turn, mut w.group_of, mut w.groups, mut w.accesses, mut w.table)
+        n = r.0
+        seen = r.1
+        if n != FULL { break }
+        let size = w.table.len() * 4
+        fill(mut w.table, size, ir.NONE)
+    }
+    if n == LINKED { let size = w.table.len(); fill(mut w.table, size, ir.NONE); return false }
+    w.group_count = n.to_u32()
+    w.group_end = vars
+    if seen != fd.var_count { w.make_room(fd.var_count - seen); w.note_rest(fd, fd.var_count - seen) }
+    for i in 0..w.group_count { let g = w.groups[i]; w.table[g.slot] = ir.NONE; w.ranks[g.space].push((g.offset, i)) }
+    true
+}
+/// What `note_ops` gives instead of a number: there is a marker already; the table is too small.
+priv const LINKED: i64 = -1
+priv const FULL: i64 = -2
+/// The walk. Gives the number of groups, and of varnodes it met. All arrays come as slices, so that nothing written to one makes
+/// the compiler look again where another begins.
+priv fn note_ops(fd: ir.Fd, vars: [ir.Var], ops: [ir.Op], line: [ir.Link], walk: [u32], lowest: [u32], turn: [u8], mut group_of: [u32], mut groups: [Group], mut acc: [Access], mut table: [u32]) -> (i64, u32) {
+    let spaces = turn.len().to_u32()
+    let mask = table.len().to_u32() - 1
+    let most = mask / 2
+    let count: u32 = 0
+    let seen: u32 = 0
+    for now in 0..walk.len() {
+        let exits = if lowest[now].to_u64() < now { EXITS } else { 0u32 }
+        let at = now << STEP
+        let op = fd.begin_op(walk[now])
+        while op != ir.NONE {
+            // RETURNs have the flag of their copies.
+            let o = ops[op]
+            let fl = o.flags
+            let out = o.out
+            if (fl & (ir.of.MARKER | ir.of.RETURN_COPY)) != 0 && ((fl & ir.of.MARKER) != 0 || out != ir.NONE) { return (LINKED, 0) }
+            let key = at | (o.order.to_u64() << 1)
+            let n = o.count.to_u64()
+            for slot in 0..n {
+                let vn = if n <= 3 { o.near[slot] } else { fd.input(op, slot) }
+                let space = vars[vn].space
+                if space >= spaces || turn[space] != ALL { if group_of[vn] == UNSEEN { group_of[vn] = ir.NONE; seen += 1 }; continue }
+                if !vars[vn].is_free() { continue }
+                let known = group_of[vn]
+                if known != UNSEEN { if known != ir.NONE { groups[known >> 1].flags |= TWICE }; continue }
+                seen += 1
+                if fd.is_write_mask(vn) { group_of[vn] = ir.NONE; continue }
+                // The note of a volatile register says where it is and reads nothing: a place, but no access.
+                if vars[vn].is_annotation() { let _ = group_for(vars[vn].off(fd), space, vars[vn].size, mask, mut count, mut groups, mut table); group_of[vn] = ir.NONE; if count > most { return (FULL, 0) }; continue }
+                let g = group_for(vars[vn].off(fd), space, vars[vn].size, mask, mut count, mut groups, mut table)
+                group_of[vn] = g << 1
+                // One copy in and one out: nine places looked up one by one take three times as long.
+                let x = groups[g]
+                if x.last == ir.NONE { x.first = vn } else { acc[x.last].next = vn }
+                x.last = vn
+                x.reads += 1
+                if x.step != now.to_u32() { x.flags |= EXPOSED }
+                groups[g] = x
+                acc[vn] = Access { key, op, slot: slot.to_u32() }
+            }
+            if out != ir.NONE {
+                if group_of[out] == UNSEEN { seen += 1 }
+                let space = vars[out].space
+                if space < spaces && turn[space] == ALL && !fd.is_write_mask(out) {
+                    let g = group_for(vars[out].off(fd), space, vars[out].size, mask, mut count, mut groups, mut table)
+                    group_of[out] = (g << 1) | 1
+                    let x = groups[g]
+                    if x.last == ir.NONE { x.first = out } else { acc[x.last].next = out }
+                    x.last = out
+                    x.writes += 1
+                    x.step = now.to_u32()
+                    x.flags |= exits
+                    groups[g] = x
+                    acc[out] = Access { key: key | 1, op, slot: WRITE }
+                } else { group_of[out] = ir.NONE }
+            }
+            if count > most { return (FULL, 0) }
+            op = line[op].next
+        }
+    }
+    (count.to_i64(), seen)
+}
+/// The group of an address, made if there is none.
+@inline(always)
+priv fn group_for(offset: u64, space: u32, size: u32, mask: u32, mut count: u32, mut groups: [Group], mut table: [u32]) -> u32 {
+    let h = slot_for(offset, space) & mask
+    loop {
+        let g = table[h]
+        if g == ir.NONE {
+            let new = count
+            // The caller will find that there are too many and start again.
+            if new >= mask { count = mask + 1; return 0 }
+            count += 1
+            table[h] = new
+            groups[new] = Group { offset, space, slot: h, min: size, max: size }
+            return new
+        }
+        if groups[g].offset == offset && groups[g].space == space {
+            if size < groups[g].min { groups[g].min = size }
+            if size > groups[g].max { groups[g].max = size }
+            return g
+        }
+        h = (h + 1) & mask
+    }
+}
+/// Have the table hold this many more groups.
+priv fn Work.make_room(mut w: Work, more: u32) {
+    let n = w.table.len()
+    if (w.group_count + more).to_u64() < n / 2 { return }
+    while (w.group_count + more).to_u64() >= n / 2 { n *= 2 }
+    fill(mut w.table, n, ir.NONE)
+    let mask = n.to_u32() - 1
+    for g in 0..w.group_count {
+        let h = slot_for(w.groups[g].offset, w.groups[g].space) & mask
+        while w.table[h] != ir.NONE { h = (h + 1) & mask }
+        w.table[h] = g
+        w.groups[g].slot = h
+    }
+}
+/// What the walk did not meet, `count` varnodes: inputs of the function, and what is in blocks that cannot be reached.
+priv fn Work.note_rest(mut w: Work, fd: ir.Fd, count: u32) {
+    let left = count
+    let spaces = w.turn.len().to_u32()
+    let mask = w.table.len().to_u32() - 1
+    let vn: u32 = 0
+    while left > 0 && vn < fd.num_vars() {
+        if w.group_of[vn] != UNSEEN { vn += 1; continue }
+        w.group_of[vn] = ir.NONE
+        let v = fd.vars[vn]
+        if v.is_live() { left -= 1 }
+        if v.space < spaces && w.turn[v.space] == ALL && !is_idle(fd, vn) {
+            let g = group_for(v.off(fd), v.space, v.size, mask, mut w.group_count, mut w.groups, mut w.table)
+            w.groups[g].flags |= MIXED
+            let last = w.groups[g].last
+            w.groups[g].last = vn
+            w.accesses[vn] = Access { key: NOWHERE }
+            if last == ir.NONE { w.groups[g].first = vn } else { w.accesses[last].next = vn }
+        }
+        vn += 1
+    }
+}
+
+/// The ranges of a space, from its groups. All that matters about varnodes at one address is the biggest.
+fn Work.scan_groups(mut w: Work, mut fd: ir.Fd, s: u32) {
+    let list = std.mem.take(mut w.ranks[s])
+    sort_keyed(mut list, mut w.other)
+    for x in list {
+        let g = w.groups[x.1]
+        let at = ir.Addr { space: s, offset: g.offset }
+        // Mostly the range before is over, and this one is new.
+        let k = fd.heritage.covered.len()
+        let apart = k == 0
+        if k > 0 { let c = fd.heritage.covered[k - 1]; apart = c.at.space != s || g.offset - c.at.offset >= c.size.to_u64() }
+        if apart && g.offset <= fd.spaces[s].highest - g.max.to_u64() {
+            fd.heritage.covered.push(ir.Covered { at, size: g.max.to_i32(), pass: 0 })
+            w.tasks.push(Task { at, size: g.max.to_i32(), flags: if g.min == g.max && (g.flags & MIXED) == 0 { NEW | EVEN } else { NEW }, group: x.1 })
+            continue
+        }
+        let (c, _) = w.cover(mut fd, at, g.max.to_i32(), 0)
+        w.plan(fd, c, NEW, 0, 0)
+        let t = w.tasks.len() - 1
+        w.groups[x.1].next = w.tasks[t].group
+        w.tasks[t].group = x.1
+    }
+    w.ranks[s] = move list
+}
+/// `collect` for a range with accesses of several sizes, from its groups. False if it is better done the general way: something is
+/// neither read nor written, or the range could be cut.
+priv fn Work.take_sizes(mut w: Work, fd: ir.Fd, task: Task) -> bool {
+    if w.has_strays(fd, task) || task.flags & CUT != 0 || task.size >= 256 { return false }
+    w.chain.clear()
+    let g = task.group
+    while g != ir.NONE { if (w.groups[g].flags & MIXED) != 0 { return false }; w.chain.push(g); g = w.groups[g].next }
+    let n = w.chain.len()
+    if n >= 64 { return false }
+    // Reads go by offset, size and number, writes by offset, size and address of the op. Later groups come first in the chain.
+    w.keyed.clear()
+    w.written.clear()
+    let max: u32 = 0
+    for k in 0..n {
+        let i = w.groups[w.chain[k]].first
+        let place = (n - 1 - k) << 58
+        while i != ir.NONE {
+            let a = w.accesses[i]
+            let size = fd.vars[i].size
+            if (a.key & 1) == 0 { w.keyed.push((place | (size.to_u64() << 50) | i.to_u64(), i)) } else {
+                if size > max { max = size }
+                w.written.push((place | (size.to_u64() << 50) | a.op.to_u64(), i))
+            }
+            i = a.next
+        }
+    }
+    if task.size > 4 && max < task.size.to_u32() { return false }
+    if w.written.len() > 1 {
+        if !w.rank_ops(fd) { return false }
+        for x in mut w.written { x.0 = (x.0 & ~0xffff_ffff) | w.rank_of[x.0.to_u32()].to_u64() }
+    }
+    sort_keyed(mut w.keyed, mut w.other)
+    sort_keyed(mut w.written, mut w.other)
+    w.reads.clear()
+    w.writes.clear()
+    w.inputs.clear()
+    w.removed.clear()
+    for x in w.keyed { w.reads.push(x.1) }
+    for x in w.written { w.writes.push(x.1) }
+    true
+}
+/// The varnodes of a range that has more than one group, or not only plain ones, for `collect`.
+fn Work.list_found(mut w: Work, fd: ir.Fd, mut task: Task) {
+    w.found.clear()
+    let sorted = true
+    let g = task.group
+    while g != ir.NONE {
+        let i = w.groups[g].first
+        while i != ir.NONE {
+            let vn = i
+            if sorted && w.found.len() > 0 && w.found[w.found.len() - 1] > vn { sorted = false }
+            w.found.push(vn)
+            i = w.accesses[i].next
+        }
+        g = w.groups[g].next
+    }
+    if !sorted { w.found.sort() }
+    task.group = ir.NONE
+    task.first = 0
+    task.last = w.found.len().to_u32()
+}
+
+/// Varnodes made since belong to no group.
+priv fn Work.reach_new(mut w: Work, fd: ir.Fd) {
+    while w.group_end < fd.vars.len() {
+        if w.group_end == w.group_of.len() { w.group_of.push(ir.NONE) } else { w.group_of[w.group_end] = ir.NONE }
+        w.group_end += 1
+    }
+}
+/// A varnode belongs to the place `spot`. False if the walk will never meet it. It stays marked then, in the original too.
+@inline
+priv fn Work.assign_one(mut w: Work, mut fd: ir.Fd, vn: u32) -> bool {
+    let op = fd.vars[vn].def
+    if op != ir.NONE {
+        if w.key_of(fd, op) == NOWHERE { fd.set_active_heritage(vn); return false }
+        w.group_of[vn] = (w.spot << 1) | 1
+        return true
+    }
+    let it = fd.begin_descend(vn)
+    if it == ir.NONE || w.key_of(fd, fd.reader(it)) == NOWHERE { fd.set_active_heritage(vn); if it != ir.NONE { w.late.push(vn) }; return false }
+    w.group_of[vn] = w.spot << 1
+    true
+}
+/// A new group for a place whose reads are to be linked in the end.
+fn Work.new_spot(mut w: Work, at: ir.Addr, size: u32, flags: u32) {
+    w.spot = w.group_count
+    w.group_count += 1
+    let new = Group { offset: at.offset, space: at.space, min: size, max: size, flags }
+    if w.spot.to_u64() == w.groups.len() { w.groups.push(new) } else { w.groups[w.spot] = new }
+}
+/// Do for a range what has to be done before it can be linked.
+fn Work.place_fresh(mut w: Work, mut fd: ir.Fd, env: ir.Env, range: Task) fails { ir.Lowlevel } {
+    let task = range
+    if task.group == ir.NONE { return w.place_range(mut fd, env, task)? }
+    if task.flags != NEW | EVEN || w.has_strays(fd, task) {
+        if w.take_sizes(fd, task) {
+            w.sized = true
+            w.link_range(mut fd, env, task)?
+            w.sized = false
+            return
+        }
+        w.list_found(fd, mut task)
+        return w.place_range(mut fd, env, task)?
+    }
+    let g = w.groups[task.group]
+    if g.first == ir.NONE { return }
+    let inner = fd.space_kind(task.at.space) == ir.sk.INTERNAL
+    // Nothing passes values in temporaries.
+    if inner && g.reads == 0 { return }
+    if (g.flags & TWICE) != 0 { fail ir.Lowlevel { why: "Free varnode with multiple reads" } }
+    let size = task.size.to_u32()
+    if inner && (g.flags & EXITS) == 0 { let n = w.linked.len().to_u32(); w.places.push(Place { at: task.at, size, first: n, last: n, group: task.group }); return }
+    w.active.clear()
+    w.writes.clear()
+    w.readers = g.reads
+    w.exits = (g.flags & EXITS) != 0
+    w.from = task.group
+    w.begin_place(fd)
+    fd.look()?
+    w.guard_fresh(mut fd, env, task.at, size)?
+    w.join_ways(mut fd, task.at, size)?
+    w.from = ir.NONE
+    if w.dead || (w.readers == 0 && w.all_reached) { w.active.clear(); return }
+    w.link_later(fd, task.at, size, task.group)
+}
+/// `guard` for a new range, whose accesses all have its size by now: what calls, stores, loads and returns do to it.
+fn Work.guard_fresh(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    w.pruning = false
+    w.dead = false
+    if fd.space_kind(at.space) == ir.sk.INTERNAL {
+        if w.lean && w.exits && w.dies_soon(fd, at.space) { w.pruning = w.is_local() || w.spread_live(mut fd, at) }
+        return
+    }
+    let fl = w.known_flags(mut fd, at, size)?
+    w.busy = w.ask_calls(fd, env, at, size.to_i32())
+    let high = fd.high_ptr_possible(env, at, size)
+    // See live.blood. No symbol, pointer or later pass has anything to do with the range.
+    if w.lean && fl == 0 && !(high && w.is_stored(fd, at.space)) && w.dies_soon(fd, at.space) {
+        w.returned = fd.output_active && !(fd.proto.fit_output(env.arch, at.to_proto(), size.to_i32()) is .No)
+        if w.readers == 0 && !w.returned && w.others.len() == 0 && !w.astray && w.all_reached && !w.is_passed() { w.dead = true; if w.busy || w.exits { w.prune(mut fd, at, size) }; return }
+        if w.busy || w.exits { w.pruning = (!w.busy && !w.returned && w.is_local()) || w.spread_live(mut fd, at) }
+    }
+    if w.busy { w.guard_calls(mut fd, env, fl, at, size)? }
+    w.guard_returns(mut fd, env, fl, at, size)?
+    if high {
+        w.guard_stores(mut fd, at, size)?
+        if w.atomics { w.guard_atomics(mut fd, fl, at, size)? }
+        w.guard_loads(mut fd, fl, at, size)?
+    }
+}
+/// Whether some call may take the range or give it back.
+priv fn Work.is_passed(w: Work) -> bool {
+    if w.busy { for e in w.effects { if !(e.output is .No) || !(e.input is .No) { return true } } }
+    false
+}
+/// Whether all reads come after a write in their own block, so that no block has to be joined with another.
+priv fn Work.is_local(mut w: Work) -> bool {
+    if w.from == ir.NONE || (w.groups[w.from].flags & EXPOSED) != 0 { return false }
+    for s in w.touched { w.first_at[s] = ir.NONE; w.live_at[s] = false }
+    w.touched.clear()
+    true
+}
+/// Find out where the range is live, from the group if that has everything.
+priv fn Work.spread_live(mut w: Work, mut fd: ir.Fd, at: ir.Addr) -> bool {
+    w.lives.clear()
+    if w.sized {
+        for g in w.chain {
+            let i = w.groups[g].first
+            while i != ir.NONE {
+                let a = w.accesses[i]
+                let k = w.key_of(fd, a.op)
+                if (a.key & (KEEPS | 1)) != 1 { w.lives.push((k, a.op)) }
+                if (a.key & 1) != 0 { w.lives.push((k | 1, a.op)) }
+                i = a.next
+            }
+        }
+        if w.chain.len() > 1 { sort_keyed(mut w.lives, mut w.other) }
+    } else if w.from == ir.NONE {
+        w.meet(mut fd, at)
+        for e in w.events { w.lives.push((e.key, e.op)) }
+    } else {
+        // Ops may have new orders since.
+        let same = w.noted == fd.renumbered
+        let i = w.groups[w.from].first
+        while i != ir.NONE {
+            let a = w.accesses[i]
+            w.lives.push((if same { a.key } else { w.key_of(fd, a.op) | (a.key & 1) }, a.op))
+            i = a.next
+        }
+    }
+    w.live_ways(fd, at)
+}
+/// The writes of a group in the order of locations, before those that `guard` made. All that matters is in which order `place` meets
+/// their blocks, so one for each block is enough.
+fn Work.own_writes(mut w: Work, fd: ir.Fd) {
+    w.keyed.clear()
+    let i = w.groups[w.from].first
+    // One write alone has no order. That is the usual case.
+    let ranked = w.groups[w.from].writes < 2 || w.rank_ops(fd)
+    let known = w.ranked == RANKED
+    if w.groups[w.from].writes < 2 { while i != ir.NONE && (w.accesses[i].key & 1) == 0 { i = w.accesses[i].next }; if i != ir.NONE { w.keyed.push((0, i)); i = ir.NONE } }
+    let last = ir.NONE
+    while i != ir.NONE {
+        let a = w.accesses[i]
+        let now = (a.key >> STEP).to_u32()
+        if (a.key & 1) != 0 && (now != last || !known) { last = now; w.keyed.push(((if ranked { w.rank_of[a.op].to_u64() } else { 0 }), i)) }
+        i = a.next
+    }
+    sort_keyed(mut w.keyed, mut w.other)
+    let made = w.writes.len()
+    w.inputs.clear()
+    for vn in w.writes { w.inputs.push(vn) }
+    w.writes.clear()
+    for x in w.keyed { w.writes.push(x.1) }
+    if !ranked { sort_writes(fd, mut w.writes, mut w.keyed, mut w.other) }
+    for i in 0..made { let vn = w.inputs[i]; w.writes.push(vn) }
+}
+/// Find the order of all ops that were there before this pass, by address and time, in `rank_of`. False if it is not known: code in
+/// several spaces or far apart.
+fn Work.rank_ops(mut w: Work, fd: ir.Fd) -> bool {
+    if w.ranked != 0 { return w.ranked != UNRANKED }
+    w.ranked = UNRANKED
+    let space = fd.addr.space
+    let base = fd.addr.offset.wrapping_sub(0x8000_0000)
+    // Ops block by block. In a block they are nearly in order: what other passes have added comes before or after ops of the same
+    // instruction. Mostly blocks do not overlap either, and then they only have to be sorted as a whole.
+    w.by_place.clear()
+    w.stretches.clear()
+    let whole = false
+    for now in 0..w.walk.len() {
+        let op = fd.begin_op(w.walk[now])
+        let from = w.by_place.len()
+        while op != ir.NONE {
+            if op >= w.first_op { op = fd.next_in_block(op); continue }
+            let a = fd.op_addr(op)
+            let far = a.offset.wrapping_sub(base)
+            if a.space != space || far >= 0x1_0000_0000 { return false }
+            let k = (far << 32) | op.to_u64()
+            let i = w.by_place.len()
+            w.by_place.push(k)
+            while i > from && w.by_place[i - 1] > k && !whole {
+                w.by_place[i] = w.by_place[i - 1]
+                i -= 1
+                // Jumps that are gone have joined blocks.
+                if w.by_place.len() - i > 40 { whole = true }
+            }
+            w.by_place[i] = k
+            op = fd.next_in_block(op)
+        }
+        if w.by_place.len() > from { w.stretches.push((w.by_place[from], from.to_u32())) }
+    }
+    let blocks = w.stretches.len()
+    sort_keyed(mut w.stretches, mut w.other)
+    while w.rank_of.len() < fd.ops.len() { w.rank_of.push(0) }
+    let n: u32 = 0
+    let last: u64 = 0
+    for x in w.stretches {
+        if whole || (n > 0 && x.0 < last) { whole = true; break }
+        let bl = fd.ops[x.0.to_u32()].block
+        let i = x.1.to_u64()
+        while i < w.by_place.len() && fd.ops[w.by_place[i].to_u32()].block == bl { last = w.by_place[i]; w.rank_of[last.to_u32()] = n; n += 1; i += 1 }
+    }
+    w.ranked = RANKED
+    if !whole { return true }
+    w.by_place.sort()
+    let turns: u64 = 0
+    let bl = ir.NONE
+    for i in 0..w.by_place.len() {
+        let op = w.by_place[i].to_u32()
+        w.rank_of[op] = i.to_u32()
+        if fd.ops[op].block != bl { bl = fd.ops[op].block; turns += 1 }
+    }
+    if turns != blocks { w.ranked = MIXED_BLOCKS }
+    true
+}
+
+/// The value that a read in block `now` gets, `NONE` for the input of the function, which lies under all others. INDIRECTs happen at
+/// the same time as the op they belong to, so that one still sees the value before.
+@inline(always)
+priv fn value_at(mut groups: [Group], held: [Held], last_step: [u32], g: u32, now: u32, op: u32) -> u32 {
+    let h = groups[g].top
+    if h != ir.NONE && held[h].step != now {
+        while h != ir.NONE && now > last_step[held[h].step] { h = held[h].below }
+        groups[g].top = h
+    }
+    if h != ir.NONE && held[h].by == op { h = held[h].below }
+    if h == ir.NONE { ir.NONE } else { held[h].vn }
+}
+/// Note a link; the inputs of the function get their numbers later, in the order in which they are first needed.
+@inline(always)
+priv fn put_link(mut links: Vec<ir.NewLink>, mut bases: Vec<(u32, u32)>, mut needs: Vec<u32>, mut groups: [Group], g: u32, op: u32, slot: u64, to: u32) {
+    if to == ir.NONE {
+        if groups[g].base == ir.NONE { groups[g].base = 0; needs.push(g) }
+        bases.push((links.len().to_u32(), g))
+    }
+    links.push(ir.NewLink { op, slot: slot.to_u32(), to })
+}
+/// Link all places with a walk over all ops. That is quicker where there is much to link.
+fn Work.link_by_walk(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if w.fresh { w.reach_new(fd) } else {
+        let vars = fd.vars.len()
+        while w.group_of.len() < vars { w.group_of.push(ir.NONE) }
+        std.slice.fill(mut w.group_of.items.slice_mut(0, vars), ir.NONE)
+        w.group_end = vars
+        w.group_count = 0
+    }
+    for k in 0..w.places.len() {
+        let p = w.places[k]
+        if p.group == ir.NONE { w.new_spot(p.at, p.size, ON) } else { w.spot = p.group; w.groups[p.group].flags |= ON }
+        for i in p.first..p.last { let vn = w.linked[i]; if fd.vars[vn].is_live() { let _ = w.assign_one(mut fd, vn) } }
+    }
+    w.link_all(mut fd)?
+}
+/// Give `others` a place with their address. There are few or none: varnodes of ranges that overlap, and what MULTIEQUALs read.
+priv fn Work.assign_others(mut w: Work, mut fd: ir.Fd) {
+    for i in 0..w.others.len() {
+        let v = fd.vars[w.others[i]]
+        // Later groups are those of whole ranges.
+        let g = w.group_count
+        while g > 0 && (w.groups[g - 1].offset != v.off(fd) || w.groups[g - 1].space != v.space) { g -= 1 }
+        if g == 0 { w.new_spot(v.at(fd), v.size, ON) } else { w.spot = g - 1; w.groups[w.spot].flags |= ON }
+        let _ = w.assign_one(mut fd, w.others[i])
+    }
+    w.others.clear()
+}
+/// `rename`: link all reads of places that are `ON`.
+priv fn Work.link_all(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if w.others.len() > 0 { w.assign_others(mut fd) }
+    while w.values.len() < fd.vars.len() { w.values.push(Held {}) }
+    w.links.clear()
+    w.based.clear()
+    w.needs.clear()
+    let empty = link_ops(fd, fd.ops, fd.neighbours(), w.walk, w.last_step, w.group_of, mut w.groups, mut w.values, mut w.links, mut w.based, mut w.needs)
+    for g in w.needs {
+        let s = w.groups[g]
+        w.groups[g].base = w.new_input(mut fd, ir.Addr { space: s.space, offset: s.offset }, s.max)?
+    }
+    for x in w.based { w.links[x.0].to = w.groups[x.1].base }
+    fd.link_many(mut w.links, empty)?
+}
+/// The walk of `rename`. Gives the number of links to inputs that are empty.
+priv fn link_ops(fd: ir.Fd, ops: [ir.Op], line: [ir.Link], walk: [u32], last_step: [u32], group_of: [u32], mut groups: [Group], mut held: [Held], mut links: Vec<ir.NewLink>, mut bases: Vec<(u32, u32)>, mut needs: Vec<u32>) -> u64 {
+    let empty: u64 = 0
+    let count: u32 = 0
+    for now in 0..walk.len().to_u32() {
+        let bl = walk[now]
+        let op = fd.begin_op(bl)
+        while op != ir.NONE {
+            let o = ops[op]
+            let code = o.code
+            let out = o.out
+            let by = ir.NONE
+            if code == ir.opc.INDIRECT {
+                // Its second input only says which op it belongs to.
+                let vn = o.near[0]
+                let g = if vn == ir.NONE { group_of[out] & ~1 } else { group_of[vn] }
+                if (g & 1) == 0 && (groups[g >> 1].flags & ON) != 0 {
+                    if vn == ir.NONE { empty += 1 }
+                    let to = value_at(mut groups, held, last_step, g >> 1, now, op)
+                    put_link(mut links, mut bases, mut needs, mut groups, g >> 1, op, 0, to)
+                }
+                by = fd.vars[o.near[1]].off(fd).to_u32()
+            } else if code != ir.opc.MULTIEQUAL {
+                let n = o.count.to_u64()
+                for slot in 0..n {
+                    let vn = if n <= 3 { o.near[slot] } else { fd.input(op, slot) }
+                    let g = group_of[vn]
+                    if (g & 1) != 0 { continue }
+                    g >>= 1
+                    if (groups[g].flags & ON) == 0 { continue }
+                    let to = value_at(mut groups, held, last_step, g, now, op)
+                    put_link(mut links, mut bases, mut needs, mut groups, g, op, slot, to)
+                }
+            }
+            if out != ir.NONE {
+                let g = group_of[out]
+                if g != ir.NONE && (groups[g >> 1].flags & ON) != 0 {
+                    g >>= 1
+                    let h = groups[g].top
+                    while h != ir.NONE && now > last_step[held[h].step] { h = held[h].below }
+                    groups[g].top = count
+                    held[count] = Held { vn: out, step: now, by, below: h }
+                    count += 1
+                }
+            }
+            op = line[op].next
+        }
+        for e in 0..fd.blocks[bl].size_out() {
+            let p = fd.begin_op(fd.blocks[bl].get_out(e))
+            if p == ir.NONE || ops[p].code != ir.opc.MULTIEQUAL { continue }
+            let slot = fd.blocks[bl].get_out_rev_index(e).to_u64()
+            while p != ir.NONE && ops[p].code == ir.opc.MULTIEQUAL {
+                let vn = fd.input(p, slot)
+                let g = if vn == ir.NONE { group_of[ops[p].out] & ~1 } else { group_of[vn] }
+                if (g & 1) == 0 {
+                    g >>= 1
+                    if vn == ir.NONE { empty += 1 }
+                    let to = value_at(mut groups, held, last_step, g, now, NOBODY)
+                    put_link(mut links, mut bases, mut needs, mut groups, g, p, slot, to)
+                }
+                p = line[p].next
+            }
+        }
+    }
+    empty
+}
+/// No op, and not what `Held.by` has for an ordinary value either.
+priv const NOBODY: u32 = 0xffff_fffe

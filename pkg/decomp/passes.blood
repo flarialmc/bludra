@@ -1,0 +1,385 @@
+namespace decomp
+
+// The universal action: every pass in Ghidra's order. Ported from action.cc and ActionDatabase::universalAction in coreaction.cc.
+//
+// The original keeps a tree of objects, each with a state, a count and flags that say whether it repeats. Here that is code: a
+// group is a function that runs its members once and gives the sum of their changes, and a loop where the original repeats.
+
+/// Loops that the original ends only when nothing changes any more. Some of its rules undo each other, and then that never comes: `ptrsubundo` and
+/// `ptrarith` for `buffer + (p - 1)` if something else reads `p - 1`; tools/oracle/pipeline/stops.sh has 60 bytes for it.
+priv const FULL: u64 = 0
+priv const MAIN: u64 = 1
+priv const STALL: u64 = 2
+priv const POOL: u64 = 3
+/// The most rounds that any of 32,000 functions of Bedrock and node.exe needed in one run of each, with our improvements and without. A hundred times as many in
+/// one function and it never ends. From then on a run gets no more than this.
+priv const NEEDED: [u32; 4] = [10, 31, 4, 476]
+priv const LOOPS: [str; 4] = ["full loop", "main loop", "loop for the stack pointer", "loop of a rule pool"]
+
+/// The memory of all passes for one function at a time, and what an Action object keeps from one run to the next.
+pub struct Passes {
+    pub flow: flow.Work
+    heritage: heritage.Work
+    /// `live.exact`, off here, for comparisons after each action.
+    pub live: live.Work
+    /// `calls.exact`, off here, for comparisons after each action.
+    pub calls: calls.Work
+    infer: infer.Work
+    locals: locals.Work
+    /// With `merge.exact` variables are made step by step as in the original, for comparisons after each action.
+    pub merge: merge.Work
+    structure: structure.Work
+    pub idioms: idioms.Work
+    pub parts: parts.Work
+    pub tries: tries.Work
+    /// `work.wide` in it serves `lanedivide` as well.
+    pub rules: rules.State
+    pub mode: rules.Mode = .Tracked
+    /// `Fd.sure` in lean mode. A varnode of the original never had more than 5.2 times the number of ours in 12,005 functions, 8 is
+    /// allowed. With 0 every function in which `selectcse` does anything is done twice, for tests.
+    pub sure: u32 = 8192
+    /// `localcount`, `numpass` or `analysis_finished` of the action.
+    segmentize: i32 = 0
+    infertypes: i32 = 0
+    restructure: i32 = 0
+    constantptr: i32 = 0
+    stackptrflow: i32 = 0
+    /// Actions inside a loop that run once for each function: `rule_onceperfunc`.
+    did_storage: bool = false
+    did_lanes: bool = false
+    /// Rounds of each loop in this function, without the first of each run.
+    turns: [u32; 4] = [0, 0, 0, 0]
+    /// Any switch of `ir.Better` is on: an answer is better than the original's silence.
+    answer: bool = false
+    /// Whether varnodes and ops get new numbers without gaps when dead code was removed: see pkg/ir/renumber.blood. The C is always the
+    /// same. `Decompiler.new` takes `.Big`; whoever watches the passes gets the numbers of the original.
+    pub close: ir.Close = .Never
+}
+
+pub fn Passes.new() -> Passes {
+    Passes {
+        flow: flow.Work.default(), heritage: heritage.Work.default(), live: live.Work { exact: false, ..live.Work.default() }, calls: calls.Work { exact: false, ..calls.Work.default() }, infer: infer.Work.default(),
+        locals: locals.Work.default(), merge: merge.Work.default(), structure: structure.Work.default(), idioms: idioms.Work.default(), parts: parts.Work.default(), tries: tries.Work.default(), rules: rules.State.default(),
+    }
+}
+
+/// Functions that `flow` has left whole in lean mode, for counting: because of a long block, and because of a place.
+pub fn Passes.whole(p: Passes) -> (u64, u64) { (p.flow.lean_work.kept_long, p.flow.lean_work.kept_whole - p.flow.lean_work.kept_long) }
+@inline
+fn Passes.is_lean(p: Passes) -> bool { p.flow.lean }
+/// See `Decompiler.lean`.
+fn Passes.lean(mut p: Passes, on: bool) {
+    p.flow.lean = on
+    p.heritage.lean = on
+    // The blocks of a structured graph are written when a pass reads them. Until then a snapshot has none.
+    p.structure.later = on
+}
+
+/// The first dead code pass is over. What was not made for it to remove counts as removed: a later heritage may warn because of it.
+@inline
+priv fn note_left_out(mut fd: ir.Fd) {
+    if fd.missing == 0 { return }
+    for s in 0..fd.spaces.len().to_u32() { if s < 64 && (fd.missing >> s.to_u64()) & 1 != 0 { fd.seen_dead_code(s) } }
+    fd.missing = 0
+}
+
+/// Closes the gaps between numbers if there are enough. Whoever keeps numbers from one pass to the next gets the new ones here, or forgets.
+@inline
+priv fn Passes.close_ranks(mut p: Passes, mut fd: ir.Fd) {
+    // Whoever keeps something from one round to the next starts anew after this, which could hide a mistake there. So the checking mode does it
+    // only if it is told to.
+    if !fd.close_ranks(if p.mode is .Checked && p.close is .Big { .Never } else { p.close }) { return }
+    p.live.follow(fd.ranks)
+    p.heritage.follow(fd.ranks)
+    p.structure.follow(fd.ranks)
+    p.locals.follow(fd.ranks)
+    // Its next round is done in full. Its instructions did not rise by that; see docs/status/objects.md.
+    p.infer.forget_all()
+}
+/// `Action::reset` of all of them, before a function and before a restart, with what it tells the function.
+fn Passes.reset(mut p: Passes, mut fd: ir.Fd, t: Tree) {
+    fd.sure = if p.flow.lean { p.sure } else { ir.NONE }
+    fd.unsure = false
+    p.live.reset()
+    if p.mode is .Checked { p.live.checking = true }
+    p.calls.reset()
+    p.calls.checking = p.mode is .Checked
+    p.calls.ancestors.checking = p.mode is .Checked
+    p.infer.forget_all()
+    p.infer.check = p.mode is .Checked
+    p.locals.checked = p.mode is .Checked
+    p.structure.reset()
+    p.locals.open.clear()
+    p.idioms.reset()
+    p.structure.check = p.mode is .Checked
+    fd.check_graph = p.structure.check
+    p.rules.reset()
+    p.segmentize = 0
+    p.infertypes = 0
+    p.restructure = 0
+    p.constantptr = 0
+    p.stackptrflow = 0
+    p.did_storage = false
+    p.did_lanes = false
+    p.turns = [0, 0, 0, 0]
+    p.parts.begin()
+    p.heritage.wide_cut = false
+    p.heritage.stack_cut = false
+    if t.has(NORMALANALYSIS) { fd.flags |= ir.ff.NORMALIZATION_ON }
+    if t.has(TYPERECOVERY) { fd.flags |= ir.ff.TYPERECOVERY_ON }
+    if t.has(DOUBLEPRECIS) { fd.flags |= ir.ff.DOUBLE_PRECIS_ON }
+}
+
+/// Tell the watcher that an action has run; the result is `n`.
+@inline(always)
+fn did<W: ir.Watch>(n: i32, mut w: W, fd: ir.Fd, env: ir.Env, name: str) -> i32 {
+    w.step(fd, env, name, ir.NONE, ir.NONE, n)
+    n
+}
+/// Whether loop `which` may go round again after `here` rounds in this run. If it never ends: an error where we are the original, and with improvements the
+/// loop is over, with what it has.
+priv fn Passes.may_go_on(mut p: Passes, which: u64, here: u32) -> bool fails { ir.Lowlevel } {
+    // The first round of a run says that the loop around it goes round, and not this one.
+    if here > 1 { p.turns[which] += 1 }
+    if p.turns[which] <= 100 * NEEDED[which] || (p.answer && here < NEEDED[which]) { return true }
+    if p.answer { return false }
+    p.fail_endless(LOOPS[which])?
+    false
+}
+@inline(never)
+priv fn Passes.fail_endless(p: Passes, what: str) fails { ir.Lowlevel } {
+    let last = p.rules.last_names()
+    fail ir.Lowlevel { why: "the $what goes round for ever, as in the original. The last rules that changed something: ${last.0}, ${last.1}" }
+}
+/// A pool until it changes nothing.
+priv fn Passes.pool<W: ir.Watch>(mut p: Passes, which: Option<rules.Pool>, mut fd: ir.Traced, env: ir.Env, mut w: W, name: str) -> i32 fails { ir.Lowlevel } {
+    let total: i32 = 0
+    if which is .Some(pool) {
+        let here: u32 = 0
+        loop {
+            let n = did(pool.pass_watched(mut fd, env, mut p.rules, p.mode, mut w)?, mut w, fd.now, env, name)
+            if n == 0 { break }
+            // With improvements this pool does nothing any more in this function.
+            if p.rules.endless != 0 && !p.answer { p.fail_endless("pass of a rule pool")? }
+            total += n
+            here += 1
+            // What goes round is no reason for the loops around it to do so too.
+            if !p.may_go_on(POOL, here)? { return 0 }
+        }
+    }
+    total
+}
+
+/// Everything after `start`, once.
+fn Passes.universal<W: ir.Watch>(mut p: Passes, t: Tree, mut fd: ir.Traced, env: ir.Env, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    n += did(heritage.constbase(mut fd.now, env)?, mut w, fd.now, env, "constbase")
+    if t.has(NORMALANALYSIS) { n += did(calls.normalize_setup(mut fd.now)?, mut w, fd.now, env, "normalizesetup") }
+    n += did(calls.default_params(mut fd.now, env)?, mut w, fd.now, env, "defaultparams")
+    n += did(calls.extrapop_setup(mut fd.now, env)?, mut w, fd.now, env, "extrapopsetup")
+    if t.has(PROTORECOVERY) {
+        n += did(calls.prototype_types(mut fd.now, env)?, mut w, fd.now, env, "prototypetypes")
+        n += did(calls.func_link(mut fd.now, env)?, mut w, fd.now, env, "funclink")
+    }
+    if t.has(NOPROTO) { n += did(calls.func_link_out_only(mut fd.now, env)?, mut w, fd.now, env, "funclink_outonly") }
+    let here: u32 = 0
+    loop {
+        let k = did(p.full_loop(t, mut fd, env, mut w)?, mut w, fd.now, env, "fullloop")
+        n += k
+        here += 1
+        if k == 0 || !p.may_go_on(FULL, here)? { break }
+    }
+    // Not in the original: patterns of the C++ library get names. Off unless `env.options.better` says so.
+    if env.options.better.any_idiom() && !p.idioms.off && t.has(CLEANUP) && t.has(BLOCKRECOVERY) {
+        let k = did(idioms.idioms(mut fd.now, env, mut p.idioms)?, mut w, fd.now, env, "idioms")
+        p.idioms.strings_on_stack(mut p.locals.open)
+        if (p.idioms.named > 0 || p.idioms.again) && t.has(LOCALRECOVERY) { k += did(locals.restructure_varnode(mut fd.now, env, mut p.locals, mut p.restructure)?, mut w, fd.now, env, "restructure_varnode") }
+        if k > 0 { k += did(structure.block_structure(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "blockstructure") }
+        n += k
+    }
+    if env.options.better.stack_fields && t.has(CLEANUP) && t.has(LOCALRECOVERY) {
+        let k = did(parts.stack_fields(mut fd.now, env, mut p.parts)?, mut w, fd.now, env, "stackfields")
+        if k > 0 { k += did(locals.restructure_varnode(mut fd.now, env, mut p.locals, mut p.restructure)?, mut w, fd.now, env, "restructure_varnode") }
+        n += k
+    }
+    // Not in the original either. The data flow is final here, and nothing is merged yet.
+    if env.options.better.chains && t.has(CLEANUP) && t.has(BLOCKRECOVERY) {
+        let k = did(structure.make_switches(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "makeswitches")
+        if k > 0 { k += did(structure.block_structure(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "blockstructure") }
+        n += k
+    }
+    // Not in the original: INDIRECTs that heritage has left out, where merging needs them. They get their symbols right behind.
+    if env.options.better.quiet_calls && t.has(MERGE) { n += did(heritage.put_back(mut fd.now, env, mut p.heritage)?, mut w, fd.now, env, "putback") }
+    // Nor this: strings that got a name are one object now, so a call may change parts of them that it could not before.
+    if p.idioms.named > 0 && !p.idioms.off && t.has(MERGE) { n += did(p.idioms.hold_strings(mut fd.now, env)?, mut w, fd.now, env, "holdstrings") }
+    if t.has(LOCALRECOVERY) { n += did(locals.mapped_local_sync(mut fd.now, env, mut p.locals)?, mut w, fd.now, env, "mapped_local_sync") }
+    if t.has(CLEANUP) { n += did(live.start_clean_up(mut fd.now)?, mut w, fd.now, env, "startcleanup") }
+    if t.has(CLEANUP) && env.options.better.keeps_wide() { n += did(wide.split_text(mut fd, env, mut p.rules.work.wide)?, mut w, fd.now, env, "splittext") }
+    n += p.pool(t.cleanup, mut fd, env, mut w, "cleanup")?
+    if t.has(CLEANUP) && env.options.better.join_stores { n += did(wide.join_stores(mut fd, env, mut p.rules.work.wide)?, mut w, fd.now, env, "joinstores") }
+    if t.has(CLEANUP) && env.options.better.packed { n += did(parts.wide_constants(mut fd.now, mut p.parts)?, mut w, fd.now, env, "constants") }
+    if t.has(CLEANUP) && env.options.better.stack_fields && p.heritage.stack_cut && t.has(LOCALRECOVERY) { n += did(parts.join_rows(mut fd.now, env, mut p.parts)?, mut w, fd.now, env, "joinrows") }
+    // Not in the original. Before conditions are turned and `for` loops are found, and again if the graph has changed by then.
+    if (env.options.better.gotos || env.options.better.early_exits) && t.has(BLOCKRECOVERY) { n += did(structure.fewer_gotos(mut fd.now, env, mut p.structure, true)?, mut w, fd.now, env, "fewergotos") }
+    if t.has(BLOCKRECOVERY) {
+        n += did(structure.prefer_complement(mut fd.now, mut p.structure, true)?, mut w, fd.now, env, "prefercomplement")
+        n += did(structure.structure_transform(mut fd.now, env, true)?, mut w, fd.now, env, "structuretransform")
+    }
+    if t.has(NORMALIZEBRANCHES) { n += did(structure.normalize_branches(mut fd.now, mut p.structure)?, mut w, fd.now, env, "normalizebranches") }
+    if t.has(MERGE) {
+        p.merge.keeps_places = env.options.better.corrections || env.options.better.strings || env.options.better.allocations
+        p.merge.spares_seen = env.options.better.strings || env.options.better.allocations
+        n += did(merge.assign(mut fd.now, env, mut p.merge, p.mode is .Checked)?, mut w, fd.now, env, "assignhigh")
+        n += did(merge.merge_required(mut fd.now, mut p.merge)?, mut w, fd.now, env, "mergerequired")
+        p.merge.wide_stores = env.options.better.keeps_wide() || env.options.better.corrections
+        p.merge.with_handlers = p.flow.throws.on
+        n += did(merge.mark_explicit(mut fd.now, env, mut p.merge)?, mut w, fd.now, env, "markexplicit")
+        n += did(merge.mark_all_implied(mut fd.now, mut p.merge)?, mut w, fd.now, env, "markimplied")
+        n += did(merge.merge_multi_entry(mut fd.now, mut p.merge)?, mut w, fd.now, env, "mergemultientry")
+        n += did(merge.merge_copy(mut fd.now, mut p.merge)?, mut w, fd.now, env, "mergecopy")
+        n += did(merge.dominant_copy(mut fd.now, mut p.merge)?, mut w, fd.now, env, "dominantcopy")
+    }
+    if t.has(DYNAMIC) { n += did(locals.dynamic_symbols(mut fd.now, env, mut p.locals)?, mut w, fd.now, env, "dynamicsymbols") }
+    if t.has(MERGE) {
+        n += did(merge.mark_indirect_only(mut fd.now, mut p.merge)?, mut w, fd.now, env, "markindirectonly")
+        n += did(merge.merge_adjacent(mut fd.now, env, mut p.merge)?, mut w, fd.now, env, "mergeadjacent")
+        n += did(merge.merge_type(mut fd.now, mut p.merge)?, mut w, fd.now, env, "mergetype")
+        n += did(merge.hide_shadow(mut fd.now, mut p.merge)?, mut w, fd.now, env, "hideshadow")
+        n += did(merge.copy_marker(mut fd.now, mut p.merge)?, mut w, fd.now, env, "copymarker")
+    }
+    if t.has(BLOCKRECOVERY) {
+        let on = p.has_blocks(fd.now, env)
+        n += did(structure.late_do_nothing(mut fd.now, mut p.structure)?, mut w, fd.now, env, "latedonothing")
+        // Not in the original: what is destroyed when an exception leaves, `unwinding`, and blocks that catch exceptions, `try_blocks`.
+        if on { p.tries.name_all(mut fd.now, env, p.flow.throws.data) }
+        if (fd.now.tries.told.len() > 0 || fd.now.tries.filters.len() > 0) && on { n += did(tries.tell(mut fd.now, env, p.flow.throws.data)?, mut w, fd.now, env, "notes") }
+        if on { n += did(tries.fold(mut fd.now, env, p.flow.throws.data, mut p.tries, mut p.structure)?, mut w, fd.now, env, "tries") }
+        n += did(structure.block_structure(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "blockstructure")
+        if env.options.better.gotos || env.options.better.early_exits { n += did(structure.fewer_gotos(mut fd.now, env, mut p.structure, false)?, mut w, fd.now, env, "fewergotos") }
+        n += did(structure.prefer_complement(mut fd.now, mut p.structure, false)?, mut w, fd.now, env, "prefercomplement")
+        n += did(structure.structure_transform(mut fd.now, env, false)?, mut w, fd.now, env, "structuretransform")
+        if on { tries.reunite(mut fd.now, mut p.tries)? }
+        // Without such blocks the notes have no part in how the function is structured.
+        if fd.now.tries.told.len() > 0 && !on { n += did(tries.tell(mut fd.now, env, p.flow.throws.data)?, mut w, fd.now, env, "notes") }
+    }
+    if t.has(LOCALRECOVERY) { n += did(calls.output_prototype(mut fd.now, env)?, mut w, fd.now, env, "outputprototype") }
+    if t.has(FIXATEPROTO) { n += did(calls.input_prototype(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "inputprototype") }
+    if t.has(FIXATEGLOBALS) { n += did(locals.map_globals(mut fd.now, env, mut p.locals)?, mut w, fd.now, env, "mapglobals") }
+    if t.has(DYNAMIC) { n += did(locals.dynamic_symbols(mut fd.now, env, mut p.locals)?, mut w, fd.now, env, "dynamicsymbols") }
+    if t.has(MERGE) { n += did(locals.name_vars(mut fd.now, env, mut p.locals)?, mut w, fd.now, env, "namevars") }
+    if t.has(CASTS) { n += did(infer.set_casts(mut fd.now, env, mut p.infer)?, mut w, fd.now, env, "setcasts") }
+    // Not in the original: what a call of the runtime throws, `try_blocks`.
+    if env.options.better.try_blocks && t.has(CLEANUP) { tries.name_throws(mut fd.now, env, mut p.tries) }
+    if t.has(BLOCKRECOVERY) { n += did(structure.final_structure(mut fd.now, mut p.structure)?, mut w, fd.now, env, "finalstructure"); if p.has_blocks(fd.now, env) { tries.finish(mut fd.now, mut p.tries, mut p.structure)? } }
+    if t.has(PROTORECOVERY) { n += did(calls.prototype_warnings(mut fd.now, env)?, mut w, fd.now, env, "prototypewarnings") }
+    n += did(live.stop(mut fd.now)?, mut w, fd.now, env, "stop")
+    n
+}
+
+/// Whether the exception data has blocks that may be shown: those that catch, and `__finally`, which only notes know.
+fn Passes.has_blocks(p: Passes, fd: ir.Fd, env: ir.Env) -> bool { p.flow.throws.on || env.options.better.try_blocks && fd.tries.told.len() > 0 && p.flow.throws.data.kind is .Scopes }
+/// `fullloop`, once.
+priv fn Passes.full_loop<W: ir.Watch>(mut p: Passes, t: Tree, mut fd: ir.Traced, env: ir.Env, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    let here: u32 = 0
+    let sum: i32 = 0
+    loop {
+        let k = did(p.main_loop(t, mut fd, env, mut w)?, mut w, fd.now, env, "mainloop")
+        if k == 0 { break }
+        sum += k
+        here += 1
+        if !p.may_go_on(MAIN, here)? { sum = 0; break }
+    }
+    n += sum
+    if t.has(PROTORECOVERY) { n += did(calls.likely_trash(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "likelytrash") }
+    if t.has(PROTORECOVERY_A) { n += did(live.direct_write(mut fd.now, env, mut p.live, true)?, mut w, fd.now, env, "directwrite") }
+    if t.has(PROTORECOVERY_B) { n += did(live.direct_write(mut fd.now, env, mut p.live, false)?, mut w, fd.now, env, "directwrite") }
+    if t.has(DEADCODE) { n += did(live.dead_code(mut fd.now, env, mut p.live)?, mut w, fd.now, env, "deadcode") }
+    if t.has(DEADCONTROLFLOW) {
+        loop {
+            let k = did(structure.do_nothing(mut fd.now, mut p.structure)?, mut w, fd.now, env, "donothing")
+            n += k
+            if k == 0 { break }
+        }
+    }
+    if t.has(SWITCHNORM) { n += did(flow.switchnorm(mut fd.now, env, mut p.flow)?, mut w, fd.now, env, "switchnorm") }
+    if t.has(RETURNSPLIT) { n += did(structure.return_split(mut fd.now, mut p.structure)?, mut w, fd.now, env, "returnsplit") }
+    if t.has(PROTORECOVERY) { n += did(calls.unjustified_params(mut fd.now, env)?, mut w, fd.now, env, "unjustparams") }
+    if t.has(TYPERECOVERY) { n += did(live.start_types(mut fd.now)?, mut w, fd.now, env, "starttypes") }
+    if t.has(PROTORECOVERY) { n += did(calls.active_return(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "activereturn") }
+    // Not in the original.
+    if env.options.better.narrow_values && t.has(CLEANUP) { n += did(parts.narrow_values(mut fd.now, env, mut p.parts)?, mut w, fd.now, env, "narrowvalues") }
+    n
+}
+
+/// `mainloop`, once.
+priv fn Passes.main_loop<W: ir.Watch>(mut p: Passes, t: Tree, mut fd: ir.Traced, env: ir.Env, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    n += did(structure.unreachable(mut fd.now)?, mut w, fd.now, env, "unreachable")
+    n += did(live.varnode_props(mut fd.now, env, mut p.live)?, mut w, fd.now, env, "varnodeprops")
+    n += did(heritage.heritage(mut fd.now, env, mut p.heritage)?, mut w, fd.now, env, "heritage")
+    if t.has(PROTORECOVERY) { n += did(calls.param_double(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "paramdouble") }
+    n += did(heritage.segmentize(mut fd.now, env, mut p.segmentize)?, mut w, fd.now, env, "segmentize")
+    if !p.did_storage { p.did_storage = true; n += did(calls.internal_storage(mut fd.now, env)?, mut w, fd.now, env, "internalstorage") }
+    if t.has(BLOCKRECOVERY) { n += did(structure.force_goto(mut fd.now)?, mut w, fd.now, env, "forcegoto") }
+    if t.has(PROTORECOVERY_A) { n += did(live.direct_write(mut fd.now, env, mut p.live, true)?, mut w, fd.now, env, "directwrite") }
+    if t.has(PROTORECOVERY_B) { n += did(live.direct_write(mut fd.now, env, mut p.live, false)?, mut w, fd.now, env, "directwrite") }
+    if t.has(PROTORECOVERY) {
+        // Dead ops that were not made still count as readers in the original until dead code is removed.
+        p.calls.ancestors.careful = p.flow.lean && (fd.now.missing != 0 || p.heritage.pruned != 0 || env.options.better.quiet_calls)
+        n += did(calls.active_param(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "activeparam")
+        n += did(calls.return_recovery(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "returnrecovery")
+    }
+    if t.has(LOCALRECOVERY) { n += did(locals.restrict_local(mut fd.now, env)?, mut w, fd.now, env, "restrictlocal") }
+    if t.has(DEADCODE) {
+        let k = live.dead_code(mut fd.now, env, mut p.live)?
+        note_left_out(mut fd.now)
+        p.close_ranks(mut fd.now)
+        n += did(k, mut w, fd.now, env, "deadcode")
+    }
+    if t.has(DYNAMIC) { n += did(locals.dynamic_mapping(mut fd.now, mut p.locals)?, mut w, fd.now, env, "dynamicmapping") }
+    n += did(heritage.spacebase(mut fd.now)?, mut w, fd.now, env, "spacebase")
+    if t.has(ANALYSIS) { n += did(live.non_zero_mask(mut fd.now, env, mut p.live)?, mut w, fd.now, env, "nonzeromask") }
+    if t.has(TYPERECOVERY) { n += did(infer.infer_types(mut fd.now, env, mut p.infer, mut p.infertypes)?, mut w, fd.now, env, "infertypes") }
+    // Members of structures are missing: pkg/types/lazy.blood. The rest of the run would be for nothing.
+    if fd.now.types.is_short() { fail ir.Lowlevel { why: "a type without its members was looked at" } }
+    if t.has(LOCALRECOVERY) { n += did(locals.restructure_varnode(mut fd.now, env, mut p.locals, mut p.restructure)?, mut w, fd.now, env, "restructure_varnode") }
+    let here: u32 = 0
+    let sum: i32 = 0
+    loop {
+        let k = did(p.stack_stall(t, mut fd, env, mut w)?, mut w, fd.now, env, "stackstall")
+        if k == 0 { break }
+        sum += k
+        here += 1
+        if !p.may_go_on(STALL, here)? { sum = 0; break }
+    }
+    n += sum
+    if t.has(DEADCONTROLFLOW) { n += did(structure.redund_branch(mut fd.now, mut p.structure)?, mut w, fd.now, env, "redundbranch") }
+    if t.has(BLOCKRECOVERY) { n += did(structure.block_structure(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "blockstructure") }
+    if t.has(TYPERECOVERY) { n += did(live.constant_ptr(mut fd.now, env, mut p.live, mut p.constantptr)?, mut w, fd.now, env, "constantptr") }
+    n += p.pool(t.prop2, mut fd, env, mut w, "oppool2")?
+    if t.has(UNREACHABLE) {
+        n += did(structure.determined_branch(mut fd.now, mut p.structure)?, mut w, fd.now, env, "determinedbranch")
+        n += did(structure.unreachable(mut fd.now)?, mut w, fd.now, env, "unreachable")
+    }
+    if t.has(NODEJOIN) { n += did(structure.node_join(mut fd.now, mut p.structure)?, mut w, fd.now, env, "nodejoin") }
+    if t.has(CONDITIONALEXE) { n += did(structure.conditional_exe(mut fd.now, mut p.structure)?, mut w, fd.now, env, "conditionalexe") }
+    if t.has(ANALYSIS) { n += did(structure.conditional_const(mut fd.now, mut p.structure)?, mut w, fd.now, env, "condconst") }
+    // Not in the original: packed operations, if there are any.
+    if env.options.better.packed || env.options.better.float_min_max { n += did(parts.simplify_lanes(mut fd.now, env, mut p.parts)?, mut w, fd.now, env, "lanes") }
+    n
+}
+
+/// `stackstall`, once.
+priv fn Passes.stack_stall<W: ir.Watch>(mut p: Passes, t: Tree, mut fd: ir.Traced, env: ir.Env, mut w: W) -> i32 fails { ir.Lowlevel } {
+    let n = p.pool(t.prop, mut fd, env, mut w, "oppool1")?
+    if p.heritage.wide_cut { p.heritage.wide_cut = false; p.did_lanes = false }
+    if !p.did_lanes { p.did_lanes = true; n += did(wide.lane_divide(mut fd, env, mut p.rules.work.wide)?, mut w, fd.now, env, "lanedivide") }
+    if t.has(ANALYSIS) {
+        n += did(live.multi_cse(mut fd.now, mut p.live)?, mut w, fd.now, env, "multicse")
+        n += did(live.shadow_var(mut fd.now, mut p.live)?, mut w, fd.now, env, "shadowvar")
+    }
+    if t.has(DEINDIRECT) { n += did(calls.deindirect(mut fd.now, env, mut p.calls)?, mut w, fd.now, env, "deindirect") }
+    if t.has(STACKPTRFLOW) { n += did(calls.stack_ptr_flow(mut fd.now, env, mut p.calls, mut p.stackptrflow)?, mut w, fd.now, env, "stackptrflow") }
+    n
+}

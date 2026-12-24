@@ -1,0 +1,808 @@
+namespace ir
+
+// Reads and writes a function's whole state as text, in the format of docs/ARCHITECTURE.md, "Snapshots".
+
+/// Why a snapshot could not be read.
+pub struct BadSnapshot { pub line: u64, pub why: str }
+
+/// A snapshot record this package does not know. It is written back after the section for `after`.
+pub struct Unknown { pub after: u8, pub text: str }
+
+// ---- Writing
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+fn hex_of(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_hex(mut out, v)
+    out.to_str() ?? ""
+}
+fn push_hex(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = if v == 0 { 0 } else { (63 - v.leading_zeros()) / 4 * 4 }
+    loop {
+        out.push_byte(HEX[(v >> shift) & 15])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+fn push_signed(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0 { out.push_byte('-'); push_hex(mut out, 0u64.wrapping_sub(v.to_u64())) } else { push_hex(mut out, v.to_u64()) }
+}
+@inline
+fn put(mut out: std.bytes.Bytes, v: u64) { out.push_byte(' '); push_hex(mut out, v) }
+@inline
+fn put_signed(mut out: std.bytes.Bytes, v: i32) { out.push_byte(' '); push_signed(mut out, v.to_i64()) }
+@inline
+fn put_id(mut out: std.bytes.Bytes, v: u32) { if v == NONE { out.push_str(" -") } else { put(mut out, v.to_u64()) } }
+/// A reference inside a list.
+@inline
+fn push_item(mut out: std.bytes.Bytes, v: u32) { if v == NONE { out.push_byte('!') } else { push_hex(mut out, v.to_u64()) } }
+fn put_addr(mut out: std.bytes.Bytes, a: Addr) { put_id(mut out, a.space); put(mut out, a.offset) }
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(' ')
+    if s.len() == 0 { out.push_byte('-') } else { push_escaped(mut out, s, false) }
+}
+/// In a list, the characters that separate items and parts are escaped too.
+fn push_escaped(mut out: std.bytes.Bytes, s: str, list: bool) {
+    let b: [u8] = s
+    for c in b {
+        if c < '!' || c > '~' || c == '%' || (list && (c == ',' || c == ':' || c == '!')) || (b.len() == 1 && c == '-') {
+            out.push_byte('%')
+            out.push_byte(HEX[c >> 4])
+            out.push_byte(HEX[c & 15])
+        } else { out.push_byte(c) }
+    }
+}
+/// Start item `i` of a list. An empty list is finished by `end_list`.
+@inline
+fn item(mut out: std.bytes.Bytes, i: u64) { out.push_byte(if i == 0 { ' ' } else { ',' }) }
+@inline
+fn end_list(mut out: std.bytes.Bytes, count: u64) { if count == 0 { out.push_str(" -") } }
+fn put_list(mut out: std.bytes.Bytes, list: [u32]) {
+    for i in 0..list.len() { item(mut out, i); push_item(mut out, list[i]) }
+    end_list(mut out, list.len())
+}
+priv fn put_linked(mut out: std.bytes.Bytes, links: Vec<Link>, ends: Ends) {
+    let n: u64 = 0
+    let it = ends.first
+    while it != NONE { item(mut out, n); push_hex(mut out, it.to_u64()); n += 1; it = links[it].next }
+    end_list(mut out, n)
+}
+priv fn put_edges(mut out: std.bytes.Bytes, list: Vec<Edge>, names: Vec<u32>) {
+    for i in 0..list.len() {
+        item(mut out, i)
+        push_hex(mut out, list[i].label.to_u64())
+        out.push_byte(':')
+        push_item(mut out, names[list[i].block])
+        out.push_byte(':')
+        push_hex(mut out, list[i].reverse.to_u64())
+    }
+    end_list(mut out, list.len())
+}
+fn push_cover(mut out: std.bytes.Bytes, c: [CoverBlock]) {
+    for k in 0..c.len() {
+        item(mut out, k)
+        push_signed(mut out, c[k].block.to_i64())
+        push_point(mut out, c[k].start)
+        push_point(mut out, c[k].stop)
+    }
+    end_list(mut out, c.len())
+}
+fn put_ranges(mut out: std.bytes.Bytes, r: Vec<Range>) {
+    for k in 0..r.len() {
+        item(mut out, k)
+        push_hex(mut out, r[k].space.to_u64())
+        out.push_byte(':')
+        push_hex(mut out, r[k].first)
+        out.push_byte(':')
+        push_hex(mut out, r[k].last)
+    }
+    end_list(mut out, r.len())
+}
+fn push_point(mut out: std.bytes.Bytes, op: u32) {
+    out.push_byte(':')
+    if op >= COVER_INPUT { out.push_byte('!'); if op != COVER_NULL { out.push_byte(if op == COVER_END { '1' } else { '2' }) } } else { push_hex(mut out, op.to_u64()) }
+}
+@inline
+fn name_of(names: Vec<u32>, i: u32) -> u32 { if i == NONE { NONE } else { names[i] } }
+priv fn number_blocks(fd: Fd, root: u32, mut order: Vec<u32>, mut names: Vec<u32>) {
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(bl) {
+        names[bl] = order.len().to_u32()
+        order.push(bl)
+        let n = fd.blocks[bl].parts.len()
+        for i in 0..n { todo.push(fd.blocks[bl].parts[n - 1 - i]) }
+    }
+}
+fn put_unknown(mut out: std.bytes.Bytes, fd: Fd, after: u8) {
+    for u in fd.unknown { if u.after == after { out.push_str(u.text); out.push_byte('\n') } }
+}
+
+/// The snapshot of this function.
+pub fn Fd.dump(fd: Fd, env: Env) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 * (fd.vars.len() + fd.ops.len()) + 4096)
+    put_unknown(mut out, fd, 0)
+    for i in 0..fd.spaces.len() {
+        let s = fd.spaces[i]
+        if s.name.len() == 0 { continue }
+        out.push_byte('S')
+        put(mut out, i)
+        put_text(mut out, s.name)
+        put(mut out, s.kind.to_u64())
+        put(mut out, s.flags.to_u64())
+        put(mut out, s.highest)
+        put(mut out, s.addr_size.to_u64())
+        put(mut out, s.word_size.to_u64())
+        put_signed(mut out, s.delay)
+        put_signed(mut out, s.dead_delay)
+        put_id(mut out, s.contain)
+        for k in 0..s.bases.len() {
+            item(mut out, k)
+            push_item(mut out, s.bases[k].space)
+            out.push_byte(':')
+            push_hex(mut out, s.bases[k].offset)
+            out.push_byte(':')
+            push_hex(mut out, s.bases[k].size.to_u64())
+        }
+        end_list(mut out, s.bases.len())
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'S')
+    let places: Vec<(u32, u64)> = []
+    for i in 0..fd.spaces.len() { if fd.spaces[i].name.len() != 0 && fd.spaces[i].kind != sk.CONSTANT { places.push((i.to_u32(), fd.spaces[i].highest)) } }
+    fd.syms.write_properties(fd.base, places, mut out)
+    put_unknown(mut out, fd, 'P')
+    for e in fd.effects {
+        out.push_byte('E')
+        put_addr(mut out, addr_of(e.at.addr()))
+        put(mut out, e.at.size.to_u64())
+        put(mut out, e.kind.to_u64())
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'E')
+    fd.dump_unknown_types(mut out)
+    put_unknown(mut out, fd, 'U')
+    out.push_byte('F')
+    put_text(mut out, fd.name)
+    put_addr(mut out, fd.addr)
+    put_signed(mut out, fd.size.to_i32())
+    for v in [fd.flags, fd.clean_up_index, fd.high_level_index, fd.cast_phase_index, fd.unique_next, fd.vars.len().to_u32(), fd.ops.len().to_u32(), fd.min_laned] { put(mut out, v.to_u64()) }
+    out.push_byte('\n')
+    put_unknown(mut out, fd, 'F')
+    let high_order: Vec<u32> = []
+    let high_names = fd.name_highs(mut high_order)
+    let order: Vec<u32> = []
+    let names = fd.block_names(mut order)
+    fd.dump_varnodes(mut out, high_order, high_names)
+    fd.dump_ops(mut out, names)
+    fd.dump_calls(mut out)
+    fd.dump_blocks(mut out, order, names)
+    fd.dump_counters(mut out)
+    for i in 0..fd.types.len() { if fd.types.at(i).live { fd.types.record(i, mut out) } }
+    put_unknown(mut out, fd, 'T')
+    fd.dump_symbols(mut out)
+    fd.dump_protos(env, mut out)
+    fd.dump_models(mut out)
+    fd.dump_heritage(mut out, names)
+    fd.dump_merge(mut out, high_order, high_names)
+    fd.dump_rest(mut out)
+    move out
+}
+/// Name each HighVariable by its lowest varnode, and list them by name.
+priv fn Fd.name_highs(fd: Fd, mut order: Vec<u32>) -> Vec<u32> {
+    let names: Vec<u32> = Vec.filled(fd.highs.len(), NONE)
+    for i in 0..fd.vars.len() {
+        let h = fd.var_more[i].high
+        if h != NONE && names[h] == NONE { names[h] = i.to_u32(); order.push(h) }
+    }
+    names
+}
+priv fn Fd.dump_varnodes(fd: Fd, mut out: std.bytes.Bytes, high_order: Vec<u32>, high_names: Vec<u32>) {
+    for i in 0..fd.vars.len() {
+        let v = fd.vars[i]
+        let m = fd.var_more[i]
+        if !v.is_live() { continue }
+        out.push_byte('V')
+        put(mut out, i)
+        put_addr(mut out, v.at(fd))
+        put(mut out, v.size.to_u64())
+        put(mut out, v.flags.to_u64())
+        put(mut out, (m.addl & ~va.OURS).to_u64())
+        put_signed(mut out, m.merge_group)
+        put_id(mut out, v.def)
+        put_id(mut out, name_of(high_names, m.high))
+        // An entry or symbol that was removed meanwhile has no number any more.
+        put_id(mut out, if m.symbol != NONE && fd.syms.is_current(fd.base, m.symbol) { m.symbol } else { NONE })
+        put_id(mut out, m.ty)
+        put(mut out, fd.consumed[i])
+        put(mut out, fd.nzm[i])
+        let n: u64 = 0
+        let it = v.readers.first
+        while it != NONE { item(mut out, n); push_hex(mut out, fd.reads[it].op.to_u64()); n += 1; it = fd.reads[it].next }
+        end_list(mut out, n)
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'V')
+    for i in 0..fd.vars.len() {
+        if !fd.cover_set(i.to_u32()) { continue }
+        out.push_byte('C')
+        put(mut out, i)
+        let c = fd.cover(i.to_u32())
+        push_cover(mut out, c)
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'C')
+    for h in high_order {
+        let x = fd.highs[h]
+        out.push_byte('H')
+        put(mut out, high_names[h].to_u64())
+        put(mut out, x.highflags.to_u64())
+        put(mut out, x.flags.to_u64())
+        put_signed(mut out, x.merge_classes)
+        put_id(mut out, if x.symbol != NONE && !(fd.syms.symbol(fd.base, x.symbol).kind is .Gone) { x.symbol } else { NONE })
+        put_signed(mut out, x.symbol_offset)
+        put_id(mut out, x.ty)
+        put_id(mut out, if (x.highflags & hf.NAMEREPDIRTY) != 0 { NONE } else { x.name_rep })
+        put_list(mut out, x.vars)
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'H')
+}
+priv fn Fd.block_names(fd: Fd, mut order: Vec<u32>) -> Vec<u32> {
+    let names: Vec<u32> = Vec.filled(fd.block_count.to_u64(), NONE)
+    if fd.flow != NONE { number_blocks(fd, fd.flow, mut order, mut names) }
+    if fd.structure != NONE { number_blocks(fd, fd.structure, mut order, mut names) }
+    names
+}
+/// All blocks in the order that numbers them in a snapshot.
+pub fn Fd.block_order(fd: Fd) -> Vec<u32> {
+    let order: Vec<u32> = []
+    let _ = fd.block_names(mut order)
+    move order
+}
+priv fn Fd.dump_ops(fd: Fd, mut out: std.bytes.Bytes, names: Vec<u32>) {
+    for i in 0..fd.ops.len() {
+        let o = fd.ops[i]
+        if !fd.op_is_live(i.to_u32()) { continue }
+        out.push_byte('O')
+        put(mut out, i)
+        put(mut out, o.code.to_u64())
+        put(mut out, o.flags.to_u64())
+        put(mut out, fd.op_more[i].addl.to_u64())
+        put_addr(mut out, fd.op_addr(i.to_u32()))
+        put(mut out, if o.block == NONE { 0 } else { o.order.to_u64() })
+        put_id(mut out, name_of(names, o.block))
+        put_id(mut out, o.out)
+        put_list(mut out, fd.inputs_of(i.to_u32()))
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'O')
+    out.push_byte('D')
+    put_linked(mut out, fd.in_state, fd.dead)
+    out.push_byte('\n')
+    put_unknown(mut out, fd, 'D')
+    out.push_byte('A')
+    put_linked(mut out, fd.in_state, fd.alive)
+    out.push_byte('\n')
+    put_unknown(mut out, fd, 'A')
+    for code in [opc.LOAD, opc.STORE, opc.CALLOTHER, opc.RETURN] {
+        let e = fd.by_code[code_slot(code)]
+        if e.first == NONE { continue }
+        out.push_byte('L')
+        put(mut out, code.to_u64())
+        put_linked(mut out, fd.in_code, e)
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'L')
+}
+priv fn Fd.dump_blocks(fd: Fd, mut out: std.bytes.Bytes, order: Vec<u32>, names: Vec<u32>) {
+    for i in 0..order.len() {
+        let b = fd.blocks[order[i]]
+        out.push_byte('B')
+        put(mut out, i)
+        put(mut out, kind_number(b.kind))
+        put(mut out, b.flags.to_u64())
+        put_signed(mut out, b.index)
+        put_id(mut out, name_of(names, b.parent))
+        put_id(mut out, name_of(names, b.idom))
+        put_id(mut out, name_of(names, b.copy_of))
+        put_id(mut out, name_of(names, b.copy_map))
+        put_id(mut out, name_of(names, b.target))
+        put(mut out, b.target_kind.to_u64())
+        put_signed(mut out, b.visit)
+        put_signed(mut out, b.desc)
+        put_edges(mut out, b.ins, names)
+        put_edges(mut out, b.outs, names)
+        for k in 0..b.parts.len() { item(mut out, k); push_item(mut out, names[b.parts[k]]) }
+        end_list(mut out, b.parts.len())
+        put_linked(mut out, fd.in_block, b.ops)
+        put_ranges(mut out, b.ranges)
+        let renamed = b.kind is .MultiGoto
+        for k in 0..b.extra.len() { item(mut out, k); push_item(mut out, if renamed && k > 0 { name_of(names, b.extra[k]) } else { b.extra[k] }) }
+        for c in b.cases {
+            out.push_byte(',')
+            push_item(mut out, name_of(names, c.block))
+            out.push_byte(':')
+            push_item(mut out, name_of(names, c.basic))
+            out.push_byte(':')
+            push_hex(mut out, c.label)
+            out.push_byte(':')
+            push_signed(mut out, c.depth.to_i64())
+            out.push_byte(':')
+            push_signed(mut out, c.chain.to_i64())
+            for v in [c.out_index, c.goto_type, if c.is_exit { 1 } else { 0 }, if c.is_default { 1 } else { 0 }] { out.push_byte(':'); push_hex(mut out, v.to_u64()) }
+        }
+        end_list(mut out, b.extra.len())
+        out.push_byte('\n')
+    }
+    put_unknown(mut out, fd, 'B')
+    out.push_byte('R')
+    put_id(mut out, name_of(names, fd.flow))
+    put_id(mut out, name_of(names, fd.structure))
+    out.push_byte('\n')
+    put_unknown(mut out, fd, 'R')
+}
+
+priv const KINDS: [BlockKind; 16] = [.Plain, .Basic, .Graph, .Copy, .Goto, .MultiGoto, .List, .Condition, .If, .IfElse, .IfNoExit, .IfGoto, .WhileDo, .DoWhile, .Switch, .InfLoop]
+/// The value of `FlowBlock::block_type`.
+priv fn kind_number(k: BlockKind) -> u64 {
+    for i in 0..16u64 { if KINDS[i] == k { return i } }
+    0
+}
+
+// ---- Reading
+
+@derive(Copy)
+struct Cursor { at: u64 = 0, line: u64 = 1 }
+
+fn Cursor.bad(c: Cursor, why: str) -> BadSnapshot { BadSnapshot { line: c.line, why: why.clone() } }
+@inline
+fn Cursor.peek(c: Cursor, d: [u8]) -> u8 { if c.at < d.len() { d[c.at] } else { '\n' } }
+@inline
+fn Cursor.expect(mut c: Cursor, d: [u8], b: u8) fails { BadSnapshot } {
+    if c.at >= d.len() || d[c.at] != b { fail c.bad(if b == ' ' { "a field is missing" } else { "unexpected text" }) }
+    c.at += 1
+}
+fn Cursor.hex(mut c: Cursor, d: [u8]) -> u64 fails { BadSnapshot } {
+    let v: u64 = 0
+    let n: u64 = 0
+    while c.at < d.len() {
+        let b = d[c.at]
+        let x: u8 = if b >= '0' && b <= '9' { b - '0' } else { if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 255 } }
+        if x == 255 { break }
+        v = (v << 4) | x.to_u64()
+        n += 1
+        c.at += 1
+    }
+    if n == 0 || n > 16 { fail c.bad("a number was expected") }
+    v
+}
+fn Cursor.signed64(mut c: Cursor, d: [u8]) -> i64 fails { BadSnapshot } {
+    if c.peek(d) == '-' { c.at += 1; return 0u64.wrapping_sub(c.hex(d)?).to_i64() }
+    c.hex(d)?.to_i64()
+}
+@inline
+fn Cursor.signed(mut c: Cursor, d: [u8]) -> i32 fails { BadSnapshot } { c.signed64(d)?.to_i32() }
+@inline
+fn Cursor.num(mut c: Cursor, d: [u8]) -> u64 fails { BadSnapshot } { c.expect(d, ' ')?; c.hex(d)? }
+@inline
+fn Cursor.num32(mut c: Cursor, d: [u8]) -> u32 fails { BadSnapshot } { c.num(d)?.to_u32() }
+fn Cursor.num_signed(mut c: Cursor, d: [u8]) -> i32 fails { BadSnapshot } { c.expect(d, ' ')?; c.signed(d)? }
+/// Whether a `-` here stands alone, meaning nothing.
+@inline
+fn Cursor.nothing(c: Cursor, d: [u8]) -> bool { c.peek(d) == '-' && (c.at + 1 >= d.len() || d[c.at + 1] == ' ' || d[c.at + 1] == '\n') }
+fn Cursor.id(mut c: Cursor, d: [u8]) -> u32 fails { BadSnapshot } {
+    c.expect(d, ' ')?
+    if c.nothing(d) { c.at += 1; return NONE }
+    c.hex(d)?.to_u32()
+}
+fn Cursor.addr(mut c: Cursor, d: [u8]) -> Addr fails { BadSnapshot } {
+    let space = c.id(d)?
+    Addr { space, offset: c.num(d)? }
+}
+fn Cursor.item_id(mut c: Cursor, d: [u8]) -> u32 fails { BadSnapshot } {
+    if c.peek(d) == '!' { c.at += 1; return NONE }
+    c.hex(d)?.to_u32()
+}
+fn Cursor.colon(mut c: Cursor, d: [u8]) -> u64 fails { BadSnapshot } { c.expect(d, ':')?; c.hex(d)? }
+/// Begin a list. False if it is empty.
+fn Cursor.list(mut c: Cursor, d: [u8]) -> bool fails { BadSnapshot } {
+    c.expect(d, ' ')?
+    if c.nothing(d) { c.at += 1; return false }
+    true
+}
+/// Whether another item follows.
+fn Cursor.more(mut c: Cursor, d: [u8]) -> bool {
+    if c.peek(d) != ',' { return false }
+    c.at += 1
+    true
+}
+fn Cursor.text(mut c: Cursor, d: [u8]) -> str fails { BadSnapshot } {
+    c.expect(d, ' ')?
+    if c.nothing(d) { c.at += 1; return "" }
+    let from = c.at
+    while c.at < d.len() && d[c.at] != ' ' && d[c.at] != '\n' { c.at += 1 }
+    c.plain(d, from)?
+}
+/// Escaped text up to the end of a list item or a part of one.
+fn Cursor.word(mut c: Cursor, d: [u8]) -> str fails { BadSnapshot } {
+    let from = c.at
+    while c.at < d.len() && d[c.at] != ' ' && d[c.at] != '\n' && d[c.at] != ',' && d[c.at] != ':' { c.at += 1 }
+    c.plain(d, from)?
+}
+/// What the text from `from` to the cursor stands for.
+priv fn Cursor.plain(c: Cursor, d: [u8], from: u64) -> str fails { BadSnapshot } {
+    let plain = true
+    for i in from..c.at { if d[i] == '%' { plain = false } }
+    if plain { return try { std.text.from_utf8_slice(d[from..c.at])? } catch { std.Malformed { .. } => { fail c.bad("a name that is not UTF-8") } } }
+    let out: Vec<u8> = []
+    let i = from
+    while i < c.at {
+        if d[i] != '%' { out.push(d[i]); i += 1; continue }
+        if i + 2 >= c.at { fail c.bad("a cut-off escape") }
+        out.push((hex_digit(d[i + 1]) << 4) | hex_digit(d[i + 2]))
+        i += 3
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn hex_digit(b: u8) -> u8 { if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { if b >= '0' && b <= '9' { b - '0' } else { 0 } } }
+/// The rest of the line as it is.
+fn Cursor.rest(mut c: Cursor, d: [u8]) -> str fails { BadSnapshot } {
+    let from = c.at
+    while c.at < d.len() && d[c.at] != '\n' { c.at += 1 }
+    try { std.text.from_utf8_slice(d[from..c.at])? } catch { std.Malformed { .. } => { fail c.bad("text that is not UTF-8") } }
+}
+fn Cursor.edges(mut c: Cursor, d: [u8], mut out: Vec<Edge>) fails { BadSnapshot } {
+    if !c.list(d)? { return }
+    loop {
+        let label = c.hex(d)?.to_u32()
+        let block = c.colon_id(d)?
+        out.push(Edge { label, block, reverse: c.colon(d)?.to_u32() })
+        if !c.more(d) { break }
+    }
+}
+fn Cursor.point(mut c: Cursor, d: [u8]) -> u32 fails { BadSnapshot } {
+    c.expect(d, ':')?
+    if c.peek(d) != '!' { return c.hex(d)?.to_u32() }
+    c.at += 1
+    let b = c.peek(d)
+    if b == '1' { c.at += 1; return COVER_END }
+    if b == '2' { c.at += 1; return COVER_INPUT }
+    COVER_NULL
+}
+
+/// Read a snapshot, whatever `fd` held before. `dump` gives back the same text. If this fails, `fd` is only good for another
+/// `load` or a `reset`. A calling convention that no specification has must be made known first, with `Env.learn`.
+pub fn Fd.load(mut fd: Fd, d: [u8], env: Env) fails { BadSnapshot } {
+    fd.set_env(env)
+    fd.reset()
+    fd.halves = true
+    fd.block_count = 0
+    fd.flow = NONE
+    fd.structure = NONE
+    fd.storage.joins.clear()
+    fd.types.clear()
+    let c = Cursor {}
+    let after: u8 = 0
+    let spaces: Vec<Space> = []
+    // The numbers the next varnode, op, type, symbol, map entry get. Reader lists and op lists refer to ops that come later
+    // in the file.
+    let next: [u32; 5] = [0; 5]
+    let settled = false
+    let code = env.arch.machine.code
+    while c.at < d.len() {
+        let kind = d[c.at]
+        let start = c.at
+        c.at += 1
+        let known = true
+        if kind != 'S' && spaces.len() > 0 { fd.set_spaces(std.mem.take(mut spaces)) }
+        // Prototypes come next, and ask for parameter symbols.
+        if kind == 'X' && !settled { fd.finish_symbols(c)?; settled = true }
+        match kind {
+            'V' => fd.load_varnode(d, mut c)?,
+            'O' => fd.load_op(d, mut c)?,
+            'B' => fd.load_block(d, mut c)?,
+            'C' => fd.load_cover(d, mut c)?,
+            'H' => fd.load_high(d, mut c)?,
+            'S' => {
+                // The first one: use the memory of the spaces there were.
+                if spaces.len() == 0 { spaces = std.mem.take(mut fd.spaces); for x in mut spaces { x.name.clear() } }
+                load_space(mut spaces, d, mut c)?
+            }
+            // Both follow from other records, `X -` and `T`, and `dump` works them out again.
+            'E' | 'U' => { while c.at < d.len() && d[c.at] != '\n' { c.at += 1 } }
+            'F' => {
+                fd.name = c.text(d)?
+                fd.addr = c.addr(d)?
+                fd.size = c.num_signed(d)?.to_u32()
+                fd.flags = c.num32(d)?
+                fd.clean_up_index = c.num32(d)?
+                fd.high_level_index = c.num32(d)?
+                fd.cast_phase_index = c.num32(d)?
+                fd.unique_next = c.num32(d)?
+                next[0] = c.num32(d)?
+                next[1] = c.num32(d)?
+                fd.min_laned = c.num32(d)?
+            }
+            'D' | 'A' => {
+                fd.reach_op(next[1])
+                let e = Ends {}
+                if c.list(d)? { loop { let op = c.item_id(d)?; fd.check_op(c, op)?; e = list_insert(mut fd.in_state, e, NONE, op); if !c.more(d) { break } } }
+                if kind == 'D' { fd.dead = e } else { fd.alive = e }
+            }
+            'L' => {
+                let s = code_slot(c.num(d)?.to_u8())
+                if s == 4 { fail c.bad("no list is kept for this opcode") }
+                let e = Ends {}
+                if c.list(d)? { loop { let op = c.item_id(d)?; fd.check_op(c, op)?; e = list_insert(mut fd.in_code, e, NONE, op); if !c.more(d) { break } } }
+                fd.by_code[s] = e
+            }
+            'Q' => fd.load_call(d, mut c)?,
+            'J' => fd.load_jump(d, mut c)?,
+            'R' => { fd.flow = c.id(d)?; fd.structure = c.id(d)? }
+            'N' => {
+                let line = c
+                fd.load_symbol_record(d, start, code, mut line)?
+                next[2] = c.num32(d)?
+                next[3] = c.num32(d)?
+                next[4] = c.num32(d)?
+                fd.storage.joins.next = c.num(d)?
+            }
+            'n' => fd.load_join(env, d, mut c)?,
+            'T' => {
+                while c.at < d.len() && d[c.at] != '\n' { c.at += 1 }
+                fd.types.load_type(d[start..c.at]) catch { types.Bad { why } => fail c.bad(why) }
+            }
+            'K' | 'Y' | 'M' | 'P' => fd.load_symbol_record(d, start, code, mut c)?,
+            'X' => {
+                let end = start
+                while end < d.len() && d[end] != '\n' { end += 1 }
+                fd.load_proto(env, d, mut c, d[start..end])?
+            }
+            'Z' => fd.load_trials(d, mut c)?,
+            'j' => fd.load_model(d, mut c)?,
+            'h' | 'm' | 'i' | 'g' | 'a' => fd.load_heritage(kind, d, mut c)?,
+            'p' => fd.load_piece(d, mut c)?,
+            'G' => fd.load_merge(d, mut c)?,
+            'e' => fd.load_test(d, mut c)?,
+            'r' => fd.load_union(d, mut c)?,
+            'v' => fd.load_override(d, mut c)?,
+            'l' => fd.load_laned(d, mut c)?,
+            'w' => fd.load_comment(d, mut c)?,
+            's' => fd.load_string(d, mut c)?,
+            _ => {
+                known = false
+                c.at -= 1
+                fd.unknown.push(Unknown { after, text: c.rest(d)? })
+            }
+        }
+        if known { after = kind }
+        if c.at < d.len() && d[c.at] != '\n' { fail c.bad("more fields than this record has") }
+        c.at += 1
+        c.line += 1
+    }
+    if next[2] < fd.types.len() || next[3] < fd.syms.next_symbol() || next[4] < fd.syms.next_entry() { fail c.bad("an id is greater than the counts in N") }
+    fd.types.finish_records(next[2]) catch { types.Bad { why } => fail c.bad(why) }
+    if !settled { fd.finish_symbols(c)? }
+    fd.set_effects(env)
+    fd.finish_pieces(c)?
+    fd.finish_load(c, next[0], next[1])?
+}
+priv fn Fd.reach_op(mut fd: Fd, count: u32) { while fd.ops.len() < count { fd.grow_ops() } }
+priv fn Fd.check_op(fd: Fd, c: Cursor, op: u32) fails { BadSnapshot } {
+    if op.to_u64() >= fd.ops.len() || !fd.op_is_live(op) { fail c.bad("a list names an op that does not exist") }
+}
+priv fn load_space(mut spaces: Vec<Space>, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let i = c.num32(d)?
+    if i > 0xffff { fail c.bad("no such space") }
+    while spaces.len() <= i { spaces.push(Space { name: "" }) }
+    let s = std.mem.replace(mut spaces[i], Space { name: "" })
+    s.name = c.text(d)?
+    s.kind = c.num32(d)?
+    s.flags = c.num32(d)?
+    s.highest = c.num(d)?
+    s.addr_size = c.num32(d)?
+    s.word_size = c.num32(d)?
+    s.delay = c.num_signed(d)?
+    s.dead_delay = c.num_signed(d)?
+    s.contain = c.id(d)?
+    s.bases.clear()
+    if c.list(d)? {
+        loop {
+            let space = c.item_id(d)?
+            let offset = c.colon(d)?
+            s.bases.push(Place { space, offset, size: c.colon(d)?.to_u32() })
+            if !c.more(d) { break }
+        }
+    }
+    spaces[i] = move s
+}
+priv fn Fd.load_varnode(mut fd: Fd, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let i = c.num32(d)?
+    if i < fd.vars.len() { fail c.bad("varnodes out of order") }
+    fd.reach_var(i)
+    let addr = c.addr(d)?
+    let v = Var { space: addr.space, offset: kept(addr.offset) }
+    v.size = c.num32(d)?
+    v.flags = c.num32(d)?
+    let m = VarMore { addl: c.num32(d)? }
+    m.merge_group = c.num_signed(d)?
+    v.def = c.id(d)?
+    m.high = c.id(d)?
+    m.symbol = c.id(d)?
+    m.ty = c.id(d)?
+    fd.vars.push(v)
+    fd.var_more.push(m)
+    fd.consumed.push(c.num(d)?)
+    fd.nzm.push(c.num(d)?)
+    fd.var_count += 1
+    if !c.list(d)? { return }
+    loop { fd.push_read(i, c.hex(d)?.to_u32()); if !c.more(d) { break } }
+}
+priv fn Fd.reach_var(mut fd: Fd, count: u32) {
+    while fd.vars.len() < count { fd.vars.push(Var {}); fd.var_more.push(VarMore {}); fd.nzm.push(0); fd.consumed.push(0) }
+}
+priv fn Fd.load_cover(mut fd: Fd, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let i = c.num32(d)?
+    if i.to_u64() >= fd.vars.len() { fail c.bad("a cover without a varnode") }
+    let at = fd.cover_pool.len().to_u32()
+    c.cover_into(d, mut fd.cover_pool)?
+    fd.var_more[i].cover_at = at
+    fd.var_more[i].cover_len = fd.cover_pool.len().to_u32() - at
+}
+/// Varnodes hold the name of their HighVariable until its own record gives it an index.
+priv fn Fd.load_high(mut fd: Fd, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let name = c.num32(d)?
+    let i = fd.fresh_high()
+    fd.highs[i].highflags = c.num32(d)?
+    fd.highs[i].flags = c.num32(d)?
+    fd.highs[i].merge_classes = c.num_signed(d)?
+    fd.highs[i].symbol = c.id(d)?
+    fd.highs[i].symbol_offset = c.num_signed(d)?
+    fd.highs[i].ty = c.id(d)?
+    fd.highs[i].name_rep = c.id(d)?
+    c.ids_into(d, mut fd.highs[i].vars)?
+    for k in 0..fd.highs[i].vars.len() {
+        let vn = fd.highs[i].vars[k]
+        if vn.to_u64() >= fd.vars.len() || fd.high(vn) != name || fd.temp(vn) != NONE { fail c.bad("a HighVariable and its varnodes disagree") }
+        fd.var_more[vn].temp = i
+    }
+}
+priv fn Fd.load_op(mut fd: Fd, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let i = c.num32(d)?
+    if i < fd.ops.len() { fail c.bad("ops out of order") }
+    fd.reach_op(i + 1)
+    let o = Op { code: c.num(d)?.to_u8() }
+    if o.code >= opc.MAX { fail c.bad("no such opcode") }
+    o.flags = c.num32(d)?
+    let addl = c.num32(d)?
+    let addr = c.addr(d)?
+    o.order = c.num32(d)?
+    o.block = c.id(d)?
+    o.out = c.id(d)?
+    fd.ops[i] = o
+    fd.op_more[i] = OpMore { space: addr.space, offset: addr.offset, addl }
+    let ins = std.mem.take(mut fd.work.a)
+    ins.clear()
+    c.ids_into(d, mut ins)?
+    fd.set_num_inputs(i, ins.len())
+    for k in 0..ins.len() { fd.put_input(i, k, ins[k]) }
+    fd.work.a = move ins
+}
+priv fn Fd.load_block(mut fd: Fd, d: [u8], mut c: Cursor) fails { BadSnapshot } {
+    let i = c.num32(d)?
+    if i != fd.block_count { fail c.bad("blocks out of order") }
+    let k = c.num(d)?
+    if k >= 16 { fail c.bad("no such kind of block") }
+    // Storage of an earlier function's block is used again.
+    if i == fd.blocks.len() { fd.blocks.push(Block {}) }
+    let b = std.mem.replace(mut fd.blocks[i], Block {})
+    b.ins.clear()
+    b.outs.clear()
+    b.parts.clear()
+    b.ranges.clear()
+    b.extra.clear()
+    b.cases.clear()
+    b.ops = Ends {}
+    b.live = true
+    b.kind = KINDS[k]
+    b.flags = c.num32(d)?
+    b.index = c.num_signed(d)?
+    b.parent = c.id(d)?
+    b.idom = c.id(d)?
+    b.copy_of = c.id(d)?
+    b.copy_map = c.id(d)?
+    b.target = c.id(d)?
+    b.target_kind = c.num32(d)?
+    b.visit = c.num_signed(d)?
+    b.desc = c.num_signed(d)?
+    b.leaves = 1
+    b.depth = 0
+    c.edges(d, mut b.ins)?
+    c.edges(d, mut b.outs)?
+    c.ids_into(d, mut b.parts)?
+    if c.list(d)? {
+        loop {
+            let op = c.item_id(d)?
+            fd.check_op(c, op)?
+            b.ops = list_insert(mut fd.in_block, b.ops, NONE, op)
+            if !c.more(d) { break }
+        }
+    }
+    c.ranges_into(d, mut b.ranges)?
+    if c.list(d)? {
+        loop {
+            let x = c.item_id(d)?
+            if c.peek(d) != ':' { b.extra.push(x) } else {
+                c.at += 1
+                let y = Case { block: x, basic: c.item_id(d)?, label: c.colon(d)? }
+                y.depth = c.colon_signed(d)?
+                y.chain = c.colon_signed(d)?
+                y.out_index = c.colon(d)?.to_u32()
+                y.goto_type = c.colon(d)?.to_u32()
+                y.is_exit = c.colon_flag(d)?
+                y.is_default = c.colon_flag(d)?
+                b.cases.push(y)
+            }
+            if !c.more(d) { break }
+        }
+    }
+    fd.blocks[i] = move b
+    fd.block_count += 1
+}
+/// Check references that later code relies on, and build what snapshots leave out: the ordered sets, leaf counts and depths.
+priv fn Fd.finish_load(mut fd: Fd, c: Cursor, vars: u32, ops: u32) fails { BadSnapshot } {
+    if vars < fd.vars.len() || ops < fd.ops.len() { fail c.bad("an id is greater than the counts in F") }
+    fd.reach_var(vars)
+    fd.reach_op(ops)
+    let nv = fd.vars.len()
+    let no = fd.ops.len()
+    let nb = fd.block_count.to_u64()
+    for i in 0..no {
+        let o = fd.ops[i]
+        if o.block != NONE && o.block >= nb { fail c.bad("an op in a block that does not exist") }
+        if o.out != NONE && o.out >= nv { fail c.bad("an op with an output that does not exist") }
+        for vn in fd.inputs_of(i.to_u32()) { if vn != NONE && vn >= nv { fail c.bad("an op with an input that does not exist") } }
+    }
+    for r in fd.reads { if r.op >= no { fail c.bad("a varnode read by an op that does not exist") } }
+    for i in 0..nb {
+        let b = fd.blocks[i]
+        for x in [b.parent, b.idom, b.copy_of, b.copy_map, b.target] { if x != NONE && x >= nb { fail c.bad("a block that refers to one that does not exist") } }
+        for p in b.parts { if p >= nb || p <= i { fail c.bad("a graph with a part that does not exist or comes before it") } }
+        if b.kind is .MultiGoto { for k in 1..b.extra.len() { if b.extra[k] >= nb { fail c.bad("a goto to a block that does not exist") } } }
+        for x in b.cases { for y in [x.block, x.basic] { if y != NONE && y >= nb { fail c.bad("a case of a block that does not exist") } } }
+        for e in b.ins { if e.block >= nb || e.reverse >= fd.blocks[e.block].outs.len() { fail c.bad("an edge without another end") } }
+        for e in b.outs { if e.block >= nb || e.reverse >= fd.blocks[e.block].ins.len() { fail c.bad("an edge without another end") } }
+    }
+    for x in [fd.flow, fd.structure] { if x != NONE && x >= nb { fail c.bad("a graph that does not exist") } }
+    for x in fd.heritage.children.items { if x.value >= nb { fail c.bad("a dominator record of a block that does not exist") } }
+    for x in fd.heritage.augment.items { if x.value >= nb { fail c.bad("a dominator record of a block that does not exist") } }
+    for i in 0..nv.to_u32() {
+        let v = fd.vars[i]
+        if !v.is_live() { continue }
+        if v.space >= fd.spaces.len() { fail c.bad("a varnode in a space that does not exist") }
+        if fd.ty(i) != NONE && fd.ty(i) >= fd.types.len() { fail c.bad("a varnode with a type that does not exist") }
+        if fd.symbol(i) != NONE && fd.symbol(i) >= fd.syms.next_entry() { fail c.bad("a varnode with a map entry that does not exist") }
+        if v.is_written() && v.def >= no { fail c.bad("a varnode written by an op that does not exist") }
+        if fd.high(i) != NONE && fd.temp(i) == NONE { fail c.bad("a varnode with a HighVariable that does not exist") }
+        fd.var_more[i].high = fd.temp(i)
+        fd.var_more[i].temp = NONE
+        fd.loc_insert(i)
+        if v.is_input() { fd.input_insert(i) }
+    }
+    for i in 0..fd.high_count { let y = fd.highs[i].symbol; if y != NONE && y >= fd.syms.next_symbol() { fail c.bad("a HighVariable with a symbol that does not exist") } }
+    for i in 0..no.to_u32() { if fd.op_is_live(i) { fd.seq_insert(i) } }
+    // Blocks come parents first, so going backwards sees every part before its graph.
+    for k in 0..nb {
+        let i = nb - 1 - k
+        let kind = fd.blocks[i].kind
+        if kind is .Plain | .Basic | .Copy { continue }
+        let leaves: i32 = 0
+        let depth: i32 = 0
+        for p in fd.blocks[i].parts {
+            leaves += fd.blocks[p].leaves
+            if fd.blocks[p].depth + 1 > depth { depth = fd.blocks[p].depth + 1 }
+        }
+        fd.blocks[i].leaves = leaves
+        fd.blocks[i].depth = depth
+    }
+}

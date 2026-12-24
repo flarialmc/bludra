@@ -1,0 +1,459 @@
+namespace flow
+
+// Finding where indirect jumps go: JumpTable of jumptable.cc and the parts of funcdata_block.cc that call it.
+
+/// How finding a table ended: JumpTable::RecoveryMode.
+@derive(Copy, Eq)
+enum Outcome { Success, Normal, Thunk, Return, Callother }
+
+/// `findJumpTable`: the table at an address, or `NONE`.
+fn find_jump(fd: ir.Fd, a: ir.Addr) -> u32 { for j in 0..fd.jumps.len() { if fd.jumps[j].addr == a { return j.to_u32() } }; ir.NONE }
+/// The same, and tie the op to it: `linkJumpTable`.
+fn Flow.link_jump(f: Flow, mut fd: ir.Fd, op: u32) -> u32 {
+    let j = find_jump(fd, f.op_at(op))
+    if j != ir.NONE { fd.jumps[j].op = op }
+    j
+}
+/// `checkForMultistage`: the user demands another look at a table.
+fn check_for_multistage(mut fd: ir.Fd, j: u64) -> bool {
+    let t = fd.jumps[j]
+    if t.addresses.len() != 1 || t.partial || t.op == ir.NONE || t.recover_count > 1 || !fd.overrides.multistage.contains(t.addr) { return false }
+    fd.jumps[j].partial = true
+    true
+}
+/// Go back from an indirect jump: an address that comes out of a user operation cannot be found. `earlyJumpTableFail`.
+fn Flow.fails_early(f: Flow, env: ir.Env, jump: u32) -> Outcome {
+    let v = f.arg(jump, 0)
+    let op = f.raw.previous(jump)
+    let left: u32 = 8
+    while op != ir.NONE {
+        if v.size == 1 || left == 0 { return .Success }
+        left -= 1
+        let o = f.raw.code.ops[op]
+        let hit = false
+        if o.outs != 0 {
+            let w = f.raw.code.vars[o.first]
+            hit = v.space == w.space && v.space != 0 && (if w.offset < v.offset { v.offset < w.offset.wrapping_add(w.size.to_u64()) } else { w.offset < v.offset.wrapping_add(v.size.to_u64()) })
+        }
+        let flags = ir.opc.FLAGS[o.code]
+        if (flags & ir.of.SPECIAL) != 0 {
+            if (flags & ir.of.CALL) != 0 {
+                if o.code != num.CALLOTHER { return .Success }
+                let u = f.arg(op, 0).offset
+                if u < env.arch.userops.len() && env.arch.userops[u].kind is .Injected | .JumpAssist | .Segment { return .Success }
+                if hit { return .Callother }
+            } else { if (flags & ir.of.BRANCH) != 0 || o.code == num.STORE || hit { return .Success } }
+        } else {
+            if hit {
+                if (flags & ir.of.BINARY) != 0 {
+                    if o.code != num.INT_ADD && o.code != num.INT_SUB && o.code != num.INT_XOR { return .Success }
+                    if f.arg(op, 1).space != 0 { return .Success }
+                } else { if (flags & ir.of.UNARY) == 0 { return .Success } }
+                let x = f.arg(op, 0)
+                if x.size != v.size { return .Success }
+                v = x
+            }
+        }
+        op = f.raw.previous(op)
+    }
+    .Success
+}
+
+// ---- One table
+
+/// Which model explains the jump, if any: `JumpTable::recoverModel`. `t.orig` is what it was before.
+fn recover_model(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let m = std.mem.replace(mut t.model, ir.JumpModel {})
+    if m.kind is .Override { find_override(mut m, mut fd, env, t, mut w); t.model = move m; return }
+    m.reset()
+    let size = if t.orig.kind is .None { -1 } else { table_size(t.orig) }
+    let range: Option<num.CircleRange> = .None
+    if t.orig.kind is .Basic | .Basic2 && t.orig.has_range { range = .Some(t.orig.range) }
+    let vn = fd.input(t.op, 0)
+    let found = false
+    if fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.CALLOTHER {
+        m.kind = .Assisted
+        found = find_assisted(mut m, fd, env, t, size, mut w)?
+        if !found { m.reset() }
+    }
+    if !found {
+        m.kind = .Basic
+        found = find_basic(mut m, mut fd, env, t, range, mut w)
+    }
+    if !found {
+        std.mem.swap(mut m.meld, mut w.jump.meld)
+        m.reset()
+        m.kind = .Basic2
+        std.mem.swap(mut m.orig_meld, mut w.jump.meld)
+        found = find_basic2(mut m, mut fd, env, t, range, mut w)
+    }
+    // Not in the original. See tables.blood.
+    if env.options.better.tables || w.strict { found = end_of_table(mut m, found, mut fd, env, mut t, range, mut w) }
+    if !found { m.reset() }
+    t.model = move m
+}
+/// A sorted list of single loads becomes a list of tables: `LoadTable::collapseTable`.
+fn collapse_loads(mut l: Vec<ir.TableLoad>, fd: ir.Fd) {
+    if l.is_empty() { return }
+    let size = l[0].size
+    let count = l[0].count
+    let next = fd.addr_add(l[0].at, size.to_i64())
+    let straight = true
+    for i in 1..l.len() {
+        if l[i].at != next || l[i].size != size { straight = false; break }
+        count += l[i].count
+        next = fd.addr_add(l[i].at, size.to_i64())
+    }
+    if straight { l.truncate(1); l[0].count = count; return }
+    proto.sort_exact(mut l, { a, b => a.at.lt(b.at) })
+    let n: u64 = 0
+    next = fd.addr_add(l[0].at, l[0].size.to_i64() * l[0].count.to_i64())
+    for i in 1..l.len() {
+        let x = l[i]
+        if x.at == next && x.size == l[n].size { l[n].count += x.count } else {
+            if !next.lt(x.at) && x.size == l[n].size { continue }
+            n += 1
+            l[n] = x
+        }
+        next = fd.addr_add(x.at, x.size.to_i64() * x.count.to_i64())
+    }
+    l.truncate(n + 1)
+}
+/// Whether a guard two blocks up has become "never": `isReachable`.
+priv fn is_reachable(fd: ir.Fd, op: u32) -> bool {
+    let bl = fd.ops[op].block
+    for i in 0..2u64 {
+        let _ = i
+        if fd.blocks[bl].size_in() != 1 { return true }
+        let from = fd.blocks[bl].get_in(0)
+        if fd.blocks[from].size_out() != 2 { continue }
+        let branch = fd.last_op(from)
+        if branch == ir.NONE || fd.ops[branch].code != ir.opc.CBRANCH { continue }
+        let c = fd.vars[fd.input(branch, 1)]
+        if !c.is_constant() { continue }
+        let taken: u64 = if fd.ops[branch].is_boolean_flip() { 0 } else { 1 }
+        if c.equals(fd, 0) { taken = 1 - taken }
+        if fd.blocks[from].get_out(taken) != bl { return false }
+        bl = from
+    }
+    true
+}
+/// Only jumps up to one that goes to a single place: `isThunk`.
+priv fn is_thunk(t: ir.Jump, fd: ir.Fd) -> bool {
+    if t.addresses.len() != 1 { return false }
+    if t.addresses[0].offset == 0 { return true }
+    let op = fd.begin_op_alive()
+    while op != ir.NONE { let c = fd.ops[op].code; if c != ir.opc.BRANCHIND && c != ir.opc.BRANCH { return false }; op = fd.next_in_state(op) }
+    true
+}
+/// Every address of the table in the partial function: `recoverAddresses`. `Thunk` stands for the original's JumptableThunkError.
+fn recover_addresses(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) -> Outcome fails { ir.Lowlevel } {
+    recover_model(mut t, mut fd, env, mut w)?
+    let at = fd.show_addr(t.addr)
+    if t.model.kind is .None { fail low("Could not recover jumptable at $at. Too many branches") }
+    if table_size(t.model) == 0 { fail low("Jumptable with 0 entries at $at") }
+    let m = std.mem.replace(mut t.model, ir.JumpModel {})
+    let r = try fill_addresses(mut m, mut t, mut fd, env, at, mut w)
+    t.model = move m
+    match r { .Ok(o) => o, .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+}
+priv fn fill_addresses(mut m: ir.JumpModel, mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, at: str, mut w: Work) -> Outcome fails { ir.Lowlevel } {
+    let collect = t.collect_loads
+    build_addresses(m, mut t, fd, env, collect, mut w)?
+    // Not in the original. See tables.blood.
+    if (env.options.better.tables || w.strict) && !cut_strays(mut m, mut t, fd, env, collect, mut w) {
+        // A table of whole functions: a call through a pointer, and the last thing this function does.
+        if env.facts.function_at(t.addresses[0].offset) != ir.NONE { return .Thunk }
+        fail low("No entry of the table at $at leads into this function")
+    }
+    // `sanityCheck`.
+    if !(m.kind is .Override) {
+        let n = t.addresses.len()
+        if !is_reachable(fd, t.op) { t.partial = true }
+        if is_thunk(t, fd) { return .Thunk }
+        if !sane_addresses(mut m, mut t, env, collect, mut w) { fail low("Jumptable at $at did not pass sanity check.") }
+        if n != t.addresses.len() { fd.warning("Sanity check requires truncation of jumptable", t.addr) }
+    }
+    if collect { collapse_loads(mut t.loads, fd) }
+    .Success
+}
+/// Look again at a table that was found in part. If that fails it stays as it was. `recoverMultistage`.
+fn recover_multistage(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) {
+    t.orig.reset()
+    std.mem.swap(mut t.model, mut t.orig)
+    let old = std.mem.take(mut w.jump.old)
+    std.mem.swap(mut old, mut t.addresses)
+    t.addresses.clear()
+    t.loads.clear()
+    // The original passes no earlier model here.
+    let before = std.mem.replace(mut t.orig, ir.JumpModel {})
+    let r = try recover_addresses(mut t, mut fd, env, mut w)
+    t.orig = move before
+    let ok = match r { .Ok(o) => o is .Success, .Err(_) => false }
+    if !ok {
+        std.mem.swap(mut t.model, mut t.orig)
+        std.mem.swap(mut old, mut t.addresses)
+        fd.warning("Second-stage recovery error", fd.op_addr(t.op))
+    }
+    t.partial = false
+    t.orig.reset()
+    w.jump.old = move old
+}
+
+// ---- In the partial function
+
+/// The partial copy with the passes done, if it is not there yet. The result is why they stopped, or empty.
+priv fn Flow.make_copy<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut part: ir.Fd) -> str fails { ir.Lowlevel } {
+    if (part.flags & ir.ff.JUMPTABLERECOVERY_ON) != 0 { return "" }
+    fd.lend_program(mut part)
+    part.flags |= ir.ff.JUMPTABLERECOVERY_ON
+    let why = ""
+    let copy = w.flows.try_pop() ?? Flow.new()
+    let r = try f.build_partial(fd, mut copy, mut part, env, mut w)
+    w.flows.push(move copy)
+    // From here on numbers of ops in the copy.
+    std.mem.swap(mut w.jump.to, mut w.raw.to)
+    if r is .Err(e) { why = e.why.clone(); fd.lend_program(mut part); fail ir.Lowlevel { why } }
+    // ---- The one place where the pipeline is called: run the action group `jumptable` on the partial function.
+    let notes = part.comments.len()
+    if s.simplify(mut part, env) is .Some(x) { why = x.clone() }
+    // ----
+    if w.answers.len() > 0 && part.comments.len() != notes { w.slice.wrong += 1; for c in part.comments { if (c.kind & (ir.cm.WARNING | ir.cm.WARNING_HEADER)) != 0 { w.slice.first.push((c.at.offset, "instead of a note: ${c.text}")) } } }
+    fd.lend_program(mut part)
+    move why
+}
+/// Try to find the addresses for `t`, a jump of `fd`, in a partial copy of the function that has been simplified.
+/// `stageJumpTable`. The first call for a set of tables makes the copy.
+priv fn Flow.stage<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut part: ir.Fd, mut t: ir.Jump, op: u32) -> Outcome fails { ir.Lowlevel } {
+    t.recover_count += 1
+    let k: u64 = 0
+    while k < w.answers.len() && w.answers[k].op != op { k += 1 }
+    if k < w.answers.len() && !w.compare {
+        let a = w.answers.swap_remove(k) catch { std.NotFound { .. } => Answer {} }
+        let count = t.recover_count
+        let display = t.display
+        t.copy_partly(a.table)
+        std.mem.swap(mut t.model, mut a.table.model)
+        t.recover_count = count
+        t.display = display
+        if !a.why.is_empty() { fd.warning(a.why, f.op_at(op)) }
+        return a.end
+    }
+    let why = f.make_copy(mut fd, env, mut w, mut s, mut part)?
+    let made = why.is_empty()
+    fd.lend_program(mut part)
+    let end: Outcome = .Normal
+    let broken = false
+    if made {
+        let x = if w.lean { w.jump.to[op] } else { op }
+        if x == ir.NONE || !part.op_is_live(x) || part.ops[x].code != ir.opc.BRANCHIND || part.op_addr(x) != f.op_at(op) { broken = true } else {
+            if part.ops[x].is_dead() { end = .Success } else {
+                if part.is_from_return_address(env, part.input(x, 0)) { end = .Return } else {
+                    t.collect_loads = (f.flags & RECORD_JUMPLOADS) != 0
+                    t.op = x
+                    t.addr = part.op_addr(x)
+                    end = try { if t.partial { recover_multistage(mut t, mut part, env, mut w); .Success } else { recover_addresses(mut t, mut part, env, mut w)? } } catch { ir.Lowlevel { why: x } => { why = x.clone(); .Normal } }
+                    t.model.detach()
+                }
+            }
+        }
+    }
+    fd.lend_program(mut part)
+    if broken { fail low("Error recovering jumptable: Bad partial clone") }
+    if k < w.answers.len() && !w.answers[k].same(t, end, why) { w.slice.wrong += 1; w.slice.first.push((f.op_at(op).offset, "${describe(w.answers[k].table)} ${w.answers[k].why} instead of ${describe(t)} $why")) }
+    if !why.is_empty() { fd.warning(why, f.op_at(op)) }
+    end
+}
+/// The table for an indirect jump, `NONE` if it cannot be found: `recoverJumpTable`.
+priv fn Flow.recover_table<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut part: ir.Fd, op: u32) -> (u32, Outcome) fails { ir.Lowlevel } {
+    let j = f.link_jump(mut fd, op)
+    if j != ir.NONE {
+        if !(fd.jumps[j].model.kind is .Override) && !fd.jumps[j].partial && fd.jumps[j].addresses.len() > 0 { return (j, .Success) }
+        let t = std.mem.replace(mut fd.jumps[j], ir.Jump {})
+        // The partial function gets a copy of this table too.
+        fd.jumps[j].copy_partly(t)
+        fd.jumps[j].op = op
+        // It is made after this attempt has been counted.
+        fd.jumps[j].recover_count += 1
+        let r = try f.stage(mut fd, env, mut w, mut s, mut part, mut t, op)
+        t.op = op
+        t.addr = f.op_at(op)
+        fd.jumps[j] = move t
+        let end = match r { .Ok(o) => o, .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+        return (if end is .Success { j } else { ir.NONE }, end)
+    }
+    if (fd.flags & ir.ff.JUMPTABLERECOVERY_DONT) != 0 { return (ir.NONE, .Success) }
+    let early = f.fails_early(env, op)
+    if !(early is .Success) { return (ir.NONE, early) }
+    let trial = fd.spare_jump()
+    let end = f.stage(mut fd, env, mut w, mut s, mut part, mut trial, op)?
+    if !(end is .Success) { return (ir.NONE, end) }
+    let t = ir.Jump {}
+    t.copy_partly(trial)
+    t.op = op
+    t.addr = f.op_at(op)
+    fd.jumps.push(move t)
+    (fd.jumps.len().to_u32() - 1, .Success)
+}
+/// Tables for all indirect jumps in `f.tables`. `later` gets those that control does not reach yet. `recoverJumpTables`.
+fn Flow.recover_tables<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut found: Vec<u32>, mut later: Vec<u32>) fails { ir.Lowlevel } {
+    found.clear()
+    // Not in the original. See tables.blood.
+    if (env.options.better.tables || w.strict) && f.plain_tables(mut fd, env, mut w) { for i in 0..f.tables.len() { let _ = i; found.push(ir.NONE) }; f.take_plain(mut fd, mut w, mut found); return }
+    if f.look_ahead(mut fd, env, mut w, mut found) { return }
+    let part = w.spare.try_pop() ?? ir.Fd.over(env)
+    part.follow(fd, env)
+    fd.settle_types(mut f.raw)
+    let name = "${fd.name}@@jump@${fd.show_addr(f.op_at(f.tables[0]))}"
+    let mine = begin_partial(mut part, mut fd, env, name)?
+    if w.ahead.on {
+        let why = f.make_copy(mut fd, env, mut w, mut s, mut part)?
+        fd.lend_program(mut part)
+        let good = why.is_empty() && f.agrees(mut fd, env, mut w, mut part)
+        fd.lend_program(mut part)
+        if !good {
+            fd.syms.leave_copy(fd.base, mine) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+            w.spare.push(move part)
+            f.take_back(mut fd, mut w)
+            return f.recover_tables(mut fd, env, mut w, mut s, mut found, mut later)?
+        }
+        w.ahead.on = false
+        w.ahead.right += 1
+    }
+    w.answers.clear()
+    if w.slices { mine = f.ask(mut fd, env, mut w, mut s, mut part, name, mine)? }
+    for i in 0..f.tables.len() {
+        let op = f.tables[i]
+        if env.options.better.tables || w.strict {
+            if has_plain(w, op) { found.push(ir.NONE); continue }
+            if w.jump.pointers.contains(op) { found.push(ir.NONE); if (f.flags & FLOW_FORINLINE) == 0 { f.truncate_jump(mut fd, env, op, .Thunk)? }; continue }
+        }
+        let r = f.recover_table(mut fd, env, mut w, mut s, mut part, op)?
+        if r.0 == ir.NONE { if (f.flags & FLOW_FORINLINE) == 0 { f.truncate_jump(mut fd, env, op, r.1)? } } else {
+            if fd.jumps[r.0].partial {
+                if f.tables.len() > 1 && fd.jumps[r.0].recover_count <= 1 { later.push(op) } else { fd.jumps[r.0].partial = false }
+            }
+        }
+        found.push(r.0)
+    }
+    if env.options.better.tables || w.strict { f.take_plain(mut fd, mut w, mut found) }
+    fd.syms.leave_copy(fd.base, mine) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+    w.spare.push(move part)
+}
+/// An indirect jump without a table becomes a call or a return: `truncateIndirectJump`.
+priv fn Flow.truncate_jump(mut f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, why: Outcome) fails { ir.Lowlevel } {
+    let at = f.op_at(op)
+    if why is .Return {
+        f.set_code(op, num.RETURN)
+        fd.warning("Treating indirect jump as return", at)
+        return
+    }
+    f.set_code(op, num.CALLIND)
+    f.new_indirect_call(mut fd, env, op, ir.NONE)?
+    let c: u64 = 0
+    while c < fd.calls.len() && fd.calls[c].op != op { c += 1 }
+    let kind: u32 = 0
+    if why is .Callother {
+        kind = ir.of.NORETURN
+        fd.calls[c].proto.flags |= proto.NO_RETURN
+        fd.warning("Does not return", at)
+        if fd.calls[c].proto.model == ir.NONE {
+            // `setInternal` with the default model, and no parameters.
+            fd.calls[c].store.kind = .Internal
+            fd.calls[c].proto.clear_output(mut fd.types)
+            fd.calls[c].proto.set_model(env.arch, env.arch.default_model)
+            fd.calls[c].proto.lock_inputs(true)
+            fd.calls[c].proto.lock_output(true)
+        }
+    } else {
+        if !(why is .Thunk) {
+            fd.calls[c].bad_jump_table = true
+            fd.warning("Treating indirect jump as call", at)
+        }
+    }
+    let h = f.halt(at, kind)
+    f.raw.move_after(h, h, op)
+}
+
+// ---- In the finished flow graph
+
+/// Which edge out of the switch each address takes, and which is the default: `switchOver`. In lean mode
+/// `to` has the numbers of ops in `fd`, which are others than in the list.
+fn Flow.switch_over(f: Flow, mut fd: ir.Fd, j: u64, to: Vec<u32>, lean: bool) fails { ir.Lowlevel } {
+    fd.jumps[j].block2addr.clear()
+    let bl = fd.ops[fd.jumps[j].op].block
+    if fd.jumps[j].addresses.is_empty() { fail low("the original crashes: a jump table without addresses") }
+    for i in 0..fd.jumps[j].addresses.len() {
+        let op = f.target(fd, fd.jumps[j].addresses[i])?
+        if lean { op = to[op] }
+        let there = fd.ops[op].block
+        let pos: u64 = 0
+        while pos < fd.blocks[bl].size_out() && fd.blocks[bl].get_out(pos) != there { pos += 1 }
+        if pos == fd.blocks[bl].size_out() { fail low("Jumptable destination not linked") }
+        fd.jumps[j].block2addr.push((pos.to_i32(), i.to_i32()))
+    }
+    fd.jumps[j].last_block = fd.jumps[j].block2addr[fd.jumps[j].block2addr.len() - 1].0
+    fd.jumps[j].block2addr.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    fd.jumps[j].default_block = -1
+    let most: u64 = 1
+    let i: u64 = 0
+    let n = fd.jumps[j].block2addr.len()
+    while i < n {
+        let from = i
+        let pos = fd.jumps[j].block2addr[i].0
+        while i < n && fd.jumps[j].block2addr[i].0 == pos { i += 1 }
+        if i - from > most { most = i - from; fd.jumps[j].default_block = pos }
+    }
+}
+/// Find the model again in the finished function: `matchModel`.
+fn match_model(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    if t.addresses.is_empty() { fail low("Trying to recover jumptable labels without addresses") }
+    if !(t.model.kind is .None) {
+        if t.model.kind is .Override { t.orig.reset(); fd.warning("Switch is manually overridden", t.addr) } else { t.orig.reset(); std.mem.swap(mut t.model, mut t.orig) }
+    }
+    recover_model(mut t, mut fd, env, mut w)?
+    if t.model.kind is .None || table_size(t.model).to_i64() == t.addresses.len().to_i64() { return }
+    if t.addresses.len() == 1 && table_size(t.model) > 1 {
+        // Flow saw only a part of it. Start over, and then look twice.
+        fd.overrides.multistage.push(t.addr)
+        fd.flags |= ir.ff.RESTART_PENDING
+        return
+    }
+    fd.warning("Could not find normalized switch variable to match jumptable", t.addr)
+}
+/// The value of each case: `recoverLabels`.
+fn recover_labels(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let m = std.mem.replace(mut t.model, ir.JumpModel {})
+    let from = ir.JumpModel {}
+    let r = try {
+        if !(m.kind is .None) {
+            find_unnormalized(mut m, mut fd)?
+            from.clone_from(if t.orig.kind is .None || table_size(t.orig) == 0 { m } else { t.orig })
+        } else {
+            m.kind = .Trivial
+            let bl = fd.ops[t.op].block
+            m.size = fd.blocks[bl].size_out().to_i32()
+            build_addresses(m, mut t, fd, env, false, mut w)?
+            // `trivialSwitchOver`: one case for each edge.
+            t.block2addr.clear()
+            for i in 0..t.addresses.len() { t.block2addr.push((i.to_i32(), i.to_i32())) }
+            t.last_block = t.addresses.len().to_i32() - 1
+            t.default_block = -1
+        }
+        build_labels(m, from, mut t, mut fd, env, mut w)?
+    }
+    t.model = move m
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    // Not in the original. Once for each jump, because the same words at the same place are kept once.
+    if t.open && !w.tools.is_proven(mut fd, env, t) { let _ = fd.add_comment(ir.cm.WARNING, t.addr, ir.UNPROVEN_TABLE) }
+    t.orig.reset()
+}
+/// Let the jump read the switch variable: `JumpTable::foldInNormalization`.
+fn fold_normalization(mut t: ir.Jump, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let vn = fold_normal(t.model, mut fd, t.op)?
+    if vn == ir.NONE { return }
+    t.consume = num.minimal_mask(fd.nzm(vn))
+    if t.consume < num.mask(fd.vars[vn].size) || !fd.vars[vn].is_written() { return }
+    let op = fd.vars[vn].def
+    if fd.ops[op].code == ir.opc.INT_SEXT { t.consume = num.mask(fd.vars[fd.input(op, 0)].size) }
+}

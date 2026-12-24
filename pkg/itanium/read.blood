@@ -1,0 +1,660 @@
+namespace itanium
+
+// From the letters to the tree.
+
+/// Reading memory for one thread. `bad` once the symbol is not one.
+pub struct Demangler {
+    nodes: Vec<Node>
+    lists: Vec<u32>
+    /// What `S_`, `S0_` and so on stand for.
+    subs: Vec<u32>
+    /// The last template arguments of the name that is read, a list.
+    args: u32
+    /// Members of lists that are not finished.
+    stack: Vec<u32>
+    i: u64
+    end: u64
+    depth: u32
+    steps: u32
+    bad: bool
+    /// Inside of the type of a conversion operator, whose arguments follow.
+    conversion: bool
+    // Printing.
+    out: std.bytes.Bytes
+    /// Which element of each pack is meant, or NONE outside of an expansion; and how many there are.
+    element: u32
+    most: u32
+    /// Functions with their template arguments, a list: what `T_` stands for depends on the function in which it is printed, because
+    /// a substitution can take it from one into another.
+    scopes: Vec<(u32, u32)>
+    /// Of the functions that are being printed the arguments and the one around it; the innermost, and that whose name is printed.
+    frames: Vec<(u32, u32)>
+    now: u32
+    own: u32
+    /// Inside of the braces of a lambda.
+    inside: u32
+    /// How long the text was when a comma was taken back.
+    stale: u64
+}
+
+pub fn Demangler.new() -> Demangler {
+    Demangler { nodes: [], lists: [], subs: [], args: NONE, stack: [], i: 0, end: 0, depth: 0, steps: 0, bad: false, conversion: false, out: std.bytes.Bytes.new(), element: NONE, most: NONE, scopes: [], frames: [], now: NONE, own: NONE, inside: 0, stale: std.u64.MAX }
+}
+
+/// What a name says about the rest: whether it ends with template arguments, whether it is a constructor, destructor or conversion, and the
+/// qualifiers of a method. `plain`: it is the name of a type, whose arguments are not what `T_` stands for.
+@derive(Copy)
+struct About { plain: bool = false, args_ever: bool = false, args: bool = false, special: bool = false, volatile_: bool = false, const_: bool = false, restrict: bool = false, reference: u32 = 0 }
+
+const DEEPEST: u32 = 256
+const MOST_STEPS: u32 = 200_000
+
+@inline
+fn Demangler.peek(r: Demangler, s: [u8], k: u64) -> u8 { if r.i + k < r.end { s[r.i + k] } else { 0 } }
+@inline
+fn Demangler.eat(mut r: Demangler, s: [u8], c: u8) -> bool { if r.i < r.end && s[r.i] == c { r.i += 1; true } else { false } }
+fn Demangler.need(mut r: Demangler, s: [u8], c: u8) { if !r.eat(s, c) { r.bad = true } }
+fn Demangler.add(mut r: Demangler, n: Node) -> u32 { r.nodes.push(n); (r.nodes.len() - 1).to_u32() }
+fn Demangler.one(mut r: Demangler, k: u8, a: u32) -> u32 { r.add(Node { k, a }) }
+fn Demangler.word(mut r: Demangler, w: u32) -> u32 { r.add(Node { k: WORD, n: w }) }
+fn Demangler.fail_(mut r: Demangler) -> u32 { r.bad = true; NONE }
+/// Going down one level. False if that is too deep or takes too long: then the symbol is refused.
+fn Demangler.down(mut r: Demangler) -> bool { r.depth += 1; r.steps += 1; if r.depth > DEEPEST || r.steps > MOST_STEPS { r.bad = true }; !r.bad }
+
+/// What was put on the stack from `from` on becomes a list.
+fn Demangler.list(mut r: Demangler, k: u8, from: u64) -> u32 {
+    let at = r.lists.len().to_u32()
+    for j in from..r.stack.len() { let x = r.stack[j]; r.lists.push(x) }
+    let n = r.stack.len() - from
+    r.stack.truncate(from)
+    r.add(Node { k, at, n: n.to_u32() })
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// A decimal number, NONE if there is none.
+fn Demangler.number(mut r: Demangler, s: [u8]) -> u32 {
+    if !digit(r.peek(s, 0)) { return NONE }
+    let v: u64 = 0
+    while digit(r.peek(s, 0)) { v = v * 10 + (s[r.i] - '0').to_u64(); r.i += 1; if v > 0x7fff_ffff { r.bad = true; return NONE } }
+    v.to_u32()
+}
+/// `_` is 0, `<number>_` one more than the number.
+fn Demangler.counted(mut r: Demangler, s: [u8]) -> u32 {
+    let n = r.number(s)
+    r.need(s, '_')
+    if n == NONE { 0 } else { n + 1 }
+}
+
+fn Demangler.source(mut r: Demangler, s: [u8]) -> u32 {
+    let n = r.number(s)
+    if n == NONE || n == 0 || n.to_u64() > r.end - r.i { return r.fail_() }
+    let at = r.i
+    r.i += n.to_u64()
+    if n >= 10 && std.text.from_utf8_lossy(s[at..at + 8]) == "_GLOBAL_" && (s[at + 8] == '.' || s[at + 8] == '_' || s[at + 8] == '$') && s[at + 9] == 'N' { return r.word(W_ANONYMOUS) }
+    r.add(Node { k: NAME, at: at.to_u32(), n })
+}
+
+fn Demangler.substitution(mut r: Demangler, s: [u8]) -> u32 {
+    r.need(s, 'S')
+    let c = r.peek(s, 0)
+    let w: u32 = match c { 'a' => 2, 'b' => 3, 's' => 4, 'i' => 5, 'o' => 6, 'd' => 7, _ => 0 }
+    if w != 0 { r.i += 1; let n = r.word(w); while r.eat(s, 'B') { let t = r.source(s); if r.bad { return NONE }; n = r.add(Node { k: TAGGED, a: n, b: t }) }; return n }
+    let k: u64 = 0
+    if !r.eat(s, '_') {
+        loop {
+            let c = r.peek(s, 0)
+            let v = if digit(c) { c - '0' } else { if c >= 'A' && c <= 'Z' { c - 'A' + 10 } else { return r.fail_() } }
+            k = k * 36 + v.to_u64()
+            r.i += 1
+            if k > 0xffff_ffff { return r.fail_() }
+            if r.eat(s, '_') { break }
+        }
+        k += 1
+    }
+    if k >= r.subs.len() { return r.fail_() }
+    r.subs[k]
+}
+
+fn Demangler.parameter(mut r: Demangler, s: [u8]) -> u32 {
+    r.need(s, 'T')
+    if r.eat(s, 'L') { let _ = r.counted(s) }
+    let k = r.counted(s)
+    if r.bad { NONE } else { r.add(Node { k: PARAM, at: k + 1 }) }
+}
+
+/// A list of template arguments. With `tag` they are those of the function whose name this is.
+fn Demangler.arguments(mut r: Demangler, s: [u8], tag: bool) -> u32 {
+    if !r.down() { return NONE }
+    r.need(s, 'I')
+    let from = r.stack.len()
+    while !r.bad && !r.eat(s, 'E') { let a = r.argument(s); r.stack.push(a) }
+    r.depth -= 1
+    let l = r.list(LIST, from)
+    if tag { r.args = l }
+    l
+}
+fn Demangler.argument(mut r: Demangler, s: [u8]) -> u32 {
+    if !r.down() { return NONE }
+    let c = r.peek(s, 0)
+    let n = if c == 'X' { r.i += 1; let e = r.expression(s); r.need(s, 'E'); e }
+        // Older versions of GCC write I for a pack as well.
+        else if c == 'J' || c == 'I' {
+            r.i += 1
+            let from = r.stack.len()
+            while !r.bad && !r.eat(s, 'E') { let a = r.argument(s); r.stack.push(a) }
+            r.list(PACK, from)
+        }
+        else if c == 'L' { r.primary(s) }
+        else { r.typ(s) }
+    r.depth -= 1
+    n
+}
+
+/// What a whole symbol names: a function with its parameters, or data. `top`: not inside of another one.
+fn Demangler.encoding(mut r: Demangler, s: [u8], top: bool) -> u32 {
+    if !r.down() { return NONE }
+    let had = r.args
+    r.args = NONE
+    let c = r.peek(s, 0)
+    let n = if c == 'T' || c == 'G' { r.special(s) } else { r.function(s, top) }
+    r.args = had
+    r.depth -= 1
+    n
+}
+fn Demangler.at_end(r: Demangler, s: [u8]) -> bool { let c = r.peek(s, 0); c == 0 || c == 'E' || c == '.' || c == '@' }
+fn Demangler.function(mut r: Demangler, s: [u8], top: bool) -> u32 {
+    let st = About {}
+    let n = r.name(s, mut st)
+    if r.bad { return NONE }
+    if r.at_end(s) { return r.qualified(n, st) }
+    while r.peek(s, 0) == 'U' && r.peek(s, 1) == 'a' { r.i += 1; let _ = r.source(s); if r.peek(s, 0) == 'I' { let _ = r.arguments(s, false) }; if r.bad { return NONE } }
+    let mine = r.args
+    let back = NONE
+    if st.args && !st.special { back = r.typ(s) }
+    let from = r.stack.len()
+    r.parameters(s)
+    let l = r.list(LIST, from)
+    if r.bad { return NONE }
+    r.args = mine
+    let p = r.nodes[l]
+    let f = r.add(Node { k: FUNCTION, a: if top { back } else { NONE }, b: n, at: p.at, n: p.n })
+    if r.args != NONE && st.args_ever { let l = r.args; r.scopes.push((f, l)) }
+    r.qualified(f, st)
+}
+fn Demangler.qualified(mut r: Demangler, n: u32, st: About) -> u32 {
+    let x = n
+    if st.const_ { x = r.add(Node { k: METHOD, a: x, n: W_CONST }) }
+    if st.volatile_ { x = r.add(Node { k: METHOD, a: x, n: W_VOLATILE }) }
+    if st.reference != 0 { x = r.add(Node { k: METHOD, a: x, n: st.reference }) }
+    x
+}
+/// Types up to the end, on the stack. `v` alone is none.
+fn Demangler.parameters(mut r: Demangler, s: [u8]) {
+    if r.peek(s, 0) == 'v' { r.i += 1; if !(r.at_end(s) || r.peek(s, 0) == 'Q' || r.is_ending(s)) { r.bad = true }; if r.eat(s, 'Q') { let _ = r.expression(s) }; return }
+    let some = false
+    while !r.bad && !r.at_end(s) && !r.is_ending(s) {
+        if some && r.eat(s, 'Q') { let _ = r.expression(s); break }
+        let t = r.typ(s)
+        r.stack.push(t)
+        some = true
+    }
+    if !some { r.bad = true }
+}
+/// The reference qualifier of a function type, which ends it.
+fn Demangler.is_ending(r: Demangler, s: [u8]) -> bool { let c = r.peek(s, 0); (c == 'R' || c == 'O') && r.peek(s, 1) == 'E' }
+
+fn Demangler.name(mut r: Demangler, s: [u8], mut st: About) -> u32 {
+    if !r.down() { return NONE }
+    let n = r.name_(s, mut st)
+    r.depth -= 1
+    n
+}
+fn Demangler.name_(mut r: Demangler, s: [u8], mut st: About) -> u32 {
+    let c = r.peek(s, 0)
+    if c == 'N' { return r.nested(s, mut st) }
+    if c == 'Z' { return r.local(s, mut st) }
+    let n = NONE
+    let sub = false
+    if c == 'S' && r.peek(s, 1) != 't' { n = r.substitution(s); sub = true } else {
+        let std_ = c == 'S'
+        if std_ { r.i += 2 }
+        n = r.unqualified(s, mut st, NONE)
+        if std_ { let w = r.word(W_STD); n = r.add(Node { k: NESTED, a: w, b: n }) }
+    }
+    if r.peek(s, 0) != 'I' { return n }
+    if !sub { r.subs.push(n) }
+    let l = r.arguments(s, !st.plain)
+    st.args = true
+            st.args_ever = true
+    r.add(Node { k: TEMPLATE, a: n, b: l })
+}
+fn Demangler.nested(mut r: Demangler, s: [u8], mut st: About) -> u32 {
+    r.need(s, 'N')
+    if r.eat(s, 'r') { st.restrict = true }
+    if r.eat(s, 'V') { st.volatile_ = true }
+    if r.eat(s, 'K') { st.const_ = true }
+    if r.eat(s, 'O') { st.reference = W_RVALUE } else { if r.eat(s, 'R') { st.reference = W_LVALUE } }
+    let _ = r.eat(s, 'H')
+    let now = NONE
+    let pushed = false
+    while !r.bad && !r.eat(s, 'E') {
+        let c = r.peek(s, 0)
+        let d = r.peek(s, 1)
+        pushed = true
+        if c == 'S' && d == 't' { if now != NONE { return r.fail_() }; r.i += 2; now = r.word(W_STD); pushed = false; continue }
+        if c == 'S' { if now != NONE { return r.fail_() }; now = r.substitution(s); pushed = false; continue }
+        if c == 'I' {
+            if now == NONE { return r.fail_() }
+            let l = r.arguments(s, !st.plain)
+            st.args = true
+            st.args_ever = true
+            now = r.add(Node { k: TEMPLATE, a: now, b: l })
+        } else if c == 'T' { if now != NONE { return r.fail_() }; now = r.parameter(s) }
+        else if c == 'D' && (d == 't' || d == 'T') { if now != NONE { return r.fail_() }; now = r.decltype_(s) }
+        else if c == 'M' { r.i += 1; continue }
+        else {
+            st.args = false
+            let u = r.unqualified(s, mut st, now)
+            now = if now == NONE { u } else { r.add(Node { k: NESTED, a: now, b: u }) }
+        }
+        if now == NONE { return r.fail_() }
+        r.subs.push(now)
+    }
+    // The whole is not one of the parts.
+    if pushed && r.subs.len() > 0 { r.subs.truncate(r.subs.len() - 1) }
+    if now == NONE { r.bad = true }
+    now
+}
+fn Demangler.discriminator(mut r: Demangler, s: [u8]) {
+    if r.peek(s, 0) != '_' { return }
+    if r.peek(s, 1) == '_' && digit(r.peek(s, 2)) { r.i += 2; let _ = r.number(s); r.need(s, '_') } else { if digit(r.peek(s, 1)) { r.i += 2 } }
+}
+fn Demangler.local(mut r: Demangler, s: [u8], mut st: About) -> u32 {
+    r.need(s, 'Z')
+    let f = r.encoding(s, false)
+    r.need(s, 'E')
+    if r.bad { return NONE }
+    if r.eat(s, 's') { r.discriminator(s); let n = r.one(STRING, NONE); return r.add(Node { k: LOCAL, a: f, b: n }) }
+    if r.peek(s, 0) == 'd' {
+        r.i += 1
+        let k = r.counted(s)
+        let n = r.name(s, mut st)
+        let d = r.add(Node { k: DEFAULT, a: n, at: k + 1 })
+        return r.add(Node { k: LOCAL, a: f, b: d })
+    }
+    let n = r.name(s, mut st)
+    r.discriminator(s)
+    r.add(Node { k: LOCAL, a: f, b: n })
+}
+
+/// The last part of a name. `scope` is what stands in front of it.
+fn Demangler.unqualified(mut r: Demangler, s: [u8], mut st: About, scope: u32) -> u32 {
+    let _ = r.eat(s, 'L')
+    if r.peek(s, 0) == 'F' && digit(r.peek(s, 1)) { r.i += 1 }
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    let n = NONE
+    if digit(c) { n = r.source(s) }
+    else if c == 'U' && d == 't' { r.i += 2; let k = r.counted(s); n = r.add(Node { k: UNNAMED, at: k + 1 }) }
+    else if c == 'U' && d == 'l' { n = r.closure(s) }
+    else if c == 'D' && d == 'C' {
+        r.i += 2
+        let from = r.stack.len()
+        while !r.bad && !r.eat(s, 'E') { let x = r.source(s); r.stack.push(x) }
+        n = r.list(BINDING, from)
+    }
+    else if (c == 'C' && (d == 'I' || d >= '1' && d <= '5')) || (c == 'D' && d >= '0' && d <= '5' && d != '3') {
+        if scope == NONE { return r.fail_() }
+        st.special = true
+        r.i += 2
+        if d == 'I' { r.i += 1; let more = About {}; let _ = r.name(s, mut more) }
+        n = r.one(if c == 'C' { CONSTRUCTOR } else { DESTRUCTOR }, scope)
+    }
+    else if c >= 'a' && c <= 'z' { n = r.operator(s, mut st) }
+    else { return r.fail_() }
+    while !r.bad && r.eat(s, 'B') { let t = r.source(s); n = r.add(Node { k: TAGGED, a: n, b: t }) }
+    n
+}
+fn Demangler.closure(mut r: Demangler, s: [u8]) -> u32 {
+    r.i += 2
+    // Its own template parameters, which are printed like `auto`.
+    while r.peek(s, 0) == 'T' && (r.peek(s, 1) == 'y' || r.peek(s, 1) == 'n' || r.peek(s, 1) == 'p' || r.peek(s, 1) == 't' || r.peek(s, 1) == 'k') && !r.bad { r.declaration(s) }
+    let from = r.stack.len()
+    if r.peek(s, 0) == 'v' && r.peek(s, 1) == 'E' { r.i += 2 } else { while !r.bad && !r.eat(s, 'E') { let t = r.typ(s); r.stack.push(t) } }
+    let l = r.list(LIST, from)
+    let k = r.counted(s)
+    r.add(Node { k: LAMBDA, b: l, at: k + 1 })
+}
+/// The declaration of a template parameter: what kind of thing it takes.
+fn Demangler.declaration(mut r: Demangler, s: [u8]) {
+    if !r.down() { return }
+    r.i += 1
+    let c = r.peek(s, 0)
+    r.i += 1
+    if c == 'n' { let _ = r.typ(s) }
+    if c == 'k' { let more = About {}; let _ = r.name(s, mut more) }
+    if c == 'p' { r.declaration(s) }
+    if c == 't' { while !r.bad && !r.eat(s, 'E') { r.declaration(s) } }
+    r.depth -= 1
+}
+fn Demangler.operator(mut r: Demangler, s: [u8], mut st: About) -> u32 {
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    if c == 'v' && digit(d) { r.i += 2; let n = r.source(s); return r.add(Node { k: OPERATOR, a: n }) }
+    r.i += 2
+    if c == 'c' && d == 'v' {
+        st.special = true
+        let had = r.conversion
+        r.conversion = true
+        let t = r.typ(s)
+        r.conversion = had
+        return r.one(CONVERSION, t)
+    }
+    if c == 'l' && d == 'i' { let n = r.source(s); return r.one(LITERAL_OPERATOR, n) }
+    let k = operator_at(c, d)
+    if k == NONE { return r.fail_() }
+    r.add(Node { k: OPERATOR, n: k })
+}
+
+fn Demangler.special(mut r: Demangler, s: [u8]) -> u32 {
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    r.i += 2
+    if c == 'T' {
+        let w: u32 = match d { 'V' => W_VTABLE, 'T' => W_VTT, 'I' => W_TYPEINFO, 'S' => W_TYPENAME, _ => 0 }
+        if w != 0 { let t = r.typ(s); return r.add(Node { k: SPECIAL, a: t, n: w }) }
+        if d == 'A' { let a = r.argument(s); return r.add(Node { k: SPECIAL, a, n: W_OBJECT }) }
+        if d == 'C' {
+            let t = r.typ(s)
+            let _ = r.number(s)
+            r.need(s, '_')
+            let u = r.typ(s)
+            let x = r.add(Node { k: IN, a: u, b: t })
+            return r.add(Node { k: SPECIAL, a: x, n: W_CONSTRUCTION })
+        }
+        if d == 'H' || d == 'W' { let st = About {}; let n = r.name(s, mut st); return r.add(Node { k: SPECIAL, a: n, n: if d == 'H' { W_TLS_INIT } else { W_TLS_WRAPPER } }) }
+        if d == 'c' { r.offset(s, r.peek(s, 0)); r.offset(s, r.peek(s, 0)); let e = r.encoding(s, true); return r.add(Node { k: SPECIAL, a: e, n: W_COVARIANT }) }
+        if d == 'h' || d == 'v' { r.i -= 1; r.offset(s, d); let e = r.encoding(s, true); return r.add(Node { k: SPECIAL, a: e, n: if d == 'h' { W_THUNK } else { W_VIRTUAL_THUNK } }) }
+        return r.fail_()
+    }
+    if d == 'V' || d == 'R' {
+        let st = About {}
+        let n = r.name(s, mut st)
+        if d == 'V' { return r.add(Node { k: SPECIAL, a: n, n: W_GUARD }) }
+        // Which one in base 36, and `_`; older compilers write neither.
+        let k: u32 = 0
+        if !r.at_end(s) { let v: u32 = 0; let some = false; while !r.bad && r.peek(s, 0) != '_' { let x = r.peek(s, 0); let y = if digit(x) { x - '0' } else { if x >= 'A' && x <= 'Z' { x - 'A' + 10 } else { return r.fail_() } }; v = v.wrapping_mul(36).wrapping_add(y.to_u32()); some = true; r.i += 1 }; r.need(s, '_'); if some { k = v + 1 } }
+        return r.add(Node { k: SPECIAL, a: n, n: W_TEMPORARY, at: k })
+    }
+    if d == 'T' { let k = r.peek(s, 0); r.i += 1; let e = r.encoding(s, true); return r.add(Node { k: SPECIAL, a: e, n: if k == 'n' { W_NO_CLONE } else { W_CLONE } }) }
+    r.fail_()
+}
+/// How far a thunk moves `this`: `h<number>_` or `v<number>_<number>_`.
+fn Demangler.offset(mut r: Demangler, s: [u8], kind: u8) {
+    r.i += 1
+    for _ in 0..(if kind == 'v' { 2u32 } else { 1 }) { let _ = r.eat(s, 'n'); let _ = r.number(s); r.need(s, '_') }
+    if kind != 'v' && kind != 'h' { r.bad = true }
+}
+
+fn Demangler.decltype_(mut r: Demangler, s: [u8]) -> u32 { r.i += 2; let e = r.expression(s); r.need(s, 'E'); r.add(Node { k: APPLIED, a: e, n: W_DECLTYPE }) }
+
+fn Demangler.typ(mut r: Demangler, s: [u8]) -> u32 {
+    if !r.down() { return NONE }
+    let n = r.type_(s)
+    r.depth -= 1
+    if r.bad { NONE } else { n }
+}
+fn builtin(c: u8) -> u32 {
+    match c {
+        'v' => 30, 'w' => 31, 'b' => 32, 'c' => 33, 'a' => 34, 'h' => 35, 's' => 36, 't' => 37, 'i' => 38, 'j' => 39, 'l' => 40, 'm' => 41, 'x' => 42, 'y' => 43, 'n' => 44, 'o' => 45,
+        'f' => 46, 'd' => 47, 'e' => 48, 'g' => 49, 'z' => 50, _ => 0,
+    }
+}
+fn Demangler.type_(mut r: Demangler, s: [u8]) -> u32 {
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    let w = builtin(c)
+    if w != 0 { r.i += 1; return r.word(w) }
+    let n = NONE
+    match c {
+        'r' | 'V' | 'K' => {
+            let from = r.i
+            while r.peek(s, 0) == 'r' || r.peek(s, 0) == 'V' || r.peek(s, 0) == 'K' { r.i += 1 }
+            let to = r.i
+            // A function type with its qualifiers is one type.
+            let e = r.peek(s, 1)
+            n = if r.peek(s, 0) == 'F' || r.peek(s, 0) == 'D' && (e == 'o' || e == 'O' || e == 'w' || e == 'x') { r.function_type(s) } else { r.typ(s) }
+            if r.bad { return NONE }
+            let j = to
+            let method = r.nodes[n].k == FUNCTION || r.nodes[n].k == METHOD || r.nodes[n].k == THROWS
+            while j > from {
+                j -= 1
+                let q = s[j]
+                n = if method && q != 'r' { r.add(Node { k: METHOD, a: n, n: if q == 'K' { W_CONST } else { W_VOLATILE } }) } else { r.one(if q == 'K' { CONST } else { if q == 'V' { VOLATILE } else { RESTRICT } }, n) }
+            }
+        }
+        'P' | 'R' | 'O' | 'C' | 'G' => { r.i += 1; let t = r.typ(s); n = r.one(match c { 'P' => POINTER, 'R' => REFERENCE, 'O' => RVALUE, 'C' => COMPLEX, _ => IMAGINARY }, t) }
+        'F' => n = r.function_type(s),
+        'A' => {
+            r.i += 1
+            let at = r.i
+            let size = NONE
+            if digit(r.peek(s, 0)) { let _ = r.number(s) } else { if r.peek(s, 0) != '_' { size = r.expression(s) } }
+            let end = r.i
+            r.need(s, '_')
+            let t = r.typ(s)
+            n = r.add(Node { k: ARRAY, a: t, b: size, at: at.to_u32(), n: if size == NONE { (end - at).to_u32() } else { 0 } })
+        }
+        'M' => { r.i += 1; let t = r.typ(s); let m = r.typ(s); n = r.add(Node { k: MEMBER, a: t, b: m }) }
+        'T' => {
+            if d == 's' || d == 'u' || d == 'e' { r.i += 2; let st = About {}; n = r.type_name(s, mut st) } else {
+                n = r.parameter(s)
+                if r.peek(s, 0) == 'I' && !r.conversion { r.subs.push(n); let l = r.arguments(s, false); n = r.add(Node { k: TEMPLATE, a: n, b: l }) }
+            }
+        }
+        'D' => {
+            let w: u32 = match d { 'd' => 51, 'e' => 52, 'f' => 53, 'h' => 54, 'i' => 55, 's' => 56, 'u' => 57, 'a' => 58, 'c' => 59, 'n' => 60, _ => 0 }
+            if w != 0 { r.i += 2; return r.word(w) }
+            if d == 'F' {
+                r.i += 2
+                let k = r.number(s)
+                if r.eat(s, 'b') { return r.add(Node { k: SIZED, n: 71, at: k }) }
+                let x = r.eat(s, 'x')
+                if !x { r.need(s, '_') }
+                return r.add(Node { k: SIZED, n: W_FLOAT, at: k, a: if x { 0 } else { NONE } })
+            }
+            if d == 'B' || d == 'U' { r.i += 2; let k = r.number(s); r.need(s, '_'); return r.add(Node { k: SIZED, n: if d == 'B' { W_BITINT } else { W_UBITINT }, at: k }) }
+            if d == 't' || d == 'T' { n = r.decltype_(s) }
+            else if d == 'p' { r.i += 2; let t = r.typ(s); n = r.one(EXPANSION, t) }
+            else if d == 'v' {
+                r.i += 2
+                let k = r.number(s)
+                let e = NONE
+                if k == NONE { let _ = r.eat(s, '_'); if !r.eat(s, '_') { e = r.expression(s) } }
+                r.need(s, '_')
+                let t = r.typ(s)
+                n = r.add(Node { k: VECTOR, a: t, b: e, at: k })
+            }
+            else if d == 'o' || d == 'O' || d == 'w' || d == 'x' { n = r.function_type(s) }
+            else { return r.fail_() }
+        }
+        'U' => {
+            r.i += 1
+            let v = r.source(s)
+            if r.peek(s, 0) == 'I' { let l = r.arguments(s, false); v = r.add(Node { k: TEMPLATE, a: v, b: l }) }
+            let t = r.typ(s)
+            n = r.add(Node { k: VENDOR, a: t, b: v })
+        }
+        'u' => { r.i += 1; n = r.source(s); if r.peek(s, 0) == 'I' { let l = r.arguments(s, false); n = r.add(Node { k: TEMPLATE, a: n, b: l }) } }
+        'S' => {
+            if d == 't' { let st = About {}; n = r.type_name(s, mut st) } else {
+                n = r.substitution(s)
+                if r.peek(s, 0) != 'I' || r.conversion && false { return n }
+                let l = r.arguments(s, false)
+                n = r.add(Node { k: TEMPLATE, a: n, b: l })
+            }
+        }
+        _ => { let st = About {}; n = r.type_name(s, mut st) }
+    }
+    if r.bad { return NONE }
+    r.subs.push(n)
+    n
+}
+/// The name of a class: its arguments are not what `T_` stands for.
+fn Demangler.type_name(mut r: Demangler, s: [u8], mut st: About) -> u32 { st.plain = true; r.name(s, mut st) }
+fn Demangler.function_type(mut r: Demangler, s: [u8]) -> u32 {
+    let word: u32 = 0
+    let e = NONE
+    while r.peek(s, 0) == 'D' {
+        let d = r.peek(s, 1)
+        r.i += 2
+        if d == 'o' { word = W_NOEXCEPT } else { if d == 'O' { word = W_NOEXCEPT; e = r.expression(s); r.need(s, 'E') } else { if d == 'w' { while !r.bad && !r.eat(s, 'E') { let _ = r.typ(s) } } } }
+        if r.bad { return NONE }
+    }
+    r.need(s, 'F')
+    let _ = r.eat(s, 'Y')
+    let back = r.typ(s)
+    let from = r.stack.len()
+    r.parameters(s)
+    let l = r.list(LIST, from)
+    let reference: u32 = if r.eat(s, 'R') { W_LVALUE } else { if r.eat(s, 'O') { W_RVALUE } else { 0 } }
+    r.need(s, 'E')
+    if r.bad { return NONE }
+    let p = r.nodes[l]
+    let f = r.add(Node { k: FUNCTION, a: back, at: p.at, n: p.n })
+    if reference != 0 { f = r.add(Node { k: METHOD, a: f, n: reference }) }
+    if word != 0 { f = r.add(Node { k: THROWS, a: f, b: e, n: word }) }
+    f
+}
+
+// ---- Expressions
+
+fn Demangler.primary(mut r: Demangler, s: [u8]) -> u32 {
+    r.need(s, 'L')
+    if r.peek(s, 0) == '_' && r.peek(s, 1) == 'Z' || r.peek(s, 0) == 'Z' { r.i += if r.peek(s, 0) == '_' { 2 } else { 1 }; let e = r.encoding(s, true); r.need(s, 'E'); return e }
+    let t = r.typ(s)
+    let at = r.i
+    while r.i < r.end && s[r.i] != 'E' { r.i += 1 }
+    let n = r.i - at
+    r.need(s, 'E')
+    r.add(Node { k: LITERAL, a: t, at: at.to_u32(), n: n.to_u32() })
+}
+/// Expressions up to the letter E, as a list.
+fn Demangler.expressions(mut r: Demangler, s: [u8]) -> u32 {
+    let from = r.stack.len()
+    while !r.bad && !r.eat(s, 'E') { let e = r.expression(s); r.stack.push(e) }
+    r.list(LIST, from)
+}
+fn Demangler.expression(mut r: Demangler, s: [u8]) -> u32 {
+    if !r.down() { return NONE }
+    let n = r.expression_(s)
+    r.depth -= 1
+    if r.bad { NONE } else { n }
+}
+fn Demangler.expression_(mut r: Demangler, s: [u8]) -> u32 {
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    if c == 'L' { return r.primary(s) }
+    if c == 'T' { return r.parameter(s) }
+    if c == 'f' && (d == 'p' || d == 'L') {
+        r.i += 2
+        if d == 'L' { let _ = r.number(s); r.need(s, 'p') }
+        if r.eat(s, 'T') { return r.word(W_THIS) }
+        while r.peek(s, 0) == 'r' || r.peek(s, 0) == 'V' || r.peek(s, 0) == 'K' { r.i += 1 }
+        let k = r.counted(s)
+        return r.add(Node { k: PARAMETER, at: k + 1 })
+    }
+    if c == 'f' && (d == 'l' || d == 'r' || d == 'L' || d == 'R') {
+        r.i += 2
+        let k = operator_at(r.peek(s, 0), r.peek(s, 1))
+        r.i += 2
+        if k == NONE { return r.fail_() }
+        let a = r.expression(s)
+        let b = if d == 'L' || d == 'R' { r.expression(s) } else { NONE }
+        return r.add(Node { k: FOLD, a, b, n: k, at: d.to_u32() })
+    }
+    if digit(c) || c == 'o' && d == 'n' || c == 's' && d == 'r' || c == 'S' || c == 'N' || c == 'Z' { return r.unresolved(s) }
+    if c == 's' && d == 'p' { r.i += 2; let e = r.expression(s); return r.one(EXPANSION, e) }
+    if c == 's' && d == 'Z' { r.i += 2; let e = r.expression(s); return r.add(Node { k: APPLIED, a: e, n: W_SIZEOF_PACK }) }
+    if c == 's' && d == 'P' { r.i += 2; let from = r.stack.len(); while !r.bad && !r.eat(s, 'E') { let a = r.argument(s); r.stack.push(a) }; let l = r.list(PACK, from); return r.add(Node { k: APPLIED, a: l, n: W_SIZEOF_PACK }) }
+    if c == 's' && d == 't' { r.i += 2; let t = r.typ(s); return r.add(Node { k: APPLIED, a: t, n: W_SIZEOF }) }
+    if c == 's' && d == 'z' { r.i += 2; let e = r.expression(s); return r.add(Node { k: APPLIED, a: e, n: W_SIZEOF }) }
+    if c == 'a' && (d == 't' || d == 'z') { r.i += 2; let e = if d == 't' { r.typ(s) } else { r.expression(s) }; return r.add(Node { k: APPLIED, a: e, n: W_ALIGNOF }) }
+    if c == 'n' && d == 'x' { r.i += 2; let e = r.expression(s); return r.add(Node { k: APPLIED, a: e, n: W_NOEXCEPT }) }
+    if c == 't' && (d == 'i' || d == 'e') { r.i += 2; let e = if d == 'i' { r.typ(s) } else { r.expression(s) }; return r.add(Node { k: APPLIED, a: e, n: W_TYPEID }) }
+    if c == 'c' && d == 'l' || c == 'c' && d == 'p' { r.i += 2; let f = r.expression(s); let l = r.expressions(s); return r.add(Node { k: CALL, a: f, b: l }) }
+    if c == 'c' && d == 'v' {
+        r.i += 2
+        let t = r.typ(s)
+        let l = if r.eat(s, '_') { r.expressions(s) } else { let from = r.stack.len(); let e = r.expression(s); r.stack.push(e); r.list(LIST, from) }
+        return r.add(Node { k: CAST, a: t, b: l })
+    }
+    if c == 't' && d == 'l' { r.i += 2; let t = r.typ(s); let l = r.expressions(s); return r.add(Node { k: BRACED, a: t, b: l }) }
+    if c == 'i' && d == 'l' { r.i += 2; let l = r.expressions(s); return r.add(Node { k: BRACED, b: l }) }
+    if (c == 'n' && (d == 'w' || d == 'a')) || c == 'g' && d == 's' && r.peek(s, 2) == 'n' {
+        if c == 'g' { r.i += 2 }
+        let array = r.peek(s, 1) == 'a'
+        r.i += 2
+        let from = r.stack.len()
+        while !r.bad && !r.eat(s, '_') { let e = r.expression(s); r.stack.push(e) }
+        let l = r.list(LIST, from)
+        let t = r.typ(s)
+        let init = NONE
+        if r.peek(s, 0) == 'p' && r.peek(s, 1) == 'i' { r.i += 2; init = r.expressions(s) } else { if r.peek(s, 0) == 'i' && r.peek(s, 1) == 'l' { init = r.expression(s) } else { r.need(s, 'E') } }
+        let x = r.add(Node { k: IN, a: l, b: init })
+        return r.add(Node { k: NEW, a: t, b: x, at: if array { 1 } else { 0 } })
+    }
+    if c == 'g' && d == 's' { r.i += 2; let e = r.expression(s); return r.one(GLOBAL, e) }
+    if (c == 's' || c == 'd' || c == 'r' || c == 'c') && d == 'c' { let k = operator_at(c, d); r.i += 2; let t = r.typ(s); let e = r.expression(s); return r.add(Node { k: NAMED_CAST, a: t, b: e, n: k }) }
+    if c == 'd' && d == 't' || c == 'p' && d == 't' { let k = operator_at(c, d); r.i += 2; let e = r.expression(s); let m = r.unresolved(s); return r.add(Node { k: BINARY, a: e, b: m, n: k }) }
+    if c == 'u' && digit(d) {
+        r.i += 1
+        let v = r.source(s)
+        let from = r.stack.len()
+        while !r.bad && !r.eat(s, 'E') { let a = r.argument(s); r.stack.push(a) }
+        let l = r.list(LIST, from)
+        return r.add(Node { k: CALL, a: v, b: l })
+    }
+    let k = operator_at(c, d)
+    if k == NONE { return r.fail_() }
+    r.i += 2
+    let n = OPERATORS[k].2
+    if (c == 'p' && d == 'p' || c == 'm' && d == 'm') { let before = r.eat(s, '_'); let e = r.expression(s); return r.add(Node { k: UNARY, a: e, n: k, at: if before { 0 } else { 1 } }) }
+    if n == 0 { return r.add(Node { k: UNARY, n: k }) }
+    let a = r.expression(s)
+    if n == 1 { return r.add(Node { k: UNARY, a, n: k }) }
+    let b = r.expression(s)
+    if n == 2 { return r.add(Node { k: BINARY, a, b, n: k }) }
+    let e = r.expression(s)
+    let x = r.add(Node { k: IN, a: b, b: e })
+    r.add(Node { k: TERNARY, a, b: x, n: k })
+}
+/// A name in an expression that depends on template parameters.
+fn Demangler.unresolved(mut r: Demangler, s: [u8]) -> u32 {
+    if r.peek(s, 0) == 's' && r.peek(s, 1) == 'r' {
+        r.i += 2
+        let many = r.eat(s, 'N')
+        let t = if digit(r.peek(s, 0)) && !many { let x = r.simple(s); while !r.bad && !r.eat(s, 'E') { let y = r.simple(s); x = r.add(Node { k: NESTED, a: x, b: y }) }; x } else { r.typ(s) }
+        if many { while !r.bad && !r.eat(s, 'E') { let y = r.simple(s); t = r.add(Node { k: NESTED, a: t, b: y }) } }
+        let b = r.base(s)
+        if r.bad { return NONE }
+        let y = r.nodes[b]
+        if y.k == TEMPLATE { let x = r.add(Node { k: NESTED, a: t, b: y.a }); return r.add(Node { k: TEMPLATE, a: x, b: y.b }) }
+        return r.add(Node { k: NESTED, a: t, b })
+    }
+    let c = r.peek(s, 0)
+    if c == 'S' || c == 'N' || c == 'Z' { let st = About {}; return r.name(s, mut st) }
+    r.base(s)
+}
+fn Demangler.simple(mut r: Demangler, s: [u8]) -> u32 { let n = r.source(s); if !r.bad && r.peek(s, 0) == 'I' { let l = r.arguments(s, false); n = r.add(Node { k: TEMPLATE, a: n, b: l }) }; n }
+fn Demangler.base(mut r: Demangler, s: [u8]) -> u32 {
+    let c = r.peek(s, 0)
+    let d = r.peek(s, 1)
+    if digit(c) { return r.simple(s) }
+    if c == 'd' && d == 'n' { r.i += 2; let t = if digit(r.peek(s, 0)) { r.simple(s) } else { r.typ(s) }; return r.one(DESTRUCTOR, t) }
+    if c == 'o' && d == 'n' { r.i += 2 }
+    let st = About {}
+    let n = r.operator(s, mut st)
+    if !r.bad && r.peek(s, 0) == 'I' { let l = r.arguments(s, false); n = r.add(Node { k: TEMPLATE, a: n, b: l }) }
+    n
+}

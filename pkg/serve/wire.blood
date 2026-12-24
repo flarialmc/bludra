@@ -1,0 +1,230 @@
+namespace serve
+
+// HTTP/1.1 as far as a server for questions needs it, over bytes only. What is not plain and in order is refused: two readings of one
+// request are how one is smuggled past a proxy.
+
+pub const MOST_HEAD: u64 = 8192
+pub const MOST_FIELDS: u64 = 64
+pub const MOST_BODY: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Other }
+
+pub struct Request {
+    pub method: Method
+    pub path: str
+    /// What stands behind the `?`, as it came.
+    pub query: str
+    /// Names in small letters.
+    pub fields: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// The connection ends with the answer.
+    pub close: bool
+}
+
+pub enum Got {
+    /// More has to come; nothing changes before there are so many bytes.
+    More(u64)
+    /// The head is there and the sender waits to be told to send the rest.
+    Continue(u64)
+    /// Refuse it and close: what follows cannot be told apart.
+    Bad(u16, str)
+    /// A whole request, and how many bytes it had.
+    Whole(Request, u64)
+}
+
+/// A field's value. Empty if it is not there.
+pub fn Request.field(r: Request, name: str) -> str { for f in r.fields { if f.0 == name { return f.1.clone() } }; "" }
+pub fn Request.has(r: Request, name: str) -> bool { for f in r.fields { if f.0 == name { return true } }; false }
+
+fn token(c: u8) -> bool { (c | 32).wrapping_sub('a') < 26 || c.wrapping_sub('0') < 10 || match c { '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true, _ => false } }
+
+fn refuse(status: u16, why: str) -> Got { .Bad(status, why.clone()) }
+
+/// Where the head ends, one behind its empty line, or 0.
+pub fn head_end(d: [u8], from: u64) -> u64 { let k = d.find(from, d.len(), b"\r\n\r\n"); if k >= d.len() { 0 } else { k + 4 } }
+
+/// Read the request at the start of `d`.
+pub fn read_request(d: [u8]) -> Got {
+    let end = head_end(d[0..std.num.min(d.len(), MOST_HEAD)], 0)
+    if end == 0 { return if d.len() >= MOST_HEAD { refuse(431, "the head of the request is longer than $MOST_HEAD bytes") } else { .More(d.len() + 1) } }
+    let head = d[0..end - 2]
+    let line = d.find(0, end, b"\r\n")
+    let one = head.find_byte(0, line, ' ')
+    let two = if one >= line { line } else { head.find_byte(one + 1, line, ' ') }
+    if one >= line || two >= line { return refuse(400, "the first line is not METHOD PATH HTTP/1.1") }
+    let version = head[two + 1..line]
+    let old = version == b"HTTP/1.0"
+    if !old && version != b"HTTP/1.1" { return refuse(505, "only HTTP/1.1 is spoken here") }
+    let target = head[one + 1..two]
+    if target.is_empty() || target[0] != '/' { return refuse(400, "the path does not begin with /") }
+    for c in target { if c <= 32 || c >= 127 { return refuse(400, "the path has a character that has to be written as %XX") } }
+    let r = Request { method: .Other, path: "", query: "", fields: [], body: [], close: old }
+    let m = head[0..one]
+    for c in m { if !token(c) { return refuse(400, "the method is no word") } }
+    if m == b"GET" { r.method = .Get } else if m == b"HEAD" { r.method = .Head } else if m == b"POST" { r.method = .Post }
+    let q = target.find_byte(0, target.len(), '?')
+    r.path = std.text.from_utf8_lossy(target[0..q])
+    if q < target.len() { r.query = std.text.from_utf8_lossy(target[q + 1..]) }
+    let at = line + 2
+    while at < head.len() {
+        let stop = head.find(at, head.len(), b"\r\n")
+        let colon = head.find_byte(at, stop, ':')
+        if colon >= stop || colon == at { return refuse(400, "a field of the head has no name") }
+        for c in head[at..colon] { if !token(c) { return refuse(400, "a field of the head has a name that is no word") } }
+        let a = colon + 1
+        let b = stop
+        while a < b && (head[a] == ' ' || head[a] == '\t') { a += 1 }
+        while b > a && (head[b - 1] == ' ' || head[b - 1] == '\t') { b -= 1 }
+        for c in head[a..b] { if (c < 32 && c != '\t') || c >= 127 { return refuse(400, "a field of the head has a character that may not be there") } }
+        if r.fields.len() >= MOST_FIELDS { return refuse(431, "the request has more than $MOST_FIELDS fields") }
+        r.fields.push((std.text.ascii_lower_str(std.text.from_utf8_lossy(head[at..colon])), std.text.from_utf8_lossy(head[a..b])))
+        at = stop + 2
+    }
+    // Fields that decide something are there once or not at all.
+    for i in 0..r.fields.len() {
+        let n = r.fields[i].0
+        let single = match n { "host" | "content-length" | "transfer-encoding" | "authorization" | "origin" | "content-type" | "expect" | "sec-fetch-site" => true, _ => n.starts_with("tailscale-") }
+        if single { for j in 0..i { if r.fields[j].0 == n { return refuse(400, "the field $n is there twice") } } }
+        // A field with an underscore is another spelling of one with a dash for some proxies.
+        if n.contains("_") && n.replace("_", "-").starts_with("tailscale-") { return refuse(400, "the field $n is not accepted") }
+    }
+    if !old && !r.has("host") { return refuse(400, "the field Host is missing") }
+    let c = std.text.ascii_lower_str(r.field("connection"))
+    for w in c.split(",") { if w.trim() == "close" { r.close = true } }
+    let waits = std.text.ascii_lower_str(r.field("expect"))
+    if !waits.is_empty() && waits != "100-continue" { return refuse(417, "the field Expect asks for something unknown") }
+    if r.has("transfer-encoding") {
+        if old || r.has("content-length") { return refuse(400, "the length of the body is given in two ways") }
+        if std.text.ascii_lower_str(r.field("transfer-encoding")) != "chunked" { return refuse(501, "of all ways to send a body only chunked is known") }
+        return read_chunks(d, end, move r, !waits.is_empty())
+    }
+    let n: u64 = 0
+    if r.has("content-length") {
+        let v = r.field("content-length")
+        if v.is_empty() || v.len() > 10 { return refuse(if v.is_empty() { 400 } else { 413 }, "the length of the body is not a number below $MOST_BODY") }
+        for k in 0..v.len() { let x = v.byte(k); if x < '0' || x > '9' { return refuse(400, "the length of the body is no number") }; n = n * 10 + (x - '0').to_u64() }
+    }
+    if n > MOST_BODY { return refuse(413, "the body is longer than $MOST_BODY bytes") }
+    if d.len() < end + n { return if !waits.is_empty() && d.len() == end { .Continue(end + n) } else { .More(end + n) } }
+    r.body.push_bytes(d[end..end + n])
+    .Whole(move r, end + n)
+}
+
+fn read_chunks(d: [u8], from: u64, move r: Request, waits: bool) -> Got {
+    if waits && d.len() == from { return .Continue(d.len() + 1) }
+    let at = from
+    loop {
+        // With what surrounds small pieces a body can be twice as long as itself, not more.
+        if at - from > MOST_BODY * 2 + 1024 { return refuse(413, "the body is longer than $MOST_BODY bytes") }
+        let stop = d.find(at, d.len(), b"\r\n")
+        if stop >= d.len() { return if d.len() - at > 256 { refuse(400, "a piece of the body has no length") } else { .More(d.len() + 1) } }
+        let n: u64 = 0
+        let digits: u64 = 0
+        for c in d[at..stop] { let x = hex_of_one(c); if x == 255 { if c == ';' && digits > 0 { break }; return refuse(400, "the length of a piece of the body is no number") }; digits += 1; if digits > 8 { return refuse(413, "the body is longer than $MOST_BODY bytes") }; n = n * 16 + x.to_u64() }
+        if digits == 0 { return refuse(400, "a piece of the body has no length") }
+        at = stop + 2
+        if n == 0 {
+            // Fields behind the body are read and forgotten.
+            loop {
+                let e = d.find(at, d.len(), b"\r\n")
+                if e >= d.len() { return if d.len() - at > MOST_HEAD { refuse(431, "too much behind the body") } else { .More(d.len() + 1) } }
+                let empty = e == at
+                at = e + 2
+                if empty { return .Whole(move r, at) }
+                if at - from > MOST_BODY * 2 + MOST_HEAD { return refuse(431, "too much behind the body") }
+            }
+        }
+        if r.body.len() + n > MOST_BODY { return refuse(413, "the body is longer than $MOST_BODY bytes") }
+        if d.len() < at + n + 2 { return .More(at + n + 2) }
+        if d[at + n] != '\r' || d[at + n + 1] != '\n' { return refuse(400, "a piece of the body is longer than it says") }
+        r.body.push_bytes(d[at..at + n])
+        at += n + 2
+    }
+}
+
+fn hex_of_one(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { 255 } }
+
+/// `a%20b+c` as `a b c`. `None` if a % has no digits or what comes out is no text.
+pub fn decoded(s: str) -> Option<str> {
+    let d: [u8] = s
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '+' { b.push_byte(' '); i += 1; continue }
+        if d[i] != '%' { b.push_byte(d[i]); i += 1; continue }
+        if i + 2 >= d.len() { return .None }
+        let x = hex_of_one(d[i + 1])
+        let y = hex_of_one(d[i + 2])
+        if x == 255 || y == 255 { return .None }
+        b.push_byte(x << 4 | y)
+        i += 3
+    }
+    (try b.to_str()).ok()
+}
+
+/// `a=1&b&c=2`, in order. `None` if one cannot be read, or there are more than 64.
+pub fn parameters(s: str) -> Option<Vec<(str, Option<str>)>> {
+    let v: Vec<(str, Option<str>)> = []
+    if s.is_empty() { return .Some(move v) }
+    for p in s.split("&") {
+        if p.is_empty() { continue }
+        if v.len() >= 64 { return .None }
+        let cut = (try p.find("=")).ok()
+        let name = decoded(p[..cut ?? p.len()].clone())
+        let value: Option<str> = .None
+        if cut is .Some(k) { value = decoded(p[k + 1..].clone()); if value is .None { return .None } }
+        let .Some(n) = name else { return .None }
+        v.push((n, value))
+    }
+    .Some(move v)
+}
+
+/// What is sent back.
+/// `known`: whoever asked has shown who they are. Not a part of what is sent.
+pub struct Reply { pub status: u16, pub kind: str, pub body: std.bytes.Bytes, pub fields: Vec<(str, str)>, pub known: bool = false }
+
+pub const TEXT: str = "text/plain; charset=utf-8"
+pub const JSON: str = "application/json"
+
+pub fn Reply.of(status: u16, kind: str, body: [u8]) -> Reply { let b = std.bytes.Bytes.new(); b.push_bytes(body); Reply { status, kind: kind.clone(), body: move b, fields: [] } }
+
+/// One line that says what is wrong and what to do.
+pub fn Reply.wrong(status: u16, why: str) -> Reply {
+    let b = std.bytes.Bytes.new()
+    b.push_str("gb: ")
+    plain.one_line(mut b, why)
+    b.push_byte('\n')
+    let r = Reply.of(status, TEXT, b)
+    if status == 429 || status == 503 { r.fields.push(("Retry-After", "1")) }
+    if status == 401 { r.fields.push(("WWW-Authenticate", "Bearer")) }
+    if status == 405 { r.fields.push(("Allow", "GET, HEAD, POST")) }
+    r
+}
+
+/// The same for an error of a question. One about a name that several places have brings all of them: in JSON as `places`, with the code `which_one`.
+pub fn Reply.stopped(status: u16, e: query.Stop, json: bool) -> Reply {
+    if e.code != query.MANY { return Reply.wrong(status, e.why) }
+    let b = std.bytes.Bytes.new()
+    if !json { b.push_str("gb: "); plain.one_line(mut b, e.why); b.push_byte('\n') }
+    e.put_places(json, mut b)
+    Reply.of(status, if json { JSON } else { TEXT }, b)
+}
+
+fn reason(s: u16) -> str { match s { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", 415 => "Unsupported Media Type", 417 => "Expectation Failed", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 501 => "Not Implemented", 503 => "Service Unavailable", 507 => "Insufficient Storage", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported", _ => "Error" } }
+
+/// Append the whole answer. `head` leaves out the body, but not its length.
+pub fn Reply.write(r: Reply, close: bool, head: bool, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason(r.status))
+    if r.status != 202 { out.push_str("\r\nContent-Type: "); out.push_str(r.kind) }
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(r.body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nGbd-Interface: $INTERFACE\r\n")
+    for f in r.fields { out.push_str(f.0); out.push_str(": "); out.push_str(f.1); out.push_str("\r\n") }
+    if close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if !head { out.push_bytes(r.body) }
+}

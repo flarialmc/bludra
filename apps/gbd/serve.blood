@@ -1,0 +1,199 @@
+namespace gbd
+
+// `gbd serve`: opens what is needed, starts the threads, and looks for changes in the folder.
+
+/// The processor description of Ghidra, as `gb` finds it.
+fn load_sla() -> sleigh.Sla needs { std.sys.Host } fails { Stop } {
+    let .Some(g) = std.sys.Env.var("GB_GHIDRA") else { fail Stop { code: 3, why: "set GB_GHIDRA to the folder of Ghidra 12.2, for the processor description" } }
+    let tail = "x86/data/languages/x86-64.sla"
+    for p in ["$g/x86-64.sla", "$g/$tail", "$g/Ghidra/Processors/$tail"] {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let d = std.sys.Fs.read(p) catch { e => { fail file(e) } }
+        return sleigh.Sla.load(d) catch { sleigh.Bad { why } => { fail Stop { code: 3, why: "$p: $why" } } }
+    }
+    fail Stop { code: 3, why: "$g: no x86-64.sla in it. Set GB_GHIDRA to the folder of Ghidra 12.2" }
+}
+
+fn log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("gbd: $s") }
+
+/// `127.0.0.1:7788`. An address of the open internet is refused, and so is every address at once.
+fn place(s: str) -> (std.sys.Ipv4Addr, u16) fails { Stop } {
+    let cut = s.find(":") catch { NotFound {} => { fail wrong("--listen wants ADDRESS:PORT, not `$s`") } }
+    let ip = std.sys.Ipv4Addr.parse(s[..cut]) catch { _ => { fail wrong("--listen wants an IPv4 address in front of the colon, not `$s`") } }
+    let port = std.num.parse_u64(s[cut + 1..].clone()) catch { _ => { fail wrong("--listen wants a port behind the colon, not `$s`") } }
+    if port > 65535 { fail wrong("a port is at most 65535") }
+    let b = ip.bits()
+    let inside = b >> 24 == 10 || b >> 20 == 0xac1 || b >> 16 == 0xc0a8
+    // 100.64.0.0/10 is the tailnet.
+    if !(b >> 24 == 127 || b >> 22 == 0x191) { fail wrong(if inside { "$s is an address of a local network. The server listens at 127.0.0.1 or at its address on the tailnet" } else { "$s would be open to the internet. The server listens at 127.0.0.1 or at its address on the tailnet" }) }
+    (ip, port.to_u16())
+}
+
+fn read_access(data: str) -> serve.Access needs { std.sys.Fs } fails { Stop } {
+    let people = read_or_empty("$data/access")?
+    let known = read_or_empty("$data/tokens")?
+    serve.Access.read(people, known) catch { serve.BadAccess { why } => { fail Stop { code: 3, why } } }
+}
+
+/// What the processes that answer are told. Without the number each would have a thread for every processor of the machine.
+fn environment(cores: u64) -> Vec<str> needs { std.sys.Host } {
+    let v = ["BLOOD_THREADS=$cores"]
+    for k in ["GB_GHIDRA", "BLOOD_BACKTRACE", "ASAN_OPTIONS"] { if std.sys.Env.var(k) is .Some(x) { v.push("$k=$x") } }
+    v
+}
+
+fn serve_all(a: Args) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    // If it is a link, it may lead somewhere else as soon as another build takes over. This one stays with what it began with.
+    let data = std.sys.Fs.resolve(a.words[1]) ?? a.words[1].clone()
+    let people = a.get("people") ?? data
+    let l = serve.Limits {}
+    l.cores = a.number("cores", l.cores, 1, 64)?
+    l.quick = a.number("quick", (l.cores + 1) / 2, 1, 64)?
+    l.slow = a.number("slow", (l.cores + 1) / 2, 1, 64)?
+    l.long = a.number("long", l.cores / 2, 0, 64)?
+    l.waiting = a.number("waiting", l.waiting, 1, 4096)?
+    l.seconds = a.number("seconds", l.seconds, 1, 120)?
+    l.long_seconds = a.number("long-seconds", l.long_seconds, 1, 120)?
+    l.at_once = a.number("at-once", l.at_once, 1, 10000)?
+    l.slow_at_once = a.number("slow-at-once", l.slow_at_once, 1, 10000)?
+    l.connections = a.number("connections", l.connections, 1, 100000)?
+    l.script_seconds = a.number("script-seconds", l.script_seconds, 1, 50)?
+    l.scripts = a.number("scripts", l.scripts, 0, 1)?
+    l.mcp = a.number("mcp", l.mcp, 1000, 1_000_000)?
+    l.near = a.number("near", 1, 0, 1)? == 1
+    l.first = a.has("first")
+    // Workers need it, and nobody may find out later that it is not there.
+    let sla: Vec<sleigh.Sla> = [load_sla()?]
+    let places: Vec<(std.sys.Ipv4Addr, u16, bool)> = []
+    let names: Vec<str> = []
+    let trusted: Vec<u32> = []
+    for o in a.options {
+        match o.0 {
+            "listen" => { let p = place(o.1)?; places.push((p.0, p.1, false)) }
+            "name" => names.push(std.text.ascii_lower_str(o.1))
+            "trust" => trusted.push((std.num.parse_u64(o.1) catch { _ => { fail wrong("--trust wants the number of a user") } }).to_u32())
+            _ => {}
+        }
+    }
+    if places.is_empty() { places.push((std.sys.Ipv4Addr.LOCALHOST, 7788, false)) }
+    let front = ""
+    for o in a.options {
+        if o.0 != "front" { continue }
+        if trusted.is_empty() { trusted.push(0) }
+        if o.1.starts_with("/") { front = o.1.clone() } else { places.push((std.sys.Ipv4Addr.LOCALHOST, place("127.0.0.1:${o.1}")?.1, true)) }
+    }
+    std.sys.Fs.make_dir_all("$data/programs") catch { e => { fail file(e) } }
+    let hall = serve.Hall.new(l, environment(l.cores), a.get("cage") ?? "", read_access(people)?, move names)
+    let r = try listen(a, data, people, hall, places, front, trusted, move sla)
+    hall.close()
+    r?
+}
+
+fn listen(a: Args, data: str, people: str, hall: serve.Hall, places: [(std.sys.Ipv4Addr, u16, bool)], front: str, trusted: Vec<u32>, move sla: Vec<sleigh.Sla>) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup]) catch { e => { fail file(e) } }
+    let doors: Vec<serve.Door> = []
+    for (ip, port, front) in places {
+        let d = serve.Door.open(ip, port, front) catch { std.sys.IoError { kind, .. } => { let _ = try signals.close(); fail Stop { code: 3, why: "cannot listen at port $port: ${kind.message()}" } } }
+        log("listening at port ${d.port()}${if front { ", for tailscale serve" } else { "" }}")
+        doors.push(d)
+    }
+    if !front.is_empty() {
+        let made = provide { std.sys.Unix.Live } { try serve.Door.open_file(front, true) }
+        let d = match move made { .Ok(x) => move x, .Err(e) => { let _ = try signals.close(); fail Stop { code: 3, why: "cannot listen at $front: ${e.kind.message()}" } } }
+        log("listening at $front, for tailscale serve")
+        doors.push(d)
+    }
+    if a.get("local") is .Some(at) {
+        let made = provide { std.sys.Unix.Live } { try serve.Door.open_file(at, false) }
+        let d = match move made { .Ok(x) => move x, .Err(e) => { let _ = try signals.close(); fail Stop { code: 3, why: "cannot listen at $at: ${e.kind.message()}" } } }
+        log("listening at $at, for this machine")
+        doors.push(d)
+    }
+    let ram = a.has("ram")
+    let run_ = a.get("run") ?? "$data/run"
+    std.sys.Fs.make_dir_all(run_) catch { e => { let _ = try signals.close(); fail file(e) } }
+    let may = serve.Allowed {}
+    let kb: Vec<u64> = []
+    for (k, usual) in [("day-person", may.person), ("day-token", may.token), ("most-log", may.most)] { kb.push(a.number(k, usual / 1000, 1, 1_000_000_000) catch { e => { let _ = try signals.close(); fail e } }) }
+    let desk: Vec<str> = ["desk", "$people/know.log", run_.clone(), "${kb[0] * 1000}", "${kb[1] * 1000}", "${kb[2] * 1000}", if a.get("variables") == .Some("any") { "any" } else { "new" }]
+    if ram && !serve.stay() { log("this server cannot be held in memory: its unit needs LimitMEMLOCK=infinity") }
+    let (near, say) = if hall.limits.near { serve.Near.new(move sla, run_) } else { (serve.Near.none(), "") }
+    if !say.is_empty() { log(say) }
+    let reload = std.sync.WaitFlag.new()
+    let open = std.sync.Atomic.new<bool>(true)
+    let copies = a.get("copies") ?? std.sys.Env.var("GBD_COPIES") ?? ""
+    let r: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let keeper = fork { keep(copies, data, people, hall, ram, reload, open) }
+        r = provide { std.sys.Unix.Live } { try serve.run(hall, doors, trusted, desk, signals, reload, move near) }
+        open.store(false, .Release)
+        reload.notify_all()
+        keeper.join_ok()
+    }
+    reload.close()
+    let _ = try signals.close()
+    if r is .Err(e) { fail file(e) }
+    log("stopped")
+}
+
+/// Look every two seconds for programs, people and tokens that changed.
+fn keep(copies: str, data: str, home: str, hall: serve.Hall, ram: bool, reload: std.sync.WaitFlag, open: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, serve.Sys, std.sys.Process } {
+    let folder = "$data/programs"
+    let tried: Vec<(str, u64)> = []
+    let missing: u64 = 0
+    let people = ""
+    let passed = serve.Passed.read("$data/tried")
+    let bad: Vec<(str, str)> = []
+    let first = true
+    // Once also if there is nothing: from then on nobody hears that the programs are still being opened.
+    let looked = false
+    while open.load(.Acquire) {
+        if (try serve.look(folder)) is .Ok(found) {
+            let matches = serve.look_matches("$data/matches")
+            let now = hall.signs()
+            // Programs by their ids, then matches by their paths.
+            let whole = found.clone()
+            for m in matches { whole.push((m.0.clone(), m.1)) }
+            // One that is gone may be about to be put back.
+            let gone = false
+            for n in now { let there = false; for f in whole { if f.0 == n.0 { there = true } }; if !there { gone = true } }
+            missing = if gone { missing + 1 } else { 0 }
+            if !looked || !same(whole, now) && !same(whole, tried) && (!gone || missing > 1) {
+                looked = true
+                let t = std.perf.now_ns()
+                // Whatever is new is tried by a process of its own, before this one or the desk touches it.
+                let good: Vec<(str, u64)> = []
+                for x in whole {
+                    let at = if x.0.ends_with(".match") { x.0.clone() } else { std.sys.Fs.resolve("$folder/${x.0}") ?? "$folder/${x.0}" }
+                    let why = if passed.has(at, x.1) { "" } else { log("trying $at"); serve.try_out(at, hall.environment()) }
+                    if why.is_empty() { good.push((at, x.1)) } else { bad.push((x.0.clone(), why)) }
+                }
+                passed.keep(good)
+                let r = try hall.refresh(folder, found, matches, ram, bad)
+                bad.clear()
+                if r.is_ok() { hall.lay_whole() }
+                tried = whole.clone()
+                match r {
+                    .Ok(notes) => { log("${found.len()} programs, ready in ${(std.perf.now_ns() - t) / 1_000_000} ms"); for n in notes { log(n) } }
+                    .Err(e) => log("nothing is changed, because ${e.why}")
+                }
+            }
+        }
+        // A file that cannot be read leaves everything as it is.
+        let text = try { "${read_or_empty("$home/access")?}\0${read_or_empty("$home/tokens")?}" }
+        if text is .Ok(s) { if s != people {
+            people = s.clone()
+            let r = try read_access(home)
+            match move r { .Ok(x) => { hall.admit(move x); if !first { log("people and tokens are read again") } }, .Err(e) => log("people and tokens stay as they were, because ${e.why}") }
+            first = false
+        } }
+        let size: u64 = 0
+        if (try std.sys.Fs.stat("$home/know.log")) is .Ok(st) { size = st.len }
+        hall.note_disk(size, serve.disk_free(home))
+        if !copies.is_empty() { hall.note_copies(std.sys.Fs.read_text(copies) ?? "failed 0", (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) }
+        let _ = reload.wait_timeout(2_000_000_000)
+    }
+}
+
+fn same(a: [(str, u64)], b: [(str, u64)]) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }; true }

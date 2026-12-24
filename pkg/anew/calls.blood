@@ -1,0 +1,518 @@
+namespace anew
+
+// Calls: who is called, with what, and what comes back.
+
+// Of a call through a pointer pkg/params says which registers are surely arguments, and which it does not know: those whose value is used for
+// something else too, or that this function was given and never touched. Every rule here was tried on direct calls of node.exe, clang's and
+// Microsoft's, where the PDB has the truth: tools/oracle/anew/calls.py, blind.py, blind_why.py; the numbers are in docs/status/correct.md.
+//
+// - The object whose table the target comes from is the first argument.
+// - Something loaded that is otherwise only compared, a plain number, an address: 7 to 9 in 10. Taken, and marked `maybe`. What is read through,
+//   calculated, or comes from several ways is none.
+// - A register that nobody touched: in a jump to the other function where all before it stand there too, it is one for sure. The first one is one 8
+//   times in 10. Behind registers that were written for the call it is none.
+//
+// How a value is used is only known when all blocks are done. So `call` takes all of them, and `settle_calls` goes over those calls again.
+
+/// A call whose arguments are not settled: its effect; a bit for each register that may be one; for each that this function was given and left where it was;
+/// whether it is a jump to the other function; whether a format has counted its arguments; whether the function takes any number, and how many have a name.
+@derive(Copy)
+struct Open { fx: u32 = 0, blank: bool = false, may: u32 = 0, left: u32 = 0, object: bool = false, tail: bool = false, some: bool = false, counted: bool = false, any: bool = false, named: u32 = 0 }
+
+/// The word of a call that nobody has looked at: each of the four registers may be an argument, with all its bytes; nothing on the stack.
+const NO_WORD: u64 = sign.KNOWN | (15 << 8) | (0xffff << 16)
+/// What the word of a signature says of the result.
+const RESULT_BITS: u64 = 127 << 38
+
+/// What is known of a call without a signature. `top`: where on the stack its fifth argument would be.
+priv fn Engine.sign_of_site(mut e: Engine, b: u32, word: u64, target: u32, stub: u32, top: i32, mut open: Open) -> sign.Sign {
+    let s = sign.Sign { word: sign.KNOWN }
+    let yes = (word & 15).to_u32()
+    let floats = ((word >> 4) & 15).to_u32() & ~yes
+    let may = ((word >> 8) & 15).to_u32() & ~yes & ~floats
+    for i in 0..4u32 {
+        if ((yes | may) >> i) & 1 == 0 { continue }
+        let v = e.entry(b, [1u32, 2, 8, 9][i]).value
+        // The stub of Control Flow Guard only happens to stand there, and so does the target on its way to rax.
+        if stub != 0 && v == stub { yes = yes & ~(1u32 << i); may = may & ~(1u32 << i); continue }
+        if i == 1 && e.trying && e.is_frame(b, v) { may = may & ~2u32; if yes & 2 == 0 { continue } }
+        if v == target { may = may & ~(1u32 << i); if (yes >> i) & 1 == 0 { continue } }
+        if i == 0 && e.is_object(target, v) { yes = yes | 1; may = may & ~1u32; open.object = true }
+        if e.vals[v].op == V_PARAM && e.vals[v].a == i && !e.was_written(b, [1u32, 2, 8, 9][i]) { open.left = open.left | (1u32 << i) }
+    }
+    for i in 0..4u32 {
+        // How much of it was used so far says nothing of an object: that is a whole address.
+        let code = if i == 0 && open.object { 3 } else { (word >> (16 + 2 * i).to_u64()) & 3 }
+        if ((yes | may) >> i) & 1 != 0 { sign.put_argument(mut s, i, 1, code, if (yes >> i) & 1 != 0 { 3 } else { 0 }) }
+        else if (floats >> i) & 1 != 0 {
+            // Moved as a whole, but only the lowest four bytes are a number.
+            let v = e.entry(b, XMM + i).value
+            sign.put_argument(mut s, i, 2, if e.vals[v].size == 4 && e.vals[v].op != V_BAD { 2 } else { code }, 3)
+        }
+    }
+    // Arguments on the stack stand behind four registers.
+    // Below a room pkg/params has lost the stack pointer, but what stands there was stored for this call.
+    let n = if e.calling { 27 } else { ((word >> 32) & 63).to_u32() }
+    if n > 0 && (yes | may | floats) == 15 {
+        let some: u32 = 0
+        let w = e.here(b)
+        // The bits of an effect have room for 32 in all. How wide they are a signature only says of the first twelve; the others count as 8 bytes.
+        while some < std.num.min(n, 27) {
+            // As much as was written there. If nobody knows what it is, it is still an argument, and the function is refused for it.
+            let code: u64 = 3
+            while code > 0 && e.vals[e.get_argument(w, top + 8 * some.to_i32(), (1u32 << code.to_u32()).to_u8())].op == V_BAD { code -= 1 }
+            if code == 0 {
+                let v = e.get_argument(w, top + 8 * some.to_i32(), 1)
+                // Written for a call before this one: it is no argument of this one.
+                if e.is_stale(v) { break }
+                if e.vals[v].op == V_BAD { code = 3 }
+            }
+            sign.put_stack_bytes(mut s, some, code)
+            some += 1
+        }
+        sign.put_stack(mut s, some)
+    }
+    open.may = may
+    // With arguments on the stack all four registers are some: that was right 99 times in 100.
+    open.some = s.stack() == 0 && (may | open.left) != 0 || open.any
+    // The format has counted them.
+    if word & sign.COUNTED != 0 { open.counted = true; open.some = open.any; open.left = 0 }
+    s
+}
+/// Whether a register was written on every way here, by a call or an instruction. If it still has what it had, somebody brought it back on purpose.
+priv fn Engine.was_written(e: Engine, b: u32, r: u32) -> bool {
+    let l = e.blocks[b]
+    if l.calls != 0 { return true }
+    // In this block only what stands before the call.
+    let i = l.first
+    while i < l.first + l.count && e.ins[i].at != e.ins_at { if writes(e.ins[i]) >> r & 1 != 0 { return true }; i += 1 }
+    let q = b
+    while q != 0 {
+        q = e.blocks[q].idom
+        let m = e.blocks[q]
+        for k in m.first..m.first + m.count { if writes(e.ins[k]) >> r & 1 != 0 { return true } }
+    }
+    false
+}
+/// Whether a call goes to `[[object] + n]`: an entry of the table that the object begins with.
+fn Engine.is_object(e: Engine, target: u32, object: u32) -> bool {
+    let t = e.vals[target]
+    if t.op != V_LOAD { return false }
+    let table = e.vals[e.split(t.a).0]
+    table.op == V_LOAD && table.a == object
+}
+
+/// In `Effect.doubt`: a function that takes any number of arguments may get more than the C shows.
+const MORE: u32 = 1 << 31
+/// Somebody reads all eight bytes of what a function gives whose prototype has fewer: for C it is a number of four, `(u64)f() << 0x20`.
+const NARROW: u32 = 1 << 30
+
+/// How a value is used beside the call: bits of `Engine.uses_of`.
+const A_BASE: u16 = 1
+const A_STORED: u16 = 2
+const A_COMPARED: u16 = 4
+const A_MADE: u16 = 8
+const A_PASSED: u16 = 16
+const A_WAYS: u16 = 32
+const A_RETURNED: u16 = 64
+const A_WRITTEN_TO: u16 = 128
+/// An address is made of it: with a number added, or as part of one.
+const A_OFFSET: u16 = 256
+const A_CALLED: u16 = 512
+
+/// For each value, how others use it. A value that is made shorter or wider is used as the result is. One walk backwards: users come after what they use.
+fn Engine.note_uses(e: Engine, mut out: Vec<u16>) {
+    out.clear()
+    for i in 0..e.vals.len() { let _ = i; out.push(0) }
+    for x in e.fx {
+        match x.kind {
+            E_STORE => { out[x.a] = out[x.a] | A_WRITTEN_TO; out[x.b] = out[x.b] | A_STORED }
+            E_CALL => { out[x.a] = out[x.a] | A_CALLED; for k in 0..x.count { let a = e.args[x.first + k]; out[a] = out[a] | A_PASSED } }
+            E_BRANCH | E_SWITCH => out[x.a] = out[x.a] | A_COMPARED,
+            E_NAMED => for k in 0..x.count { let a = e.args[x.first + k]; out[a] = out[a] | A_MADE },
+            E_RETURN => out[x.b] = out[x.b] | A_RETURNED,
+            E_LOCKED => { out[x.a] = out[x.a] | A_BASE; out[x.b] = out[x.b] | A_STORED; if x.first != 0 { out[x.first] = out[x.first] | A_STORED } }
+            _ => {}
+        }
+    }
+    // What comes round a loop is made after the value at its head.
+    for v in e.vals { if v.op == V_PHI { for k in 0..v.c { let a = e.args[v.a + k]; out[a] = out[a] | A_WAYS } } }
+    let i = e.vals.len()
+    while i > 0 {
+        i -= 1
+        let v = e.vals[i]
+        // Nobody needs it, so it needs nothing.
+        if out[i] == 0 { continue }
+        match v.op {
+            V_LOAD => out[v.a] = out[v.a] | A_BASE,
+            V_ADD | V_SUB => { out[v.a] = out[v.a] | A_OFFSET; out[v.b] = out[v.b] | A_OFFSET }
+            V_EQ | V_NE | V_LT | V_LE | V_SLT | V_SLE => { out[v.a] = out[v.a] | A_COMPARED; out[v.b] = out[v.b] | A_COMPARED }
+            V_ZEXT | V_SEXT | V_TRUNC => out[v.a] = out[v.a] | out[i],
+            V_MUL | V_AND | V_OR | V_XOR | V_SHL | V_SHR | V_SAR | V_DIV | V_IDIV | V_REM | V_IREM => { out[v.a] = out[v.a] | A_MADE; out[v.b] = out[v.b] | A_MADE }
+            // With nothing known above it, it is its lower part.
+            V_JOIN => if e.vals[v.a].op == V_BAD { out[v.b] = out[v.b] | out[i] } else { out[v.a] = out[v.a] | A_MADE; out[v.b] = out[v.b] | A_MADE },
+            V_NEG | V_NOT | V_LNOT | V_I2F => out[v.a] = out[v.a] | A_MADE,
+            V_EITHER | V_BOTH => { out[v.a] = out[v.a] | A_COMPARED; out[v.b] = out[v.b] | A_COMPARED }
+            V_OVER => { out[v.a] = out[v.a] | A_COMPARED; out[v.b] = out[v.b] | A_COMPARED }
+            V_BITS => { let n = ir.bits.operands((v.which >> 8).to_u64()); for k in 0..n { let a = [v.a, v.b, v.c][k]; out[a] = out[a] | A_MADE } }
+            V_PICK => { out[v.a] = out[v.a] | A_COMPARED; out[v.b] = out[v.b] | A_WAYS; out[v.c] = out[v.c] | A_WAYS }
+            V_NAMED => for k in 0..v.b { let a = e.args[v.a + k]; out[a] = out[a] | A_MADE },
+            V_PHI => {}
+            // Whatever else there is makes something of its operands.
+            V_CALL => {}
+            V_MIX | V_MIX_WHOLE | V_PAIR => { out[v.a] = out[v.a] | A_MADE; out[v.b] = out[v.b] | A_MADE }
+            _ => { let k: u32 = 0; loop { let a = e.operand_of(v, k); if a == 0 { break }; out[a] = out[a] | A_MADE; k += 1 } }
+        }
+    }
+}
+/// What a value was before it was made shorter or wider.
+fn Engine.plain(e: Engine, v: u32) -> u32 { let x = v; loop { match e.vals[x].op { V_ZEXT | V_SEXT | V_TRUNC => x = e.vals[x].a, V_JOIN => { if e.vals[e.vals[x].a].op != V_BAD { return x }; x = e.vals[x].b }, _ => return x } } }
+
+/// Whether a value is one argument of one call and nothing else.
+priv fn Engine.is_only_passed(e: Engine, v: u32, uses: u16) -> bool {
+    if uses != A_PASSED || e.vals[v].op == V_PARAM { return false }
+    let n: u32 = 0
+    for x in e.fx { if x.kind == E_CALL { for k in 0..x.count { if e.args[x.first + k] == v { n += 1 } } } }
+    n == 1
+}
+/// A call through a pointer gives what is read after it: a number with a point if that is `xmm0` alone. That is put right in place; only where a value of
+/// eight bytes would have been one of four from the start, and several have read it, everything is built once more.
+priv fn Engine.settle_results(mut e: Engine, uses: Vec<u16>) {
+    for x in e.either {
+        let v = e.fx[x.0].value
+        // Nobody reads it, or both: then one of the two is somebody else's, and nobody knows which. Whoever needs it after all is refused.
+        if uses[x.1] == 0 || v != 0 && uses[v] != 0 { e.vals[x.1] = Value { op: V_BAD, size: 8, a: W_LEFT.to_u32(), b: XMM, ..e.vals[x.1] }; continue }
+        // Four bytes if nobody reads more.
+        let four = true
+        // Those that take the four bytes: how many, and the last one.
+        let short: u32 = 0
+        let one: u32 = 0
+        for i in x.1..e.vals.len().to_u32() {
+            let y = e.vals[i]
+            if uses[i] == 0 { continue }
+            if (y.op == V_TRUNC || y.op == V_PART && y.which == 0) && y.a == x.1 { four = four && y.size <= 4; short += if y.size == 4 { 1 } else { 99 }; one = i; continue }
+            if y.op == V_PHI { for k in 0..y.c { if e.args[y.a + k] == x.1 { short = 99; if y.size > 4 { four = false } } }; continue }
+            if y.op == V_MIX || y.op == V_MIX_WHOLE || y.op == V_PAIR { if y.a == x.1 || y.b == x.1 { four = false }; continue }
+            if y.op == V_CALL { continue }
+            let k: u32 = 0
+            loop { let o = e.operand_of(y, k); if o == 0 { break }; if o == x.1 { four = false }; k += 1 }
+        }
+        for y in e.fx { if (y.kind == E_STORE || y.kind == E_RETURN) && y.b == x.1 { four = false }; let k: u32 = 0; loop { let o = e.operand_of_effect(y, k); if o == 0 { break }; if o == x.1 { four = false }; k += 1 } }
+        e.reals.push((e.fx[x.0].at, if four { 4 } else { 8 }))
+        // In place the result would count from where its four bytes are taken: behind what was read from memory since the call, which may have changed that.
+        if four && short == 1 { for i in x.1 + 1..one { if e.vals[i].op == V_LOAD && uses[i] != 0 { short = 99 } } }
+        if four && short != 1 { e.again = true; continue }
+        let whole = e.vals[x.1]
+        if v != 0 { e.vals[v] = Value { op: V_BAD, size: 8, a: W_LEFT.to_u32(), b: 0, ..e.vals[v] } }
+        if four { e.vals[one] = Value { size: 4, ..whole }; e.vals[x.1] = Value { op: V_BAD, size: 8, a: W_LEFT.to_u32(), b: XMM, ..whole } }
+        e.fx[x.0].value = if four { one } else { x.1 }
+        e.fx[x.0].floats = e.fx[x.0].floats | 0x8000_0000
+    }
+}
+/// Decide what the calls in `open` really have. Called when all blocks are built.
+fn Engine.settle_calls(mut e: Engine) {
+    if e.open.is_empty() && e.either.is_empty() { return }
+    let uses = std.mem.take(mut e.uses_of)
+    e.note_uses(mut uses)
+    e.settle_results(uses)
+    for k in 0..e.open.len() {
+        let o = e.open[k]
+        let x = e.fx[o.fx]
+        let doubt: u32 = 0
+        // One way has put something there and another has lost it.
+        let more = false
+        let n = x.count
+        while n > 0 && !o.counted {
+            let i = n - 1
+            let bit = 1u32 << i
+            let v = e.args[x.first + i]
+            if i == 0 && o.object { break }
+            if x.unset & bit == 0 && e.vals[v].op != V_BAD {
+                // A function that takes any number may get what the caller of this one has left there.
+                if o.any && o.left & bit != 0 { doubt = bit; break }
+                if o.left & bit != 0 {
+                    // Those before it are where they were, too.
+                    if o.left & (bit - 1) == bit - 1 {
+                        if o.tail { break }
+                        if i == 0 || o.may & bit == 0 && n == e.own.count() { doubt = bit; break }
+                    } else if o.may & bit == 0 { doubt = bit; break }
+                } else {
+                    if o.may & bit == 0 { break }
+                    // Nobody else has any use for it, so it was made for this call.
+                    if o.blank && !e.is_const(v) && e.is_only_passed(v, uses[v]) { break }
+                    // This function has put it there, whatever else it does with it: said in the C, and not left out. Of node 23's calls by its PDB, 1.4% had too few arguments without a
+                    // word when only what nothing else used counted, 0.6% now; of what is marked, 41% are arguments.
+                    doubt = bit
+                    break
+                }
+            }
+            if o.any && e.vals[v].op == V_BAD && e.vals[v].c == SOMEWHERE { more = true }
+            n -= 1
+        }
+        // The format is the last that has a name, or the next, where the function only hands it on. If it is no constant address, nobody can count what it asks for.
+        if o.any && !more {
+            more = true
+            for i in std.num.max(o.named, 1) - 1..std.num.min(o.named + 1, n) { let v = e.vals[e.args[x.first + i]]; if v.op == V_CONST && v.number() >= e.base && v.number() - e.base < 0x8000_0000 { more = false } }
+        }
+        e.fx[o.fx].count = n
+        // Those in front of it that may be none, too.
+        e.fx[o.fx].doubt = (if doubt == 0 { 0 } else { doubt | o.may & (doubt - 1) }) | (if more { MORE } else { 0 }) | x.doubt & NARROW
+        e.fx[o.fx].unset = x.unset & (if n >= 32 { 0xffff_ffff } else { (1u32 << n) - 1 })
+    }
+    uses.clear()
+    e.uses_of = move uses
+}
+/// Whether it was worked out as a number of eight bytes with a point. Whoever is given that takes a `double`, though what pkg/params saw of the called function
+/// says four bytes: `widen_float` puts that right inside of it.
+fn Engine.is_double(e: Engine, i: u32, deep: u32) -> bool {
+    let v = e.vals[i]
+    if v.size != 8 { return false }
+    if v.op == V_PHI { if deep == 0 { return false }; for k in 0..v.c { let x = e.args[v.a + k]; if x != i && !e.is_double(x, deep - 1) { return false } }; return v.c > 0 }
+    v.op >= V_FADD && v.op <= V_I2F || v.op == V_F2F
+}
+/// A call, or a jump to another function, which is a call and a return.
+fn Engine.call(mut e: Engine, g: Ground, exe: [u8], w: Where, x: Ins, jump: bool) fails { Refused } {
+    let b = w.block
+    let away = jump || x.op == I_JMPI
+    let sp = e.reg(w, RSP, 8)
+    // Below a room the arguments on the stack are found by their distance from that, and the called function reaches 32 bytes up at least.
+    e.calling = false
+    let off: i32 = 0
+    if e.below_room(sp) is .Some(p) { if away || p > -0x20 { fail Refused { why: if x.op == I_JMPI && x.how & H_MEM == 0 { W_JUMP } else { W_STACK_POINTER }, at: x.at } }; e.calling = true; off = ROOM + p } else if x.op == I_JMPI && x.how & H_MEM == 0 && e.vals[sp].op != V_STACK { fail Refused { why: W_JUMP, at: x.at } } else { e.on_stack(sp, x.at)?; off = e.vals[sp].a.to_i32() }
+    let room = e.calling
+    if away && off != 0 { fail Refused { why: if x.op == I_JMPI && x.how & H_MEM == 0 { W_JUMP } else { W_STACK_POINTER }, at: x.at } }
+    let s = sign.Sign {}
+    // What somebody has said of the function that is called, by its place in `Told.things`, and that function's number.
+    let said = NONE
+    let s_of: u32 = 0
+    let whole = true
+    let open = Open {}
+    let target: u32 = 0
+    let stub: u32 = 0
+    let gone = x.more & DEAD != 0
+    // The prototype of the called function, if there is one: known.blood.
+    let told = NONE
+    if x.op == I_CALLI || x.op == I_JMPI {
+        gone = x.op == I_CALLI && gone
+        let cell = if x.how & H_CELL != 0 { x.disp.to_u32() } else { 0 }
+        if is_one(g.check, cell) {
+            if away { fail Refused { why: W_JUMP, at: x.at } }
+            // It looks at the target and keeps everything that may be an argument.
+            let l = e.blocks[b]
+            e.blocks[b].valid = l.valid & ~0xc01u32
+            e.blocks[b].killed = l.killed | 0xc01
+            e.flags(b, F_LOST, 0, 0, 0)
+            return
+        }
+        target = if is_one(g.dispatch, cell) { e.reg(w, 0, 8) } else { e.read_rm(w, x, 8) }
+        // The stub can stand in a register: `mov r8, [guard]; call r8`. It is no argument then.
+        let t = e.vals[target]
+        if t.op == V_LOAD && e.is_const(t.a) && is_one(g.dispatch, e.vals[t.a].number().wrapping_sub(e.base).to_u32()) { stub = target; target = e.reg(w, 0, 8) }
+        let word = g.site(x.at)
+        if cell != 0 {
+            told = g.known.of_cell(cell)
+            // One with any number of arguments has those that this call shows, but what comes back is known.
+            if told != NONE && !(sign.Sign { word: g.known.protos[told].word }).varies() { word = g.known.protos[told].word }
+        }
+        if e.watch && word & sign.WHOLE == 0 { e.show_call(w, x, target, word) }
+        if word & sign.KNOWN == 0 {
+            if x.op == I_JMPI && x.how & H_MEM == 0 { fail Refused { why: W_JUMP, at: x.at } }
+            // pkg/params has not come here, so it knows of no register whether it was set for this call. Each may be: `settle_calls` looks what is in it.
+            word = NO_WORD
+            open.blank = true
+        }
+        if word & sign.WHOLE != 0 { s = sign.Sign { word } } else {
+            whole = false
+            s = e.sign_of_site(b, word, target, stub, off + (if away { 8 } else { 0 }) + 0x20, mut open)
+            if told != NONE { s.word = (s.word & ~RESULT_BITS) | (g.known.protos[told].word & RESULT_BITS); g.known.protos[told].keep_named(mut s, mut open); open.any = (sign.Sign { word: g.known.protos[told].word }).varies(); open.named = g.known.protos[told].count }
+        }
+    } else {
+        let f = if jump { let t = g.function_at(x.to); if t == NONE { fail Refused { why: W_CALLEE, at: x.at } }; t } else { x.to }
+        s_of = f
+        if g.facts[f] & PROBE != 0 && !jump { let gone = e.written_by_probe(g, exe, f); e.blocks[b].valid = e.blocks[b].valid & ~gone; e.blocks[b].killed = e.blocks[b].killed | gone; e.flags(b, F_LOST, 0, 0, 0); return }
+        if g.no_memory != 0 && g.starts[f] == g.no_memory { e.seen = e.seen | SEEN_LIBRARY }
+        s = sign.Sign { word: g.signs[f] }
+        told = g.known.of_function(f, g.starts[f])
+        if told != NONE && !g.blind { let y = sign.Sign { word: g.known.protos[told].word }; if !y.varies() { s = y } }
+        // What somebody knows of this very program goes before a library.
+        if e.told.any {
+            said = e.told.thing(g.starts[f], false)
+            if said != NONE && e.told.things[said].sign != 0 { s = sign.Sign { word: e.told.things[said].sign }; told = NONE } else { said = NONE }
+            // Nobody has looked at the calls of a function with `...` that the code does not show to be one.
+            if s.varies() && said != NONE && g.site(x.at) & sign.KNOWN == 0 && !(sign.Sign { word: g.signs[f] }).varies() { s.word = s.word & ~sign.VARIES }
+        }
+        // It takes any number of arguments: then pkg/params says of each call what it shows. What comes back is known.
+        if s.varies() {
+            let word = g.site(x.at)
+            if word & sign.KNOWN != 0 && word & sign.WHOLE == 0 { open.any = true; open.named = s.count(); let t = e.sign_of_site(b, word, 0, 0, off + (if away { 8 } else { 0 }) + 0x20, mut open); s.word = (t.word & ~RESULT_BITS) | (s.word & RESULT_BITS); if told != NONE { g.known.protos[told].keep_named(mut s, mut open) } }
+        }
+        // Only for measuring: as if nobody knew the called function.
+        if g.blind { let word = g.site(x.at); if word & sign.KNOWN != 0 { whole = false; s = e.sign_of_site(b, word, 0, 0, off + (if away { 8 } else { 0 }) + 0x20, mut open) } }
+        if !s.known() || s.is_odd() { fail Refused { why: W_CALLEE, at: x.at } }
+        if x.op == I_CALL { e.check_result(g, exe, f, s); if e.asked != 0 { s = e.without_false_result(g, exe, x.to, s) } }
+        target = e.number(w, 8, e.base + g.starts[f].to_u64())
+    }
+    if e.watch && x.op != I_CALLI && x.op != I_JMPI { e.show_call(w, x, target, 0) }
+    if s.varies() { fail Refused { why: W_VARIES, at: x.at } }
+    if said != NONE { Proto { word: e.told.things[said].sign, count: (sign.Sign { word: e.told.things[said].sign }).count() }.keep_named(mut s, mut open) }
+    let n = s.count()
+    let first = e.work.len()
+    let floats: u32 = 0
+    let unset: u32 = 0
+    for i in 0..n {
+        let k = s.kind(i)
+        let bytes = s.bytes(i).to_u8()
+        let v = if i >= 4 { let from = off + (if away { 8 } else { 0 }) + 0x20 + 8 * (i - 4).to_i32(); e.get_argument(w, from, bytes) } else if k is .Float { floats = floats | (1u32 << i); bytes = std.num.max(bytes, 4u8); if bytes == 4 && told == NONE && said == NONE && e.is_double(e.entry(b, XMM + i).value, 2) { bytes = 8 }; e.reg(w, XMM + i, bytes) } else { e.reg(w, [1u32, 2, 8, 9][i], bytes) }
+        // An address of the frame: from here on others may write there.
+        if e.vals[v].op == V_STACK { let o = e.vals[v].a.to_i32(); if !e.is_shared(o) { e.shared_after_all(o) } }
+        // The prototype gives more bytes than are known, or an argument that the code of the called function does not read.
+        if said != NONE && e.vals[v].op == V_BAD {
+            let y = sign.Sign { word: g.signs[s_of] }
+            if i < 4 && !(k is .Float) && y.bytes(i) < s.bytes(i) { let z = e.reg(w, [1u32, 2, 8, 9][i], y.bytes(i).to_u8()); if e.vals[z].op != V_BAD { v = z } }
+            else if i >= 4 && i >= y.count() { v = e.number(w, bytes, 0); if i < 32 { unset = unset | (1u32 << i) } }
+        }
+        // Nobody has put anything there, and the called function does not look.
+        if e.vals[v].op == V_BAD && (e.vals[v].a == W_LEFT.to_u32() || e.vals[v].a == W_REGISTER.to_u32()) && (i < 4 && (!(s.why(i) is .Read) || open.counted && e.vals[v].a == W_REGISTER.to_u32() && e.vals[v].c != SOMEWHERE) || k is .None) { v = e.number(w, bytes, 0); if i < 32 { unset = unset | (1u32 << i) } }
+        e.work.push(v)
+    }
+    e.calling = false
+    if room && !e.all_taken(w, off + 0x20, s.stack()) { fail Refused { why: W_STACK_POINTER, at: x.at } }
+    let at = e.args.len().to_u32()
+    for i in 0..n.to_u64() { let v = e.work[first + i]; e.args.push(v) }
+    e.work.truncate(first)
+    let k = e.fx.len().to_u32()
+    e.effect(Effect { kind: E_CALL, a: target, first: at, count: n, at: x.at, floats, unset })
+    if open.some { open.fx = k; open.tail = away; e.open.push(open) }
+    if told != NONE { e.hear(g, k, told) }
+    if e.handlers.on && !away { e.note_call(b, k, x.at + x.len.to_u32()) }
+    e.older()
+    if e.has_vex { e.cut_vectors(w) }
+    let l = e.blocks[b]
+    if !s.keeps() { let gone = if x.op == I_CALL { e.lost_by(g, exe, x.to) } else { LOST }; e.blocks[b].valid = l.valid & ~gone; e.blocks[b].killed = l.killed | gone; e.blocks[b].unsure = l.unsure & ~gone | (if x.op == I_CALL { e.unknown_by(g, exe, x.to) } else { 0 }) }
+    e.blocks[b].calls = l.calls + 1
+    // A result in rax that the function itself makes, or that somebody reads.
+    e.blocks[b].no_whole = whole && s.result() is .Float && !(s.because() is .Guess) && !(s.because() is .Family)
+    e.blocks[b].no_float = whole && s.result() is .Integer && !(s.because() is .Guess) && !(s.because() is .Family)
+    e.flags(b, F_LOST, 0, 0, 0)
+    // It may also write over its arguments on the stack, but whoever reads there again knows that it was no argument.
+    // Behind a jump to another function nothing of this one runs.
+    if !away { e.given = std.num.max(e.given, if room { e.room_top } else { off + 0x20 }) }
+    let here = Value { op: V_CALL, size: 8, a: k, at: k, block: b }
+    // Nobody says what kind of result it is. What is read afterwards does: `settle_results`.
+    if x.op == I_CALLI && told == NONE && !(s.result() is .Float) {
+        for r in e.reals { if r.0 == x.at { sign.put_result(mut s, 2, if r.1 == 4 { 2 } else { 3 }, 0) } }
+        if !(s.result() is .Float) { let v = e.new_value(here); e.set_xmm(b, 0, v, false); e.either.push((k, v)) }
+    }
+    match s.result() {
+        .Integer => { here.size = if e.is_wide(x.at) { 8 } else { s.result_bytes().to_u8() }; let v = e.new_value(here); e.fx[k].value = v; if here.size == 8 && told != NONE && s.result_bytes() < 8 { e.fx[k].doubt = NARROW }; e.set_entry(b, 0, Entry { value: v, above: if here.size == 8 { ZEROS } else { OPEN } }) }
+        .Float => { here.size = if e.is_wide(x.at) { 8 } else { std.num.max(s.result_bytes().to_u8(), 4u8) }; let v = e.new_value(here); e.fx[k].value = v; e.fx[k].floats = floats | 0x8000_0000; e.set_xmm(b, 0, v, false) }
+        .None => if !whole && told == NONE || s.because() is .Guess || e.offer && !s.keeps() && !(x.op == I_CALL && e.lost_by(g, exe, x.to) & 1 == 0) { let v = e.new_value(here); e.fx[k].value = v; e.set_entry(b, 0, Entry { value: v, above: ZEROS }) },
+    }
+    if gone { e.effect(Effect { kind: E_TRAP, at: x.at }) } else if away { e.leave(g, Where { block: b, at: k + 1 }, x)? }
+}
+/// The end of the function.
+fn Engine.leave(mut e: Engine, g: Ground, w: Where, x: Ins) fails { Refused } {
+    let _ = g
+    let sp = e.reg(w, RSP, 8)
+    if e.vals[sp].op != V_STACK || e.vals[sp].a != 0 { fail Refused { why: W_STACK_POINTER, at: x.at } }
+    // A function with a convention of its own may give something back in registers that are its caller's. The C has no word for that.
+    if e.strange == ALL_STRANGE {
+        for r in 3..32u32 {
+            if r == RSP || r >= 8 && r < 12 || r >= XMM && r < XMM + 6 { continue }
+            let k = e.vals[e.entry(w.block, r).value]
+            if k.op != V_THREAD || k.a != r + 1 { fail Refused { why: W_OWN, at: x.at } }
+        }
+    }
+    let v: u32 = 0
+    match e.own.result() {
+        .Integer => v = e.reg(w, 0, e.own.result_bytes().to_u8()),
+        .Float => v = e.reg(w, XMM, std.num.max(e.own.result_bytes().to_u8(), 4u8)),
+        // Nothing is known to come back. That is so if there is only what a call has left, or nobody put anything there.
+        .None => if e.own.because() is .Guess { let r = e.entry(w.block, 0); let k = e.vals[r.value].op; if !(k == V_BAD || k == V_CALL) {
+            // A value is left there, and nobody says whether anybody reads it. Then the C says what the machine does, and everything is built once more.
+            sign.put_result(mut e.own, 1, 3, 1)
+            e.again = true
+        } },
+    }
+    e.effect(Effect { kind: E_RETURN, b: v, at: x.at, size: e.vals[v].size })
+}
+
+
+// ---- The text of a call
+
+fn Engine.call_text(mut e: Engine, g: Ground, k: u32) fails { Refused } {
+    let x = e.fx[k]
+    if e.handlers.throws && x.kind == E_CALL && e.throw_text(g, k)? { return }
+    if e.want & CALLS != 0 { e.mark_call(x.at) }
+    if x.kind == E_NAMED && (x.a == library(ir.idiom.TEXT) || x.a == library(ir.idiom.STRING_TEXT)) { e.text_text(g, x)?; return }
+    if x.kind == E_NAMED { e.named_text(g, x.a, x.first, x.count)?; return }
+    let v = e.vals[x.a]
+    if x.kind == E_LOCKED {
+        e.put(["atomic_fetch_add(", "atomic_fetch_sub(", "atomic_fetch_and(", "atomic_fetch_or(", "atomic_fetch_xor(", "atomic_exchange(", "atomic_compare_exchange("][x.floats])
+        // The type of the pointer says how many bytes. Not one to a `float`: then the old value would be made a whole number.
+        let at = e.in_program(g, v)
+        let t = e.fates[x.a].ty
+        let w = e.web_type(x.a)
+        let ty = T_RAW | log2(x.size)
+        if at != NONE && e.global(at, ty) & 0xf == ty & 0xf && kind_of(e.global(at, ty) & 0x7f) != T_REAL { e.put("&"); e.put_global(g, at) }
+        else if kind_of(w.0) == T_POINTER && w.1 != T_THING && w.1 & 0xf == ty & 0xf && kind_of(w.1 & 0x7f) != T_REAL { e.put_web(e.web(e.fates[x.a].var_)) }
+        else { e.put("("); e.put_type(ty); e.put(" *)"); if kind_of(t & 0x7f) == T_POINTER { e.text(g, x.a, P_UNARY)? } else if at != NONE { e.put("&"); e.put_global(g, at) } else { e.value(g, x.a, N_LOW, 8, P_UNARY)? } }
+        e.put(", ")
+        if x.first != 0 { e.value(g, x.first, N_LOW, x.size, P_PICK)?; e.put(", ") }
+        e.value(g, x.b, N_LOW, x.size, P_PICK)?
+        e.put(")")
+        return
+    }
+    // A fixed address outside of the program has no name: `call 0x10`.
+    if v.op == V_CONST && v.number() >= e.base && v.number() - e.base < 0x8000_0000 { e.put_function(g, (v.number() - e.base).to_u32()) }
+    else if e.typed && v.op == V_LOAD && e.fates[x.a].var_ == NONE && e.leaves[x.a] != 0 && e.leads_to_code(g, e.leaves[x.a]) && e.kind_called(g, x) != 0 { e.put("(*"); let _ = e.told_place(g, v.a, T_POINTER | 3, P_UNARY); e.put(")") }
+    else if v.op == V_LOAD && e.fates[x.a].var_ == NONE {
+        let at = e.in_program(g, e.vals[v.a])
+        if at != NONE {
+            // An import that has a name is called by it.
+            let plain = e.global(at, T_CODE) == T_CODE
+            if plain && at >= g.known.from && at < g.known.to && g.name_of(at).len() > 0 { e.put_global(g, at); e.arguments(g, k, x)?; return }
+            e.put(if plain { "(*" } else { "(**(code **)&" })
+            e.put_global(g, at)
+        } else { e.put("(**(code **)"); e.value(g, v.a, N_LOW, 8, P_UNARY)? }
+        e.put(")")
+    } else if e.typed && { let to = e.shows(g, x.a); to != 0 && e.types.at(g, to).what == K_CODE } { e.put("(*"); e.text(g, x.a, P_UNARY)?; e.put(")") }
+    else { e.put("(*(code *)"); e.value(g, x.a, N_LOW, 8, P_UNARY)?; e.put(")") }
+    e.arguments(g, k, x)?
+}
+fn Engine.arguments(mut e: Engine, g: Ground, k: u32, x: Effect) fails { Refused } {
+    e.put("(")
+    let fewer = if e.told.any { e.told_fewer(x) } else { NONE }
+    for i in 0..x.count {
+        if i > 0 { e.put(", ") }
+        if i == fewer { e.put("/* beyond its prototype: */ ") }
+        e.argument_text(g, k, x, i)?
+        if i < 30 && (x.doubt >> i) & 1 != 0 { e.put(" /* maybe */") }
+    }
+    if x.doubt & MORE != 0 { e.put(if x.count > 0 { " /* maybe more */" } else { "/* maybe more */" }) }
+    e.put(")")
+}
+/// Argument number `i` of call `x`, which is effect `fx`.
+fn Engine.argument_text(mut e: Engine, g: Ground, fx: u32, x: Effect, i: u32) fails { Refused } {
+    let a = e.args[x.first + i]
+    // Nobody has set it, and the called function does not look at it.
+    if i < 32 && (x.unset >> i) & 1 != 0 { e.put("undefined"); return }
+    let size = e.vals[a].size
+    if e.is_const(a) && (e.heard.len() > 0 || e.typed) { let y = e.kind_wanted(g, fx, i); if e.put_named(g, y, e.vals[a].number(), P_PICK) || e.is_wide_text(g, y) && e.put_wide(g, e.vals[a]) { return } }
+    let real = i < 31 && (x.floats >> i) & 1 != 0
+    // C would convert the number where the prototype that somebody gave has another kind: what is passed are its bits.
+    if e.typed {
+        let y = e.kind_wanted(g, fx, i)
+        let want = if y != 0 { c_type(e.types.at(g, y)) } else { 0 }
+        if want != 0 && !is_lanes(want) && (kind_of(want) == T_REAL) != real {
+            // On the stack nothing says which kind it is, so there the prototype is right. In a register the machine code contradicts it.
+            if i < 4 || size_of(want) != size { e.put("/* not as its prototype: */ ") }
+            if !real && size_of(want) == size { e.real(g, a, size, P_PICK)?; return }
+            if real && kind_of(e.fates[a].ty & 0x7f) == T_REAL { e.as_bits(g, a)?; return }
+            if real { e.value(g, a, N_LOW, size, P_PICK)?; return }
+        }
+    }
+    if real { e.real(g, a, size, P_PICK)? }
+    else if kind_of(e.fates[a].ty & 0x7f) == T_POINTER { e.text(g, a, P_PICK)? }
+    else { e.value(g, a, N_LOW, size, P_PICK)? }
+}

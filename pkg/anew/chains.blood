@@ -1,0 +1,235 @@
+namespace anew
+
+// Comparisons of one value with constants that belong into one switch.
+//
+//   if (x < 5) { if (x == 1) A else if (x == 3) B else D } else if (x == 5) C else if (x == 900) E else D     becomes     switch (x) { case 1: A ... default: D }
+//
+// A region is a block with a condition, the root, and blocks behind it that do nothing but compare the same value and are entered only from the region. The way
+// through depends on that value alone, so where every value leads can be worked out: between two neighbouring constants nothing changes. If all but a few lead to
+// one place, that is the default, and the others are the cases. The rules and their numbers are those of pkg/structure/chains.blood.
+//
+// Where ways with values meet behind the region, one of its blocks stays as the arm that brings them; so this has to be done before `find_copies`.
+
+priv const MOST_BLOCKS: u64 = 64
+priv const MOST_LABELS: u64 = 64
+/// A stretch of values that lead to one case is written out if it is no longer than this.
+priv const LONGEST_RUN: u64 = 8
+
+/// Values from `from` on lead to `to`: the block that decides it, and which of its two ways that is.
+@derive(Copy)
+struct Run { from: u64, to: u32, by: u32, yes: bool }
+
+/// The value that condition `x` compares with constants, without a constant that is added to it; 0 if it is something else. A value alone is asked whether it is 0.
+priv fn Engine.compared(e: Engine, x: u32, depth: u32) -> u32 {
+    let v = e.vals[x]
+    if e.fates[x].var_ != NONE { return if v.size <= 8 && !e.fates[x].real { x } else { 0 } }
+    if depth > 4 { return 0 }
+    if v.op == V_LNOT { return e.compared(v.a, depth + 1) }
+    if v.op == V_EITHER || v.op == V_BOTH { let a = e.compared(v.a, depth + 1); return if a != 0 && e.compared(v.b, depth + 1) == a { a } else { 0 } }
+    if v.op < V_EQ || v.op > V_SLE { return 0 }
+    let a = if e.is_const(v.a) { v.b } else { v.a }
+    if e.is_const(a) || !e.is_const(v.a) && !e.is_const(v.b) || e.vals[a].size > 8 { return 0 }
+    let y = e.vals[a]
+    let z = if y.op == V_ADD && e.is_const(y.b) && e.fates[a].var_ == NONE { y.a } else { a }
+    // A byte that was made wider is that byte.
+    if e.vals[z].op == V_ZEXT && e.fates[z].var_ == NONE { e.vals[z].a } else { z }
+}
+/// What `x` is if `of` has the value `k`. Only for what `compared` takes.
+@overflow(wrap)
+priv fn Engine.answer(e: Engine, x: u32, of: u32, k: u64) -> u64 {
+    if x == of { return k }
+    let v = e.vals[x]
+    if v.op == V_CONST { return v.number() & ones(v.size) }
+    let a = e.answer(v.a, of, k)
+    if v.op == V_ZEXT { return a }
+    if v.op == V_LNOT { return if a == 0 { 1 } else { 0 } }
+    let b = e.answer(v.b, of, k)
+    if v.op == V_ADD { return (a + b) & ones(v.size) }
+    let size = std.num.max(e.vals[v.a].size, e.vals[v.b].size)
+    let yes = match v.op {
+        V_EITHER => a != 0 || b != 0,
+        V_BOTH => a != 0 && b != 0,
+        V_EQ => a == b,
+        V_NE => a != b,
+        V_LT => a < b,
+        V_LE => a <= b,
+        V_SLT => wide_of(a, size) < wide_of(b, size),
+        _ => wide_of(a, size) <= wide_of(b, size),
+    }
+    if yes { 1 } else { 0 }
+}
+/// Note where the answer may change: at each constant and behind it, and where numbers begin again.
+@overflow(wrap)
+priv fn Engine.note_turns(mut e: Engine, x: u32) {
+    let v = e.vals[x]
+    if e.fates[x].var_ != NONE { e.turns_at.push(0); e.turns_at.push(1); return }
+    if v.op == V_LNOT { e.note_turns(v.a); return }
+    if v.op == V_EITHER || v.op == V_BOTH { e.note_turns(v.a); e.note_turns(v.b); return }
+    let a = if e.is_const(v.a) { v.b } else { v.a }
+    let c = if e.is_const(v.a) { v.a } else { v.b }
+    let y = e.vals[a]
+    let mask = ones(y.size)
+    let add = if y.op == V_ADD && e.is_const(y.b) && e.fates[a].var_ == NONE { e.vals[y.b].number() } else { 0 }
+    let k = e.vals[c].number()
+    for z in [k, k + 1, 0u64, (mask >> 1) + 1] { e.turns_at.push((z - add) & mask) }
+}
+/// Whether nothing may stand in block `t` but a condition, and one comes to it only by one way.
+@inline
+priv fn Engine.is_bare(e: Engine, t: u32) -> bool { e.blocks[t].preds == 1 && e.blocks[t].cond != NONE && e.blocks[t].named == 0 && e.last_done(t) == NONE }
+/// Whether block `t` does nothing but compare `of`, and one comes to it only by one way.
+priv fn Engine.only_compares(e: Engine, t: u32, of: u32) -> bool {
+    e.is_bare(t) && e.blocks[t].on != e.blocks[t].to && !e.blocks[t].gone && !e.blocks[t].head && e.compared(e.conds[e.blocks[t].cond].a, 0) == of
+}
+/// The comparisons that begin with block `b` become a switch, if they are one.
+priv fn Engine.make_switch(mut e: Engine, b: u32) {
+    let of = e.compared(e.conds[e.blocks[b].cond].a, 0)
+    if of == 0 { return }
+    // Two more at least.
+    if !e.only_compares(e.blocks[b].on, of) && !e.only_compares(e.blocks[b].to, of) { return }
+    if e.fates[of].var_ == NONE && e.has_call(of) { return }
+    e.todo.clear()
+    e.todo.push(b)
+    let i: u64 = 0
+    while i < e.todo.len() {
+        let q = e.todo[i]
+        for t in [e.blocks[q].on, e.blocks[q].to] { if e.todo.len() < MOST_BLOCKS && t > b && e.only_compares(t, of) { e.todo.push(t) } }
+        i += 1
+    }
+    if e.todo.len() < 3 { return }
+    e.turns_at.clear()
+    for k in 0..e.todo.len() { let x = e.conds[e.blocks[e.todo[k]].cond].a; e.note_turns(x) }
+    // The first stretch begins with 0, also if another number turns only behind that: `x + 2 <= 5` is true from -2 on, over 0, to 3.
+    e.turns_at.push(0)
+    e.turns_at.sort()
+    // Where only a wider number would turn.
+    while e.turns_at[e.turns_at.len() - 1] > ones(e.vals[of].size) { let _ = e.turns_at.try_pop() }
+    e.turns_at.dedup()
+    // The default is where the most values go.
+    let mask = ones(e.vals[of].size)
+    let n = e.turns_at.len()
+    let rest: u64 = 0
+    let most: u64 = 0
+    e.runs.clear()
+    for i in 0..n {
+        let r = e.leads_where(of, e.turns_at[i])
+        let wide = (if i + 1 < n { e.turns_at[i + 1] - 1 } else { mask }) - e.turns_at[i]
+        if i == 0 || wide > most { most = wide; rest = i }
+        e.runs.push(r)
+    }
+    if most < 2 * LONGEST_RUN { return }
+    let other = e.runs[rest]
+    // What leaves the loop would need a goto out of the switch.
+    let h = e.blocks[b].ring
+    let labels: u64 = 0
+    e.group.clear()
+    for i in 0..n {
+        let r = e.runs[i]
+        if r.to == b || h != NONE && r.to != h && !e.is_in_ring(r.to, h) && !e.blocks[r.to].split && !e.is_end(r.to) { return }
+        if r.to == other.to { continue }
+        let wide = (if i + 1 < n { e.turns_at[i + 1] - 1 } else { mask }) - r.from
+        labels += wide + 1
+        if wide >= LONGEST_RUN || labels > MOST_LABELS { return }
+        if !e.group.contains(r.to) { e.group.push(r.to) }
+    }
+    // Two cases are an `if` with an `else if`.
+    if e.group.len() < 2 || labels < 3 { return }
+    // Each place has to get the same from everybody in the region, and needs an arm if it gets anything.
+    for i in 0..n { let r = e.runs[i]; for j in 0..i { let q = e.runs[j]; if q.to == r.to { if !e.same_ways(r.to, e.way_of(q), e.way_of(r)) { return }; break } } }
+    e.group.push(other.to)
+    let arms: Vec<u32> = std.mem.take(mut e.arms)
+    arms.clear()
+    let good = e.find_arms(mut arms)
+    if good { e.write_switch(b, of, other.to, arms) }
+    e.arms = move arms
+}
+priv fn Engine.way_of(e: Engine, r: Run) -> u32 { if r.yes { e.blocks[r.by].to_way } else { e.blocks[r.by].on_way } }
+/// Where the value `k` leads to from the region in `todo`.
+priv fn Engine.leads_where(e: Engine, of: u32, k: u64) -> Run {
+    let at = e.todo[0]
+    loop {
+        let l = e.blocks[at]
+        let yes = e.answer(e.conds[l.cond].a, of, k) != 0
+        let t = if yes { l.to } else { l.on }
+        if t == e.todo[0] || !e.todo.contains(t) { return Run { from: k, to: t, by: at, yes } }
+        at = t
+    }
+    Run { from: k, to: NONE, by: at, yes: false }
+}
+/// For each place in `group` the block of the region that brings the values there, or `NONE` if nothing meets there. False if there are too few.
+priv fn Engine.find_arms(e: Engine, mut arms: Vec<u32>) -> bool {
+    for t in e.group {
+        if e.blocks[t].phis == 0 && !e.blocks[t].split { arms.push(NONE); continue }
+        let found = NONE
+        for r in e.runs { if r.to == t && r.by != e.todo[0] && !arms.contains(r.by) { found = r.by; break } }
+        if found == NONE { return false }
+        arms.push(found)
+    }
+    true
+}
+priv fn Engine.write_switch(mut e: Engine, b: u32, of: u32, other: u32, arms: Vec<u32>) {
+    let size = e.vals[of].size
+    let x = e.fx[e.blocks[b].end - 1]
+    // Everybody in the region goes, but for the arms.
+    for k in 1..e.todo.len() { e.blocks[e.todo[k]].gone = true }
+    for i in 0..arms.len() {
+        let p = arms[i]
+        if p == NONE { continue }
+        let l = e.blocks[p]
+        e.blocks[p].gone = false
+        if l.on != e.group[i] { e.blocks[p].on = l.to; e.blocks[p].on_way = l.to_way }
+        e.blocks[p].to = NONE
+        e.blocks[p].cond = NONE
+    }
+    // Who came to a place through some block of the region comes by the switch now, and has not passed that block.
+    for x in b + 1..e.blocks[b].last + 1 { let d = e.blocks[x].idom; if d != b && e.blocks[x].idom > b && e.todo.contains(d) { e.blocks[x].idom = b } }
+    let from = std.num.max(e.ways.len(), e.cases.len())
+    while e.ways.len() < from { e.ways.push(NONE) }
+    while e.cases.len() < from { e.cases.push(NONE) }
+    while e.labels_of.len() < from { e.labels_of.push(0) }
+    let last = arms.len() - 1
+    for i in 0..last { let t = if arms[i] != NONE { arms[i] } else { e.group[i] }; e.ways.push(t) }
+    let n = e.runs.len()
+    let mask = ones(size)
+    for i in 0..n {
+        let r = e.runs[i]
+        if r.to == other { continue }
+        let end = if i + 1 < n { e.runs[i + 1].from - 1 } else { mask }
+        let t = e.ways[from + (e.group.index_of(r.to) ?? 0)]
+        for k in r.from..end { e.cases.push(t); e.labels_of.push(k) }
+        e.cases.push(t)
+        e.labels_of.push(end)
+    }
+    let entries = e.cases.len() - from
+    // Somebody may read them side by side.
+    while e.ways.len() < e.cases.len() { e.ways.push(NONE) }
+    let zero = e.zero_of(size)
+    e.fx.push(Effect { kind: E_SWITCH, size, a: of, b: zero, first: of, at: x.at })
+    let l = e.blocks[b]
+    l.cond = NONE
+    l.on = NONE
+    l.to = NONE
+    l.more = from.to_u32()
+    l.mores = last.to_u32()
+    l.entries = entries.to_u32()
+    l.sparse = true
+    l.switch_ = e.fx.len().to_u32() - 1
+    l.from_table = b
+    l.other = if arms[last] != NONE { arms[last] } else { other }
+    l.other_way = 0
+    e.blocks[b] = l
+}
+/// The number 0 of `size` bytes: `switch_text` takes it off each label.
+priv fn Engine.zero_of(mut e: Engine, size: u8) -> u32 {
+    e.vals.push(Value { op: V_CONST, size })
+    // There may be records of a larger function behind those of this one.
+    while e.fates.len() < e.vals.len() { e.fates.push(Fate {}) }
+    let k = e.vals.len() - 1
+    e.fates[k] = Fate {}
+    k.to_u32()
+}
+
+fn Engine.find_chains(mut e: Engine) {
+    e.labels_of.clear()
+    if e.blocks.len() < 5 { return }
+    for b in 0..e.blocks.len().to_u32() { if e.blocks[b].cond != NONE && !e.blocks[b].gone && (e.is_bare(e.blocks[b].on) || e.is_bare(e.blocks[b].to)) && e.blocks[b].on != e.blocks[b].to { e.make_switch(b) } }
+}

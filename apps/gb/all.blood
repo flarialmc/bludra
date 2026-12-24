@@ -1,0 +1,360 @@
+namespace gb
+
+// Decompiling the whole program into a file, and checking it.
+
+fn owner_of(db: program.Db, config: u64, s: program.Stamp) -> store.Owner { store.Owner { config, base: db.image.base, size: s.size, a: s.a, b: s.b } }
+
+/// What C must have been made by. `ghidra` is the folder that has the library of types.
+fn config_of(a: query.Args, ghidra: Option<str>, db: program.Db) -> u64 needs { std.sys.Fs, std.sys.Env, image.Pages } fails { query.Stop } {
+    let r = recipe_of(a)?
+    batch.config_with(batch.config(r, a.has("fake"), a.number("faults", 0)?) ^ batch.library_stamp(r, ghidra, db)?, pdb_identity(a)?)
+}
+
+/// Whether a PDB belongs to the program.
+fn has_pdb(a: query.Args) -> bool fails { query.Stop } { pdb_identity(a)? != 0 }
+/// How the C is to be made. Every command asks here.
+fn recipe_of(a: query.Args) -> batch.Recipe fails { query.Stop } { let r = batch.Recipe.of(a.has("exact"), a.get("options"), a.get("engine"), has_pdb(a)?)?; if a.has("source") { r.source = true }; r }
+
+/// The file for C made this way: `code` for Ghidra's, `code-better` for what users get who say nothing, which is made again when the list of
+/// accepted improvements changes, and one of its own for each other recipe.
+fn code_file(a: query.Args, folder: str) -> str fails { query.Stop } {
+    let r = recipe_of(a)?.text()
+    // C with knowledge is another set, which never takes the place of C without.
+    let k = "${if a.has("known") { "-known" } else { "" }}${if pdb_identity(a)? != 0 { "-pdb" } else { "" }}"
+    if r.is_empty() { "$folder/code$k" } else if !a.has("options") && !r.contains("source") && r == batch.Recipe.usual(has_pdb(a)?).text() { "$folder/code$k-better" } else { "$folder/code$k-${query.hex(std.hash.xxh64(r, 0) >> 32)}" }
+}
+
+fn limits_of(a: query.Args) -> batch.Limits needs { std.tasks.Tasks } fails { query.Stop } {
+    let l = batch.Limits { jobs: a.number("jobs", std.tasks.Tasks.width())?, seconds: a.number("time", 60)?, megabytes: a.number("memory", 2048)? }
+    if l.jobs == 0 || l.jobs > 1024 || l.seconds == 0 || l.megabytes < 16 || l.megabytes > 1 << 20 { fail query.Stop { code: query.USAGE, why: "--jobs is 1 to 1024, --time at least 1 second, --memory at least 16 MB" } }
+    l
+}
+
+/// Take the next chunk from a pool, from the engine that was asked for.
+fn next_chunk(mut q: batch.Pool, fake: bool, db: program.Db, mut w: batch.World, p: batch.Plan, old: store.Book, mut chunk: std.bytes.Bytes) -> bool needs { batch.Sys, std.sys.Fs } fails { query.Stop } {
+    if fake { q.next<batch.Fake>(db, mut w, p, old, mut chunk)? } else { q.next<batch.Both>(db, mut w, p, old, mut chunk)? }
+}
+
+fn bad(e: std.sys.IoError, path: str) -> query.Stop { query.Stop { code: query.FILE, why: "$path: ${e.kind.message()}" } }
+
+fn decompile_all(a: query.Args, db: program.Db, mut w: batch.World, owner: store.Owner, path: str, mut o: query.Out) needs { batch.Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { query.Stop } {
+    let t0 = std.perf.now_ns()
+    let limits = limits_of(a)?
+    if a.has("whole") {
+        for x in ["memory", "jobs", "from", "retry", "in", "limit", "alone"] { if a.has(x) { fail query.Stop { code: query.USAGE, why: "--whole and --$x do not go together: it does the functions that are cut short, one after the other, with ${batch.WHOLE_MB} MB" } } }
+        limits = limits.for_whole()
+        // Nothing is thrown away here: what is made whole goes to what is there.
+        let there = false
+        if std.sys.Fs.exists(path) ?? false { let m = map(path)?; there = book_of(m.view_of(), owner).finished; let _ = try m.close() }
+        if !there { fail query.Stop { code: query.NOTHING, why: "no C is stored that is finished and made by this gb in this way. Run gb all with the same options first" } }
+    }
+    // C of another version of gb or of the program is of no use. Whoever reads it keeps it until he is done.
+    if std.sys.Fs.exists(path) ?? false {
+        let m = map(path)?
+        let same = (try store.read_head(m.view_of())).ok() == .Some(owner)
+        let _ = try m.close()
+        if !same { std.sys.Fs.remove(path) catch { e => { fail bad(e, path) } } }
+    }
+    let file = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => { fail bad(e, path) } }
+    let r = try fill_file(a, db, mut w, limits, owner, path, file, t0, mut o)
+    let _ = try std.sys.Fs.close(move file)
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn fill_file(a: query.Args, db: program.Db, mut w: batch.World, limits: batch.Limits, owner: store.Owner, path: str, file: std.os.Fd, t0: u64, mut o: query.Out) needs { batch.Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { query.Stop } {
+    let fd = file.borrow().raw_fd()
+    if (try batch.Sys.flock(fd, 6)).is_err() { fail query.Stop { code: query.FILE, why: "another gb all is writing $path. Wait for it, or give this one another GB_DIR" } }
+    let end: u64 = 0
+    // Is there an index at its end already?
+    let finished = false
+    let have = store.Contents.new()
+    let m = map(path)?
+    // Its head was read before: what cannot be recovered is an empty file.
+    if (try store.read_head(m.view_of())).is_ok() { end = regain(m.view_of(), mut have); if end == m.view_of().len() { if (try store.Book.open(m.view_of())) is .Ok(b) { finished = b.finished } } }
+    let _ = try m.close()
+    let out = std.bytes.Bytes.new()
+    if end == 0 { store.write_head(owner, mut out); store.write_note(recipe_of(a)?.text(), mut out); append(file, 0, out, path)?; end = out.len() }
+    // Whatever stands behind the last good chunk is half a chunk. The file is never cut, because others may have it mapped.
+    let size = std.sys.Fs.size(file) catch { e => { fail bad(e, path) } }
+    if size > end { out.clear(); let n = store.write_gap(size - end, mut out); append(file, end + n - 8, [0, 0, 0, 0, 0, 0, 0, 0], path)?; append(file, end, out, path)?; end += n }
+    let wanted: Vec<u32> = []
+    let first: u64 = 0
+    let last = db.functions()
+    if a.get("in") is .Some(s) {
+        let r = query.range_of(s, "in")?
+        if !r.0.is_empty() { first = db.from(query.resolve(db, r.0)?) }
+        if !r.1.is_empty() { last = db.from(query.resolve(db, r.1)?) }
+    }
+    let most = a.number("limit", 0)?
+    let retry = a.has("retry")
+    let whole = a.has("whole")
+    if whole { wanted = cut_short(db, path)? }
+    for i in first..(if whole { first } else { last }) {
+        // Those that are done count too, so that a trial that was stopped ends at the same place.
+        if most > 0 && i - first == most { break }
+        let k = have.kind(db.function(i).rva)
+        if k is .None || (retry && (store.is_failure(k ?? 0) || k == .Some(store.LAST))) || w.known.is_old(db.function(i).rva) { wanted.push(i.to_u32()) }
+    }
+    let before = have.len()
+    // Before the first chunk: whatever comes behind it was made with the log up to there.
+    let judged_again = !w.known.is_none() && (!wanted.is_empty() || w.known.shaken)
+    if judged_again { out.clear(); store.write_note(w.known.line, mut out); store.write_note(w.known.judged, mut out); append(file, end, out, path)?; end += out.len() }
+    let maps: Vec<str> = []
+    if a.get("from") is .Some(f) { if a.has("known") { fail query.Stop { code: query.USAGE, why: "--from and --known do not go together: names belong to one program" } }; maps.push(f) }
+    let p = if a.has("alone") { batch.alone(db, wanted) } else { batch.grouped(db, w, wanted) }
+    let t1 = std.perf.now_ns()
+    let tally = batch.Tally {}
+    if !wanted.is_empty() {
+        if maps.is_empty() {
+            let r = try work_through(a, db, mut w, p, store.Book.none(), limits, path, file, mut end, mut have)
+            // The others are still good.
+            if r is .Err(_) && whole { out.clear(); have.finish(end, mut out); append(file, end, out, path)? }
+            match r { .Ok(t) => { tally = t }, .Err(e) => { fail e.clone() } }
+        } else {
+            let om = map(maps[0])?
+            let r = try from_old(a, db, mut w, p, om.view_of(), maps[0], limits, path, file, mut end, mut have)
+            let _ = try om.close()
+            match r { .Ok(t) => tally = t, .Err(e) => { fail e.clone() } }
+        }
+    }
+    let t2 = std.perf.now_ns()
+    out.clear()
+    if !finished || !wanted.is_empty() || judged_again { have.finish(end, mut out); append(file, end, out, path)?; end += out.len() }
+    std.sys.Fs.sync(file, .Ordered) catch { e => { fail bad(e, path) } }
+    let kinds: [u64; 16] = [0; 16]
+    for i in 0..db.functions() { if have.kind(db.function(i).rva) is .Some(k) { kinds[k & 15] += 1 } }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    let rows: Vec<(str, u64)> = [
+        ("functions", have.len()), ("new", have.len() - before), ("again", wanted.len() - std.num.min(wanted.len(), have.len() - before)), ("decompiled", kinds[store.TEXT]), ("repeats", kinds[store.LIKE] + kinds[store.WHOLE]), ("taken", kinds[store.TAKEN]), ("failed", have.failures),
+        ("failed_time", kinds[store.TIME]), ("failed_memory", kinds[store.MEMORY]), ("failed_crash", kinds[store.CRASH]), ("failed_error", kinds[store.ERROR]),
+        ("milliseconds", ms), ("of_that_planning", (t1 - t0) / 1_000_000), ("of_that_finishing", (std.perf.now_ns() - t2) / 1_000_000), ("per_second", wanted.len() * 1000 / std.num.max(ms, 1)), ("processor_seconds", tally.cpu_ns / 1_000_000_000),
+        ("workers", tally.workers), ("worker_memory_mb", (tally.memory_kb / 1024).to_u64()), ("file_mb", end >> 20),
+    ]
+    if w.env.options.better.whole || w.has_types() { rows.push(("incomplete", kinds[store.LAST])) }
+    // Those that only the types cost something: what each says is a mistake in them, or in what reads them.
+    if w.has_types() && !w.known.is_none() { rows.push(("adopted", w.adopted().len())); rows.push(("adopted_twice", w.adopted().twice)) }
+    if w.has_types() { rows.push(("without_types", if kinds[store.LAST] == 0 { 0 } else { count_untyped(db, path)? })) }
+    if !w.grounds.is_empty() {
+        rows.push(("new_engine", kinds[store.NEW]))
+        // Of this run: why the port had to do the others.
+        let order: Vec<u64> = []
+        for i in 1..way.WHYS { if tally.whys[i] > 0 { order.push(i) } }
+        order.sort_by { x, y => tally.whys[y].cmp(tally.whys[x]) }
+        for i in order { rows.push(("refused, ${batch.why_name(i.to_u8())}", tally.whys[i])) }
+    }
+    tally.broke.sort_by { x, y => y.count.cmp(x.count) }
+    for x in tally.broke { rows.push((x.said(db.image.base), x.count)) }
+    if !(o.form is .Text) { o.row() }
+    for (k, v) in rows { if !(o.form is .Text) { o.number(k, v) } else { o.buf.push_str("$k $v\n") } }
+    if !(o.form is .Text) { o.end()? }
+    flush(mut o)?
+    if kinds[store.LAST] > 0 && o.form is .Text {
+        let n = cut_short(db, path)?.len()
+        if n > 0 { std.sys.Stdio.eprintln("gb: $n functions are cut short because they took too much. gb all --whole, with the same options, makes whole what gets whole with ${batch.WHOLE_MB} MB, one after the other") }
+    }
+    if have.failures > 0 { fail query.Stop { code: query.FAILED, why: "${have.failures} functions could not be decompiled. gb fn --failed lists them" } }
+}
+
+fn regain(d: [u8], mut have: store.Contents) -> u64 {
+    let x = store.recover(d) catch { store.BadStore { .. } => return 0 }
+    have = move x.0
+    x.1
+}
+
+fn append(file: std.os.Fd, at: u64, d: [u8], path: str) needs { std.sys.Fs } fails { query.Stop } {
+    let done: u64 = 0
+    while done < d.len() { done += std.sys.Fs.write_at(file, at + done, d[done..]) catch { e => { fail bad(e, path) } } }
+}
+
+fn from_old(a: query.Args, db: program.Db, mut w: batch.World, p: batch.Plan, d: [u8], name: str, limits: batch.Limits, path: str, file: std.os.Fd, mut end: u64, mut have: store.Contents) -> batch.Tally needs { batch.Sys, std.sys.Fs, std.sys.Stdio } fails { query.Stop } {
+    let b = store.Book.open(d) catch { store.BadStore { why } => { fail query.Stop { code: query.FILE, why: "$name: $why" } } }
+    if b.owner.config != w.config || b.owner.base != db.image.base { fail query.Stop { code: query.FILE, why: "$name was made by another version of gb or for another image base. Run gb all without --from" } }
+    work_through(a, db, mut w, p, b, limits, path, file, mut end, mut have)?
+}
+
+fn work_through(a: query.Args, db: program.Db, mut w: batch.World, p: batch.Plan, old: store.Book, limits: batch.Limits, path: str, file: std.os.Fd, mut end: u64, mut have: store.Contents) -> batch.Tally needs { batch.Sys, std.sys.Fs, std.sys.Stdio } fails { query.Stop } {
+    let q = batch.Pool.new(db, limits, false)?
+    let chunk = std.bytes.Bytes.new()
+    let fake = a.has("fake")
+    let progress = a.has("progress")
+    let start = std.perf.now_ns()
+    let said = start
+    let total = p.members.len() + have.len() - 0
+    while next_chunk(mut q, fake, db, mut w, p, old, mut chunk)? {
+        if progress && std.perf.now_ns() - said > 10_000_000_000 {
+            said = std.perf.now_ns()
+            std.sys.Stdio.eprintln("${have.len()} of $total functions, ${have.failures} failed, ${(said - start) / 1_000_000_000} s")
+        }
+        if chunk.is_empty() { continue }
+        append(file, end, chunk, path)?
+        let .Some(f) = store.front(chunk, 0, false) else { fail query.Stop { code: query.FAILED, why: "a worker sent something that is no chunk" } }
+        have.add(chunk, f, end)
+        end += chunk.len()
+    }
+    q.tally
+}
+
+/// The stored C of this program, if there is some of this version of gb. The caller keeps the file mapped.
+fn book_of(d: [u8], owner: store.Owner) -> store.Book from { d } {
+    if (try store.read_head(d)).ok() != .Some(owner) { return store.Book.none() }
+    store.Book.open(d) catch { store.BadStore { .. } => store.Book.none() }
+}
+
+/// The functions of a file that were cut short and may get whole: `batch.may_get_whole`.
+fn cut_short(db: program.Db, path: str) -> Vec<u32> needs { std.sys.Fs } fails { query.Stop } {
+    let m = map(path)?
+    let v: Vec<u32> = []
+    {
+        let books = store.Book.open(m.view_of()) catch { store.BadStore { .. } => store.Book.none() }
+        let o = store.Opened.new()
+        let text = std.bytes.Bytes.new()
+        for i in 0..db.functions() {
+            let .Some(f) = books.find(db.function(i).rva) else { continue }
+            if f.1 != store.LAST { continue }
+            text.clear()
+            if (try books.text(f.0, mut o, mut text)).is_ok() && batch.may_get_whole(text) { v.push(i.to_u32()) }
+        }
+    }
+    let _ = try m.close()
+    v
+}
+
+/// One function that was cut short once more, with `batch.WHOLE_MB`: the chunk that has it, or nothing if that brought no C.
+fn make_whole(a: query.Args, db: program.Db, mut w: batch.World, i: u32) -> Option<(std.bytes.Bytes, u64, u8)> needs { batch.Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { query.Stop } {
+    let rva = db.function(i.to_u64()).rva
+    let p = batch.alone(db, [i])
+    let q = batch.Pool.new(db, limits_of(a)?.for_whole(), true)?
+    let chunk = std.bytes.Bytes.new()
+    let r: Option<(std.bytes.Bytes, u64, u8)> = .None
+    while next_chunk(mut q, a.has("fake"), db, mut w, p, store.Book.none(), mut chunk)? {
+        let .Some(x) = store.front(chunk, 0, false) else { continue }
+        for k in 0..x.count { let g = x.function(chunk, k); if g.0 == rva && !store.is_failure(g.1) { r = .Some((chunk.clone(), k, g.1)) } }
+    }
+    r
+}
+
+/// Put it behind what is stored, so that nobody waits for it again. If another gb is writing there, or the C there is by another one, it stays out: nothing is lost
+/// but the time to make it once more.
+fn keep_whole(owner: store.Owner, path: str, chunk: [u8]) needs { batch.Sys, std.sys.Fs } fails { query.Stop } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate) catch { _ => { return } }
+    let r = try {
+        if (try batch.Sys.flock(file.borrow().raw_fd(), 6)).is_ok() {
+            let have = store.Contents.new()
+            let end: u64 = 0
+            let m = map(path)?
+            let whole = m.view_of().len()
+            if book_of(m.view_of(), owner).finished { end = regain(m.view_of(), mut have) }
+            let _ = try m.close()
+            if end != 0 && end == whole {
+                if store.front(chunk, 0, false) is .Some(f) {
+                    let out = std.bytes.Bytes.new()
+                    append(file, end, chunk, path)?
+                    have.add(chunk, f, end)
+                    have.finish(end + chunk.len(), mut out)
+                    append(file, end + chunk.len(), out, path)?
+                    std.sys.Fs.sync(file, .Ordered) catch { e => { fail bad(e, path) } }
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Fs.close(move file)
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// How many functions of a file have C without types, because with them they failed.
+fn count_untyped(db: program.Db, path: str) -> u64 needs { std.sys.Fs } fails { query.Stop } {
+    let m = map(path)?
+    let n: u64 = 0
+    {
+        let books = store.Book.open(m.view_of()) catch { store.BadStore { .. } => store.Book.none() }
+        let o = store.Opened.new()
+        let text = std.bytes.Bytes.new()
+        for i in 0..db.functions() {
+            let .Some(f) = books.find(db.function(i).rva) else { continue }
+            if f.1 != store.LAST { continue }
+            text.clear()
+            if (try books.text(f.0, mut o, mut text)).is_ok() && std.bytes.find(text, 0, std.num.min(text.len(), 64), std.bytes.of_str(batch.WITHOUT_TYPES)) == 0 { n += 1 }
+        }
+    }
+    let _ = try m.close()
+    n
+}
+
+fn has_all(v: Vec<str>, some: Vec<str>) -> bool { for x in some { if !v.contains(x) { return false } }; true }
+/// Decompile stored functions again, each by itself, and compare.
+fn check(a: query.Args, db: program.Db, mut w: batch.World, books: store.Book, mut o: query.Out) needs { batch.Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { query.Stop } {
+    if books.is_empty() { fail query.Stop { code: query.NOTHING, why: query.NO_STORE } }
+    if a.has("file") {
+        let whole: u64 = if books.finished { 1 } else { 0 }
+        let n = books.check() catch { store.BadStore { why } => { fail query.Stop { code: query.FILE, why: "the stored C is $why. Delete it and run gb all again" } } }
+        if !(o.form is .Text) { o.row(); o.number("chunks", n); o.number("functions", books.functions); o.end()? } else { o.buf.push_str("chunks $n\nfunctions ${books.functions}\nfinished $whole\n") }
+        return
+    }
+    let all: Vec<u32> = []
+    for i in 0..books.functions {
+        let f = books.function(i)
+        if store.is_failure(f.2) || f.2 == store.STALE || f.2 == store.LAST || w.known.is_old(f.0) || ((f.2 == store.TEXT || f.2 == store.NEW) && !a.has("every")) { continue }
+        let k = db.at(f.0)
+        if k != program.NONE { all.push(k) }
+    }
+    let n = if a.has("every") { all.len() } else if a.words.is_empty() { 1000 } else { query.number(a.words[0], "N")? }
+    // The first n of a shuffled list, in order of address. Who names a seed gets them in the order of the shuffled list too: each worker then has done others
+    // before a function than when it was stored, and in each seed others, so that what one leaves behind for the next shows.
+    let state = a.number("seed", 1)?
+    let mixed = a.has("seed")
+    n = std.num.min(n, all.len())
+    if n < all.len() || mixed {
+        for i in 0..n { state = std.hash.mix64(state.wrapping_add(0x9e3779b97f4a7c15)); let j = i + state % (all.len() - i); let x = all[i]; all[i] = all[j]; all[j] = x }
+        all.truncate(n)
+        if !mixed { all.sort() }
+    }
+    let chunk = std.bytes.Bytes.new()
+    let fresh = store.Opened.new()
+    let kept = store.Opened.new()
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    let same: u64 = 0
+    let failed: u64 = 0
+    let different: Vec<u32> = []
+    // Of the variables that somebody can name: how many are there, how many are not in the store, and how many lead elsewhere there. One that
+    // was taken from another function may have fewer other places.
+    let (variables, less, wrong): (u64, u64, u64) = (0, 0, 0)
+    // Those that are whole in the store and were made with `gb all --whole` are cut short in the first round.
+    let again: Vec<u32> = []
+    for round in 0..2 {
+        if round == 1 && again.is_empty() { break }
+        let p = if round == 1 { batch.alone(db, again) } else if mixed { batch.in_order(db, all) } else { batch.alone(db, all) }
+        let q = batch.Pool.new(db, if round == 1 { limits_of(a)?.for_whole() } else { limits_of(a)? }, false)?
+        while next_chunk(mut q, a.has("fake"), db, mut w, p, store.Book.none(), mut chunk)? {
+            let .Some(f) = store.front(chunk, 0, true) else { continue }
+            fresh.open(chunk, f) catch { store.Damaged {} => { fail query.Stop { code: query.FAILED, why: "a worker sent a damaged chunk" } } }
+            for i in 0..f.count {
+                let g = f.function(chunk, i)
+                if store.is_failure(g.1) { failed += 1; continue }
+                x.clear()
+                y.clear()
+                let ok = try { fresh.text(i, mut x)?; true } catch { store.Damaged {} => false }
+                if ok && round == 0 && g.1 == store.LAST && batch.may_get_whole(x) { again.push(db.at(g.0)); continue }
+                ok = ok && try { if books.find(g.0) is .Some(s) { books.text(s.0, mut kept, mut y)? }; true } catch { store.Damaged {} => false }
+                if ok && x.view_of() == y.view_of() { same += 1 } else { different.push(g.0); continue }
+                let stored = if books.find(g.0) is .Some(s) { books.more(s.0, mut kept) ?? [] } else { [] }
+                let now = know.read_variables(fresh.more(i), 0)
+                let had = know.read_variables(stored, 0)
+                for v in now {
+                    variables += 1
+                    let found: u8 = 0
+                    let there = ""
+                    for u in had { if u.name == v.name { found = if u.part == v.part && u.size == v.size && has_all(v.also, u.also) { 2 } else { there = "${u.part} ${std.text.join(u.also, ",")}"; 1 } } }
+                    if found == 0 { less += 1 } else if found == 1 { wrong += 1; if wrong <= 5 { std.sys.Stdio.eprintln("${query.hex(g.0.to_u64())}: ${v.name} is ${v.part} ${std.text.join(v.also, ",")}; in the store $there") } }
+                }
+            }
+            // The next chunk is at the same place, but is another one.
+            fresh.close()
+        }
+    }
+    different.sort()
+    if !(o.form is .Text) { o.row(); o.number("checked", same + different.len()); o.number("different", different.len()); o.number("failed", failed); o.number("variables", variables); o.number("variables_missing", less); o.number("variables_wrong", wrong); o.end()? } else { o.buf.push_str("checked ${same + different.len()}\ndifferent ${different.len()}\nfailed $failed\nvariables $variables\nvariables_missing $less\nvariables_wrong $wrong\n") }
+    for r in different { o.row(); o.address("address", db.image.base + r.to_u64()); o.end()? }
+    flush(mut o)?
+    if different.len() + failed > 0 { fail query.Stop { code: query.FAILED, why: "" } }
+}

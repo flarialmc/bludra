@@ -1,0 +1,201 @@
+namespace parts
+
+// Values whose upper bytes are left over from something else: docs/status/packed.md. Not in the original.
+//
+//   mov dl, 5            f(CONCAT71((unkint7)(p >> 8), 5))         Ghidra
+//   call f               f(5)
+//
+// A compiler that writes only the low bytes of a register and then passes it on, or returns it, passes a value of that size: what is above
+// them is not defined for the receiver. But the program can also change one field of a small structure that it passes in a register. So the rest
+// counts as left over only if the old value of the register was something of its own: a pointer or a number that somebody has computed or used as
+// one. If all that happens to the old value is that a part of it is replaced, the two belong together and stay visible.
+//
+// Where arguments are passed on the stack it is certain: these bytes belong to the called function, so after a call nothing of the old ones is left.
+//
+// The value is followed forward through copies. All its uses must be ones that take what they get: arguments of calls, the result of
+// the function, and ops that read no more than the low bytes. An argument whose size is known is filled up with zeros.
+
+/// Pass on only what was written. Gives how many values became smaller.
+pub fn narrow_values(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let n: i32 = 0
+    w.found.clear()
+    // Each round runs all of the main loop again. Two do.
+    if w.rounds >= MOST_ROUNDS { return 0 }
+    let op = fd.begin_op_alive()
+    while op != ir.NONE {
+        if fd.ops[op].code == ir.opc.PIECE { w.found.push(op) }
+        op = fd.next_in_state(op)
+    }
+    for i in 0..w.found.len() {
+        let x = w.found[i]
+        if fd.ops[x].is_dead() { continue }
+        let sure = is_left_over(fd, env, x, 6)
+        if !sure && !is_from_wider(fd, x) { continue }
+        if w.narrow(mut fd, x, sure)? { n += 1 }
+    }
+    if n > 0 { w.rounds += 1 }
+    n
+}
+priv const MOST_ROUNDS: i32 = 3
+/// Whether the upper input of a PIECE is what an unrelated value has left there.
+priv fn is_left_over(fd: ir.Fd, env: ir.Env, op: u32, depth: i32) -> bool {
+    let lo = fd.vars[fd.input(op, 1)]
+    let low = lo.size
+    let hi = fd.input(op, 0)
+    if fd.vars[fd.ops[op].out].size > 16 { return false }
+    // Arithmetic of single floats leaves the rest of its register alone.
+    let real = lo.is_written() && fd.ops[lo.def].code >= ir.opc.FLOAT_ADD && fd.ops[lo.def].code <= ir.opc.FLOAT_ROUND && fd.ops[lo.def].code != ir.opc.FLOAT_TRUNC && (low == 4 || low == 8)
+    let v = fd.vars[hi]
+    if v.is_constant() { return real && v.equals(fd, 0) }
+    if !v.is_written() { return false }
+    let stack = env.arch.machine.stack
+    if v.space == stack && fd.vars[fd.ops[op].out].space == stack && is_behind_call(fd, hi, 4) { return true }
+    let from = v.def
+    if fd.ops[from].code == ir.opc.INT_ZEXT && fd.vars[fd.input(from, 0)].is_written() { from = fd.vars[fd.input(from, 0)].def }
+    // What a call has left in a register.
+    if fd.ops[from].code == ir.opc.INDIRECT && fd.ops[from].is_indirect_creation() { return true }
+    if fd.ops[from].code != ir.opc.SUBPIECE || fd.vars[fd.input(from, 1)].off(fd) != low.to_u64() { return false }
+    let old = fd.input(from, 0)
+    real || is_number(fd, env, old, depth)
+}
+/// Whether the upper input of a PIECE comes from a value of 8 bytes of which the upper 4 are in use too. Who takes less than 8 bytes of the PIECE does not
+/// take that value with another first byte: it has another size.
+priv fn is_from_wider(fd: ir.Fd, op: u32) -> bool {
+    let v = fd.vars[fd.input(op, 0)]
+    let low = fd.vars[fd.input(op, 1)].size
+    if fd.vars[fd.ops[op].out].size != 8 || low >= 4 || !v.is_written() || fd.ops[v.def].code != ir.opc.SUBPIECE || fd.vars[fd.input(v.def, 1)].off(fd) != low.to_u64() { return false }
+    let old = fd.vars[fd.input(v.def, 0)]
+    old.size == 8 && fd.mask_meets(fd.input(v.def, 0), 0xffff_ffff_0000_0000) && !(old.is_written() && fd.ops[old.def].is_call())
+}
+/// Whether a value is what a call has left at a place on the stack, on every way.
+priv fn is_behind_call(fd: ir.Fd, vn: u32, depth: i32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() || depth == 0 || v.is_addr_tied() { return false }
+    match fd.ops[v.def].code {
+        ir.opc.INDIRECT => {
+            let by = fd.vars[fd.input(v.def, 1)]
+            if fd.space_kind(by.space) != ir.sk.IOP { return false }
+            let c = fd.ops[by.off(fd).to_u32()].code
+            c == ir.opc.CALL || c == ir.opc.CALLIND
+        }
+        ir.opc.MULTIEQUAL => { for i in 0..fd.num_input(v.def) { if !is_behind_call(fd, fd.input(v.def, i), depth - 1) { return false } }; true }
+        _ => false,
+    }
+}
+/// Whether a value is a number or a pointer for sure, because of how it is made or used.
+priv fn is_number(fd: ir.Fd, env: ir.Env, vn: u32, depth: i32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_constant() { return true }
+    let meta = fd.types.at(fd.ty(vn)).meta
+    if meta == types.TYPE_PTR || meta == types.TYPE_BOOL { return true }
+    if v.is_written() {
+        let o = fd.ops[v.def]
+        match o.code {
+            ir.opc.COPY | ir.opc.INDIRECT => if depth > 0 && is_number(fd, env, fd.input(v.def, 0), depth - 1) { return true },
+            ir.opc.PIECE => { return depth > 0 && is_left_over(fd, env, v.def, depth - 1) }
+            // On every way: one number and one small structure are none.
+            ir.opc.MULTIEQUAL => if depth > 3 {
+                let all = true
+                for i in 0..fd.num_input(v.def) { let x = fd.input(v.def, i); if x != vn && !is_number(fd, env, x, depth - 3) { all = false } }
+                if all { return true }
+            },
+            ir.opc.LOAD | ir.opc.CALL | ir.opc.CALLIND | ir.opc.CALLOTHER | ir.opc.SUBPIECE | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_ZEXT | ir.opc.INT_LEFT | ir.opc.INT_RIGHT => {}
+            _ => { return true }
+        }
+    }
+    let left: i32 = 30
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE && left > 0 {
+        left -= 1
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        match fd.ops[op].code {
+            ir.opc.INT_ADD | ir.opc.INT_SUB | ir.opc.INT_MULT | ir.opc.PTRADD | ir.opc.PTRSUB | ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_SEXT | ir.opc.LOAD => { return true }
+            ir.opc.STORE => if fd.input(op, 1) == vn { return true },
+            ir.opc.CALLIND => if fd.input(op, 0) == vn { return true },
+            _ => {}
+        }
+    }
+    false
+}
+/// Give all that take the output of `piece` only its lower part. False if somebody needs more, or nobody passes it on, or if not `sure` and somebody takes
+/// all of it.
+priv fn Work.narrow(mut w: Work, mut fd: ir.Fd, piece: u32, sure: bool) -> bool fails { ir.Lowlevel } {
+    let low = fd.vars[fd.input(piece, 1)].size
+    w.values.clear()
+    w.uses.clear()
+    w.also(mut fd, fd.ops[piece].out)
+    let good = true
+    let returns = false
+    let i: u64 = 0
+    while i < w.values.len() && good {
+        let vn = w.values[i]
+        i += 1
+        if w.values.len() > MANY { good = false }
+        // A place in memory has all its bytes for whoever has the address.
+        if fd.vars[vn].is_addr_tied() || fd.vars[vn].is_type_lock() { good = false }
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE && good {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            match fd.ops[op].code {
+                ir.opc.COPY | ir.opc.MULTIEQUAL => w.also(mut fd, fd.ops[op].out),
+                ir.opc.INDIRECT => { if fd.input(op, 0) == vn { w.also(mut fd, fd.ops[op].out) } }
+                ir.opc.CALL | ir.opc.CALLIND => {
+                    let c = fd.get_call_specs(op)
+                    if c == ir.NONE || fd.input(op, 0) == vn { good = false } else { w.uses.push((op, vn)) }
+                }
+                ir.opc.RETURN => { returns = true }
+                ir.opc.SUBPIECE => { if fd.vars[fd.input(op, 1)].equals(fd, 0) { if fd.vars[fd.ops[op].out].size > low { w.also(mut fd, fd.ops[op].out) } } else if fd.vars[fd.input(op, 1)].off(fd) + fd.vars[fd.ops[op].out].size.to_u64() > low.to_u64() { good = false } }
+                // A move of 32 bits: the low bytes go on as they are.
+                ir.opc.INT_ZEXT => w.also(mut fd, fd.ops[op].out),
+                ir.opc.INT_AND => {
+                    let k = fd.vars[fd.input(op, 1)]
+                    if !k.is_constant() { good = false }
+                    else if k.off(fd) & ~num.mask(low) != 0 { if k.off(fd) & num.mask(low) == num.mask(low) { w.also(mut fd, fd.ops[op].out) } else { good = false } }
+                }
+                _ => { good = false }
+            }
+        }
+    }
+    for vn in w.values { fd.clear_mark(vn) }
+    let whole = fd.vars[fd.ops[piece].out].size
+    if !sure { if returns { good = false }; for i in 0..w.uses.len() { if fd.vars[w.uses[i].1].size >= whole { good = false } } }
+    if !good || (w.uses.len() == 0 && !returns) || (returns && fd.proto.output_locked()) { return false }
+    for i in 0..w.uses.len() {
+        let (op, vn) = w.uses[i]
+        let c = fd.get_call_specs(op)
+        for slot in 1..fd.num_input(op) { if fd.input(op, slot) == vn { cut_input(mut fd, op, slot, low, fd.calls[c].proto.input_locked())? } }
+    }
+    if returns {
+        let op = fd.begin_op_code(ir.opc.RETURN)
+        while op != ir.NONE {
+            if !fd.ops[op].is_dead() && fd.num_input(op) > 1 && fd.vars[fd.input(op, 1)].size > low { cut_input(mut fd, op, 1, low, false)? }
+            op = fd.next_op_code(op)
+        }
+    }
+    true
+}
+/// An op reads only the low bytes of an input from now on. If `keep` the input stays as big as it was, with zeros above.
+priv fn cut_input(mut fd: ir.Fd, op: u32, slot: u64, size: u32, keep: bool) fails { ir.Lowlevel } {
+    let vn = fd.input(op, slot)
+    let v = fd.vars[vn]
+    let whole = v.size
+    if whole <= size { return }
+    if v.is_constant() { fd.op_set_input(op, fd.new_constant(if keep { whole } else { size }, v.off(fd) & num.mask(size)), slot)?; return }
+    let cut = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+    let out = fd.new_unique_out(size, cut)?
+    fd.op_set_input(cut, vn, 0)?
+    fd.op_set_input(cut, fd.new_constant(4, 0), 1)?
+    fd.op_insert_before(cut, op)
+    if keep {
+        let ext = fd.new_op(1, fd.op_addr(op))
+        fd.op_set_opcode(ext, ir.opc.INT_ZEXT)
+        let wide = fd.new_unique_out(whole, ext)?
+        fd.op_set_input(ext, out, 0)?
+        fd.op_insert_before(ext, op)
+        out = wide
+    }
+    fd.op_set_input(op, out, slot)?
+}

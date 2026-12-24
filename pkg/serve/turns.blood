@@ -1,0 +1,133 @@
+namespace serve
+
+// Whose dear question is next. One person who asks much, or has several agents that do, must not make others wait for all of it: whoever waits is asked in turn,
+// by person and not by question, and who has used less time comes first. Within a person their tokens take turns.
+//
+// A question that has begun is not interrupted. When it takes over a second and another person waits, or another agent of the same one, their question begins beside it in a process that is there
+// for this only (`spare_lane`), and the system divides the processor between the two.
+
+/// How far somebody can fall behind others by what they have used, in ns: then their turn comes again, however much it was.
+const DEBT: u64 = 3_000_000_000
+/// After this time a running question no longer keeps others out, in ns.
+const LONG: u64 = 1_000_000_000
+/// Processes for the questions of others beside long ones, so many that three agents with endless ones do not keep out a fourth. They are started when one is needed and end after a minute without work.
+const SPARE: u64 = 3
+
+/// `used` is time on a scale of its own, on which everybody who waits goes forward together; `now` is how many of theirs are being answered.
+@derive(Copy)
+struct Share { used: u64 = 0, now: u64 = 0 }
+
+/// Of a token: when it last had its turn, and how many of its questions are being answered.
+@derive(Copy)
+struct Turn { last: u64 = 0, now: u64 = 0 }
+
+struct Turns { people: Map<str, Share>, tokens: Map<str, Turn>, floor: u64 = 0, n: u64 = 0 }
+
+fn Turns.new() -> Turns { Turns { people: Map.new(), tokens: Map.new() } }
+
+/// Somebody has a question. Who comes back has not saved up anything while they were away.
+fn Turns.join(mut t: Turns, login: str) { let s = t.people.lookup(login) ?? Share {}; s.used = std.num.max(s.used, t.floor); t.people.insert(login.clone(), s) }
+
+/// Which of those that wait is next: login and token of each, in the order in which they came. With `others` only a token that has no question being answered.
+fn Turns.next(t: Turns, waiting: [(str, str)], others: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let key = (0u64, 0u64, 0u64)
+    for i in 0..waiting.len() {
+        let s = t.people.lookup(waiting[i].0) ?? Share { used: t.floor }
+        let token = t.tokens.lookup(waiting[i].1) ?? Turn {}
+        if others && token.now > 0 { continue }
+        let k = (s.now, s.used, token.last)
+        // Two people who have used the same: who came first, with all of theirs.
+        if best is .Some(b) { if waiting[b].0 == waiting[i].0 { if k.2 >= key.2 { continue } } else if k.0 > key.0 || (k.0 == key.0 && k.1 >= key.1) { continue } }
+        best = .Some(i)
+        key = k
+    }
+    best
+}
+fn Turns.begin(mut t: Turns, login: str, who: str) {
+    let s = t.people.lookup(login) ?? Share { used: t.floor }
+    s.now += 1
+    t.floor = std.num.max(t.floor, s.used)
+    t.people.insert(login.clone(), s)
+    t.n += 1
+    t.tokens.insert(who.clone(), Turn { last: t.n, now: (t.tokens.lookup(who) ?? Turn {}).now + 1 })
+}
+/// It is answered, after so many ns. `idle` says that nobody waits any more.
+fn Turns.end(mut t: Turns, login: str, who: str, ns: u64, idle: bool) {
+    if t.tokens.lookup(who) is .Some(x) { t.tokens.insert(who.clone(), Turn { last: x.last, now: x.now - std.num.min(x.now, 1) }) }
+    let s = t.people.lookup(login) ?? return
+    s.now -= std.num.min(s.now, 1)
+    s.used = std.num.min(s.used + ns, t.floor + DEBT)
+    t.people.insert(login.clone(), s)
+    if !idle { return }
+    let busy = false
+    t.people.for_each { _, x => busy = busy || x.now > 0 }
+    // Everybody begins anew.
+    if !busy { t.people.clear(); t.tokens.clear(); t.floor = 0 }
+}
+
+struct Queue { rows: Vec<Late>, turns: Turns, running: Vec<(u64, u64)>, n: u64 }
+
+/// Dear questions that wait. The bell rings once for each, and whoever hears it takes the one whose turn it is.
+pub struct Line { q: std.sync.Mutex<Queue>, bell: std.sync.Channel<u8>, end: std.sync.WaitFlag, open: std.sync.Atomic<bool>, most: u64 }
+
+fn Line.new(most: u64) -> Line { Line { q: std.sync.Mutex.new<Queue>(Queue { rows: [], turns: Turns.new(), running: [], n: 0 }), bell: std.sync.Channel.new<u8>(most * 2 + 64), end: std.sync.WaitFlag.new(), open: std.sync.Atomic.new<bool>(true), most } }
+
+/// False if there is no room.
+fn Line.put(l: Line, x: Late) -> bool {
+    let ok = l.q.with { mut q =>
+        if q.rows.len() >= l.most { return false }
+        let y = x.clone()
+        for r in q.rows { if r.d.login == y.d.login { y.d.own += 1 } else { y.d.others += 1 } }
+        q.turns.join(y.d.login)
+        q.rows.push(move y)
+        true
+    }
+    if ok { let _ = l.bell.try_send(1) }
+    ok
+}
+
+/// The next one, and a number for `done`. A `spare` process takes one only if everything that is being answered has taken long, and only for a token
+/// that has nothing being answered.
+fn Line.take(l: Line, spare: bool) -> Option<(Late, u64)> {
+    l.q.with { mut q =>
+        if q.rows.is_empty() { return .None }
+        if spare { let now = std.perf.now_ns(); if q.running.is_empty() { return .None }; for r in q.running { if now - r.1 < LONG { return .None } } }
+        let who: Vec<(str, str)> = []
+        for r in q.rows { who.push((r.d.login.clone(), r.d.who.clone())) }
+        let .Some(k) = q.turns.next(who, spare) else { return .None }
+        let .Ok(x) = (try q.rows.remove(k)) else { return .None }
+        q.turns.begin(x.d.login, x.d.who)
+        q.n += 1
+        q.running.push((q.n, std.perf.now_ns()))
+        .Some((move x, q.n))
+    }
+}
+fn Line.done(l: Line, n: u64, login: str, who: str) {
+    l.q.with { mut q =>
+        for k in 0..q.running.len() { if q.running[k].0 == n { let ns = std.perf.now_ns() - q.running[k].1; let _ = try q.running.remove(k); let idle = q.rows.is_empty(); q.turns.end(login, who, ns, idle); break } }
+    }
+}
+fn Line.is_quiet(l: Line) -> bool { l.q.with { mut q => q.running.is_empty() } }
+
+/// No more come. What is left is given back.
+fn Line.close(l: Line) { l.open.store(false, .Release); l.bell.close(); l.end.notify_all() }
+fn Line.drop(move l: Line) -> Vec<Late> {
+    let Line { q, bell, end, .. } = move l
+    bell.close_drain { move x => { let _ = x } }
+    end.close()
+    let Queue { rows, .. } = std.sync.Mutex.into_inner(move q)
+    rows
+}
+
+fn waited(d: Dear, ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10} s behind others: when it came, ${d.own} of ${d.login} and ${d.others} of other people were waiting" }
+/// Nobody waits as long as this for an answer that may take long itself.
+fn too_long(d: Dear, ns: u64) -> Reply { Reply.wrong(503, "this waited ${waited(d, ns)}. That is too long. People take turns, so ask fewer at once, or later") }
+
+/// How long it waited and behind how many, for whoever wonders. In a field of the answer when it is worth a word, and in its text when it was long.
+fn say_wait(d: Dear, ns: u64, mut r: Reply) {
+    if ns < 100_000_000 { return }
+    let say = waited(d, ns)
+    r.fields.push(("Gbd-Waited", say.clone()))
+    if ns >= 2_000_000_000 && r.status == 200 && r.kind == TEXT { r.body.push_str("# this waited $say. People take turns\n") }
+}

@@ -1,0 +1,137 @@
+namespace flow
+
+// The actions `start` and `switchnorm`, and what makes and unmakes the partial function for tables.
+
+/// The pipeline, as far as this package needs it.
+pub trait Simplify {
+    /// Run the action group `jumptable` on a partial copy of a function, whose raw p-code is in basic blocks. The text of the
+    /// LowlevelError if one stops it.
+    fn simplify(mut s: Self, mut fd: ir.Fd, env: ir.Env) -> Option<str>
+}
+
+/// All that `startProcessing` does: follow flow from the entry, make basic blocks and set up what heritage needs. The pipeline is
+/// called for functions with indirect jumps.
+pub fn start<S: Simplify>(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) -> i32 fails { ir.Lowlevel } {
+    if (fd.flags & ir.ff.PROCESSING_STARTED) != 0 { fail low("Function processing already started") }
+    fd.flags |= ir.ff.PROCESSING_STARTED
+    if (fd.proto.flags & proto.IS_INLINE) != 0 { fd.warning_header("This is an inlined function") }
+    clear_unlocked(mut fd)?
+    if fd.num_ops() == 0 { follow_flow(mut fd, env, mut w, mut s)? } else {
+        if (fd.flags & ir.ff.BLOCKS_GENERATED) == 0 { fail low("Function loaded for inlining") }
+    }
+    fd.structure_reset()?
+    fd.sort_call_specs()
+    build_heritage_info(mut fd)
+    for s in 0..fd.overrides.delays.len() { if fd.overrides.delays[s] >= 0 { fd.set_dead_code_delay(s.to_u32(), fd.overrides.delays[s])? } }
+    // What a handler reads is found later than what the function writes for it, through registers that were saved on the stack.
+    if w.throws.on { let s = env.arch.machine.stack; if fd.heritage.info[s].dead_delay < PATIENCE { fd.set_dead_code_delay(s, PATIENCE)? } }
+    0
+}
+priv const PATIENCE: i32 = 2
+/// `Funcdata::followFlow`, on a function without ops.
+fn follow_flow<S: Simplify>(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) fails { ir.Lowlevel } {
+    // Their spaces are those of the language.
+    if w.tools.language != env.arch.id { w.spare.clear() }
+    w.tools.prepare(env)?
+    w.tools.record = w.record
+    std.mem.swap(mut w.tools.reads, mut w.reads)
+    std.mem.swap(mut w.tools.code, mut w.code)
+    w.tools.reads.clear()
+    w.tools.code.clear()
+    w.tools.notes.clear()
+    w.twice = 0
+    w.ahead.on = false
+    w.ahead.off = false
+    let f = w.flows.try_pop() ?? Flow.new()
+    f.start(fd, env.options.flowoptions, if w.most > 0 && w.most < env.options.max_instructions { w.most } else { env.options.max_instructions })
+    f.expect(env, fd.addr)
+    if w.strict { f.be_strict(fd, env) } else { f.ends.strict = false }
+    let r = try {
+        f.follow(mut fd, env, mut w, mut s)?
+        while f.ends.doubts.len() > 0 && f.settle_doubts(mut fd, env)? { f.go_on(mut fd, env, mut w, mut s)? }
+        if env.options.better.try_blocks { f.follow_handlers(mut fd, env, mut w, mut s)? } else { w.throws.on = false }
+        if env.options.better.unwinding { f.tell_unwinds(mut fd, env, mut w)? }
+        fd.size = f.size()
+        f.build(mut fd, env, mut w)?
+        fd.flags |= ir.ff.BLOCKS_GENERATED
+        for j in 0..fd.jumps.len() { f.switch_over(mut fd, j, w.raw.to, w.lean)? }
+    }
+    if (f.flags & UNIMPLEMENTED_PRESENT) != 0 { fd.flags |= ir.ff.UNIMPLEMENTED_PRESENT }
+    if (f.flags & BADDATA_PRESENT) != 0 { fd.flags |= ir.ff.BADDATA_PRESENT }
+    std.mem.swap(mut w.tools.reads, mut w.reads)
+    std.mem.swap(mut w.tools.code, mut w.code)
+    w.flows.push(move f)
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+}
+/// `Heritage::buildInfoList`.
+priv fn build_heritage_info(mut fd: ir.Fd) {
+    if fd.heritage.info.len() > 0 { return }
+    for i in 0..fd.spaces.len() {
+        let s = fd.spaces[i]
+        let on = s.name.len() > 0 && (s.flags & ir.sf.HERITAGED) != 0
+        fd.heritage.info.push(ir.SpaceInfo { on, delay: s.delay, dead_delay: s.dead_delay, placeholders: on && s.kind == ir.sk.SPACEBASE })
+    }
+}
+/// Forget what an earlier analysis found out about symbols and the prototype.
+priv fn clear_unlocked(mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    if s != ir.NONE { fd.syms.clear_unlocked(fd.base, mut fd.types, s) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }; fd.refresh_params() }
+    fd.proto.clear_unlocked_output(mut fd.types)
+}
+
+/// The constructor of Funcdata for the copy that tables are searched in. The result is for `leave_copy`, the destructor.
+fn begin_partial(mut part: ir.Fd, mut fd: ir.Fd, env: ir.Env, name: str) -> u32 fails { ir.Lowlevel } {
+    part.name = name.clone()
+    part.addr = fd.addr
+    part.unique_next = ANALYSIS
+    // Dividing registers into lanes changes this.
+    part.min_laned = if env.arch.lanes.len() == 0 { 0xffff_ffff } else { env.arch.lanes[0].0.to_u32() }
+    part.store.kind = .Symbols
+    part.store.scope = (0x57AB12CDu64 << 32) | (fd.addr.offset & 0xffff_ffff)
+    fd.lend_program(mut part)
+    part.proto.reset(env.arch, mut part.types, env.arch.default_model)
+    part.set_effects(env)
+    let r = try part.syms.enter_copy(part.base, part.store.scope, name, env.arch.machine.stack)
+    if r is .Ok(_) { part.reset_local_window(env) }
+    fd.lend_program(mut part)
+    match r { .Ok(mine) => mine, .Err(e) => fail low(e.why) }
+}
+/// Where the decompiler's own temporaries start: `Translate::ANALYSIS`.
+priv const ANALYSIS: u32 = 0x1000_0000
+
+/// Work out what each case of each switch is, once the function is in SSA form: `ActionSwitchNorm`.
+pub fn switchnorm(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.tools.record = w.record
+    let count: i32 = 0
+    for j in 0..fd.jumps.len() {
+        // The table is taken out while it changes the function. What stays is enough for functions of `ir`.
+        let t = std.mem.replace(mut fd.jumps[j], ir.Jump {})
+        fd.jumps[j].op = t.op
+        fd.jumps[j].addr = t.addr
+        let r = try normalize_switch(mut t, mut fd, env, mut w, mut count)
+        fd.jumps[j] = move t
+        if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    }
+    count
+}
+priv fn normalize_switch(mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut count: i32) fails { ir.Lowlevel } {
+    if t.labels.is_empty() {
+        match_model(mut t, mut fd, env, mut w)?
+        recover_labels(mut t, mut fd, env, mut w)?
+        fold_normalization(mut t, mut fd)?
+        fd.note_state()
+        count += 1
+    }
+    let m = std.mem.replace(mut t.model, ir.JumpModel {})
+    let r = try fold_guards(mut m, mut t, mut fd)
+    t.model = move m
+    match r {
+        .Ok(changed) => if changed { fd.clear_graph(fd.structure); count += 1 },
+        .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    }
+}
+
+/// `start` without a pipeline, for tools/oracle/pass. Indirect jumps are taken for calls. tools/oracle/flow compares all of it.
+pub struct NoPipeline {}
+impl Simplify for NoPipeline { fn simplify(mut s: Self, mut fd: ir.Fd, env: ir.Env) -> Option<str> { let _ = s; let _ = fd.flags; let _ = env.options.flowoptions; .Some("there is no pipeline") } }
+pub fn start_alone(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } { let s = NoPipeline {}; start(mut fd, env, mut w, mut s)? }

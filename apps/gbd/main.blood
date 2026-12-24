@@ -1,0 +1,250 @@
+namespace gbd
+
+// The database server. docs/API.md says what it answers, docs/DEPLOY.md how it is run.
+
+const HELP: str = """
+gbd serve DATA [--listen ADDRESS:PORT]... [--front FILE --trust USER_ID] [--name NAME]... [--local FILE] [--copies FILE] [--ram] [--first] [--run FOLDER] [--LIMIT N]...
+    Answer questions about the programs in DATA/programs. --listen is 127.0.0.1:7788 unless given, and takes only tokens.
+    --front is the file of a Unix socket for `tailscale serve`, whose word for who asks is taken: only processes of USER_ID (0, root) may
+    connect to it. A number is a port at 127.0.0.1 instead. --name is a name under which the server is reached, such as gb.tail1234.ts.net. --ram keeps everything in memory.
+    --local FILE is a socket for programs on this machine, which need a token as at a port. --first lets lookups go before everything else that runs here; the unit has to allow it.
+    What is known is in DATA/know.log. --people is a folder for that log, `access` and `tokens` instead of DATA: what people wrote stays there, whatever build
+    of gbd answers and wherever its programs are (docs/DEPLOY.md, Updating). --run is a folder for files that nobody has to keep, DATA/run unless given; one in memory is best.
+    --cores N: how many processors a search may use, 1 unless given, whatever the machine has. With 1 there is one process for lookups and
+    one for everything dear, so no more than two ever work, and a third while somebody runs a script. It never decompiles.
+    --cage SOCKET: scripts are run behind it, by another user (docs/DEPLOY.md). Without it they run as this one, in the same cage.
+    --scripts 0 turns scripts off. Otherwise whoever has the right `run` may have one at a time, each in a caged process of its own.
+    What may be written, in KB: --day-person 8000 and --day-token 4000 in 24 hours, --most-log 1000000 for the whole log.
+    Limits: quick slow long waiting seconds long-seconds script-seconds at-once slow-at-once connections mcp
+    GB_GHIDRA is the folder of Ghidra 12.2. SIGTERM ends it after open questions; SIGHUP looks for changes at once.
+gbd add DATA ID FOLDER [--link] [--people FOLDER]
+    Put a finished program in place at once: FOLDER has program.exe, index and the C, as `gb all` makes them, and text and marks
+    from `gbd prepare`; and *.know and *.types, if there are any.
+    Nothing is worked out here, only checked. --link gives the files a second name instead of copying them: then nobody may write into them.
+    ID belongs to one executable: another one is refused if ID is here already, or if the log in the folder of --people (DATA unless given) has it.
+gbd prepare FOLDER
+    Make or renew FOLDER/text, which searches read, and FOLDER/marks for questions by structure. For a machine with processors to spare; BLOOD_THREADS=N limits it.
+gbd remove DATA ID
+gbd check DATA [--people FOLDER]
+    Would this version read everything that is there? Changes nothing, and can run beside a server.
+gbd token add DATA OWNER [--write] [--run] [--watch] [--days N] [--label TEXT]      prints the token, once
+gbd token list DATA
+gbd token remove DATA TOKEN_ID
+"""
+
+struct Stop { code: u8, why: str }
+
+fn wrong(move why: str) -> Stop { Stop { code: 2, why: move why } }
+fn file(e: std.sys.IoError) -> Stop { Stop { code: 3, why: "${e.path}: ${e.kind.message()}" } }
+
+/// What was given: words, and options with their values.
+struct Args { words: Vec<str>, options: Vec<(str, str)> }
+fn Args.get(a: Args, name: str) -> Option<str> { for o in a.options { if o.0 == name { return .Some(o.1.clone()) } }; .None }
+fn Args.has(a: Args, name: str) -> bool { a.get(name) is .Some(_) }
+fn Args.number(a: Args, name: str, usual: u64, least: u64, most: u64) -> u64 fails { Stop } {
+    let .Some(s) = a.get(name) else { return usual }
+    let v = std.num.parse_u64(s) catch { _ => { fail wrong("--$name wants a number, not `$s`") } }
+    if v < least || v > most { fail wrong("--$name is from $least to $most") }
+    v
+}
+
+const FLAGS: str = " ram first write watch link "
+const VALUES: str = " listen front trust name run cores quick slow long waiting seconds long-seconds script-seconds scripts at-once slow-at-once connections mcp days label cage people day-person day-token most-log near local variables copies "
+
+fn read_args(v: Vec<str>) -> Args fails { Stop } {
+    let a = Args { words: [], options: [] }
+    let i: u64 = 0
+    while i < v.len() {
+        let w = v[i].clone()
+        i += 1
+        if !w.starts_with("--") { a.words.push(w); continue }
+        let name = w[2..].clone()
+        // `--run` is a folder for `serve`, and the right to run scripts for a token.
+        if FLAGS.contains(" $name ") || (name == "run" && a.words.len() > 0 && a.words[0] == "token") { a.options.push((name, "")); continue }
+        if !VALUES.contains(" $name ") { fail wrong("there is no --$name. gbd --help says what there is") }
+        if i == v.len() { fail wrong("--$name wants a value") }
+        a.options.push((name, v[i].clone()))
+        i += 1
+    }
+    a
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    if argv.is_empty() || argv.contains("--help") || argv.contains("-h") { let _ = try std.sys.Stdio.write_out(HELP); return if argv.is_empty() { 2 } else { 0 } }
+    let r = provide { std.tasks.PoolTasks, serve.Sys, guest.Cage } { try start(argv) }
+    if r is .Err(e) { std.sys.Stdio.eprintln("gbd: ${e.why}"); return e.code }
+    0
+}
+
+fn start(argv: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, serve.Sys, guest.Cage } fails { Stop } {
+    let a = read_args(argv)?
+    let n = a.words.len()
+    match a.words[0] {
+        // Started by `serve`, one for each lane.
+        "worker" if n == 1 || (n == 2 && a.words[1] == "dear") => { std.sys.Process.ignore_sigpipe(); let sla: Vec<sleigh.Sla> = [load_sla()?]; serve.work(sla, n == 2) }
+        // For files that nobody has opened yet.
+        "tryout" if n == 2 => { let sla: Vec<sleigh.Sla> = [load_sla()?]; serve.try_here(a.words[1], sla); say("${a.words[1]}: came to its end") }
+        // For one script, which nobody trusts.
+        "cage" if n == 3 && a.words[2] == "far" => { std.sys.Process.ignore_sigpipe(); serve.work_in_far_cage(std.num.parse_u64(a.words[1]) catch { _ => { fail wrong("cage SECONDS far") } }) }
+        "cage" if n == 2 => { std.sys.Process.ignore_sigpipe(); serve.work_in_cage(std.num.parse_u64(a.words[1]) catch { _ => { fail wrong("cage SECONDS") } }) }
+        // The one that has the log of what is known.
+        "desk" if n == 7 => { std.sys.Process.ignore_sigpipe(); let m: Vec<u64> = []; for i in 3..6 { m.push(std.num.parse_u64(a.words[i]) catch { _ => { fail wrong("desk LOG RUN PERSON TOKEN MOST any|new") } }) }; let sla: Vec<sleigh.Sla> = [load_sla()?]; serve.work_at_desk(a.words[1], a.words[2], serve.Allowed { person: m[0], token: m[1], most: m[2], any_variable: a.words[6] == "any" }, std.sys.Env.var("GB_GHIDRA"), move sla) catch { know.Refused { why, .. } => { fail Stop { code: 3, why } } } }
+        "serve" if n == 2 => serve_all(a)?
+        "prepare" if n == 2 => prepare(a.words[1])?
+        "add" if n == 4 => add(a.words[1], a.words[2], a.words[3], a.has("link"), a.get("people") ?? a.words[1].clone())?
+        "check" if n == 2 => check(a.words[1], a.get("people") ?? a.words[1].clone())?
+        "remove" if n == 3 => remove(a.words[1], a.words[2])?
+        "token" if n > 2 => tokens(a)?
+        _ => { fail wrong("this is no command, or it has too few or too many words. gbd --help says what there is") }
+    }
+}
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+/// Make the text of a program. The file is written under another name and then renamed, so whoever has the old one keeps it.
+fn prepare(folder: str) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    let exe = serve.FileMap.open("$folder/program.exe") catch { e => { fail file(e) } }
+    let index = serve.FileMap.open("$folder/index") catch { e => { fail file(e) } }
+    let c = serve.code_file(folder)
+    let code = serve.FileMap.open("$folder/$c") catch { e => { fail file(e) } }
+    let db = program.Db.open(exe.bytes(), index.bytes()) catch { program.BadIndex { why } => { fail Stop { code: 3, why: "$folder/index is $why. Make a new one with this version of gb: GB_DIR=FOLDER gb index -p FOLDER/program.exe" } }, pe.Bad { why } => { fail Stop { code: 3, why: "$folder/program.exe: $why" } } }
+    let book = store.Book.open(code.bytes()) catch { store.BadStore { why } => { fail Stop { code: 3, why: "$folder/$c is $why" } } }
+    if !book.finished { fail Stop { code: 3, why: "$folder/$c is not finished. Let gb all come to its end first" } }
+    let new_ = "$folder/text.new"
+    serve.write_texts(new_, db, book, serve.source_of(code.bytes(), index.bytes())) catch { std.sys.IoError { path, kind } => { let _ = try std.sys.Fs.remove(new_); fail Stop { code: 3, why: "$new_ $path: ${kind.message()}" } }, store.Damaged {} => { let _ = try std.sys.Fs.remove(new_); fail Stop { code: 3, why: "$folder/$c is damaged. gb check --file says where" } } }
+    std.sys.Fs.rename(new_, "$folder/text") catch { e => { fail file(e) } }
+    let marks = serve.make_marks(exe.bytes(), index.bytes(), "$folder/text", folder) catch { query.Stop { why, .. } => { fail Stop { code: 3, why: "$folder/marks: $why" } } }
+    std.sys.Fs.write_atomic("$folder/marks", marks) catch { e => { fail file(e) } }
+    if std.sys.Fs.exists("$folder/pdb.know") ?? false { for f in ["names", "pdb.members"] { if !(std.sys.Fs.exists("$folder/$f") ?? false) { say("$folder: there is a PDB, but no file `$f`: questions by name find less. gb index with the PDB makes it") } } }
+    let n = serve.unread(marks)
+    if n > 0 { say("$folder: $n functions have a place that find and scripts do not understand") }
+    if serve.has_no_lists(book) { say("ATTENTION: $folder: its C was made without a list of variables, so nobody can name any on the server. gb all --known LOG makes it with one, also with an empty log: --known -") }
+    let short: u64 = 0
+    for i in 0..book.functions { if book.function(i).2 == store.LAST { short += 1 } }
+    if short > 0 { say("$folder: $short functions are cut short or have no types. gb all --whole, with the options of gb all, makes whole what gets whole with more memory; then gbd prepare again") }
+    say("$folder: ${db.functions()} functions, C of ${book.functions - book.failures} from the file $c, which was made last")
+}
+
+fn copy(from: str, to: str) needs { std.sys.Host } fails { Stop } { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {}) catch { e => { fail file(e) } } }
+
+/// Put a program in place: a new folder in DATA/store, then the link in DATA/programs is changed in one step.
+fn add(data: str, id: str, from: str, link_: bool, people: str) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    // Without it nothing can be tried, and that would be said of the program.
+    let _ = load_sla()?
+    if !serve.good_id(id) { fail wrong("`$id` is no id. It has letters, digits, dots and dashes, such as 26.70") }
+    let .Some(sha) = serve.sha_of("$from/program.exe") else { fail Stop { code: 3, why: "$from has no file `program.exe` that can be read" } }
+    let same = serve.name_is_free("$data/programs", people, id, sha) catch { serve.BadProgram { why } => { fail Stop { code: 3, why } } }
+    if !same.is_empty() { std.sys.Stdio.eprintln("ATTENTION: $id is the same executable as ${std.text.join(same, " and ")}, which is here already. Both are answered for, and what is written about one goes for the other. To have it once: gbd remove DATA ${same[0]}") }
+    if !(std.sys.Fs.exists("$people/know.log") ?? false) { say("There is no log in $people, so nobody could look whether $id is the name of another executable there. With --people FOLDER it is looked at; the server does when it starts") }
+    let stamp = std.sys.Clock.wall().ns / 1_000_000_000
+    let folder = "$data/store/$id-$stamp"
+    for d in ["$data/programs", folder.clone()] { std.sys.Fs.make_dir_all(d) catch { e => { fail file(e) } } }
+    let r = try fill(from, "$data/store", "$id-$stamp", link_)
+    if r is .Err(e) { let _ = try std.sys.Fs.remove_tree(folder); fail e.clone() }
+    let old = (try std.sys.Fs.read_link("$data/programs/$id")).ok()
+    let link = "$data/programs/.$id.new"
+    let _ = try std.sys.Fs.remove(link)
+    std.sys.Fs.symlink("../store/$id-$stamp", link) catch { e => { fail file(e) } }
+    std.sys.Fs.rename(link, "$data/programs/$id") catch { e => { fail file(e) } }
+    // It has just been tried: the server need not do that again when it starts.
+    let passed = serve.Passed.read("$data/tried")
+    let good: Vec<(str, u64)> = []
+    for x in serve.look("$data/programs") ?? [] { let at = std.sys.Fs.resolve("$data/programs/${x.0}") ?? ""; if x.0 == id || passed.has(at, x.1) { good.push((at, x.1)) } }
+    for x in serve.look_matches("$data/matches") { if passed.has(x.0, x.1) { good.push((x.0.clone(), x.1)) } }
+    passed.keep(good)
+    say("$id is in $folder")
+    if old is .Some(o) { say("The one before is still in $data${if o.starts_with("../") { o[2..].clone() } else { " ($o)" }}. Remove that folder when the new one is good") }
+}
+
+fn fill(from: str, store_: str, name: str, link_: bool) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    if !(std.sys.Fs.exists("$from/text") ?? false) || !(std.sys.Fs.exists("$from/marks") ?? false) { fail Stop { code: 3, why: "$from has no file `text` or no file `marks`. gbd prepare $from makes them, on a machine with processors to spare: add only puts finished programs in place" } }
+    let all: Vec<str> = ["program.exe", "index", serve.code_file(from), "text", "marks"]
+    if std.sys.Fs.exists("$from/lines") ?? false { all.push("lines") }
+    for f in serve.know_files(from) { all.push(f.clone()) }
+    for f in serve.other_files(from) { all.push(f.clone()) }
+    for f in all {
+        if link_ { if !(provide { std.mem.Arena } { serve.link("$from/$f", "$store_/$name/$f") }) { fail Stop { code: 3, why: "$from/$f cannot have a second name in $store_: is it there, and on the same disk? Without --link it is copied" } } } else { copy("$from/$f", "$store_/$name/$f")? }
+    }
+    // Open it as the server will, which tries it first.
+    let why = serve.try_out("$store_/$name", environment(1))
+    if !why.is_empty() { fail Stop { code: 3, why } }
+    let g = serve.Generation.none().next(store_, [(name.clone(), 0u64)], [], false, []) catch { serve.BadProgram { why } => { fail Stop { code: 3, why } } }
+    if !g.notes.is_empty() { fail Stop { code: 3, why: g.notes[0].clone() } }
+}
+
+fn remove(data: str, id: str) needs { std.sys.Host } fails { Stop } {
+    if !serve.good_id(id) { fail wrong("`$id` is no id") }
+    std.sys.Fs.remove("$data/programs/$id") catch { e => { fail file(e) } }
+    say("$id is no longer answered for. Its files are still in $data/store")
+}
+
+fn check(data: str, people: str) needs { std.sys.Host, std.tasks.Tasks, serve.Sys } fails { Stop } {
+    // Without it nothing can be tried, and that would be said of the programs.
+    let _ = load_sla()?
+    let bad: u64 = 0
+    let found = serve.look("$data/programs") catch { e => { fail file(e) } }
+    let matches = serve.look_matches("$data/matches")
+    let broken: Vec<(str, str)> = []
+    for x in found { let why = serve.try_out(std.sys.Fs.resolve("$data/programs/${x.0}") ?? "$data/programs/${x.0}", environment(1)); if !why.is_empty() { broken.push((x.0.clone(), why)) } }
+    for x in matches { let why = serve.try_out(x.0, environment(1)); if !why.is_empty() { broken.push((x.0.clone(), why)) } }
+    let g = serve.Generation.none().next("$data/programs", found, matches, false, broken) catch { serve.BadProgram { why } => { fail Stop { code: 3, why } } }
+    for n in g.notes { say(n); bad += 1 }
+    for n in g.mixed() { say(n) }
+    say("${g.len()} programs of ${found.len()}")
+    let known = try read_access(people)
+    match known { .Ok(_) => say("access and tokens can be read"), .Err(e) => { say(e.why); bad += 1 } }
+    if std.sys.Fs.exists("$people/know.log") ?? false {
+        // Opened for reading only, a log ends where the damage begins, and nobody would hear of it. The beginning of a last group is none: a server may be writing it right now.
+        let all = std.sys.Fs.read("$people/know.log") catch { e => { fail file(e) } }
+        let s = know.scan(all) catch { know.BadLog { why } => { fail Stop { code: 3, why: "$people/know.log: $why" } } }
+        if s.damaged != know.NONE { fail Stop { code: 3, why: "$people/know.log is damaged at byte ${s.damaged} of ${all.len()}: only the ${s.records} records before it can be read. Take the last good copy: docs/DEPLOY.md, Backup" } }
+        let d = know.Desk.open("$people/know.log", false, 0) catch { know.Refused { why, .. } => { fail Stop { code: 3, why } } }
+        let n = d.lock.with { mut i => i.base.records() }
+        d.close()
+        say("$n records in know.log")
+    }
+    if bad > 0 { fail Stop { code: 3, why: "not everything can be used" } }
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { Stop } { if !(std.sys.Fs.exists(path) ?? false) { return "" }; let b = std.sys.Fs.read(path) catch { e => { fail file(e) } }; std.text.from_utf8_lossy(b) }
+
+fn tokens(a: Args) needs { std.sys.Host } fails { Stop } {
+    let path = "${a.words[2]}/tokens"
+    let old = read_or_empty(path)?
+    match a.words[1] {
+        "add" if a.words.len() == 4 => {
+            let days = a.number("days", 0, 0, 36500)?
+            let owner = a.words[3].clone()
+            let raw = std.sys.Random.bytes(36) catch { _ => { fail Stop { code: 3, why: "the system gives no random numbers" } } }
+            let token = serve.new_token(std.bytes.load_u32_le(raw, 0), raw.view_of()[4..])
+            let until = if days == 0 { 0 } else { std.sys.Clock.wall().ns / 1_000_000_000 + days.to_i64() * 86400 }
+            let line = serve.token_line(token, owner, serve.Rights { read: true, write: a.has("write"), run: a.has("run"), watch: a.has("watch") }, until, a.get("label") ?? "")
+            // Read it as the server will.
+            let _ = serve.Access.read("", line) catch { serve.BadAccess { .. } => { fail wrong("`$owner` is no login name of the tailnet, such as somebody@example.com") } }
+            write_private(path, "$old$line")?
+            say(token)
+        }
+        "list" if a.words.len() == 3 => for l in old.lines() { let w = l.split(" "); if w.len() >= 5 { say("${w[0]} ${w[2]} ${w[3]} ${if w[4] == "0" { "-" } else { w[4].clone() }} ${if w.len() > 5 { w[5].clone() } else { "-" }}") } }
+        "remove" if a.words.len() == 4 => {
+            let kept = ""
+            let gone = false
+            for l in old.lines() { if l.starts_with("${a.words[3]} ") { gone = true } else if !l.is_empty() { kept.push(l); kept.push("\n") } }
+            if !gone { fail Stop { code: 1, why: "no token has the id ${a.words[3]}. gbd token list shows them" } }
+            write_private(path, kept)?
+            say("removed")
+        }
+        _ => { fail wrong("gbd token add DATA OWNER, gbd token list DATA, or gbd token remove DATA ID") }
+    }
+}
+
+/// Only the owner can read it. Replaced as a whole.
+fn write_private(path: str, text: str) needs { std.sys.Host } fails { Stop } {
+    let tmp = "$path.new"
+    let _ = try std.sys.Fs.remove(tmp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600) catch { e => { fail file(e) } }
+    let r = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; std.sys.Fs.sync(fd, .Stable)? }
+    let _ = try std.sys.Fs.close(move fd)
+    if r is .Err(e) { fail file(e) }
+    std.sys.Fs.rename(tmp, path) catch { e => { fail file(e) } }
+}

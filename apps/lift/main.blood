@@ -1,0 +1,413 @@
+namespace lift
+
+// lift SLA EXE FIRST COUNT STRIDE MODE
+//
+// Decodes functions from a PE file's exception table. MODE is one of
+//   hash, text      what tools/oracle/oracle.cc prints for the original engine, to compare line by line
+//   time            only make p-code, with templates; the speed is on standard error
+//   warm            the same over the functions a second time, when every template is there
+//   general         the same without templates
+//   cold            the same with templates, forgotten after each function
+//   check           compare templates with the general engine on every instruction, and on variations of it with
+//                   other bytes in the places its template leaves open, at other addresses
+//   forms           print one instruction for each template: its bytes, and a mask of the bytes that are fixed
+
+@derive(Copy)
+struct Chunk { first: u64, count: u64 }
+
+struct Done { out: std.bytes.Bytes, insns: u64, ops: u64, bad: u64, unimpl: u64, tried: u64, wrong: u64, ns: u64, allocs: u64, usage: sleigh.Usage }
+
+@derive(Copy, Eq)
+enum Mode { Hash, Text, Time, Warm, General, Cold, Check, Forms }
+
+const PER_CHUNK: u64 = 64
+
+@overflow(wrap)
+fn fnv(d: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in d { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+fn push_hex(mut out: std.bytes.Bytes, v: u64) {
+    let sh: u64 = 60
+    while sh > 0 && v >> sh == 0 { sh -= 4 }
+    loop {
+        out.push_byte(std.enc.hex_digit_lower((v >> sh) & 15))
+        if sh == 0 { break }
+        sh -= 4
+    }
+}
+
+fn put_var(s: sleigh.Sla, v: sleigh.Var, mut canon: std.bytes.Bytes, mut out: std.bytes.Bytes, text: bool) {
+    canon.push_byte(v.space.to_u8())
+    canon.push_u64_le(v.offset)
+    canon.push_u32_le(v.size)
+    if text {
+        out.push_str(" (")
+        out.push_str(s.spaces[v.space].name)
+        out.push_str(",0x")
+        push_hex(mut out, v.offset)
+        out.push_byte(',')
+        out.push_u64(v.size.to_u64())
+        out.push_byte(')')
+    }
+}
+
+fn put_pcode(s: sleigh.Sla, p: sleigh.Pcode, mut canon: std.bytes.Bytes, mut out: std.bytes.Bytes, text: bool) {
+    for op in p.ops {
+        if text { out.push_str("  "); out.push_u64(op.code.to_u64()) }
+        canon.push_byte(op.code)
+        canon.push_byte(op.outs)
+        if op.outs != 0 {
+            put_var(s, p.vars[op.first], mut canon, mut out, text)
+            if text { out.push_str(" =") }
+        }
+        canon.push_byte(op.ins.to_u8())
+        let first = op.first + op.outs.to_u32()
+        for i in 0..op.ins.to_u32() { put_var(s, p.vars[first + i], mut canon, mut out, text) }
+        if text { out.push_byte('\n') }
+    }
+}
+
+/// The 16 bytes at `rva` as little-endian words. `flat` is the file offset of `rva` when all of them are stored there.
+@inline
+fn fetch(image: pe.Image, exe: [u8], rva: u64, flat: Option<u64>) -> (u64, u64) {
+    if flat is .Some(at) { return (std.bytes.load_u64_le(exe, at), std.bytes.load_u64_le(exe, at + 8)) }
+    let w = image.window(exe, rva)
+    (w.0.swap_bytes(), w.1.swap_bytes())
+}
+
+/// File offset of `from`, if the bytes up to `to` and 16 more are in the same section.
+fn flat_range(image: pe.Image, exe: [u8], from: u64, to: u64) -> Option<u64> {
+    for s in image.sections {
+        if from >= s.rva && from - s.rva < s.raw_size {
+            let at = s.raw + (from - s.rva)
+            return if to >= from && to + 16 - s.rva <= s.raw_size && at + (to - from) + 16 <= exe.len() { .Some(at) } else { .None }
+        }
+    }
+    .None
+}
+
+fn new_lifter(s: sleigh.Sla) -> sleigh.Lifter {
+    let l = sleigh.Lifter.new(s)
+    let _ = l.set_default(s, "addrsize", 2)
+    let _ = l.set_default(s, "opsize", 1)
+    let _ = l.set_default(s, "longMode", 1)
+    move l
+}
+
+fn put_text(mut l: sleigh.Lifter, s: sleigh.Sla, addr: u64, w: (u64, u64), text: bool, mut canon: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { sleigh.Fault } {
+    l.decode(s, addr, w.0.swap_bytes(), w.1.swap_bytes())?
+    let from = canon.len()
+    l.mnemonic(s, mut canon)?
+    if text { out.push_bytes(canon.view_of()[from..]); out.push_byte(' ') }
+    canon.push_byte(0)
+    from = canon.len()
+    l.operands(s, mut canon)?
+    if text { out.push_bytes(canon.view_of()[from..]); out.push_byte('\n') }
+    canon.push_byte(0)
+}
+
+/// Only make p-code, for timing.
+fn sweep(mut l: sleigh.Lifter, s: sleigh.Sla, image: pe.Image, exe: [u8], range: (u64, u64), mut p: sleigh.Pcode, mut d: Done) {
+    let flat = flat_range(image, exe, range.0, range.1)
+    let at = range.0
+    p.clear()
+    while at < range.1 {
+        d.insns += 1
+        let w = fetch(image, exe, at, if flat is .Some(f) { .Some(f + (at - range.0)) } else { .None })
+        let len = (try l.lift(s, image.base + at, w.0, w.1, mut p)).ok() ?? fault_len(l, mut d)
+        at += len.to_u64()
+    }
+    d.ops += p.ops.len()
+}
+
+@inline(never)
+fn fault_len(l: sleigh.Lifter, mut d: Done) -> u32 {
+    if l.fault is .Some(.NoPcode) { d.unimpl += 1; l.len } else { d.bad += 1; 1 }
+}
+
+/// `sweep` without templates.
+fn sweep_general(mut l: sleigh.Lifter, s: sleigh.Sla, image: pe.Image, exe: [u8], range: (u64, u64), mut d: Done) {
+    let flat = flat_range(image, exe, range.0, range.1)
+    let at = range.0
+    while at < range.1 {
+        d.insns += 1
+        let w = fetch(image, exe, at, if flat is .Some(f) { .Some(f + (at - range.0)) } else { .None })
+        let r = try general(mut l, s, image.base + at, w)
+        match r {
+            .Ok(_) => { d.ops += l.ops.len(); at += l.len.to_u64() }
+            .Err(.NoPcode) => { d.unimpl += 1; at += l.len.to_u64() }
+            .Err(_) => { d.bad += 1; at += 1 }
+        }
+    }
+}
+
+fn general(mut l: sleigh.Lifter, s: sleigh.Sla, addr: u64, w: (u64, u64)) fails { sleigh.Fault } {
+    l.decode(s, addr, w.0.swap_bytes(), w.1.swap_bytes())?
+    l.pcode(s)?
+}
+
+/// Whether both ways give the same for one instruction.
+fn agree(mut fast: sleigh.Lifter, mut slow: sleigh.Lifter, s: sleigh.Sla, addr: u64, w: (u64, u64), mut p: sleigh.Pcode) -> bool {
+    // A non-empty start, because `lift` appends.
+    p.clear()
+    p.vars.push(sleigh.Var {})
+    let a = try fast.lift(s, addr, w.0, w.1, mut p)
+    let b = try general(mut slow, s, addr, w)
+    if b is .Err(f) { return a.err() == .Some(f) && (f != .NoPcode || fast.len == slow.len) && p.ops.is_empty() && p.vars.len() == 1 }
+    if a.ok() != .Some(slow.len) || p.ops.len() != slow.ops.len() { return false }
+    let next: u32 = 1
+    for i in 0..p.ops.len() {
+        let x = p.ops[i]
+        let y = slow.ops[i]
+        if x.first != next || x.code != y.code || x.ins != y.ins || x.outs != y.outs { return false }
+        for k in 0..x.ins.to_u32() + x.outs.to_u32() { if p.vars[next + k] != slow.vars[y.first + k] { return false } }
+        next += x.ins.to_u32() + x.outs.to_u32()
+    }
+    p.vars.len() == next
+}
+
+@overflow(wrap)
+fn random(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15
+    let z = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+const EDGES: [u64; 8] = [0, std.u64.MAX, 0x8000_0000_8000_0080, 0x7fff_ffff_7fff_ff7f, 1, 0x0101_0101_0101_0101, 0x8080_8080_8080_8080, 0x7f7f_7f7f_7f7f_7f7f]
+
+/// Random, or a value at the end of some range, with each byte's place in it kept.
+fn filler(mut state: u64) -> u64 { let r = random(mut state); if r & 8 == 0 { random(mut state) } else { EDGES[r & 7].rotate_left(((r >> 4) & 7) * 8) } }
+
+fn place(mut state: u64, base: u64) -> u64 {
+    let r = random(mut state)
+    let near = (r >> 8) & 31
+    match r & 7 {
+        0 => random(mut state),
+        1 => 0x1_0000_0000u64.wrapping_sub(near),
+        2 => (r >> 32 << 32).wrapping_sub(near),
+        3 => 0u64.wrapping_sub(near),
+        4 => 0x8000_0000_0000_0000u64.wrapping_sub(near),
+        5 => 0x8000_0000u64.wrapping_sub(near),
+        _ => base.wrapping_add(r >> 36),
+    }
+}
+
+/// Bytes `i` whose bit in `fixed` is set come from `w`, the others from `other`.
+fn blend(w: (u64, u64), other: (u64, u64), fixed: u32) -> (u64, u64) {
+    let m: (u64, u64) = (0, 0)
+    for i in 0u32..16 {
+        if (fixed >> i) & 1 != 0 { if i < 8 { m.0 = m.0 | (255u64 << (8 * i).to_u64()) } else { m.1 = m.1 | (255u64 << (8 * (i - 8)).to_u64()) } }
+    }
+    ((w.0 & m.0) | (other.0 & ~m.0), (w.1 & m.1) | (other.1 & ~m.1))
+}
+
+const VARIATIONS: u64 = 4
+
+fn sweep_check(mut l: sleigh.Lifter, mut slow: sleigh.Lifter, s: sleigh.Sla, image: pe.Image, exe: [u8], range: (u64, u64), mut p: sleigh.Pcode, mut d: Done) {
+    let at = range.0
+    let state = range.0
+    while at < range.1 {
+        d.insns += 1
+        let w = fetch(image, exe, at, .None)
+        let addr = image.base + at
+        d.tried += 1 + VARIATIONS
+        if !agree(mut l, mut slow, s, addr, w, mut p) { note_wrong(mut d, addr, w) }
+        let len = slow.len
+        if l.fault is .Some(f) && f != .NoPcode { d.bad += 1; len = 1 }
+        d.ops += p.ops.len()
+        at += len.to_u64()
+        let fixed = l.fixed_bytes(w.0, w.1)
+        for i in 0..VARIATIONS {
+            let _ = i
+            let v = blend(w, (filler(mut state), filler(mut state)), fixed)
+            let a = place(mut state, image.base)
+            if !agree(mut l, mut slow, s, a, v, mut p) { note_wrong(mut d, a, v) }
+        }
+    }
+}
+
+fn note_wrong(mut d: Done, addr: u64, w: (u64, u64)) {
+    d.wrong += 1
+    if d.wrong > 5 { return }
+    d.out.push_str("DIFFERENT ")
+    push_hex(mut d.out, addr)
+    d.out.push_byte(' ')
+    push_window(mut d.out, w)
+    d.out.push_byte('\n')
+}
+
+fn push_window(mut out: std.bytes.Bytes, w: (u64, u64)) {
+    for i in 0..16 {
+        let b = if i < 8 { w.0 >> (8 * i) } else { w.1 >> (8 * (i - 8)) }
+        out.push_byte(std.enc.hex_digit_lower((b >> 4) & 15))
+        out.push_byte(std.enc.hex_digit_lower(b & 15))
+    }
+}
+
+/// Print the instructions that were new to `l`.
+fn sweep_forms(mut l: sleigh.Lifter, s: sleigh.Sla, image: pe.Image, exe: [u8], range: (u64, u64), mut p: sleigh.Pcode, mut d: Done) {
+    let at = range.0
+    while at < range.1 {
+        d.insns += 1
+        let w = fetch(image, exe, at, .None)
+        let before = l.usage().slow
+        p.clear()
+        let len = (try l.lift(s, image.base + at, w.0, w.1, mut p)).ok() ?? fault_len(l, mut d)
+        if l.usage().slow != before {
+            push_window(mut d.out, w)
+            d.out.push_byte(' ')
+            push_hex(mut d.out, l.fixed_bytes(w.0, w.1).to_u64())
+            d.out.push_byte(' ')
+            d.out.push_u64(len.to_u64())
+            d.out.push_str(if l.fault is .None { " ok\n" } else { " fault\n" })
+        }
+        at += len.to_u64()
+    }
+}
+
+/// One line for each function, or its listing.
+fn sweep_text(mut l: sleigh.Lifter, s: sleigh.Sla, image: pe.Image, exe: [u8], range: (u64, u64), text: bool, mut p: sleigh.Pcode, mut canon: std.bytes.Bytes, mut d: Done) {
+    let at = range.0
+    let here: u64 = 0
+    canon.clear()
+    while at < range.1 {
+        here += 1
+        if text { push_hex(mut d.out, at); d.out.push_byte(' ') }
+        let w = fetch(image, exe, at, .None)
+        let addr = image.base + at
+        let len: u64 = 1
+        // The text comes first, because the original stops there when the bytes are not an instruction.
+        let r = try put_text(mut l, s, addr, w, text, mut canon, mut d.out)
+        p.clear()
+        let q = try l.lift(s, addr, w.0, w.1, mut p)
+        let f: Option<sleigh.Fault> = if r is .Err(f) { .Some(f) } else { q.err() }
+        match f {
+            .None => {
+                len = l.len.to_u64()
+                d.ops += p.ops.len()
+                put_pcode(s, p, mut canon, mut d.out, text)
+                canon.push_byte(len.to_u8())
+            }
+            .Some(.NoPcode) => {
+                len = l.len.to_u64()
+                d.unimpl += 1
+                canon.push_byte('U')
+                canon.push_byte(len.to_u8())
+                if text { d.out.push_str("  UNIMPL\n") }
+            }
+            .Some(_) => { d.bad += 1; canon.push_byte('B'); if text { d.out.push_str("BAD\n") } }
+        }
+        at += len
+    }
+    d.insns += here
+    if !text {
+        push_hex(mut d.out, range.0)
+        d.out.push_byte(' ')
+        d.out.push_u64(here)
+        d.out.push_byte(' ')
+        push_hex(mut d.out, fnv(canon))
+        d.out.push_byte('\n')
+    }
+}
+
+fn work(c: Chunk, stride: u64, s: sleigh.Sla, image: pe.Image, exe: [u8], mode: Mode) -> Done {
+    let l = new_lifter(s)
+    let slow = new_lifter(s)
+    let d = Done { out: std.bytes.Bytes.new(), insns: 0, ops: 0, bad: 0, unimpl: 0, tried: 0, wrong: 0, ns: 0, allocs: 0, usage: sleigh.Usage {} }
+    let canon = std.bytes.Bytes.new()
+    let p = sleigh.Pcode.new()
+    if mode is .Warm {
+        for k in 0..c.count { if (try image.function(exe, c.first + k * stride)).ok() is .Some(range) { sweep(mut l, s, image, exe, range, mut p, mut d) } }
+        d = Done { insns: 0, ops: 0, bad: 0, unimpl: 0, ..d }
+    }
+    let allocs = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for k in 0..c.count {
+        let range = image.function(exe, c.first + k * stride) catch { pe.Bad { .. } => break }
+        match mode {
+            .Hash | .Text => sweep_text(mut l, s, image, exe, range, mode is .Text, mut p, mut canon, mut d),
+            .Time | .Warm => sweep(mut l, s, image, exe, range, mut p, mut d),
+            .Cold => { l.forget(); sweep(mut l, s, image, exe, range, mut p, mut d) }
+            .General => sweep_general(mut l, s, image, exe, range, mut d),
+            .Check => sweep_check(mut l, mut slow, s, image, exe, range, mut p, mut d),
+            .Forms => sweep_forms(mut l, s, image, exe, range, mut p, mut d),
+        }
+    }
+    d.ns = std.perf.now_ns() - t0
+    d.allocs = std.perf.heap_allocs() - allocs
+    d.usage = l.usage()
+    move d
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() != 6 { std.sys.Stdio.eprintln("usage: lift SLA EXE FIRST COUNT STRIDE hash|text|time|warm|general|cold|check|forms"); return 2 }
+    try { provide { std.tasks.PoolTasks } { run(a)? } } catch {
+        sleigh.Bad { why } => { std.sys.Stdio.eprintln("lift: ${a[0]}: $why"); 1 }
+        pe.Bad { why } => { std.sys.Stdio.eprintln("lift: ${a[1]}: $why"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("lift: cannot read or write a file"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("lift: bad number"); 2 }
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("lift: number too large"); 2 }
+    }
+}
+
+fn run(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sleigh.Bad, pe.Bad, std.sys.IoError, std.Malformed, std.Overflow } {
+    let first = std.num.parse_u64(a[2])?
+    let count = std.num.parse_u64(a[3])?
+    let stride = std.num.parse_u64(a[4])?
+    let mode: Mode = match a[5] { "text" => .Text, "time" => .Time, "warm" => .Warm, "general" => .General, "cold" => .Cold, "check" => .Check, "forms" => .Forms, _ => .Hash }
+    let t0 = std.perf.now_ns()
+    let sla = sleigh.Sla.load(std.sys.Fs.read(a[0])?)?
+    let t1 = std.perf.now_ns()
+    let exe = std.sys.Fs.read(a[1])?
+    let image = pe.Image.parse(exe)?
+    let chunks: Vec<Chunk> = []
+    // Each chunk starts without templates, so make them large, and only one when there is one thread.
+    let width = std.tasks.Tasks.width()
+    let per = if width <= 1 || mode is .Forms { count } else { std.num.max(PER_CHUNK, count / (width * 8)) }
+    let i: u64 = 0
+    while i < count && first + i * stride < image.functions {
+        chunks.push(Chunk { first: first + i * stride, count: std.num.min(per, count - i) })
+        i += per
+    }
+    let t2 = std.perf.now_ns()
+    let done = std.tasks.par_map_dynamic(chunks, 1) { c => work(c, stride, sla, image, exe, mode) }
+    let t3 = std.perf.now_ns()
+    let insns: u64 = 0
+    let ops: u64 = 0
+    let bad: u64 = 0
+    let unimpl: u64 = 0
+    let tried: u64 = 0
+    let wrong: u64 = 0
+    let ns: u64 = 0
+    let allocs: u64 = 0
+    let u = sleigh.Usage {}
+    for d in done {
+        if !d.out.is_empty() { std.sys.Stdio.write_out(d.out)? }
+        insns += d.insns
+        ops += d.ops
+        bad += d.bad
+        unimpl += d.unimpl
+        tried += d.tried
+        wrong += d.wrong
+        ns += d.ns
+        allocs += d.allocs
+        u.slow += d.usage.slow
+        u.refused += d.usage.refused
+        u.wrong += d.usage.wrong
+        u.cleared += d.usage.cleared
+        u.templates += d.usage.templates
+        u.nodes += d.usage.nodes
+        u.vars += d.usage.vars
+        u.shared += d.usage.shared
+        u.tests += d.usage.tests
+    }
+    std.sys.Stdio.eprintln("insns $insns ops $ops bad $bad unimpl $unimpl load_ms ${(t1 - t0) / 1_000_000} run_ms ${(t3 - t2) / 1_000_000} work_us ${ns / 1000} ns_per_insn ${ns / std.num.max(insns, 1)} allocs $allocs")
+    std.sys.Stdio.eprintln("templates ${u.templates} edges ${u.nodes} vars ${u.vars} shared ${u.shared} tests ${u.tests} slow ${u.slow} refused ${u.refused} broken ${u.wrong} cleared ${u.cleared}")
+    if tried > 0 { std.sys.Stdio.eprintln("compared $tried different $wrong") }
+    if wrong + u.wrong > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,419 @@
+namespace sleigh
+
+// Matches one instruction and resolves its operands. Ported from sleigh.cc and context.cc.
+
+/// Why an instruction could not be decoded or translated.
+@derive(Copy, Eq)
+pub enum Fault {
+    /// No constructor matches these bytes.
+    NoMatch
+    /// The bytes need more than the 16 an instruction may have.
+    TooLong
+    /// A table of numbers, of names or of registers has no entry for the encoded number.
+    NoValue
+    NoName
+    NoRegister
+    /// More levels or operands than the original has room for. It gives up on the function.
+    TooDeep
+    /// The description uses a feature in a way this port does not handle.
+    Unsupported
+    /// The instruction decodes, but Ghidra has no p-code for it.
+    NoPcode
+    /// Another instruction's bytes are wanted, those at `Lifter.wanted`. See `nearby.blood`.
+    Needs
+    /// The length of the next instruction is wanted. Only `Lifter.decode` can end with this.
+    NeedsNext
+    /// An instruction with delay slots is in a delay slot, which the original takes only if it happens to remember what follows.
+    Slot
+}
+
+/// What a BadDataError of the original says, for faults that are one there, and whether it puts the address in front.
+pub fn Fault.bad_data(f: Fault) -> Option<(str, bool)> {
+    match f {
+        .NoMatch => .Some(("Unable to resolve constructor", true)),
+        .NoValue => .Some(("No corresponding entry in valuetable", true)),
+        .NoName => .Some(("No corresponding entry in nametable", true)),
+        .NoRegister => .Some(("No corresponding entry in varnode list", true)),
+        .TooLong => .Some(("Instruction is using more than 16 bytes", false)),
+        _ => .None,
+    }
+}
+
+/// A matched constructor in the instruction's tree. Its operands are consecutive from `kids`.
+@derive(Copy)
+struct State { ctor: u32 = NONE, parent: u32 = NONE, kids: u32 = NONE, off: u32 = 0, len: u32 = 0 }
+
+/// Where an operand's value lives. `ptr_space` is `NONE` unless the location is read through a pointer.
+@derive(Copy)
+struct Hand {
+    space: u32 = 0
+    size: u32 = 0
+    ptr_space: u32 = NONE
+    offset: u64 = 0
+    ptr_size: u32 = 0
+    tmp_space: u32 = 0
+    tmp_offset: u64 = 0
+    /// How `offset` and `tmp_offset` follow from the instruction; see `trace.blood`.
+    src: u32 = 0
+    tmp_src: u32 = 0
+    /// Written for this instruction, not left over from an earlier one.
+    fresh: bool = false
+}
+
+/// A location read or written by a p-code operation.
+@derive(Copy, Eq)
+pub struct Var { pub offset: u64 = 0, pub space: u32 = 0, pub size: u32 = 0, pub mark: Mark = Mark {} }
+
+/// A p-code operation. Its locations are consecutive from `first`: the output if `outs` is 1, then `ins` inputs.
+@derive(Copy, Eq)
+pub struct Op { pub first: u32, pub ins: u16, pub outs: u8, pub code: u8 }
+
+/// P-code in flat arrays. `Op.first` is an index into `vars`.
+pub struct Pcode { pub ops: Vec<Op>, pub vars: Vec<Var> }
+
+pub fn Pcode.new() -> Pcode { Pcode { ops: [], vars: [] } }
+
+/// Forget the contents and keep the memory.
+pub fn Pcode.clear(mut p: Pcode) { p.ops.clear(); p.vars.clear() }
+
+@derive(Copy)
+struct LabelRef { at: u32, from: u32 }
+
+/// Reusable working memory for one thread. Results of the last call stay readable until the next.
+pub struct Lifter {
+    defaults: Vec<u32>
+    ctx: Vec<u32>
+    hi: u64 = 0
+    lo: u64 = 0
+    pub addr: u64 = 0
+    /// Length in bytes of the decoded instruction.
+    pub len: u32 = 0
+    /// Why the last `lift` failed, if it did.
+    pub fault: Option<Fault> = .None
+    /// Which template the last `lift` used, or `NONE`. Instructions with the same one have the same p-code but for constants and addresses.
+    /// No number is ever given to another template.
+    pub form: u32 = NONE
+    states: Vec<State>
+    hands: Vec<Hand>
+    used: u32 = 0
+    pub ops: Vec<Op>
+    pub vars: Vec<Var>
+    /// How each entry of `vars` follows from the instruction.
+    srcs: Vec<u32>
+    /// `ops`, `vars` and `srcs` with every operation's locations in order.
+    tidy: Pcode
+    tidy_srcs: Vec<u32>
+    note: Note
+    known: Templates
+    labels: Vec<u32>
+    refs: Vec<LabelRef>
+    label_base: u32 = 0
+    label_count: u32 = 0
+    near: Nearby = Nearby {}
+    /// The address that `Fault.Needs` is about.
+    pub wanted: u64 = 0
+}
+
+pub fn Lifter.new(s: Sla) -> Lifter {
+    let l = Lifter { defaults: [], ctx: [], states: [], hands: [], ops: [], vars: [], srcs: [], tidy: Pcode.new(), tidy_srcs: [], note: Note { asked: [], tests: [], forms: [] }, known: Templates.new(), labels: [], refs: [] }
+    for i in 0..s.ctx_words { let _ = i; l.defaults.push(0); l.ctx.push(0) }
+    move l
+}
+
+/// Set the starting value of a context variable, such as `longMode`. False if there is none by that name.
+/// Templates made with the old value are dropped.
+pub fn Lifter.set_default(mut l: Lifter, s: Sla, name: str, value: u32) -> bool {
+    let .Some(v) = s.ctx_vars.get_view(name) else { return false }
+    l.known.clear()
+    let old = l.defaults[v.word]
+    l.defaults[v.word] = (old & ~(v.mask << v.shift)) | ((value & v.mask) << v.shift)
+    true
+}
+
+/// How many words hold the context variables.
+pub fn Lifter.context_words(l: Lifter) -> u64 { l.defaults.len() }
+
+/// Set the starting value of every context variable at once, as words of bits from the highest. Templates made with other
+/// values are dropped.
+pub fn Lifter.set_context(mut l: Lifter, words: Vec<u32>) {
+    let same = true
+    for i in 0..l.defaults.len() {
+        let w = if i < words.len() { words[i] } else { 0 }
+        if l.defaults[i] != w { l.defaults[i] = w; same = false }
+    }
+    if !same { l.known.clear() }
+}
+
+/// Four big-endian bytes from `off`, zero past the sixteenth.
+@inline
+priv fn Lifter.word(l: Lifter, off: u32) -> u32 fails { Fault } {
+    if off >= 16 { fail .TooLong }
+    let sh = (off & 7).to_u64() * 8
+    let a = if off < 8 { l.hi } else { l.lo }
+    let b = if off < 8 { l.lo } else { 0 }
+    let v = if sh == 0 { a } else { (a << sh) | (b >> (64 - sh)) }
+    (v >> 32).to_u32()
+}
+
+@inline
+priv fn Lifter.ctx_word(l: Lifter, i: u32) -> u32 { if i < l.ctx.len().to_u32() { l.ctx[i] } else { 0 } }
+
+/// `size` context bits (1 to 32) from bit `start`.
+@inline
+priv fn Lifter.ctx_bits(l: Lifter, start: u32, size: u32) -> u32 {
+    let w = start / 32
+    let two = (l.ctx_word(w).to_u64() << 32) | l.ctx_word(w + 1).to_u64()
+    ((two << (start % 32).to_u64()) >> (64 - size).to_u64()).to_u32()
+}
+
+priv fn Lifter.matches(mut l: Lifter, s: Sla, p: Pair, off: u32) -> bool fails { Fault } {
+    if p.ins.count == NEVER { return false }
+    if l.note.on { l.ask_pattern(s, p.ins, off) }
+    for i in 0..p.ins.count.to_u32() {
+        let w = s.words[p.ins.first + i]
+        if l.word(off + p.ins.off.to_u32() + i * 4)? & w.mask != w.val { return false }
+    }
+    if p.ctx.count == NEVER { return false }
+    for i in 0..p.ctx.count.to_u32() {
+        let w = s.words[p.ctx.first + i]
+        if l.ctx_bits((p.ctx.off.to_u32() + i * 4) * 8, 32) & w.mask != w.val { return false }
+    }
+    true
+}
+
+/// The bits of a question of a decision tree, which counts them from the highest of each byte.
+priv fn Lifter.ask_node(mut l: Lifter, off: u32, start: u32, bits: u32) {
+    for b in start / 8..(start + bits - 1) / 8 + 1 {
+        if off + b >= 16 { return }
+        let from = std.num.max(start, b * 8) - b * 8
+        let to = std.num.min(start + bits, b * 8 + 8) - b * 8
+        l.note.ask_bits((off + b) * 8 + 8 - to, to - from)
+    }
+}
+
+/// Walk a table's decision tree to the constructor matching the bytes at `off`.
+priv fn Lifter.pick(mut l: Lifter, s: Sla, root: u32, off: u32) -> u32 fails { Fault } {
+    let at = root
+    loop {
+        let n = s.nodes[at]
+        if n.bits == 0 {
+            for i in 0..n.pair_count.to_u32() {
+                let p = s.pairs[n.pairs + i]
+                if l.matches(s, p, off)? { return p.ctor }
+            }
+            fail .NoMatch
+        }
+        let start = n.start.to_u32()
+        let bits = n.bits.to_u32()
+        let v = if n.ctx { l.ctx_bits(start, bits) } else {
+            let w = l.word(off + start / 8)?
+            if l.note.on { l.ask_node(off, start, bits) }
+            (w << (start % 8)) >> (32 - bits)
+        }
+        at = s.kids[n.kids + v]
+    }
+}
+
+/// Where an expression is evaluated: a tree node, or operand position `off` of constructor `temp`.
+@derive(Copy)
+struct Spot { node: u32, off: u32, temp: u32 = NONE }
+
+@inline
+fn Lifter.spot(l: Lifter, node: u32) -> Spot { Spot { node, off: l.states[node].off } }
+
+priv fn Lifter.token(l: Lifter, x: Expr, off: u32) -> i64 fails { Fault } {
+    let v: u64 = 0
+    let n = (x.last - x.first).to_u32() + 1
+    if n > 8 { fail .Unsupported }
+    // Ghidra reads whole words first and checks the start of each read.
+    let i: u32 = 0
+    while i < n {
+        let w = l.word(off + x.first.to_u32() + i)?
+        let take = if n - i < 4 { n - i } else { 4 }
+        v = (v << (take * 8).to_u64()) | (w >> (32 - take * 8)).to_u64()
+        i += take
+    }
+    if !x.big { v = swap(v, n) }
+    finish(v, x)
+}
+
+/// The address `len` bytes on.
+@inline
+fn Sla.after(s: Sla, addr: u64, len: u32) -> u64 {
+    let to = addr.wrapping_add(len.to_u64())
+    if to <= s.spaces[s.code].highest { to } else { to.wrapping_sub(s.spaces[s.code].highest).wrapping_sub(1) }
+}
+
+/// An offset in the code space as a number of addressable units.
+@inline
+fn Sla.units(s: Sla, off: u64) -> u64 { let w = s.spaces[s.code].word; if w == 1 { off } else { off / w.to_u64() } }
+
+/// Reverse the low `n` bytes.
+@inline
+priv fn swap(v: u64, n: u32) -> u64 {
+    let out: u64 = 0
+    let rest = v
+    for i in 0..n { let _ = i; out = (out << 8) | (rest & 0xff); rest = rest >> 8 }
+    out
+}
+
+@inline
+priv fn finish(v: u64, x: Expr) -> i64 {
+    let up = (63 - x.top).to_u64()
+    let moved = (v.to_i64() >> x.shift.to_i64()).to_u64() << up
+    if x.signed { moved.to_i64() >> up.to_i64() } else { (moved >> up).to_i64() }
+}
+
+@overflow(wrap)
+fn Lifter.eval(l: Lifter, s: Sla, e: u32, at: Spot) -> i64 fails { Fault } {
+    let x = s.exprs[e]
+    match x.kind {
+        .Token => return l.token(x, at.off)?,
+        .Context => {
+            let v: u64 = 0
+            for b in x.first.to_u32() / 8..x.last.to_u32() / 8 + 1 { v = (v << 8) | l.ctx_bits(b * 8, 8).to_u64() }
+            return finish(v, x)
+        }
+        .Const => return x.value(),
+        .Start => return s.units(l.addr).to_i64(),
+        .End => return s.units(s.after(l.addr, l.len)).to_i64(),
+        .Next2 => return s.units(l.second_end(s)?).to_i64(),
+        .Operand => return l.operand(s, x, at)?,
+        .Neg => return 0 - l.eval(s, x.a, at)?,
+        .Not => return ~l.eval(s, x.a, at)?,
+        _ => {}
+    }
+    let a = l.eval(s, x.a, at)?
+    let b = l.eval(s, x.b, at)?
+    match x.kind {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Shl => a << b,
+        .Shr => a >> b,
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+        _ => { if b == 0 || b == -1 { fail .Unsupported }; a / b }
+    }
+}
+
+/// The expression that defines operand `x`, and where to evaluate it. `e` is `NONE` for operands that
+/// name the instruction's start or end, or have no number; `kind` tells which.
+@derive(Copy)
+struct Step { e: u32, kind: SymKind, at: Spot }
+
+/// Find an operand named inside an expression. Its own branch may not be matched yet.
+fn Lifter.follow(l: Lifter, s: Sla, x: Expr, at: Spot) -> Step fails { Fault } {
+    let o = s.oper(s.ctors[x.a].opers + x.b)
+    let e = if o.expr != NONE { o.expr } else {
+        match o.kind {
+            .Value | .ValueMap | .Name | .Context | .VarList => s.symbols[o.sym].expr,
+            _ => return Step { e: NONE, kind: o.kind, at },
+        }
+    }
+    let off = at.off
+    if at.temp != x.a {
+        if at.temp != NONE { fail .Unsupported }
+        let n = at.node
+        while l.states[n].ctor != x.a { n = l.states[n].parent; if n == NONE { fail .Unsupported } }
+        off = l.states[n].off
+        if o.base != NONE {
+            if l.states[n].kids == NONE { fail .Unsupported }
+            return Step { e, kind: o.kind, at: Spot { node: n, off: l.states[l.states[n].kids + x.b].off, temp: x.a } }
+        }
+    } else { if o.base != NONE { fail .Unsupported } }
+    Step { e, kind: o.kind, at: Spot { node: at.node, off: off.wrapping_add(o.rel), temp: x.a } }
+}
+
+priv fn Lifter.operand(l: Lifter, s: Sla, x: Expr, at: Spot) -> i64 fails { Fault } {
+    let to = l.follow(s, x, at)?
+    if to.e != NONE { return l.eval(s, to.e, to.at)? }
+    match to.kind {
+        .Start => s.units(l.addr).to_i64(),
+        .End => s.units(s.after(l.addr, l.len)).to_i64(),
+        .Next2 => s.units(l.second_end(s)?).to_i64(),
+        _ => 0,
+    }
+}
+
+/// Check that a table operand's number has an entry.
+priv fn Lifter.check(mut l: Lifter, s: Sla, o: Operand, node: u32) fails { Fault } {
+    if !(o.kind is .ValueMap | .Name | .VarList) || s.symbols[o.sym].filled { return }
+    let i = l.decide(s, s.symbols[o.sym].expr, l.spot(node))?
+    let none: Fault = match o.kind { .ValueMap => .NoValue, .Name => .NoName, _ => .NoRegister }
+    if i < 0 { fail none }
+    let at = i.to_u64()
+    let y = s.symbols[o.sym]
+    let ok = match o.kind {
+        .ValueMap => at < y.count.to_u64() && s.value(y, at.to_u32()) != 0xbadbeef,
+        .Name => at < y.count.to_u64() && s.texts[s.entry(y, at.to_u32())] != "\t",
+        _ => at < y.count.to_u64() && s.entry(y, at.to_u32()) != NONE,
+    }
+    if !ok { fail none }
+}
+
+/// Match constructor `root` at `node`, apply its context changes, then match its operands in order.
+fn Lifter.grow(mut l: Lifter, s: Sla, root: u32, node: u32, depth: u32) fails { Fault } {
+    let id = l.pick(s, root, l.states[node].off)?
+    let c = s.ctors[id]
+    l.states[node].ctor = id
+    for i in 0..c.ctx_count {
+        let op = s.ctx_ops[c.ctx_ops + i]
+        if op.expr == NONE {
+            l.note.loose = true
+            l.near.pending.push(Pending { node, op, value: l.ctx[op.word] & op.mask })
+            continue
+        }
+        let v = l.decide(s, op.expr, l.spot(node))?.to_u32() << op.shift
+        l.ctx[op.word] = (l.ctx[op.word] & ~op.mask) | (v & op.mask)
+    }
+    if c.oper_count > 0 && depth > 30 { fail .TooDeep }
+    let kids = l.used
+    l.used += c.oper_count
+    while l.states.len() < l.used.to_u64() { l.states.push(State {}); l.hands.push(Hand {}) }
+    l.states[node].kids = kids
+    let start = l.states[node].off
+    let end = start + c.min_len
+    for i in 0..c.oper_count {
+        // The original has room for 20.
+        if i >= 20 { fail .TooDeep }
+        let o = s.oper(c.opers + i)
+        let from = if o.base == NONE { start } else { l.states[kids + o.base].off + l.states[kids + o.base].len }
+        let kid = kids + i
+        l.hands[kid].fresh = false
+        l.states[kid] = State { parent: node, off: from.wrapping_add(o.rel), len: o.min_len }
+        if o.kind is .Subtable { l.grow(s, o.root, kid, depth + 1)? } else { if o.sym != NONE { l.check(s, o, kid)? } }
+        let stop = l.states[kid].off + l.states[kid].len
+        if stop > end { end = stop }
+    }
+    l.states[node].len = end - start
+    if c.tpl != NONE && s.tpls[c.tpl].delay > 0 { l.near.delay = s.tpls[c.tpl].delay }
+}
+
+/// Decode the instruction at `addr`, whose 16 bytes are `hi` then `lo`, both big-endian.
+pub fn Lifter.decode(mut l: Lifter, s: Sla, addr: u64, hi: u64, lo: u64) fails { Fault } {
+    for i in 0..l.defaults.len() { l.ctx[i] = l.defaults[i] }
+    l.decode_root(s, addr, hi, lo)?
+}
+
+/// `decode` with other values of the context variables than the defaults.
+pub fn Lifter.decode_in(mut l: Lifter, s: Sla, addr: u64, hi: u64, lo: u64, words: [u32]) fails { Fault } {
+    for i in 0..l.ctx.len() { l.ctx[i] = if i < words.len() { words[i] } else { 0 } }
+    l.decode_root(s, addr, hi, lo)?
+}
+
+@inline
+priv fn Lifter.decode_root(mut l: Lifter, s: Sla, addr: u64, hi: u64, lo: u64) fails { Fault } {
+    if s.wide { l.near.clear() }
+    l.addr = addr
+    l.hi = hi
+    l.lo = lo
+    l.len = 0
+    l.used = 1
+    if l.states.is_empty() { l.states.push(State {}); l.hands.push(Hand {}) }
+    l.states[0] = State {}
+    l.hands[0].fresh = false
+    l.grow(s, s.root, 0, 0)?
+    l.len = l.states[0].len
+}

@@ -1,0 +1,655 @@
+namespace proto
+
+// Rules that override how storage is given out: which data types they are for, where in the parameter
+// list, and what they do. Ported from modelrules.cc.
+
+/// A primitive value within a data type.
+@derive(Copy)
+struct Prim { ty: u32, at: i32 }
+
+/// What Ghidra's PrimitiveExtractor notes about a data type besides its primitives, which go at the end of `Work.prims`.
+@derive(Copy)
+priv struct Shape { ok: bool = false, unknown: bool = false, unaligned: bool = false, holes: bool = false }
+
+/// List the primitives of a type from `Work.prims[0]` on.
+priv fn Work.collect(mut w: Work, t: types.Factory, ty: u32, no_union: bool, max: i32) -> Shape {
+    w.prims.clear()
+    let s = Shape {}
+    s.ok = collect(mut w.prims, mut s, t, ty, no_union, 0, 0, max)
+    s
+}
+
+/// A usable list: something in it, everything known, nothing out of line.
+priv fn Shape.regular(s: Shape, v: Vec<Prim>) -> bool { s.ok && v.len() > 0 && !s.unknown && !s.unaligned && !s.holes }
+
+/// Append the primitives of a type at offset `from`. `start` is where the list that `max` limits begins.
+@overflow(wrap)
+priv fn collect(mut v: Vec<Prim>, mut s: Shape, t: types.Factory, ty: u32, no_union: bool, start: u64, from: i32, max: i32) -> bool {
+    match t.at(ty).meta {
+        types.TYPE_UNKNOWN | types.TYPE_INT | types.TYPE_UINT | types.TYPE_BOOL | types.TYPE_CODE | types.TYPE_FLOAT | types.TYPE_PTR | types.TYPE_PTRREL => {
+            if t.at(ty).meta == types.TYPE_UNKNOWN { s.unknown = true }
+            // The original compares without signs, so a negative limit is none.
+            if v.len() - start >= max.to_u64() { return false }
+            v.push(Prim { ty, at: from })
+        }
+        types.TYPE_ARRAY => {
+            let elem = t.at(ty).elem
+            let at = from
+            for i in 0..t.at(ty).count {
+                let _ = i
+                if !collect(mut v, mut s, t, elem, no_union, start, at, max) { return false }
+                at += t.at(elem).align_size
+            }
+        }
+        types.TYPE_UNION => return !no_union && collect_union(mut v, t, ty, start, from, max),
+        types.TYPE_STRUCT => {
+            let expected = from
+            for f in t.at(ty).fields {
+                let at = f.offset + from
+                let align = t.at(f.ty).align
+                if at % align != 0 { s.unaligned = true }
+                let over = expected % align
+                if over != 0 { expected += align - over }
+                if expected != at { s.holes = true }
+                if !collect(mut v, mut s, t, f.ty, no_union, start, at, max) { return false }
+                expected = at + t.at(f.ty).align_size
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A union has the primitives that all its fields can agree on.
+priv fn collect_union(mut v: Vec<Prim>, t: types.Factory, ty: u32, start: u64, from: i32, max: i32) -> bool {
+    let common = v.len()
+    if t.at(ty).fields.is_empty() { return false }
+    let first = true
+    for f in t.at(ty).fields {
+        let next = v.len()
+        // What a field notes about itself does not count for the union.
+        let s = Shape {}
+        if !collect(mut v, mut s, t, f.ty, false, next, from + f.offset, max) { return false }
+        if !first { if !refine(t, mut v, common, next) { return false } }
+        first = false
+    }
+    v.len() - start <= max.to_u64()
+}
+
+/// Choose between `big` and the smaller primitives from `at` up to `end` that lie in it: the smaller ones
+/// only if `big` is a float. Appends the choice. Returns the first primitive after it, or -1 if one sticks out.
+@overflow(wrap)
+priv fn choose(t: types.Factory, mut v: Vec<Prim>, at: u64, end: u64, big: Prim) -> i64 {
+    let edge = big.at + t.at(big.ty).align_size
+    let split = t.at(big.ty).meta == types.TYPE_FLOAT
+    let i = at
+    while i < end {
+        let s = v[i]
+        if s.at >= edge { break }
+        if s.at + t.at(s.ty).align_size > edge { return -1 }
+        if split { v.push(s) }
+        i += 1
+    }
+    if !split { v.push(big) }
+    i.to_i64()
+}
+
+/// Replace the lists `v[a..b]` and `v[b..]` by one that agrees with both.
+@overflow(wrap)
+priv fn refine(t: types.Factory, mut v: Vec<Prim>, a: u64, b: u64) -> bool {
+    let end = v.len()
+    let i = a
+    let k = b
+    while i < b && k < end {
+        let x = v[i]
+        let y = v[k]
+        let nx = t.at(x.ty).align_size
+        let ny = t.at(y.ty).align_size
+        if x.at < y.at && x.at + nx <= y.at { v.push(x); i += 1; continue }
+        if y.at < x.at && y.at + ny <= x.at { v.push(y); k += 1; continue }
+        let next = if nx >= ny { choose(t, mut v, k, end, x) } else { choose(t, mut v, i, b, y) }
+        if next < 0 { return false }
+        if nx >= ny { k = next.to_u64(); i += 1 } else { i = next.to_u64(); k += 1 }
+    }
+    while i < b { let x = v[i]; v.push(x); i += 1 }
+    while k < end { let x = v[k]; v.push(x); k += 1 }
+    let n = v.len() - end
+    for q in 0..n { v[a + q] = v[end + q] }
+    v.truncate(a + n)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum FilterKind { Any, Meta, Aggregate }
+
+/// Which data types a rule is for: Ghidra's DatatypeFilter.
+@derive(Eq)
+pub struct Filter {
+    pub kind: FilterKind
+    pub meta: u8 = 0
+    /// An aggregate of one float type may have at most this many.
+    pub max_prims: i32 = 4
+    pub min: i32 = 0
+    /// 0 for no limits on size.
+    pub max: i32 = 0
+    /// If not empty, the only sizes allowed, in order.
+    pub sizes: Vec<i32>
+}
+
+/// Is the rule out of the question for a type of this size and metatype?
+@inline
+fn Filter.rejects(f: Filter, meta: u8, size: i32) -> bool {
+    match f.kind {
+        .Any => !f.right_size(size),
+        .Meta => meta != f.meta || !f.right_size(size),
+        .Aggregate => meta != types.TYPE_ARRAY && meta != types.TYPE_STRUCT,
+    }
+}
+
+fn Filter.accepts(f: Filter, t: types.Factory, mut w: Work, ty: u32) -> bool {
+    match f.kind {
+        .Any => f.right_size(t.at(ty).size),
+        .Meta => t.at(ty).meta == f.meta && f.right_size(t.at(ty).size),
+        // The original leaves out the size here, although it reads limits for it.
+        .Aggregate => {
+            if t.at(ty).meta != types.TYPE_ARRAY && t.at(ty).meta != types.TYPE_STRUCT { return false }
+            if !w.collect(t, ty, true, f.max_prims).regular(w.prims) || t.at(w.prims[0].ty).meta != f.meta { return false }
+            for x in w.prims { if x.ty != w.prims[0].ty { return false } }
+            true
+        }
+    }
+}
+
+priv fn Filter.right_size(f: Filter, size: i32) -> bool {
+    if f.max == 0 { return true }
+    if !f.sizes.is_empty() { return f.sizes.contains(size) }
+    size >= f.min && size <= f.max
+}
+
+/// Read a list of sizes such as "3,5,6,7".
+priv fn read_sizes(s: [u8]) -> Vec<i32> fails { Bad } {
+    let out: Vec<i32> = []
+    let at: u64 = 0
+    loop {
+        at = after_space(s, at)
+        if at >= s.len() { break }
+        if s[at] == ',' { at = after_space(s, at + 1) }
+        let v = read_i32(s, mut at, 10, -1)
+        if v <= 0 { fail Bad { why: "Bad filter size" } }
+        if !out.contains(v) { out.push(v) }
+    }
+    out.sort()
+    out
+}
+
+fn Filter.read(mut w: Walk) -> Filter fails { Bad } {
+    w.expect("datatype")?
+    let name = w.get_text("name")?
+    let f = Filter { kind: .Any, sizes: [] }
+    if name == "homogeneous-float-aggregate" {
+        f = Filter { kind: .Aggregate, meta: types.TYPE_FLOAT, max: 0x7fff_ffff, sizes: [] }
+    } else { if name != "any" { f = Filter { kind: .Meta, meta: meta_named(name)?, sizes: [] } } }
+    let mixed = "Mixing \"sizes\" with \"minsize\" and \"maxsize\""
+    loop {
+        match w.next_attr() {
+            "" => break,
+            "minsize" => { if !f.sizes.is_empty() { fail Bad { why: mixed } }; f.min = w.uint().to_i32() }
+            "maxsize" => { if !f.sizes.is_empty() { fail Bad { why: mixed } }; f.max = w.uint().to_i32() }
+            "sizes" => {
+                if f.min != 0 || f.max != 0 { fail Bad { why: mixed } }
+                f.sizes = read_sizes(w.bytes())?
+                if !f.sizes.is_empty() { f.min = f.sizes[0]; f.max = f.sizes[f.sizes.len() - 1] }
+            }
+            "maxprimitives" => { let n = w.uint().to_u32(); if f.kind is .Aggregate && n > 0 { f.max_prims = n.to_i32() } }
+            _ => {}
+        }
+    }
+    if f.max == 0 && f.min >= 0 { f.max = 0x7fff_ffff }
+    w.leave()
+    f
+}
+
+/// Where in a parameter list a rule applies: Ghidra's QualifierFilter.
+@derive(Eq)
+pub enum Qualifier {
+    /// Parameters from `first` to `last`, counted from the first variable argument.
+    Varargs { first: i32, last: i32 }
+    Position { at: i32 }
+    /// Another parameter, or the return value if `at` is negative, has a certain type.
+    TypeAt { at: i32, filter: Filter }
+}
+
+@overflow(wrap)
+fn Qualifier.accepts(q: Qualifier, t: types.Factory, mut w: Work, p: Pieces, pos: i32) -> bool {
+    match q {
+        .Varargs { first, last } => p.varargs >= 0 && pos - p.varargs >= first && pos - p.varargs <= last,
+        .Position { at } => pos == at,
+        .TypeAt { at, filter } => {
+            if at < 0 { return filter.accepts(t, mut w, p.out) }
+            at.to_u64() < p.ins.len() && filter.accepts(t, mut w, p.ins[at.to_u64()])
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ActionKind { GotoStack, Join, JoinDual, JoinPrimitives, Consume, ToPointer, HiddenReturn, ConsumeExtra, ExtraStack, ConsumeRemaining }
+
+/// What a rule does: Ghidra's AssignAction and all its subclasses.
+@derive(Eq)
+pub struct Action {
+    pub kind: ActionKind
+    /// Class of the registers used, and of the others that `JoinDual` may use.
+    pub class: u8 = 0
+    pub alt_class: u8 = 1
+    /// Go on in the stack when the registers run out.
+    pub spill: bool = false
+    /// The first register gets the most significant bytes.
+    pub most_first: bool = false
+    /// Padding goes before a value of odd size.
+    pub right: bool = false
+    /// Skip registers until one is aligned.
+    pub aligned: bool = false
+    /// `JoinDual` uses the other class only for a primitive that fills a register.
+    pub fill_alt: bool = false
+    /// `ConsumeExtra` takes as many registers as the value has bytes for, not just one.
+    pub by_size: bool = true
+    pub after_bytes: i32 = -1
+    pub result: Outcome = .HiddenRegister
+    /// Entries of the parameter list: registers of each class, and the stack.
+    pub tiles: Vec<u32>
+    pub alt_tiles: Vec<u32>
+    pub stack: u32 = NONE
+    /// Space whose pointers `ToPointer` makes; the data space if there is none.
+    pub space: u32 = NONE
+}
+
+@derive(Eq)
+pub struct Rule {
+    pub filter: Filter
+    /// All of these must hold.
+    pub quals: Vec<Qualifier>
+    pub before: Vec<Action>
+    pub action: Action
+    pub after: Vec<Action>
+}
+
+fn Rule.can_recognise(r: Rule) -> bool { !(r.action.kind is .ToPointer | .HiddenReturn) }
+
+/// The rule for "pointermax": pass anything this big by reference.
+fn Rule.too_big(size: i32, stack: u32) -> Rule {
+    let max: i32 = if size >= 0 { 0x7fff_ffff } else { 0 }
+    Rule {
+        filter: Filter { kind: .Any, min: size, max, sizes: [] }, quals: [], before: [],
+        action: Action { kind: .ToPointer, tiles: [], alt_tiles: [], space: stack }, after: [],
+    }
+}
+
+/// Give out storage if this rule is for the type and the position. `f` is where the slots begin in `Work.used`.
+fn Rule.assign(r: Rule, l: ParamList, m: Machine, mut t: types.Factory, mut w: Work, ty: u32, p: Pieces, pos: i32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    if !r.filter.accepts(t, mut w, ty) { return .Fail }
+    for q in r.quals { if !q.accepts(t, mut w, p, pos) { return .Fail } }
+    // Slots are taken in a copy, which only counts if the rule succeeds.
+    let mine = w.fork_slots(f, l.groups)
+    for a in r.before { let _ = a.assign(l, m, mut t, mut w, ty, p, pos, mine, mut res)? }
+    let o = r.action.assign(l, m, mut t, mut w, ty, p, pos, mine, mut res)?
+    if o is .Fail { w.used.truncate(mine); return o }
+    w.keep_slots(mine, f, l.groups)
+    for a in r.after { let _ = a.assign(l, m, mut t, mut w, ty, p, pos, f, mut res)? }
+    o
+}
+
+/// Can the active trials, sorted, be a value that this rule returns? May set `join_reverse`.
+fn Rule.recognises(r: Rule, l: ParamList, mut a: Active) -> bool {
+    match r.action.kind {
+        .GotoStack => {
+            let n: u64 = 0
+            while n < a.trials.len() && a.trials[n].entry != NONE { n += 1 }
+            n == 1 && a.trials[0].entry == r.action.stack && !l.copied
+        }
+        .Join | .JoinDual | .JoinPrimitives => r.action.recognises_run(l, mut a),
+        .Consume => {
+            if a.trials[0].entry == NONE || (a.trials.len() > 1 && a.trials[1].entry != NONE) { return false }
+            let e = l.entries[a.trials[0].entry]
+            e.class == r.action.class && e.has(FIRST_STORAGE) && a.trials[0].offset == 0
+        }
+        _ => false,
+    }
+}
+
+/// Do the trials fill consecutive registers of one class, with at most one of them partly?
+@overflow(wrap)
+priv fn Action.recognises_run(x: Action, l: ParamList, mut a: Active) -> bool {
+    let n: u64 = 0
+    let class = x.class
+    let group: i32 = 0
+    let partial = a.trials.len()
+    for t in a.trials {
+        if t.entry == NONE { break }
+        let e = l.entries[t.entry]
+        if n == 0 && x.kind is .JoinDual { class = e.class; if class != x.class && class != x.alt_class { return false } }
+        if e.class != class || (if n == 0 { !e.has(FIRST_STORAGE) } else { e.group() != group + 1 }) { return false }
+        group = e.group()
+        if x.kind is .JoinPrimitives { if t.offset != 0 { return false } } else {
+            if t.size != e.size { if partial < a.trials.len() { return false }; partial = n }
+        }
+        n += 1
+    }
+    if n == 0 { return false }
+    if partial < a.trials.len() {
+        if partial != (if x.right { 0 } else { n - 1 }) { return false }
+        let t = a.trials[partial]
+        let want = if x.right == x.most_first { 0 } else { l.entries[t.entry].size - t.size }
+        if t.offset != want { return false }
+    }
+    if x.most_first { a.join_reverse = true }
+    true
+}
+
+/// Set the place from `Work.pieces`, which are in the order they were taken.
+priv fn Action.finish(x: Action, m: Machine, mut w: Work, ty: u32, mut res: Place) fails { Bad } {
+    // An entry whose minimum is more than its size gives no address.
+    if w.pieces.len() > 1 { for q in w.pieces { if q.space == NONE { fail Bad { why: "the original crashes: it joins a register that has no room for itself" } } } }
+    if !x.most_first { w.pieces.reverse() }
+    m.merge(mut w.pieces, mut w.merged)
+    res.at = if w.pieces.len() == 1 { w.pieces[0].addr() } else { w.joins.add(m, w.pieces, 0)?.addr() }
+    res.flags = 0
+    res.ty = ty
+}
+
+/// Drop `extra` bytes of padding from the first or last piece.
+@overflow(wrap)
+priv fn Action.trim(x: Action, mut pieces: Vec<Loc>, extra: i32, big: bool) {
+    let i = if x.right { 0 } else { pieces.len() - 1 }
+    if (big != x.most_first) != x.right { pieces[i].offset += extra.to_u64() }
+    pieces[i].size -= extra.to_u32()
+}
+
+priv fn Action.assign(x: Action, l: ParamList, m: Machine, mut t: types.Factory, mut w: Work, ty: u32, p: Pieces, pos: i32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    match x.kind {
+        .GotoStack => {
+            let e = l.entries[x.stack]
+            res.ty = ty
+            res.at = e.take_plain(m, mut w.joins, mut w.used[f + e.first_slot()], t.at(ty).size, t.at(ty).align)?
+            res.flags = 0
+            .Success
+        }
+        .ToPointer => {
+            let s = if x.space == NONE { m.data } else { x.space }
+            let size = m.spaces[s].addr_size.to_i32()
+            // A pointer to a pointer would meet the same rule again.
+            if t.at(ty).meta == types.TYPE_PTR && t.at(ty).size == size { fail Bad { why: "the original never returns: a rule turns pointers into pointers" } }
+            let q = t.pointer(size, ty, m.spaces[s].word_size)
+            let o = l.assign(m, mut t, mut w, q, p, pos, f, mut res)?
+            res.flags = INDIRECT
+            o
+        }
+        .Join => x.join(l, m, t, mut w, ty, f, mut res)?,
+        .JoinDual => x.join_dual(l, m, t, mut w, ty, f, mut res)?,
+        .JoinPrimitives => x.join_primitives(l, m, t, mut w, ty, f, mut res)?,
+        .Consume => l.assign_plain(m, t, mut w, x.class, ty, true, f, mut res)?,
+        .HiddenReturn => x.result,
+        .ConsumeExtra | .ConsumeRemaining => {
+            let left = t.at(ty).size
+            for i in x.tiles {
+                let e = l.entries[i]
+                if left <= 0 && x.kind is .ConsumeExtra { break }
+                if w.used[f + e.first_slot()] != 0 { continue }
+                w.used[f + e.first_slot()] = -1
+                left = left.wrapping_sub(e.size)
+                if !x.by_size { break }
+            }
+            .Success
+        }
+        .ExtraStack => { x.extra_stack(l, m, t, mut w, ty, f, res)?; .Success }
+    }
+}
+
+/// Take stack for a value that went into registers, once enough of them are taken.
+@overflow(wrap)
+priv fn Action.extra_stack(x: Action, l: ParamList, m: Machine, t: types.Factory, mut w: Work, ty: u32, f: u64, res: Place) fails { Bad } {
+    let s = l.entries[x.stack]
+    if res.at.space == s.space { return }
+    if x.after_bytes > 0 {
+        let bytes: i32 = 0
+        for e in l.entries { if e.group() != s.group() && e.class == x.class && w.used[f + e.first_slot()] != 0 { bytes += e.size } }
+        if bytes < x.after_bytes { return }
+    }
+    let _ = s.take_plain(m, mut w.joins, mut w.used[f + s.first_slot()], t.at(ty).size, t.at(ty).align)?
+}
+
+/// Take all of a register, as the next piece.
+priv fn Work.take_register(mut w: Work, m: Machine, e: Entry, f: u64, align: i32) fails { Bad } {
+    let at = e.take_plain(m, mut w.joins, mut w.used[f + e.first_slot()], e.size, align)?
+    w.used[f + e.first_slot()] = -1
+    w.pieces.push(at.sized(e.size.to_u32()))
+}
+
+@overflow(wrap)
+priv fn Action.join(x: Action, l: ParamList, m: Machine, t: types.Factory, mut w: Work, ty: u32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    w.pieces.clear()
+    let left = t.at(ty).size
+    let align = t.at(ty).align
+    let i: u64 = 0
+    if x.aligned {
+        let taken: i32 = 0
+        while i < x.tiles.len() {
+            let e = l.entries[x.tiles[i]]
+            if w.used[f + e.first_slot()] == 0 {
+                if align <= e.size || taken % align == 0 { break }
+                w.used[f + e.first_slot()] = -1
+            }
+            taken += e.size
+            i += 1
+        }
+    }
+    while left > 0 && i < x.tiles.len() {
+        let e = l.entries[x.tiles[i]]
+        i += 1
+        if w.used[f + e.first_slot()] != 0 { continue }
+        w.take_register(m, e, f, align)?
+        left -= e.size
+        align = 1
+    }
+    if left > 0 { if !x.spill_rest(l, m, mut w, left, align, f)? { return .Fail } }
+    if left < 0 {
+        if x.class == CLASS_FLOAT && w.pieces.len() == 1 {
+            let size = t.at(ty).size.to_u32()
+            w.pieces[0] = w.joins.small_float(m, w.pieces[0], size)?.sized(size)
+        } else { x.trim(mut w.pieces, -left, m.spaces[l.entries[0].space].big()) }
+    }
+    x.finish(m, mut w, ty, mut res)?
+    .Success
+}
+
+/// Put the last `left` bytes on the stack. False if that is not possible.
+priv fn Action.spill_rest(x: Action, l: ParamList, m: Machine, mut w: Work, left: i32, align: i32, f: u64) -> bool fails { Bad } {
+    if !x.spill { return false }
+    let e = l.entries[x.stack]
+    let at = e.take(m, mut w.joins, mut w.used[f + e.first_slot()], left, align, x.right)?
+    if at.valid() { w.pieces.push(at.sized(left.to_u32())) }
+    at.valid()
+}
+
+priv fn Action.join_primitives(x: Action, l: ParamList, m: Machine, t: types.Factory, mut w: Work, ty: u32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    if !w.collect(t, ty, false, 16).regular(w.prims) { return .Fail }
+    w.pieces.clear()
+    for i in 0..w.prims.len() {
+        let q = w.prims[i].ty
+        let one = Place { at: Addr {} }
+        if l.assign_plain(m, t, mut w, x.class, q, !x.spill, f, mut one)? is .Fail { return .Fail }
+        w.pieces.push(one.at.sized(t.at(q).size.to_u32()))
+    }
+    x.finish(m, mut w, ty, mut res)?
+    .Success
+}
+
+/// Which registers the next `size` bytes go into: 1 for the other class, 0 for the first, -1 if primitives cross the boundary.
+@overflow(wrap)
+priv fn Action.tile_class(x: Action, t: types.Factory, v: Vec<Prim>, at: i32, size: i32, mut next: u64) -> i32 {
+    if next >= v.len() { return -1 }
+    let first = v[next]
+    let from = next
+    let res: i32 = 1
+    while next < v.len() {
+        let q = v[next]
+        if q.at < at { return -1 }
+        if q.at >= at + size { break }
+        if q.at + t.at(q.ty).size > at + size { return -1 }
+        next += 1
+        if class_of(t.at(q.ty).meta) != x.alt_class { res = 0 }
+    }
+    if next == from { return -1 }
+    if x.fill_alt && (next - from > 1 || t.at(first.ty).size != size) { res = 0 }
+    res
+}
+
+/// The first of these entries that is free, or `NONE`.
+priv fn Work.free_tile(w: Work, l: ParamList, tiles: Vec<u32>, f: u64) -> u32 {
+    for i in tiles { if w.used[f + l.entries[i].first_slot()] == 0 { return i } }
+    NONE
+}
+
+@overflow(wrap)
+priv fn Action.join_dual(x: Action, l: ParamList, m: Machine, t: types.Factory, mut w: Work, ty: u32, f: u64, mut res: Place) -> Outcome fails { Bad } {
+    let s = w.collect(t, ty, false, 1024)
+    if !s.ok || w.prims.is_empty() || s.holes { return .Fail }
+    w.pieces.clear()
+    let left = t.at(ty).size
+    let next: u64 = 0
+    let size = l.entries[x.tiles[0]].size
+    while left > 0 {
+        let c = x.tile_class(t, w.prims, t.at(ty).size - left, size, mut next)
+        if c < 0 { return .Fail }
+        let found = if c == 0 { w.free_tile(l, x.tiles, f) } else { w.free_tile(l, x.alt_tiles, f) }
+        if found == NONE { break }
+        w.take_register(m, l.entries[found], f, 1)?
+        left -= l.entries[found].size
+    }
+    if left > 0 { if !x.spill_rest(l, m, mut w, left, t.at(ty).align, f)? { return .Fail } }
+    if left < 0 { x.trim(mut w.pieces, -left, m.spaces[l.entries[0].space].big()) }
+    x.finish(m, mut w, ty, mut res)?
+    .Success
+}
+
+// Reading a rule.
+
+priv fn Qualifier.read(mut w: Walk) -> Option<Qualifier> fails { Bad } {
+    match w.peek() {
+        "varargs" => {
+            let _ = w.enter()
+            let first: i32 = -0x8000_0000
+            let last: i32 = 0x7fff_ffff
+            loop { match w.next_attr() { "" => break, "first" => first = w.int().to_i32(), "last" => last = w.int().to_i32(), _ => {} } }
+            w.leave()
+            .Some(.Varargs { first, last })
+        }
+        "position" => { let _ = w.enter(); let at = w.get_int("index")?.to_i32(); w.leave(); .Some(Qualifier.Position(at)) }
+        "datatype_at" => {
+            let _ = w.enter()
+            let at = w.get_int("index")?.to_i32()
+            let filter = Filter.read(mut w)?
+            w.leave()
+            .Some(.TypeAt { at, filter: move filter })
+        }
+        _ => .None,
+    }
+}
+
+/// Read any action. The caller has checked that it is allowed here.
+@overflow(wrap)
+priv fn Action.read(mut w: Walk, m: Machine, l: ParamList) -> Action fails { Bad } {
+    let name = w.enter()
+    let x = Action { kind: .Join, tiles: [], alt_tiles: [], stack: l.stack_entry(m), space: l.stack }
+    let big = !l.entries.is_empty() && m.spaces[l.entries[0].space].big()
+    let lost = "Could not find matching resources for action: $name"
+    let no_stack = "Cannot find matching <pentry> for action: $name"
+    // The original looks at the first entry of an empty list for its byte order.
+    if l.entries.is_empty() && name == "join_per_primitive" { fail Bad { why: "the original crashes: $name without entries" } }
+    match name {
+        "goto_stack" => { x.kind = .GotoStack; if x.stack == NONE { fail Bad { why: no_stack } } }
+        "convert_to_ptr" => x.kind = .ToPointer,
+        "consume" => { x.kind = .Consume; x.class = class_named(w.get_text("storage")?)? }
+        "hidden_return" => {
+            x.kind = .HiddenReturn
+            loop {
+                match w.next_attr() {
+                    "voidlock" => x.result = .HiddenVoid,
+                    "strategy" => { let s = w.text(); x.result = match s { "normalparam" => .HiddenPointer, "special" => .HiddenRegister, _ => fail Bad { why: "Bad <hidden_return> strategy: $s" } } }
+                    _ => break,
+                }
+            }
+        }
+        "join_per_primitive" => {
+            x.kind = .JoinPrimitives
+            x.most_first = big
+            loop { match w.next_attr() { "" => break, "storage" => x.class = class_named(w.text())?, _ => {} } }
+        }
+        "join" | "join_dual_class" => {
+            let dual = name == "join_dual_class"
+            if dual { x.kind = .JoinDual }
+            x.spill = !dual && !l.is_out()
+            x.most_first = big
+            x.right = big
+            loop {
+                match w.next_attr() {
+                    "" => break,
+                    "reversejustify" => if w.flag() { x.right = !x.right },
+                    "reversesignif" => if w.flag() { x.most_first = !x.most_first },
+                    "storage" => x.class = class_named(w.text())?,
+                    "stackspill" => x.spill = w.flag(),
+                    "align" => if !dual { x.aligned = w.flag() },
+                    "a" => if dual { x.class = class_named(w.text())? },
+                    "b" => if dual { x.alt_class = class_named(w.text())? },
+                    "fillalternate" => if dual { x.fill_alt = w.flag() },
+                    _ => {}
+                }
+            }
+            x.tiles = l.tiles(x.class)
+            if x.tiles.is_empty() { fail Bad { why: lost } }
+            if dual {
+                x.alt_tiles = l.tiles(x.alt_class)
+                if x.alt_tiles.is_empty() { fail Bad { why: lost } }
+                if l.entries[x.tiles[0]].size != l.entries[x.alt_tiles[0]].size { fail Bad { why: "Storage class register sizes do not match for action: join_dual_class" } }
+            }
+            if x.spill && x.stack == NONE { fail Bad { why: if dual { "Cannot find matching stack resource for action: join_dual_class" } else { no_stack } } }
+        }
+        "consume_extra" => {
+            x.kind = .ConsumeExtra
+            loop { match w.next_attr() { "" => break, "storage" => x.class = class_named(w.text())?, "matchsize" => x.by_size = w.flag(), _ => {} } }
+            x.tiles = l.tiles(x.class)
+            if x.tiles.is_empty() { fail Bad { why: lost } }
+        }
+        "consume_remaining" => {
+            x.kind = .ConsumeRemaining
+            x.class = class_named(w.get_text("storage")?)?
+            x.tiles = l.tiles(x.class)
+            if x.tiles.is_empty() { fail Bad { why: lost } }
+        }
+        _ => {
+            x.kind = .ExtraStack
+            loop { match w.next_attr() { "" => break, "afterbytes" => x.after_bytes = w.uint().to_i32(), "afterstorage" => x.class = class_named(w.text())?, _ => {} } }
+            if x.stack == NONE { fail Bad { why: no_stack } }
+        }
+    }
+    w.leave()
+    x
+}
+
+fn Rule.read(mut w: Walk, m: Machine, l: ParamList) -> Rule fails { Bad } {
+    w.expect("rule")?
+    let filter = Filter.read(mut w)?
+    let quals: Vec<Qualifier> = []
+    while Qualifier.read(mut w)? is .Some(q) { quals.push(q) }
+    let before: Vec<Action> = []
+    while w.peek() == "consume_extra" { before.push(Action.read(mut w, m, l)?) }
+    if !(w.peek() == "goto_stack" || w.peek() == "join" || w.peek() == "consume" || w.peek() == "convert_to_ptr" || w.peek() == "hidden_return"
+        || w.peek() == "join_per_primitive" || w.peek() == "join_dual_class") { fail Bad { why: "Expecting model rule action" } }
+    let action = Action.read(mut w, m, l)?
+    let after: Vec<Action> = []
+    while !w.peek().is_empty() {
+        if !(w.peek() == "consume_extra" || w.peek() == "extra_stack" || w.peek() == "consume_remaining") { fail Bad { why: "Expecting model rule sideeffect" } }
+        after.push(Action.read(mut w, m, l)?)
+    }
+    w.leave()
+    Rule { filter: move filter, quals: move quals, before: move before, action: move action, after: move after }
+}

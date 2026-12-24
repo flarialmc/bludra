@@ -1,0 +1,411 @@
+namespace classes
+
+// What a function does with the addresses it is given: a run over its p-code that follows values through registers, the stack and
+// copies of 16 bytes, once, in address order.
+//
+// At a place that several branches reach, only what all of them agree on stays known. Branches backwards are not followed, so inside
+// a loop the values are those of the first round. Everything noted therefore happens on some way through the function.
+
+/// What is known about a value of 8 bytes. `off` is a constant, or the distance from what `kind` and `base` name.
+@derive(Copy, Eq)
+pub struct Val { pub kind: ValKind = .Unknown, pub base: u32 = 0, pub off: i64 = 0 }
+
+@derive(Copy, Eq)
+pub enum ValKind {
+    Unknown
+    Constant
+    /// Argument `base`, from 0. The first is `this` in a method.
+    Argument
+    Stack
+    /// What call `base` of `Walk.calls` gave back.
+    Result
+    /// Something read from memory; `base` tells different ones apart.
+    Loaded
+    /// What the cell at `base` of writable data holds, plus `off`.
+    Global
+    /// The address in the import cell at `off`.
+    Imported
+}
+
+/// An address inside the program is written to memory. `loop_at` is where the innermost loop around it starts, or `NONE`.
+@derive(Copy)
+pub struct Store { pub at: u32, pub to: Val, pub what: u32, pub loop_at: u32 = NONE }
+
+/// A call or a jump out of the function. `target` is a function, or the cell of an import if `imported`, or `NONE`.
+@derive(Copy)
+pub struct Call { pub at: u32, pub target: u32, pub imported: bool, pub tail: bool, pub a: Val, pub b: Val, pub c: Val, pub loop_at: u32 = NONE }
+
+/// One function that was translated. `gives` is what it returns, if that is the same everywhere. `popped`: it takes the space of a PUSH off the
+/// stack into RAX before it returns, which a compiler does only if RAX has nothing in it that matters.
+@derive(Copy)
+pub struct Body { pub first: u32, pub end: u32, pub stores: u32, pub store_count: u32, pub calls: u32, pub call_count: u32, pub gives: Val, pub returns: u32, pub popped: bool = false }
+
+/// Results of all functions, in the order they were given, and the memory to work on the next.
+pub struct Walk {
+    pub bodies: Vec<Body>
+    pub stores: Vec<Store>
+    pub calls: Vec<Call>
+    pub instructions: u64
+    /// Addresses behind the instructions that may name a cell, in order, and the cells that were really named.
+    sites: Vec<u32>
+    site: u64
+    pub named: Vec<u32>
+    lifter: sleigh.Lifter
+    code: sleigh.Pcode
+    /// 16 registers, then the lower 16 bytes of 16 vector registers in two halves.
+    now: Vec<Val>
+    /// What was last written to a place, on the stack or in an object. Branches do not undo it.
+    slots: Vec<Slotted>
+    /// Entries of `slots` with another number are from functions before.
+    turn: u32
+    held: u32
+    temps: Vec<(u64, Val)>
+    waiting: Vec<Waiting>
+    /// Branches backwards: where they go and where they are.
+    loops: Vec<(u32, u32)>
+    kept: Vec<Val>
+    next: u32
+    loads: u32
+    alive: bool
+    maybe: bool
+    /// The value of RAX comes from a POP.
+    popped: bool
+    code_space: u32
+    unique: u32
+    register: u32
+    constant: u32
+}
+@derive(Copy)
+struct Waiting { at: u32, state: u32 }
+
+const LIVE: u64 = 48
+const RAX: u64 = 0
+const RCX: u64 = 1
+const RDX: u64 = 2
+const RSP: u64 = 4
+const VECTORS: u64 = 0x1200
+/// Branch targets that may wait at a time.
+const MAX_WAITING: u64 = 128
+/// Places of memory that are remembered in a function, in a table four times as large.
+const MAX_SLOTS: u32 = 512
+const TABLE: u64 = 2048
+@derive(Copy)
+struct Slotted { turn: u32, place: Val, holds: Val }
+
+/// For x86-64 only: `sla` is x86-64.sla.
+pub fn Walk.new(sla: sleigh.Sla) -> Walk {
+    let l = sleigh.Lifter.new(sla)
+    let _ = l.set_default(sla, "addrsize", 2)
+    let _ = l.set_default(sla, "opsize", 1)
+    let _ = l.set_default(sla, "longMode", 1)
+    Walk.with(move l, sla)
+}
+/// With a decoder that is set to 64 bits, which `lifter` gives back.
+pub fn Walk.with(move l: sleigh.Lifter, sla: sleigh.Sla) -> Walk {
+    let w = Walk {
+        bodies: [], stores: [], calls: [], instructions: 0, sites: [], site: 0, named: [], lifter: move l, code: sleigh.Pcode.new(), now: Vec.filled(LIVE, Val {}), slots: Vec.filled(TABLE, Slotted { turn: 0, place: Val {}, holds: Val {} }), turn: 0, held: 0, temps: [], waiting: [], loops: [], kept: [],
+        next: NONE, loads: 0, alive: true, maybe: false, popped: false, code_space: sla.code, unique: sla.unique, register: NONE, constant: NONE,
+    }
+    for i in 0..sla.spaces.len() {
+        if sla.spaces[i].name == "register" { w.register = i.to_u32() }
+        if sla.spaces[i].kind is .Constant { w.constant = i.to_u32() }
+    }
+    move w
+}
+
+pub fn Walk.lifter(move w: Walk) -> sleigh.Lifter { let Walk { lifter, .. } = move w; move lifter }
+
+@inline
+fn meet(a: Val, b: Val) -> Val { if a == b { a } else { Val {} } }
+
+/// The place of a register in `Walk.now`, if it starts at a multiple of 8 bytes there.
+@inline
+fn lane(offset: u64) -> u64 {
+    if offset < 0x40 { return if offset & 7 == 0 { offset >> 3 } else { LIVE } }
+    if offset >= 0x80 && offset < 0xc0 { return if offset & 7 == 0 { 8 + ((offset - 0x80) >> 3) } else { LIVE } }
+    if offset < VECTORS || offset >= VECTORS + 0x400 { return LIVE }
+    let o = offset - VECTORS
+    if o & 0x37 != 0 { return LIVE }
+    16 + 2 * (o >> 6) + ((o >> 3) & 1)
+}
+
+@inline
+priv fn Walk.get(w: Walk, v: sleigh.Var, part: u64) -> Val {
+    let offset = v.offset.wrapping_add(8 * part)
+    if v.space == w.constant { return if part == 0 { Val { kind: .Constant, off: v.offset.to_i64() } } else { Val { kind: .Constant } } }
+    if v.space == w.register {
+        let i = lane(offset)
+        if i == LIVE { return Val {} }
+        let x = w.now[i]
+        if v.size >= 8 { return x }
+        // The lower half of a constant is known too.
+        return if x.kind is .Constant && v.size == 4 { Val { off: x.off & 0xffff_ffff, ..x } } else { Val {} }
+    }
+    if v.space == w.unique { for i in 0..w.temps.len() { if w.temps[i].0 == offset { return w.temps[i].1 } } }
+    Val {}
+}
+@inline
+priv fn Walk.put(mut w: Walk, v: sleigh.Var, part: u64, x: Val) {
+    let offset = v.offset.wrapping_add(8 * part)
+    if v.space == w.register {
+        let i = lane(offset & ~7)
+        if i == LIVE { return }
+        if i == RAX { w.popped = false }
+        w.now[i] = if offset & 7 != 0 || v.size < 4 { Val {} } else if w.maybe { meet(w.now[i], x) } else { x }
+        return
+    }
+    if v.space == w.unique {
+        for i in 0..w.temps.len() { if w.temps[i].0 == offset { w.temps[i].1 = x; return } }
+        // One that is not there is unknown, as most are.
+        if x.kind != .Unknown { w.temps.push((offset, x)) }
+    }
+}
+@inline
+priv fn parts(size: u32) -> u64 { if size <= 8 { 1 } else { (size / 8).to_u64() } }
+
+/// Where a place is in the table, or would be.
+@inline
+priv fn Walk.slot_of(w: Walk, at: Val) -> u64 {
+    let h = at.off.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (at.base.to_u64() << 40)
+    let k = (h.wrapping_mul(0xff51_afd7_ed55_8ccd) >> 48) & (TABLE - 1)
+    while w.slots[k].turn == w.turn && w.slots[k].place != at { k = (k + 1) & (TABLE - 1) }
+    k
+}
+priv fn Walk.load(mut w: Walk, m: Image, d: [u8], at: Val, size: u32) -> Val {
+    if at.kind is .Unknown { return Val {} }
+    if at.kind is .Constant {
+        let r = m.relative(at.off.to_u64())
+        if r == NONE { return Val {} }
+        if size == 8 && m.import_at(r) != NONE { return Val { kind: .Imported, off: r.to_i64() } }
+        if m.is_constant(r) {
+            if size == 8 { return Val { kind: .Constant, off: m.read64(d, r).to_i64() } }
+            return if size == 4 { Val { kind: .Constant, off: m.read32(d, r).to_i64() } } else { Val {} }
+        }
+    }
+    if size != 8 { return Val {} }
+    let k = w.slot_of(at)
+    if w.slots[k].turn == w.turn { return w.slots[k].holds }
+    if at.kind is .Stack { return Val {} }
+    if at.kind is .Constant { return Val { kind: .Global, base: m.relative(at.off.to_u64()) } }
+    w.loads += 1
+    Val { kind: .Loaded, base: w.loads }
+}
+priv fn Walk.store(mut w: Walk, m: Image, pc: u32, next: u32, to: Val, x: Val, size: u32) {
+    if to.kind is .Unknown {
+        if size == 8 && x.kind is .Constant { let r = m.relative(x.off.to_u64()); if r != NONE && r != next && m.is_constant(r) { w.stores.push(Store { at: pc, to, what: r }) } }
+        return
+    }
+    let k = w.slot_of(to)
+    if w.slots[k].turn == w.turn { w.slots[k].holds = if size == 8 { x } else { Val {} } }
+    else if w.held < MAX_SLOTS && size == 8 && x.kind != .Unknown { w.slots[k] = Slotted { turn: w.turn, place: to, holds: x }; w.held += 1 }
+    if size == 8 && x.kind is .Constant {
+        let r = m.relative(x.off.to_u64())
+        // Not the return address of a call.
+        if r != NONE && r != next && m.section_of(r) != NONE { w.stores.push(Store { at: pc, to, what: r }) }
+    }
+}
+
+/// Remember the state for a branch forward.
+priv fn Walk.branch(mut w: Walk, target: u32, pc: u32) {
+    if target <= pc { w.loops.push((target, pc)); return }
+    if !w.alive { return }
+    for i in 0..w.waiting.len() {
+        if w.waiting[i].at == target {
+            let k = w.waiting[i].state.to_u64() * LIVE
+            for j in 0..LIVE { w.kept[k + j] = meet(w.kept[k + j], w.now[j]) }
+            return
+        }
+    }
+    let state = (w.kept.len() / LIVE).to_u32()
+    // Too many: nothing is known there.
+    if w.waiting.len() >= MAX_WAITING { return }
+    for j in 0..LIVE { w.kept.push(w.now[j]) }
+    w.waiting.push(Waiting { at: target, state })
+    w.next = std.num.min(w.next, target)
+}
+/// Take over what waits for this address, and drop what was passed.
+priv fn Walk.arrive(mut w: Walk, pc: u32) {
+    let next = NONE
+    let i: u64 = 0
+    while i < w.waiting.len() {
+        let x = w.waiting[i]
+        if x.at == pc {
+            let k = x.state.to_u64() * LIVE
+            for j in 0..LIVE { w.now[j] = if w.alive { meet(w.now[j], w.kept[k + j]) } else { w.kept[k + j] } }
+            w.alive = true
+        }
+        if x.at <= pc { let last = w.waiting.len() - 1; w.waiting[i] = w.waiting[last]; w.waiting.truncate(last); continue }
+        next = std.num.min(next, x.at)
+        i += 1
+    }
+    if w.waiting.is_empty() { w.kept.clear() }
+    w.next = next
+}
+
+/// Note a call and forget what the called function may change.
+priv fn Walk.call(mut w: Walk, m: Image, pc: u32, target: u32, imported: bool, tail: bool) {
+    // The guard's check changes nothing, and its other routine goes where RAX points.
+    if target == m.guard_checks && !tail { w.now[RSP] = shift(w.now[RSP], 8); return }
+    let id = w.calls.len().to_u32()
+    w.calls.push(Call { at: pc, target: if target == m.guard_calls { NONE } else { target }, imported, tail, a: w.now[RCX], b: w.now[RDX], c: w.now[8] })
+    w.now[RCX] = Val {}
+    w.now[RDX] = Val {}
+    for i in 8u64..12 { w.now[i] = Val {} }
+    for i in 16u64..28 { w.now[i] = Val {} }
+    w.now[RAX] = Val { kind: .Result, base: id }
+    w.popped = false
+    // The called function takes the return address off the stack.
+    if !tail { w.now[RSP] = shift(w.now[RSP], 8) }
+}
+
+/// Translate the code from `first` on, at most to `end`, and note what it does. A leaf function ends where nothing goes on.
+pub fn Walk.body(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], first: u32, end: u32) {
+    let b = Body { first, end, stores: w.stores.len().to_u32(), calls: w.calls.len().to_u32(), store_count: 0, call_count: 0, gives: Val {}, returns: 0 }
+    let k = m.section_of(first)
+    if k == NONE || end <= first { return }
+    let s = m.sections[k]
+    let limit = std.num.min(end, s.rva + s.raw_size)
+    for i in 0..LIVE { w.now[i] = Val {} }
+    w.now[RCX] = Val { kind: .Argument, base: 0 }
+    w.now[RDX] = Val { kind: .Argument, base: 1 }
+    w.now[8] = Val { kind: .Argument, base: 2 }
+    w.now[9] = Val { kind: .Argument, base: 3 }
+    w.now[RSP] = Val { kind: .Stack }
+    // The table starts again when the numbers do.
+    if w.turn == NONE { w.turn = 0; for x in mut w.slots { x.turn = 0 } }
+    w.turn += 1
+    w.held = 0
+    w.waiting.clear()
+    w.loops.clear()
+    w.kept.clear()
+    w.next = NONE
+    w.loads = 0
+    w.alive = true
+    w.popped = false
+    let known = m.function_at(first) != NONE
+    let pc = first
+    while pc < limit {
+        if pc >= w.next { w.arrive(pc) }
+        if !w.alive {
+            if !known && w.waiting.is_empty() { break }
+            // Reached only from behind or by a jump table: nothing is known but the stack.
+            let sp = w.now[RSP]
+            for i in 0..LIVE { w.now[i] = Val {} }
+            w.now[RSP] = sp
+            w.alive = true
+        }
+        let at = s.raw + (pc - s.rva).to_u64()
+        let w0: u64 = 0
+        let w1: u64 = 0
+        if at + 16 <= d.len() { w0 = std.bytes.load_u64_le(d, at); w1 = std.bytes.load_u64_le(d, at + 8) } else {
+            for i in 0..std.num.min(d.len() - at, 16) { let x = d[at + i].to_u64(); if i < 8 { w0 = w0 | (x << (8 * i)) } else { w1 = w1 | (x << (8 * (i - 8))) } }
+        }
+        w.code.clear()
+        w.temps.clear()
+        w.instructions += 1
+        let len = w.lifter.lift(sla, m.base + pc.to_u64(), w0, w1, mut w.code) catch { _ => { if w.lifter.fault is .Some(.NoPcode) { w.lifter.len } else { 1 } } }
+        w.maybe = false
+        let after = pc + std.num.max(len, 1)
+        while w.site < w.sites.len() && w.sites[w.site] <= after {
+            // Four bytes of distance, or a whole address with a relocation. They may be a plain number, so the p-code has to have the address.
+            if w.sites[w.site] == after && after >= first + 5 {
+                let end = at + (after - pc).to_u64()
+                w.name_cell(m, m.base.wrapping_add(after.to_u64()).wrapping_add(u32_at(d, end - 4).to_i32().to_i64().to_u64()))
+                if after - pc >= 10 { w.name_cell(m, u64_at(d, end - 8)) }
+            }
+            w.site += 1
+        }
+        w.step(m, d, mut b, pc, pc + std.num.max(len, 1), limit)
+        pc += std.num.max(len, 1)
+    }
+    b.end = std.num.min(pc, limit)
+    b.store_count = w.stores.len().to_u32() - b.stores
+    b.call_count = w.calls.len().to_u32() - b.calls
+    for l in w.loops {
+        for i in b.stores..b.stores + b.store_count { let at = w.stores[i].at; if at >= l.0 && at <= l.1 && (w.stores[i].loop_at == NONE || l.0 > w.stores[i].loop_at) { w.stores[i].loop_at = l.0 } }
+        for i in b.calls..b.calls + b.call_count { let at = w.calls[i].at; if at >= l.0 && at <= l.1 && (w.calls[i].loop_at == NONE || l.0 > w.calls[i].loop_at) { w.calls[i].loop_at = l.0 } }
+    }
+    w.bodies.push(b)
+}
+
+/// The value of a location. Memory at a fixed address is a location of its own in p-code, not a LOAD.
+@inline
+priv fn Walk.val(mut w: Walk, m: Image, d: [u8], v: sleigh.Var, part: u64) -> Val {
+    if v.space == w.code_space { w.load(m, d, Val { kind: .Constant, off: v.offset.wrapping_add(8 * part).to_i64() }, std.num.min(v.size, 8)) } else { w.get(v, part) }
+}
+@inline
+priv fn Walk.set(mut w: Walk, m: Image, pc: u32, next: u32, v: sleigh.Var, part: u64, x: Val) {
+    if v.space == w.code_space { w.store(m, pc, next, Val { kind: .Constant, off: v.offset.wrapping_add(8 * part).to_i64() }, x, std.num.min(v.size, 8)) } else { w.put(v, part, x) }
+}
+
+@inline(never)
+priv fn Walk.name_cell(mut w: Walk, m: Image, address: u64) {
+    let r = m.relative(address)
+    if r == NONE { return }
+    for v in w.code.vars { if v.offset == address && v.space != w.register { w.named.push(r); return } }
+}
+priv fn Walk.step(mut w: Walk, m: Image, d: [u8], mut b: Body, pc: u32, next: u32, limit: u32) {
+    for n in 0..w.code.ops.len() {
+        let op = w.code.ops[n]
+        let at = op.first.to_u64()
+        let out = w.code.vars[at]
+        let ins = at + op.outs.to_u64()
+        // Flags are written by most instructions and are of no use here.
+        if op.outs != 0 && out.space == w.register && out.offset >= 0x200 && out.offset < VECTORS { continue }
+        match op.code {
+            // COPY, INT_ZEXT
+            1 | 17 => {
+                let v = w.code.vars[ins]
+                for i in 0..parts(out.size) { let x = if 8 * i < v.size.to_u64() { w.val(m, d, v, i) } else { Val { kind: .Constant } }; w.set(m, pc, next, out, i, x) }
+                // POP RAX is the only instruction of one byte that copies a temporary there.
+                if next == pc + 1 && op.code == 1 && v.space == w.unique && out.space == w.register && out.offset == 0 && out.size == 8 { w.popped = true }
+            }
+            // LOAD
+            2 => { let from = w.val(m, d, w.code.vars[ins + 1], 0); for i in 0..parts(out.size) { let x = w.load(m, d, shift(from, 8 * i.to_i64()), std.num.min(out.size, 8)); w.set(m, pc, next, out, i, x) } }
+            // STORE
+            3 => { let to = w.val(m, d, w.code.vars[ins + 1], 0); let v = w.code.vars[ins + 2]; for i in 0..parts(v.size) { let x = w.val(m, d, v, i); w.store(m, pc, next, shift(to, 8 * i.to_i64()), x, std.num.min(v.size, 8)) } }
+            // BRANCH, CBRANCH
+            4 | 5 => {
+                let v = w.code.vars[ins]
+                // A jump inside the instruction: what follows may not happen.
+                if v.space != w.code_space { w.maybe = true; continue }
+                let t = m.relative(v.offset)
+                if t == next { w.maybe = true; continue }
+                if t >= b.first && t < limit { w.branch(t, pc) } else if op.code == 4 && w.alive { w.call(m, pc, t, false, true) }
+                if op.code == 4 && !w.maybe { w.alive = false }
+            }
+            // BRANCHIND
+            6 => { let t = w.val(m, d, w.code.vars[ins], 0); if t.kind is .Imported { w.call(m, pc, t.off.to_u32(), true, true) }; w.alive = false }
+            7 => { let t = m.relative(w.code.vars[ins].offset); if t != next { w.call(m, pc, t, false, false) } }
+            8 => {
+                let t = w.val(m, d, w.code.vars[ins], 0)
+                if t.kind is .Imported { w.call(m, pc, t.off.to_u32(), true, false) }
+                else if t.kind is .Constant { w.call(m, pc, m.relative(t.off.to_u64()), false, false) }
+                else { w.call(m, pc, NONE, false, false) }
+            }
+            // RETURN
+            10 => { b.gives = if b.returns == 0 { w.now[RAX] } else { meet(b.gives, w.now[RAX]) }; b.returns += 1; b.popped = b.popped || w.popped; w.alive = false }
+            // INT_SEXT
+            18 => { let v = w.code.vars[ins]; let x = w.val(m, d, v, 0); w.set(m, pc, next, out, 0, if x.kind is .Constant && v.size == 4 && out.size == 8 { Val { off: x.off.to_u32().to_i32().to_i64(), ..x } } else { Val {} }) }
+            // INT_ADD, INT_SUB
+            19 | 20 => {
+                if out.size != 8 { w.set(m, pc, next, out, 0, Val {}); continue }
+                let x = w.val(m, d, w.code.vars[ins], 0)
+                let y = w.val(m, d, w.code.vars[ins + 1], 0)
+                let r = if y.kind is .Constant { shift(x, if op.code == 19 { y.off } else { 0i64.wrapping_sub(y.off) }) } else if x.kind is .Constant && op.code == 19 { shift(y, x.off) } else { Val {} }
+                w.set(m, pc, next, out, 0, r)
+            }
+            // INT_XOR of a value with itself
+            26 => { let same = w.code.vars[ins] == w.code.vars[ins + 1]; for i in 0..parts(out.size) { w.set(m, pc, next, out, i, if same { Val { kind: .Constant } } else { Val {} }) } }
+            // INT_AND: aligning the stack pointer
+            27 => { let x = w.val(m, d, w.code.vars[ins], 0); for i in 0..parts(out.size) { w.set(m, pc, next, out, i, if i == 0 && x.kind is .Stack && out.size == 8 { Val { off: x.off & ~31, ..x } } else { Val {} }) } }
+            // INT_MULT by 1, in addresses with an index
+            32 => { let one = w.val(m, d, w.code.vars[ins + 1], 0); w.set(m, pc, next, out, 0, if one.kind is .Constant && one.off == 1 { w.val(m, d, w.code.vars[ins], 0) } else { Val {} }) }
+            // SUBPIECE
+            63 => { let k = w.code.vars[ins + 1].offset; let v = w.code.vars[ins]; w.set(m, pc, next, out, 0, if k % 8 == 0 && out.size == 8 { w.val(m, d, sleigh.Var { size: 8, ..v }, k / 8) } else { Val {} }) }
+            _ => { if op.outs != 0 { for i in 0..parts(out.size) { w.set(m, pc, next, out, i, Val {}) } } }
+        }
+    }
+}
+@inline
+fn shift(v: Val, by: i64) -> Val { if v.kind is .Unknown | .Imported { Val {} } else { Val { off: v.off.wrapping_add(by), ..v } } }

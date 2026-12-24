@@ -1,0 +1,203 @@
+namespace idioms
+
+// `delete` of a block that may have 4096 bytes or more. Such a block was moved to a multiple of 32, and the word in front of it has the
+// address that the allocator gave: `std::_Adjust_manually_vector_aligned` of the C++ library.
+//
+//   A:  if (0xfff < n) {
+//   B:      q = p[-1]; if (0x1f < (p - 8) - q) die();
+//   C:      n' = n + 0x27; }
+//   D:  free(A ? p : q, A ? n : n');                        operator_delete(p, n)
+
+/// One of the ways in which D is entered twice: past the test, and through it.
+@derive(Copy)
+struct Pair {
+    a: u32 = ir.NONE
+    b: u32 = ir.NONE
+    c: u32 = ir.NONE
+    death: u32 = ir.NONE
+    /// The last blocks before D on either way: A or an empty one behind it, and C or B.
+    past: u32 = ir.NONE
+    through: u32 = ir.NONE
+    p: Sum = Sum {}
+    n: Sum = Sum {}
+    size: u32 = ir.NONE
+    q: u32 = ir.NONE
+    load: u32 = ir.NONE
+}
+
+/// Where an edge from `from` to `bl` leads if a block that does nothing in between is left out, and the last block before that.
+fn beyond(fd: ir.Fd, from: u32, bl: u32) -> (u32, u32) {
+    if only_from(fd, bl, from) && fd.blocks[bl].size_out() == 1 && is_empty(fd, bl) { (fd.blocks[bl].get_out(0), bl) } else { (bl, from) }
+}
+fn is_empty(fd: ir.Fd, bl: u32) -> bool {
+    let op = fd.begin_op(bl)
+    op == ir.NONE || (fd.ops[op].code == ir.opc.BRANCH && fd.next_in_block(op) == ir.NONE)
+}
+
+/// The blocks around one test, if they have the shape. Says nothing of D's call yet.
+fn Work.pair_at(mut w: Work, fd: ir.Fd, env: ir.Env, a: u32) -> Option<(Pair, u32)> {
+    let .Some(big) = over(fd, a) else { return .None }
+    if big.k != 0xfff || fd.vars[big.value].size != 8 || big.above == big.below { return .None }
+    let b = big.above
+    if !only_from(fd, b, a) { return .None }
+    let .Some(near) = over(fd, b) else { return .None }
+    // `0x1f < x`, or `x - 0x20 < -0x20`, which is the same for all x and what later compilers write.
+    let folded = near.k == 0xffff_ffff_ffff_ffdf
+    if (near.k != 0x1f && !folded) || fd.vars[near.value].size != 8 { return .None }
+    if folded { near = Over { value: near.value, k: near.k, above: near.below, below: near.above } }
+    // From here on it looks like one.
+    w.miss = 1
+    let (d, past) = beyond(fd, a, big.below)
+    let c = near.below
+    let through = c
+    if c == d { c = ir.NONE; through = b }
+    else if !only_from(fd, c, b) || fd.blocks[c].size_out() != 1 || fd.blocks[c].get_out(0) != d { return .None }
+    w.miss = 2
+    if near.above == a || !is_death(fd, env, near.above) { return .None }
+    // `p - 8 - q`, where q is read from p - 8.
+    w.miss = 3
+    let t = sum_of(fd, near.value)
+    if folded { t.k = t.k.wrapping_add(0x20) }
+    if t.bad { return .None }
+    for i in 0..t.n.to_u64() {
+        let q = t.vars[i]
+        if t.times[i] != MINUS || !fd.vars[q].is_written() { continue }
+        let load = fd.vars[q].def
+        if fd.ops[load].code != ir.opc.LOAD || fd.ops[load].block != b { continue }
+        let at = sum_of(fd, fd.input(load, 1))
+        t.add_part(q, 1)
+        if !at.is_before(t, 0) { return .None }
+        let p = at
+        p.k = p.k.wrapping_add(8)
+        return .Some((Pair { a, b, c, death: near.above, past, through, p, n: sum_of(fd, big.value), size: big.value, q, load }, d))
+    }
+    .None
+}
+/// Nothing in B and C is needed elsewhere, and nothing happens in them but the read of q. `call` is where p and n go.
+priv fn is_quiet(fd: ir.Fd, x: Pair, d: u32, call: u32) -> bool {
+    for bl in [x.b, x.c] {
+        if bl == ir.NONE { continue }
+        let op = fd.begin_op(bl)
+        while op != ir.NONE {
+            let o = fd.ops[op]
+            if !o.is_branch() {
+                if op != x.load && !is_pure(o) { return false }
+                if fd.vars[o.out].is_addr_tied() || fd.vars[o.out].is_auto_live() { return false }
+                let it = fd.begin_descend(o.out)
+                while it != ir.NONE {
+                    let r = fd.reader(it)
+                    let at = fd.ops[r].block
+                    if at != x.b && at != x.c && at != x.death {
+                        // A MULTIEQUAL that only the call reads.
+                        if at != d || fd.ops[r].code != ir.opc.MULTIEQUAL || fd.lone_descend(fd.ops[r].out) != call { return false }
+                    }
+                    it = fd.next_descend(it)
+                }
+            }
+            op = fd.next_in_block(op)
+        }
+    }
+    true
+}
+/// What an input of the call in D is when D is entered by one of its edges.
+fn by_edge(fd: ir.Fd, d: u32, vn: u32, slot: u32) -> u32 {
+    if !fd.vars[vn].is_written() { return vn }
+    let op = fd.vars[vn].def
+    if fd.ops[op].code == ir.opc.MULTIEQUAL && fd.ops[op].block == d { fd.input(op, slot.to_u64()) } else { vn }
+}
+/// Whether a value is `n + 0x27`, or `n | 0x27`, which compilers write if they know that n is a multiple of 64.
+priv fn is_with_header(fd: ir.Fd, n: Sum, vn: u32) -> bool {
+    if n.is_before(sum_of(fd, vn), 0x27) { return true }
+    if !fd.vars[vn].is_written() { return false }
+    let op = fd.vars[vn].def
+    fd.ops[op].code == ir.opc.INT_OR && fd.vars[fd.input(op, 1)].is_value(fd, 0x27) && n.is_before(sum_of(fd, fd.input(op, 0)), 0)
+}
+/// The first call of a block, if nothing but values and marks stands before it.
+priv fn first_call(fd: ir.Fd, bl: u32) -> u32 {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if o.is_call() { return if o.code == ir.opc.CALL { op } else { ir.NONE } }
+        if o.code == ir.opc.STORE || o.is_branch() { return ir.NONE }
+        op = fd.next_in_block(op)
+    }
+    ir.NONE
+}
+/// Look at the test in `a`, and replace it and all others that lead to the same call.
+fn Work.big_delete(mut w: Work, mut fd: ir.Fd, env: ir.Env, a: u32) -> bool fails { ir.Lowlevel } {
+    let .Some((_, d)) = w.pair_at(fd, env, a) else { return false }
+    w.miss = 4
+    let call = first_call(fd, d)
+    if call == ir.NONE || fd.num_input(call) < 2 || fd.ops[call].out != ir.NONE || fd.blocks[d].is_entry_point() { return false }
+    w.miss = 5
+    let which = fd.get_call_specs(call)
+    if which == ir.NONE || fd.calls[which].entry.is_invalid() { return false }
+    let p = fd.input(call, 1)
+    // Ghidra may have lost the size, for example if a parameter of the function is still in its register on another way.
+    let n = if fd.num_input(call) > 2 { fd.input(call, 2) } else { ir.NONE }
+    w.pairs.clear()
+    let through: u64 = 0
+    let count = fd.blocks[d].size_in()
+    for i in 0..count {
+        let from = fd.blocks[d].get_in(i)
+        if fd.blocks[from].size_in() == 1 && is_empty(fd, from) && fd.blocks[from].size_out() == 1 { from = fd.blocks[from].get_in(0) }
+        // Coming from a test of its own, or out of one; or with a size that is known to be small.
+        if w.pair_at(fd, env, from) is .Some((x, to)) {
+            w.miss = 6
+            if to != d { return false }
+            if fd.blocks[d].get_in(i) != x.past { continue }
+            let past = i.to_u32()
+            let out = fd.blocks[d].get_in_index(x.through)
+            if by_edge(fd, d, p, out) != x.q || !x.p.is_before(sum_of(fd, by_edge(fd, d, p, past)), 0) { return false }
+            w.miss = 7
+            if n != ir.NONE && (!x.n.is_before(sum_of(fd, by_edge(fd, d, n, past)), 0) || !is_with_header(fd, x.n, by_edge(fd, d, n, out))) { return false }
+            w.miss = 8
+            if !is_quiet(fd, x, d, call) { return false }
+            w.pairs.push(x)
+            through += 2
+        } else {
+            if n == ir.NONE { continue }
+            let k = fd.vars[by_edge(fd, d, n, i.to_u32())]
+            if k.is_constant() && k.off(fd) <= 0xfff { through += 1 }
+        }
+    }
+    w.miss = 9
+    if through != count || w.pairs.len() == 0 { return false }
+    w.miss = 0
+    // The call gets another name. Whatever else was taken for an argument is none: `operator delete` has two.
+    fd.delete_call_specs(call)
+    let i = fd.num_input(call)
+    while i > 3 {
+        i -= 1
+        let vn = fd.input(call, i)
+        fd.op_remove_input(call, i)
+        drop_value(mut fd, vn)
+    }
+    // If the function that frees does not look at the size, the call has none. The size that was tested says the same.
+    if n == ir.NONE && w.pairs.len() == 1 && count == 2 { fd.op_insert_input(call, w.pairs[0].size, 2)? }
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.DELETE), 0)?
+    for i in 0..w.pairs.len() {
+        let x = w.pairs[i]
+        let cond = fd.input(fd.block_last(x.a), 1)
+        fd.remove_branch_quietly(x.a, fd.blocks[x.a].get_out_index(x.b).to_u64())?
+        drop_value(mut fd, cond)
+        if x.c == ir.NONE { fd.remove_blocks_quietly([x.b])? } else { fd.remove_blocks_quietly([x.b, x.c])? }
+        if fd.blocks[x.death].size_in() == 0 { fd.remove_blocks_quietly([x.death])? }
+    }
+    for i in 1..fd.num_input(call) { through_copy(mut fd, call, i)? }
+    let at = w.join(mut fd, d)?
+    if at != d { let _ = w.join(mut fd, at)? }
+    w.done(fd, ir.idiom.DELETE)
+    if env.options.better.vectors && w.pairs.len() == 1 { w.freed.push(call) }
+    true
+}
+/// After its other ways in are gone, a MULTIEQUAL is a COPY: read what it copies.
+fn through_copy(mut fd: ir.Fd, op: u32, slot: u64) fails { ir.Lowlevel } {
+    let vn = fd.input(op, slot)
+    if !fd.vars[vn].is_written() || fd.vars[vn].is_addr_tied() { return }
+    let copy = fd.vars[vn].def
+    if fd.ops[copy].code != ir.opc.COPY || fd.lone_descend(vn) != op { return }
+    fd.op_set_input(op, fd.input(copy, 0), slot)?
+    fd.op_destroy(copy)
+}

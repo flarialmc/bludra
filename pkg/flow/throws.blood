@@ -1,0 +1,683 @@
+namespace flow
+
+// Handlers of exceptions as blocks of the function that they belong to: `ir.Better.try_blocks`. Not Ghidra's.
+//
+// A handler is a function of its own in the program. The runtime calls it with the frame of the parent in RDX, and it gives back the address where
+// the parent goes on. Here it is made part of the parent, so that heritage finds out by itself what it reads and changes:
+//
+//   frame = RSP - depth                         at the entry of the parent
+//   ...
+//   if (MAY_THROW(t)) goto handler              in front of every call in the block t
+//   call
+//   ...
+//   handler:
+//   if (!TAKES(c)) goto next handler, or that of the block around
+//   RSP = frame - 8; call THROWN                what the called function did before it threw
+//   *(frame + object) = CAUGHT(c)
+//   RSP = frame - 8; RDX = frame
+//   ... the handler's own code ...
+//   RSP = frame; goto where the parent goes on  in place of its RET
+//
+// So a value that only a handler reads is not dead, one that changes between two calls is another one for each, and what the called function can
+// reach may have changed. Registers come to the handler as they were at the call, which the runtime does for those that a call must keep.
+// pkg/structure/tries.blood takes all of this out again.
+//
+// Nothing is guessed. If a handler does not say where the parent goes on, or two blocks share one, there is no edge to it, and a comment says so.
+
+/// An address in a branch that is the number of an op, behind this.
+priv const DIRECT: u64 = 1 << 40
+
+/// What is known of one block while its function is followed.
+@derive(Copy)
+struct Entered { on: bool = false, refused: bool = false, stub: u32 = ir.NONE }
+
+@derive(Default)
+pub struct ThrowWork {
+    pub data: eh.Data = eh.Data {}
+    /// The function has blocks that catch, and this is about it.
+    pub on: bool = false
+    entered: Vec<Entered> = []
+    /// Where each handler starts in the raw p-code, by its position in `data.catches`.
+    stubs: Vec<u32> = []
+    /// Where the function goes on after each handler that does nothing, else 0. No code of it is followed: a linker keeps only one of them all, and a
+    /// `__except` without statements is just the code behind the block.
+    empty: Vec<u64> = []
+    waiting: Vec<u32> = []
+    targets: Vec<u64> = []
+    /// How many instructions and how many RETURNs have been looked at.
+    seen: u64 = 0
+    /// Branches to handlers.
+    pub sites: u32 = 0
+}
+
+@inline
+fn direct(v: sleigh.Var) -> u32 { let d = v.offset.wrapping_sub(DIRECT); if v.space == 0 && d < 0xffff_ffff { d.to_u32() } else { ir.NONE } }
+
+/// The function that an address of code is in, by its position in `Facts.starts`, or `NONE`.
+fn owner_of(env: ir.Env, at: u64) -> u32 {
+    let f = env.facts
+    let want = at.wrapping_sub(f.base)
+    let lo: u64 = 0
+    let hi = f.starts.len()
+    while lo < hi { let mid = (lo + hi) / 2; if f.starts[mid].to_u64() <= want { lo = mid + 1 } else { hi = mid } }
+    if lo > 0 && want - f.starts[lo - 1].to_u64() < f.sizes[lo - 1].to_u64() { return (lo - 1).to_u32() }
+    lo = 0
+    hi = f.parts.len()
+    while lo < hi { let mid = (lo + hi) / 2; if f.parts[mid].0 <= at { lo = mid + 1 } else { hi = mid } }
+    if lo > 0 && at < f.parts[lo - 1].1 && lo <= f.part_of.len() { f.part_of[lo - 1] } else { ir.NONE }
+}
+
+/// An op with any inputs, at the end of the list. `out.size` 0: it has no result.
+fn Flow.put(mut f: Flow, code: u8, at: u64, out: sleigh.Var, ins: [sleigh.Var]) -> u32 {
+    let op = f.raw.code.ops.len().to_u32()
+    let first = f.raw.code.vars.len().to_u32()
+    if out.size != 0 { f.raw.code.vars.push(out) }
+    for v in ins { f.raw.code.vars.push(v) }
+    f.raw.code.ops.push(sleigh.Op { first, ins: ins.len().to_u16(), outs: if out.size != 0 { 1 } else { 0 }, code })
+    f.raw.at.push(at)
+    f.raw.flags.push(0)
+    let k = ir.raw_list(code)
+    if k != 4 { f.raw.lists[k].push(op) }
+    f.raw.append_link(op)
+    f.extras.push(op)
+    op
+}
+priv fn number(v: u64, size: u32) -> sleigh.Var { sleigh.Var { offset: v, space: 0, size } }
+priv fn to_op(op: u32) -> sleigh.Var { sleigh.Var { offset: DIRECT + op.to_u64(), space: 0, size: ir.CODE_REF | 1 } }
+priv fn temporary(env: ir.Env, offset: u64, size: u32) -> sleigh.Var { sleigh.Var { offset, space: env.arch.machine.unique, size } }
+priv fn frame(env: ir.Env) -> sleigh.Var { temporary(env, ir.eh.FRAME, 8) }
+/// Registers of a call by the Windows convention: `RAX` is known, and the others lie beside it.
+priv fn register(env: ir.Env, name: str) -> sleigh.Var { for r in env.arch.machine.registers { if r.1 == name { return sleigh.Var { offset: r.0.offset, space: r.0.space, size: 8 } } }; sleigh.Var {} }
+
+priv const BY_NUMBER: [str; 16] = ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
+
+/// Follow the handlers of a function whose own code has been followed.
+@inline(never)
+fn Flow.follow_handlers<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) fails { ir.Lowlevel } {
+    w.throws.on = false
+    if fd.addr.space != env.arch.machine.code || env.facts.starts.is_empty() || env.facts.target.space == ir.NONE { return }
+    if !w.throws.data.read(env, fd.addr.offset) || w.throws.data.tries.is_empty() { return }
+    let first = f.seen_at(fd.addr)
+    if first == ir.NONE || f.seen[first].op == ir.NONE { return }
+    // Borrowed while `w` is used for other things.
+    let t = std.mem.take(mut w.throws)
+    let r = try f.enter_all(mut fd, env, mut w, mut s, mut t)
+    let (idle, odd) = (0u32, 0u32)
+    for k in 0..t.entered.len() { let x = t.entered[k]; if x.refused { odd += 1 } else if !x.on { idle += 1 } else { fd.tries.asked.push(k.to_u32()) } }
+    if t.on && t.data.kind is .Scopes {
+        for k in 0..t.data.tries.len() {
+            let f = t.data.scopes[t.data.tries[k].low.to_u64()].filter
+            if !t.entered[k].on || f <= 1 { continue }
+            if w.unwinds.run.filter(env, f, t.data.depth, mut fd.tries.weak) is .Some(x) { let y = x; y.catch_ = t.data.tries[k].first; fd.tries.filters.push(y) }
+        }
+        if fd.tries.filters.len() > 0 { fd.tries.weak.begin(env.arch.machine.stack) }
+    }
+    w.throws = move t
+    r?
+    ir.eh.say_idle(mut fd, idle)
+    if odd > 0 { fd.warning_header(if odd == 1 { "A block that catches exceptions is not shown: its handler is shared with another one, or is no function of its own" } else { "$odd blocks that catch exceptions are not shown: their handlers are shared with others, or are no functions of their own" }) }
+}
+priv fn Flow.enter_all<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut t: ThrowWork) fails { ir.Lowlevel } {
+    t.entered.clear()
+    t.stubs.clear()
+    t.seen = 0
+    t.sites = 0
+    for x in t.data.tries { let _ = x; t.entered.push(Entered {}) }
+    for x in t.data.catches { let _ = x; t.stubs.push(ir.NONE) }
+    f.refuse_odd(env, mut w, mut t)
+    f.raw.link()
+    let begun = false
+    loop {
+        t.waiting.clear()
+        while t.seen < f.seen.len() {
+            let x = f.seen[t.seen]
+            t.seen += 1
+            if x.op == ir.NONE || f.gone(x.op) { continue }
+            let next = f.asked_at(env, t, x)
+            if next == 0 { continue }
+            let k = f.block_at(env, t, next)
+            if k == ir.NONE { continue }
+            t.waiting.push((t.seen - 1).to_u32())
+            f.enter(mut fd, env, mut t, k)?
+        }
+        if t.waiting.is_empty() { break }
+        while f.addrs.len() > 0 { f.fall(mut fd, env, mut w.tools)? }
+        if !begun {
+            begun = true
+            t.on = true
+            let op = f.put(num.INT_SUB, fd.addr.offset, frame(env), [register(env, "RSP"), number(t.data.depth, 8)])
+            let i = f.seen_at(fd.addr)
+            let old = f.seen[i].op
+            f.raw.move_first(op)
+            f.raw.flags[op] |= ir.of.STARTMARK | (f.raw.flags[old] & ir.of.STARTBASIC)
+            f.raw.flags[old] &= ~ir.of.STARTMARK
+            // A jump back to the first instruction does not come here. Then the first instruction starts a block.
+            if f.raw.flags[old] & ir.of.STARTBASIC != 0 { f.raw.flags[op] |= ir.of.STARTBASIC }
+        }
+        for k in 0..t.data.tries.len() { if t.entered[k].on && t.entered[k].stub == ir.NONE { f.write_stubs(mut fd, env, mut t, k.to_u32())? } }
+        for k in 0..t.waiting.len() {
+            let x = f.seen[t.waiting[k]]
+            let b = f.block_at(env, t, f.asked_at(env, t, x))
+            if b != ir.NONE { f.write_site(mut t, env, t.waiting[k], b) }
+        }
+        // First all code of the handlers, with what stands behind a switch in one: only then is it known where each of them can go on.
+        f.go_on(mut fd, env, mut w, mut s)?
+        while f.ends.doubts.len() > 0 && f.settle_doubts(mut fd, env)? { f.go_on(mut fd, env, mut w, mut s)? }
+        f.leave_handlers(mut fd, env, t)?
+        f.keep_saves(env, t)
+        f.drop_homes(env, t)
+        if f.addrs.len() > 0 {
+            f.go_on(mut fd, env, mut w, mut s)?
+            while f.ends.doubts.len() > 0 && f.settle_doubts(mut fd, env)? { f.go_on(mut fd, env, mut w, mut s)? }
+        }
+    }
+}
+/// Handlers that cannot be made part of this function: they are not functions of their own, or two blocks have the same one.
+priv fn Flow.refuse_odd(f: Flow, env: ir.Env, mut w: Work, mut t: ThrowWork) {
+    t.empty.clear()
+    for x in t.data.catches { let _ = x; t.empty.push(0) }
+    let all: Vec<(u64, u32)> = []
+    for k in 0..t.data.tries.len() {
+        let y = t.data.tries[k]
+        if y.count == 0 { t.entered[k].refused = true }
+        for c in y.first..y.first + y.count {
+            let at = t.data.catches[c].handler
+            let own = env.facts.function_at(at) != ir.NONE
+            if t.data.kind is .Scopes {
+                own = owner_of(env, at) == owner_of(env, f.home.offset) && at != f.home.offset
+                // The function comes here without an exception, too.
+                if own && f.seen_at(ir.Addr { space: f.raw.space, offset: at }) != ir.NONE { t.empty[c] = at; continue }
+            }
+            if !own || at == f.home.offset || f.seen_at(ir.Addr { space: f.raw.space, offset: at }) != ir.NONE { t.entered[k].refused = true }
+            all.push((at, k.to_u32()))
+        }
+    }
+    all.sort()
+    for i in 1..all.len() {
+        if all[i].0 != all[i - 1].0 || t.data.kind is .Scopes { continue }
+        let on = w.unwinds.run.gives(env, all[i].0)
+        for c in 0..t.data.catches.len() {
+            let x = t.data.catches[c]
+            if x.handler != all[i].0 || t.empty[c] != 0 { continue }
+            let to = match on { .Some(v) => if x.on[0] == 0 { v } else if v < 2 { x.on[v] } else { 0 }, .None => 0 }
+            if to > 1 && owner_of(env, to) != ir.NONE && owner_of(env, to) == owner_of(env, f.home.offset) { t.empty[c] = to; continue }
+            for k in 0..t.data.tries.len() { let y = t.data.tries[k]; if c >= y.first.to_u64() && c < (y.first + y.count).to_u64() { t.entered[k].refused = true } }
+        }
+    }
+}
+/// The address by which the runtime looks up where an exception comes from: behind a call; or, for a `__try`, that of an instruction that uses memory
+/// other than the function's own frame, or divides. 0 if nothing can happen.
+priv fn Flow.asked_at(f: Flow, env: ir.Env, t: ThrowWork, x: Seen) -> u64 {
+    if f.calls_at(x.op) { return x.at.wrapping_add(x.size.to_u64()) }
+    if !(t.data.kind is .Scopes) || t.sites > MOST_FAULTS || t.data.block_at(x.at) == ir.NONE { return 0 }
+    let op = x.op
+    let other = false
+    let uses = false
+    while op != ir.NONE && f.raw.at[op] == x.at {
+        let o = f.raw.code.ops[op]
+        for i in 0..o.ins.to_u32() {
+            let v = f.arg(op, i)
+            // The stack pointer and RBP. A constant address is a global, which is there.
+            if v.space == env.facts.target.space && v.size == 8 && v.offset != env.facts.target.offset + 0x20 && v.offset != env.facts.target.offset + 0x28 && v.offset < env.facts.target.offset + 0x100 { other = true }
+        }
+        if o.code == num.LOAD || o.code == num.STORE || o.code == num.INT_DIV || o.code == num.INT_SDIV { uses = true }
+        op = f.raw.next(op)
+    }
+    if uses && other { x.at } else { 0 }
+}
+priv const MOST_FAULTS: u32 = 300
+/// Whether an instruction makes a call.
+fn Flow.calls_at(f: Flow, first: u32) -> bool {
+    let op = first
+    while op != ir.NONE && f.raw.at[op] == f.raw.at[first] { let c = f.code(op); if c == num.CALL || c == num.CALLIND { return true }; op = f.raw.next(op) }
+    false
+}
+/// The innermost block that sees an exception from a call that comes back to `next`. One that was refused passes it on.
+priv fn Flow.block_at(f: Flow, env: ir.Env, t: ThrowWork, next: u64) -> u32 {
+    // Code of a handler that the table of states does not have is in none of them.
+    let owner = owner_of(env, next - 1)
+    if t.data.kind is .Scopes {
+        let k = t.data.block_at(next)
+        while k != ir.NONE && t.entered[k].refused { k = t.data.around(k) }
+        return k
+    }
+    let i = t.data.place_at(next)
+    if i == ir.NONE { return ir.NONE }
+    let k = t.data.try_of(t.data.places[i].state)
+    if owner == ir.NONE || owner_of(env, t.data.places[i].at - (if t.data.places[i].at > env.facts.base { 1u64 } else { 0 })) != owner && owner_of(env, t.data.places[i].at) != owner { return ir.NONE }
+    while k != ir.NONE && t.entered[k].refused { k = t.data.around(k) }
+    let _ = f
+    k
+}
+/// Whether an exception can pass all handlers of a block.
+priv fn passes(t: ThrowWork, k: u32) -> bool { let y = t.data.tries[k]; let c = t.data.catches[y.first + y.count - 1]; if c.type == eh.FILTERED { return t.data.scopes[c.adjectives].filter != 1 }; c.type != 0 && c.adjectives & eh.EVERYTHING == 0 }
+priv fn next_out(t: ThrowWork, k: u32) -> u32 { let o = t.data.around(k); while o != ir.NONE && t.entered[o].refused { o = t.data.around(o) }; o }
+/// Follow the handlers of a block, and of those around it that see what they do not take.
+priv fn Flow.enter(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut t: ThrowWork, k: u32) fails { ir.Lowlevel } {
+    let at = k
+    while at != ir.NONE && !t.entered[at].on {
+        t.entered[at].on = true
+        let y = t.data.tries[at]
+        for c in y.first..y.first + y.count { f.new_address(mut fd, env, fd.addr, ir.Addr { space: f.raw.space, offset: if t.empty[c] != 0 { t.empty[c] } else { t.data.catches[c].handler } })? }
+        if !passes(t, at) { return }
+        at = next_out(t, at)
+    }
+}
+
+/// The ops in front of each handler of a block. Those of the last one go on to the block around it.
+priv fn Flow.write_stubs(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut t: ThrowWork, k: u32) fails { ir.Lowlevel } {
+    let y = t.data.tries[k]
+    let out = if passes(t, k) { next_out(t, k) } else { ir.NONE }
+    // From the last to the first, because each names the one behind it; the block around comes before all of them.
+    if out != ir.NONE && t.entered[out].stub == ir.NONE { f.write_stubs(mut fd, env, mut t, out)? }
+    let after = if out == ir.NONE { ir.NONE } else { t.entered[out].stub }
+    let i = y.count
+    while i > 0 {
+        i -= 1
+        let c = y.first + i
+        after = f.write_stub(mut fd, env, t.data.catches[c], c, t.empty[c], after)?
+        t.stubs[c] = after
+    }
+    t.entered[k].stub = after
+}
+priv fn Flow.write_stub(mut f: Flow, mut fd: ir.Fd, env: ir.Env, c: eh.Catch, index: u32, empty: u64, after: u32) -> u32 fails { ir.Lowlevel } {
+    let at = if empty != 0 { ir.eh.stub_at(env.facts.base, index) } else { c.handler }
+    let to_ = if empty != 0 { empty } else { at }
+    let nothing = sleigh.Var {}
+    let sp = register(env, "RSP")
+    let first = f.raw.code.ops.len().to_u32()
+    if after != ir.NONE {
+        let bit = temporary(env, ir.eh.FRAME + 8, 1)
+        let _ = f.put(num.CALLOTHER, at, bit, [number(ir.eh.TAKES, 4), number(index.to_u64(), 4)])
+        let other = temporary(env, ir.eh.FRAME + 9, 1)
+        let _ = f.put(num.BOOL_NEGATE, at, other, [bit])
+        let _ = f.put(num.CBRANCH, at, nothing, [to_op(after), other])
+    }
+    let body = f.raw.code.ops.len().to_u32()
+    let _ = f.put(num.INT_SUB, at, sp, [frame(env), number(8, 8)])
+    let size = eh.caught_size(env, c)
+    let by_address = c.object != 0 && size == 0
+    if by_address { let _ = f.put(num.INT_ADD, at, register(env, "RCX"), [frame(env), number(c.object.to_u64(), 8)]) }
+    let call = f.put(num.CALL, at, nothing, [sleigh.Var { offset: ir.eh.THROWN, space: f.raw.space, size: ir.CODE_REF | 1 }])
+    if c.object != 0 && size != 0 {
+        let p = temporary(env, ir.eh.FRAME + 16, 8)
+        let v = temporary(env, ir.eh.FRAME + 24, size)
+        let _ = f.put(num.INT_ADD, at, p, [frame(env), number(c.object.to_u64(), 8)])
+        let _ = f.put(num.CALLOTHER, at, v, [number(ir.eh.CAUGHT, 4), number(index.to_u64(), 4)])
+        let _ = f.put(num.STORE, at, nothing, [number(env.arch.machine.code.to_u64(), 8), p, v])
+    }
+    if c.type == eh.FILTERED {
+        // No function of its own: the parent goes on here, with the number of the exception in EAX.
+        let _ = f.put(num.COPY, at, sp, [frame(env)])
+        let code = temporary(env, ir.eh.FRAME + 24, 4)
+        let _ = f.put(num.CALLOTHER, at, code, [number(ir.eh.CAUGHT, 4), number(index.to_u64(), 4)])
+        let _ = f.put(num.INT_ZEXT, at, register(env, "RAX"), [code])
+    } else if empty != 0 { f.put_stack(env, at, empty) } else {
+        let _ = f.put(num.INT_SUB, at, sp, [frame(env), number(8, 8)])
+        f.give_frame(env, at)
+    }
+    let last = f.put(num.BRANCH, at, nothing, [sleigh.Var { offset: to_, space: f.raw.space, size: ir.CODE_REF | 1 }])
+    f.raw.flags[first] |= ir.of.STARTBASIC | ir.of.STARTMARK
+    f.raw.flags[body] |= ir.of.STARTBASIC
+    let to = f.target(fd, ir.Addr { space: f.raw.space, offset: to_ })?
+    f.mark_block(to)
+    let _ = last
+    // Its prototype is known: nothing, or the address of the variable.
+    f.push_thrown(mut fd, env, call, by_address)
+    first
+}
+priv fn Flow.push_thrown(mut f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, by_address: bool) {
+    let k = f.push_call(mut fd, op, ir.Addr { space: f.raw.space, offset: ir.eh.THROWN })
+    f.name_call(fd, op, k)
+    let p = std.mem.replace(mut fd.calls[k].proto, ir.blank_func())
+    p.reset(env.arch, mut fd.types, if env.arch.eval_called != ir.NONE { env.arch.eval_called } else { env.arch.default_model })
+    if by_address { let r = register(env, "RCX"); let v = fd.types.void(); p.set_input(fd.types, 0, "", proto.Place { at: proto.Addr { space: r.space, offset: r.offset }, ty: fd.types.pointer(8, v, 1) }) }
+    p.lock_inputs(true)
+    fd.calls[k].proto = move p
+    fd.calls[k].store.kind = .Internal
+}
+/// The branch in front of the call that the instruction `i` of `seen` makes.
+priv fn Flow.write_site(mut f: Flow, mut t: ThrowWork, env: ir.Env, i: u32, k: u32) {
+    let old = f.seen[i].op
+    let before = f.raw.previous(old)
+    if before == ir.NONE { return }
+    let at = f.seen[i].at
+    let bit = temporary(env, ir.eh.FRAME + 8, 1)
+    let first = f.put(num.CALLOTHER, at, bit, [number(ir.eh.MAY_THROW, 4), number(k.to_u64(), 4), number(t.sites.to_u64(), 4)])
+    let last = f.put(num.CBRANCH, at, sleigh.Var {}, [to_op(t.entered[k].stub), bit])
+    f.raw.move_after(first, last, before)
+    f.raw.flags[first] |= f.raw.flags[old] & (ir.of.STARTBASIC | ir.of.STARTMARK)
+    f.raw.flags[old] = (f.raw.flags[old] & ~ir.of.STARTMARK) | ir.of.STARTBASIC
+    f.seen[i].op = first
+    t.sites += 1
+}
+
+/// The frame comes to a handler in RDX. Its first instructions read it from the temporary instead, up to the first call or branch: then RDX does not look as
+/// if it were loaded for that call. If RDX is still wanted later, it gets the value too.
+priv fn Flow.give_frame(mut f: Flow, env: ir.Env, at: u64) {
+    let dx = register(env, "RDX")
+    let k = f.seen_at(ir.Addr { space: f.raw.space, offset: at })
+    let op = if k == ir.NONE { ir.NONE } else { f.seen[k].op }
+    let first = op
+    while op != ir.NONE && (op == first || !f.starts_block(op)) {
+        let o = f.raw.code.ops[op]
+        if o.code >= num.BRANCH && o.code <= num.RETURN { break }
+        for i in 0..o.ins.to_u32() { if f.arg(op, i) == dx { let v = o.first + o.outs.to_u32() + i; f.raw.code.vars[v] = frame(env) } }
+        if o.outs != 0 { let v = f.raw.code.vars[o.first]; if v.space == dx.space && v.offset == dx.offset { return } }
+        op = f.raw.next(op)
+    }
+    // Does a later block read it before anything writes it?
+    let own = owner_of(env, at)
+    let fresh = true
+    while op != ir.NONE && fresh {
+        if owner_of(env, f.raw.at[op]) != own { break }
+        let open = true
+        loop {
+            let o = f.raw.code.ops[op]
+            if o.code == num.CALL || o.code == num.CALLIND { open = false }
+            for i in 0..o.ins.to_u32() { let v = f.arg(op, i); if open && v.space == dx.space && v.offset >= dx.offset && v.offset < dx.offset + 8 { fresh = false } }
+            if o.outs != 0 { let v = f.raw.code.vars[o.first]; if v.space == dx.space && v.offset == dx.offset { open = false } }
+            op = f.raw.next(op)
+            if op == ir.NONE || f.starts_block(op) { break }
+        }
+    }
+    if !fresh { let _ = f.put(num.COPY, at, dx, [frame(env)]) }
+}
+/// A handler that keeps registers for its caller stores or pushes them where the arguments of its calls would be if they had more than four. So that nobody takes
+/// them for that, they are kept in temporaries. Its unwind data says which instructions do it.
+priv fn Flow.keep_saves(mut f: Flow, env: ir.Env, t: ThrowWork) {
+    let sp = register(env, "RSP")
+    for c in 0..t.data.catches.len() {
+        if t.stubs[c] == ir.NONE || t.empty[c] != 0 { continue }
+        let at = t.data.catches[c].handler
+        let body: u64 = 0
+        let list = eh.saves(env, at, mut body)
+        if list.is_empty() { continue }
+        let own = owner_of(env, at)
+        for i in 0..f.seen.len() {
+            let s = f.seen[i]
+            if s.op == ir.NONE || owner_of(env, s.at) != own { continue }
+            for x in list { if s.at.wrapping_add(s.size.to_u64()) == x.end || s.at >= body || s.at < at { if x.pushed { f.keep_push(env, s, x, sp) } else { f.keep_save(env, s, x, sp) } } }
+        }
+    }
+}
+/// What an instruction stores to or loads from the place of `x`, moved to a temporary.
+priv fn Flow.keep_save(mut f: Flow, env: ir.Env, s: Seen, x: eh.Save, sp: sleigh.Var) {
+    let op = s.op
+    while op != ir.NONE && f.raw.at[op] == s.at {
+        let code = f.code(op)
+        if (code == num.LOAD || code == num.STORE) && !f.gone(op) && f.above(op, sp) is .Some(k) {
+            let v = if code == num.LOAD { f.raw.code.vars[f.raw.code.ops[op].first] } else { f.arg(op, 2) }
+            if k >= x.at && k - x.at + v.size.to_u64() <= 16 {
+                f.to_temporary(op, temporary(env, SAVED + 16 * x.register.to_u64() + (k - x.at), v.size), v, code == num.LOAD)
+            }
+        }
+        op = f.raw.next(op)
+    }
+}
+/// The same for `push rbx` and `pop rbx`.
+priv fn Flow.keep_push(mut f: Flow, env: ir.Env, s: Seen, x: eh.Save, sp: sleigh.Var) {
+    let kept = register(env, BY_NUMBER[x.register])
+    let access = ir.NONE
+    let mine = false
+    let op = s.op
+    while op != ir.NONE && f.raw.at[op] == s.at {
+        let code = f.code(op)
+        if code == num.LOAD || code == num.STORE { if access != ir.NONE || f.gone(op) || f.above(op, sp) != .Some(0) { return }; access = op }
+        // Neither RET nor a call.
+        if code >= num.BRANCH && code <= num.RETURN { return }
+        let o = f.raw.code.ops[op]
+        if o.outs != 0 && f.raw.code.vars[o.first] == kept { mine = true }
+        for i in 0..o.ins.to_u32() { if f.arg(op, i) == kept { mine = true } }
+        op = f.raw.next(op)
+    }
+    if access == ir.NONE || !mine { return }
+    let load = f.code(access) == num.LOAD
+    let v = if load { f.raw.code.vars[f.raw.code.ops[access].first] } else { f.arg(access, 2) }
+    if v.size == 8 { f.to_temporary(access, temporary(env, PUSHED + 8 * x.register.to_u64(), 8), v, load) }
+}
+/// An access to memory becomes one to a temporary.
+priv fn Flow.to_temporary(mut f: Flow, op: u32, place: sleigh.Var, v: sleigh.Var, load: bool) {
+    f.drop_from_list(op)
+    let first = f.raw.code.vars.len().to_u32()
+    f.raw.code.vars.push(if load { v } else { place })
+    f.raw.code.vars.push(if load { place } else { v })
+    f.raw.code.ops[op] = sleigh.Op { first, ins: 1, outs: 1, code: num.COPY }
+}
+/// The address of a LOAD or STORE, as a distance from the stack pointer, if the same instruction works it out from that.
+priv fn Flow.above(f: Flow, access: u32, sp: sleigh.Var) -> Option<u64> {
+    let v = f.arg(access, 1)
+    let sum: u64 = 0
+    let op = access
+    loop {
+        if v == sp { return .Some(sum) }
+        op = f.raw.previous(op)
+        if op == ir.NONE || f.raw.at[op] != f.raw.at[access] { return .None }
+        let o = f.raw.code.ops[op]
+        if o.outs == 0 || f.gone(op) || f.raw.code.vars[o.first] != v { continue }
+        if o.code == num.COPY { v = f.arg(op, 0); continue }
+        if o.code != num.INT_ADD { return .None }
+        let (a, b) = (f.arg(op, 0), f.arg(op, 1))
+        if a.space == 0 { std.mem.swap(mut a, mut b) }
+        if b.space != 0 { return .None }
+        sum = sum.wrapping_add(b.offset)
+        v = a
+    }
+}
+/// Temporaries for them, 16 bytes for each register.
+priv const SAVED: u64 = ir.eh.FRAME - 0x200
+priv const PUSHED: u64 = ir.eh.FRAME - 0x100
+/// Handlers begin with `mov [rsp+10h],rdx`: they keep the frame at its place among the arguments, and nobody reads it. That address on the stack would
+/// make every variable look as if others could reach it. It stays if the handler loads anything through its own stack pointer.
+priv fn Flow.drop_homes(mut f: Flow, env: ir.Env, t: ThrowWork) {
+    let (sp, dx) = (register(env, "RSP"), register(env, "RDX"))
+    for c in 0..t.data.catches.len() {
+        if t.stubs[c] == ir.NONE || t.empty[c] != 0 { continue }
+        let at = t.data.catches[c].handler
+        let k = f.seen_at(ir.Addr { space: f.raw.space, offset: at })
+        if k == ir.NONE || f.seen[k].op == ir.NONE { continue }
+        let store = ir.NONE
+        let op = f.seen[k].op
+        while op != ir.NONE && f.raw.at[op] == at { if f.code(op) == num.STORE && !f.gone(op) { store = op }; op = f.raw.next(op) }
+        if store == ir.NONE || !f.stores_home(store, sp, dx, frame(env)) { continue }
+        let own = owner_of(env, at)
+        let reads = false
+        for s in f.seen { if s.op != ir.NONE && s.at != at && owner_of(env, s.at) == own && f.loads_from(s, sp) { reads = true; break } }
+        if !reads { f.destroy(store) }
+    }
+}
+/// `*(RSP + 0x10) = RDX`, where the value may go through a temporary.
+priv fn Flow.stores_home(f: Flow, store: u32, sp: sleigh.Var, dx: sleigh.Var, here: sleigh.Var) -> bool {
+    let is_sum = false
+    let is_frame = f.arg(store, 2) == dx || f.arg(store, 2) == here
+    let op = f.raw.previous(store)
+    while op != ir.NONE && f.raw.at[op] == f.raw.at[store] {
+        let o = f.raw.code.ops[op]
+        if o.outs != 0 && !f.gone(op) {
+            let v = f.raw.code.vars[o.first]
+            if o.code == num.INT_ADD && v == f.arg(store, 1) && (f.arg(op, 0) == sp && f.arg(op, 1).space == 0 && f.arg(op, 1).offset == 16 || f.arg(op, 1) == sp && f.arg(op, 0).space == 0 && f.arg(op, 0).offset == 16) { is_sum = true }
+            if o.code == num.COPY && v == f.arg(store, 2) && (f.arg(op, 0) == dx || f.arg(op, 0) == here) { is_frame = true }
+        }
+        op = f.raw.previous(op)
+    }
+    is_sum && is_frame
+}
+/// Whether an instruction names a place by the stack pointer and loads from it, but for `pop` and `ret`.
+priv fn Flow.loads_from(f: Flow, s: Seen, sp: sleigh.Var) -> bool {
+    let sum = false
+    let op = s.op
+    while op != ir.NONE && f.raw.at[op] == s.at {
+        let o = f.raw.code.ops[op]
+        if o.code == num.INT_ADD && o.outs != 0 && f.raw.code.vars[o.first] != sp && (f.arg(op, 0) == sp || f.arg(op, 1) == sp) { sum = true }
+        if o.code == num.LOAD && sum { return true }
+        op = f.raw.next(op)
+    }
+    false
+}
+
+/// The stack pointer where code of this function runs, as a distance to the frame: a handler has one of its own below the parent's.
+priv fn stack_in(env: ir.Env, home: u64, at: u64) -> Option<u64> {
+    let k = owner_of(env, at)
+    if k == ir.NONE { return .None }
+    let start = env.facts.base + env.facts.starts[k].to_u64()
+    if start == home { return .Some(0) }
+    .Some(eh.depth_of(env, start)? + 8)
+}
+/// A RETURN in a handler becomes a jump to where the parent goes on.
+priv fn Flow.leave_handlers(mut f: Flow, mut fd: ir.Fd, env: ir.Env, t: ThrowWork) fails { ir.Lowlevel } {
+    let k = ir.raw_list(num.RETURN)
+    // `set_code` takes them from the list.
+    let list: Vec<u32> = []
+    for op in f.raw.lists[k] { if !f.gone(op) && f.raw.flags[op] & (ir.of.HALT | ir.of.NORETURN | ir.of.MISSING | ir.of.BADINSTRUCTION | ir.of.UNIMPLEMENTED) == 0 { list.push(op) } }
+    for op in list {
+        let own = owner_of(env, f.raw.at[op])
+        if own == ir.NONE { continue }
+        let start = env.facts.base + env.facts.starts[own].to_u64()
+        let c = ir.NONE
+        for i in 0..t.data.catches.len() { if t.data.catches[i].handler == start && t.stubs[i] != ir.NONE && t.empty[i] == 0 { c = i.to_u32() } }
+        if c == ir.NONE { continue }
+        f.leave(mut fd, env, op, own, t.data.catches[c])?
+    }
+}
+priv fn Flow.leave(mut f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, own: u32, c: eh.Catch) fails { ir.Lowlevel } {
+    let to: Vec<u64> = []
+    let near = f.returned(env, op)
+    if near != 0 { to.push(near) } else {
+        if c.on[0] != 0 { to.push(c.on[0]) }
+        if c.on[1] != 0 { to.push(c.on[1]) }
+        if to.is_empty() { f.all_returned(env, own, mut to) }
+    }
+    let at = f.raw.at[op]
+    for x in to { if x < 2 || owner_of(env, x) == ir.NONE || owner_of(env, x) == own { to.clear(); break } }
+    if to.is_empty() {
+        fd.warning("Where the function goes on after this handler is not known", f.op_at(op))
+        return
+    }
+    if to.len() > 1 && f.leave_apart(mut fd, env, op, own)? { return }
+    let before = f.raw.previous(op)
+    let first = f.raw.code.ops.len().to_u32()
+    let rax = sleigh.Var { offset: env.facts.target.offset, space: env.facts.target.space, size: 8 }
+    let end = to.len() - 1
+    let marks: Vec<u32> = []
+    // It is the same wherever the same function goes on.
+    f.put_stack(env, at, to[end])
+    for i in 0..end {
+        let same = temporary(env, ir.eh.FRAME + 8, 1)
+        // The newer format can give back a number instead of an address.
+        let value = if near == 0 && c.on[0] != 0 && !f.gives_address(env, own, to[i]) { i } else { to[i] }
+        let x = f.put(num.INT_EQUAL, at, same, [rax, number(value, 8)])
+        if i > 0 { marks.push(x) }
+        let _ = f.put(num.CBRANCH, at, sleigh.Var {}, [sleigh.Var { offset: to[i], space: f.raw.space, size: ir.CODE_REF | 1 }, same])
+    }
+    let last = f.raw.code.ops.len().to_u32() - 1
+    f.raw.move_after(first, last, before)
+    for x in marks { f.mark_block(x) }
+    if end > 0 { f.mark_block(op) }
+    f.set_code(op, num.BRANCH)
+    f.raw.set_first_input(op, sleigh.Var { offset: to[end], space: f.raw.space, size: ir.CODE_REF | 1 })
+    for x in to { f.new_address(mut fd, env, f.op_at(op), ir.Addr { space: f.raw.space, offset: x })? }
+}
+/// A handler that goes on in several places loads the address of one and comes to a common end. Give each its own copy of that end, which is a few
+/// instructions without a branch or a call; the common one is not used any more. False if some way there does more.
+priv fn Flow.leave_apart(mut f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, own: u32) -> bool fails { ir.Lowlevel } {
+    let ways: Vec<(u32, u64)> = []
+    for s in f.seen {
+        if s.op == ir.NONE || owner_of(env, s.at) != own { continue }
+        let x = s.op
+        while x != ir.NONE && f.raw.at[x] == s.at {
+            let o = f.raw.code.ops[x]
+            if o.outs != 0 && !f.gone(x) {
+                let v = f.raw.code.vars[o.first]
+                if v.space == env.facts.target.space && v.offset == env.facts.target.offset && v.size == 8 && o.code == num.COPY && f.arg(x, 0).space == 0 && owner_of(env, f.arg(x, 0).offset) != ir.NONE && env.facts.function_at(f.arg(x, 0).offset) == ir.NONE { ways.push((x, f.arg(x, 0).offset)) }
+            }
+            x = f.raw.next(x)
+        }
+    }
+    // What each does until the RETURN.
+    let bodies: Vec<Vec<u32>> = []
+    for y in ways {
+        let list: Vec<u32> = []
+        let x = f.after(fd, y.0)?
+        let ok = false
+        for n in 0..80u32 {
+            let _ = n
+            if x == ir.NONE { break }
+            if x == op { ok = true; break }
+            let c = f.code(x)
+            if c == num.CBRANCH || c >= num.BRANCHIND && c <= num.RETURN { break }
+            if c != num.BRANCH { list.push(x) }
+            // Another address: this one was for something else.
+            if f.raw.code.ops[x].outs != 0 && c != num.BRANCH { let v = f.raw.code.vars[f.raw.code.ops[x].first]; if v.space == env.facts.target.space && v.offset == env.facts.target.offset { break } }
+            x = f.after(fd, x)?
+        }
+        if !ok { return false }
+        bodies.push(move list)
+    }
+    if bodies.len() < 2 { return false }
+    for i in 0..ways.len() {
+        let y = ways[i]
+        let at = f.raw.at[y.0]
+        let next = f.raw.next(y.0)
+        let first = f.raw.code.ops.len().to_u32()
+        for x in bodies[i] {
+            let o = f.raw.code.ops[x]
+            let ins: [sleigh.Var; 4] = [sleigh.Var {}; 4]
+            for q in 0..std.num.min(o.ins.to_u32(), 4) { ins[q] = f.arg(x, q) }
+            let _ = f.put(o.code, at, if o.outs != 0 { f.raw.code.vars[o.first] } else { sleigh.Var {} }, ins[0..std.num.min(o.ins.to_u64(), 4)])
+        }
+        f.put_stack(env, at, y.1)
+        let last = f.put(num.BRANCH, at, sleigh.Var {}, [sleigh.Var { offset: y.1, space: f.raw.space, size: ir.CODE_REF | 1 }])
+        f.raw.move_after(first, last, y.0)
+        if next != ir.NONE { f.mark_block(next) }
+        f.new_address(mut fd, env, f.op_at(op), ir.Addr { space: f.raw.space, offset: y.1 })?
+    }
+    f.flags |= POSSIBLE_UNREACHABLE
+    true
+}
+/// The op that comes after another one that does not call or return.
+priv fn Flow.after(f: Flow, fd: ir.Fd, op: u32) -> u32 fails { ir.Lowlevel } { if f.code(op) == num.BRANCH { f.branch_target(fd, op)? } else { f.fall_through(fd, op)? } }
+/// The stack pointer and the frame register as they are where the function goes on.
+priv fn Flow.put_stack(mut f: Flow, env: ir.Env, at: u64, to: u64) {
+    let down = stack_in(env, f.home.offset, to) ?? 0
+    let _ = f.put(num.INT_SUB, at, register(env, "RSP"), [frame(env), number(down, 8)])
+    // The unwinder sets the frame register too. The handler's own POP says the same, but only after memory has been looked at.
+    if down == 0 { if eh.frame_register(env, f.home.offset) is .Some(r) { let _ = f.put(num.INT_ADD, at, register(env, BY_NUMBER[r.0]), [frame(env), number(r.1, 8)]) } }
+}
+/// The address that the block of this RETURN puts in RAX as a constant, or 0.
+priv fn Flow.returned(f: Flow, env: ir.Env, op: u32) -> u64 {
+    let i = op
+    for n in 0..64u32 {
+        let _ = n
+        if f.starts_block(i) { return 0 }
+        i = f.raw.previous(i)
+        if i == ir.NONE { return 0 }
+        let o = f.raw.code.ops[i]
+        if o.code >= num.BRANCH && o.code <= num.RETURN { return 0 }
+        if o.outs == 0 { continue }
+        let v = f.raw.code.vars[o.first]
+        if v.space != env.facts.target.space || v.offset >= env.facts.target.offset + 8 || env.facts.target.offset >= v.offset + v.size.to_u64() { continue }
+        let from = f.arg(i, 0)
+        return if o.code == num.COPY && v.size == 8 && from.space == 0 { from.offset } else { 0 }
+    }
+    0
+}
+/// All addresses of code outside of a handler that it puts in RAX.
+priv fn Flow.all_returned(f: Flow, env: ir.Env, own: u32, mut to: Vec<u64>) {
+    for s in f.seen {
+        if s.op == ir.NONE || owner_of(env, s.at) != own { continue }
+        let op = s.op
+        while op != ir.NONE && f.raw.at[op] == s.at {
+            let o = f.raw.code.ops[op]
+            if o.code == num.COPY && o.outs != 0 && !f.gone(op) {
+                let v = f.raw.code.vars[o.first]
+                let from = f.arg(op, 0)
+                if v.space == env.facts.target.space && v.offset == env.facts.target.offset && v.size == 8 && from.space == 0 && !to.contains(from.offset) {
+                    let k = owner_of(env, from.offset)
+                    if k != ir.NONE && k != own && env.facts.function_at(from.offset) == ir.NONE { to.push(from.offset) }
+                }
+            }
+            op = f.raw.next(op)
+        }
+    }
+}
+priv fn Flow.gives_address(f: Flow, env: ir.Env, own: u32, at: u64) -> bool { let v: Vec<u64> = []; f.all_returned(env, own, mut v); v.contains(at) }

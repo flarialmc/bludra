@@ -1,0 +1,471 @@
+namespace anew
+
+// Which table a jump goes through, and how long it is. The index of the program has most tables, but it only guesses where they end: at the first entry
+// that leads to nowhere. One entry too few or too many is a wrong program, so what counts is what is proven here:
+//
+// - The table and what its entries are added to are constants in memory that nobody writes: `Engine.find_table`.
+// - The number that chooses is not above some other one, by itself or because every way to the jump has passed a comparison that says so: `Engine.span`.
+//
+// All blocks have to be known before the first one is built. So a table that is not as `read` took it is noted in `Engine.tables`, and the function is read
+// once more: `Engine.run`.
+
+/// A table with `count` entries of `width` bytes at `at`: 4, and then `base` is added, or 8 for whole addresses. With `second` the number does not choose the
+/// entry itself but one of the `count` numbers of `narrow` bytes there, and that chooses.
+@derive(Copy, Eq)
+struct Found { site: u32 = 0, at: u32 = 0, base: u32 = 0, count: u32 = 0, width: u32 = 4, second: u32 = NONE, narrow: u32 = 0 }
+/// From where to where a number goes, both ends included. `asked`: the upper end comes from a comparison, not only from how many bits there are.
+@derive(Copy)
+struct Span { lo: u64 = 0, hi: u64 = 0, asked: bool = false }
+/// No table is longer, and a function is not read more often for its tables.
+priv const MOST_ENTRIES: u64 = 4096
+const READINGS: u32 = 12
+
+/// `n` bytes of the program that never change, as a number.
+fn Ground.fixed(g: Ground, exe: [u8], rva: u32, n: u32) -> Option<u64> {
+    let k = g.zone(rva)
+    if k == NONE { return .None }
+    let z = g.zones[k]
+    let off = rva - z.from
+    if z.write || off.to_u64() + n.to_u64() > z.stored.to_u64() { return .None }
+    let v: u64 = 0
+    for i in 0..n { v = v | (exe[z.at + (off + i).to_u64()].to_u64() << (8 * i).to_u64()) }
+    .Some(v)
+}
+/// Whether a table of whole addresses begins with that of a function, by what is in the file; it may be written to.
+fn Ground.leads_away(g: Ground, exe: [u8], t: Found) -> bool {
+    let k = g.zone(t.at)
+    if k == NONE || t.width != 8 { return false }
+    let off = (t.at - g.zones[k].from).to_u64()
+    if off + 8 > g.zones[k].stored.to_u64() { return false }
+    let to = std.bytes.load_u64_le(exe, g.zones[k].at + off).wrapping_sub(g.base)
+    to < NONE.to_u64() && g.function_at(to.to_u32()) != NONE
+}
+/// Where the table leads for number `i`, from the start of the program, or `NONE`.
+fn Found.goal(t: Found, g: Ground, exe: [u8], i: u32) -> u32 {
+    let k = i
+    if t.second != NONE { let .Some(v) = g.fixed(exe, t.second + i * t.narrow, t.narrow) else { return NONE }; k = v.to_u32() }
+    let .Some(v) = g.fixed(exe, t.at.wrapping_add(k * t.width), t.width) else { return NONE }
+    if t.width == 4 { return t.base.wrapping_add(v.to_u32()) }
+    let r = v.wrapping_sub(g.base)
+    if r < NONE.to_u64() { r.to_u32() } else { NONE }
+}
+/// The table that `read` takes for a jump: what was proven in this function before, or what the index says.
+fn Engine.table_at(e: Engine, g: Ground, site: u32) -> Option<Found> { for t in e.tables { if t.site == site { return .Some(t) } }; g.table_of(site) }
+/// What the index says of the table of a jump.
+fn Ground.table_of(g: Ground, site: u32) -> Option<Found> {
+    let k = lower(g.switch_at, site)
+    if k >= g.switch_at.len() || g.switch_at[k] != site { return .None }
+    let t = g.switches[k]
+    .Some(Found { site, at: t.0, base: t.1, count: t.2 })
+}
+
+/// A function that is one large machine of states has a hundred loops in each other, and the start of the program goes round in all of them.
+priv const MOST_MEETINGS: u64 = 1000
+/// The number that `v` always is, if it is one. Where ways meet all have to bring the same; a loop that brings back what went in changes nothing. Before
+/// all blocks are built nobody knows what comes round, and then there is no answer.
+priv fn Engine.always(e: Engine, v: u32) -> Option<u64> {
+    let seen: Vec<u32> = []
+    let open: Vec<u32> = [v]
+    let one: Option<u64> = .None
+    while open.try_pop() is .Some(k) {
+        if k == 0 { return .None }
+        let x = e.vals[k]
+        if x.op == V_CONST {
+            let n = x.number()
+            if one is .Some(m) && m != n { return .None }
+            one = .Some(n)
+            continue
+        }
+        if x.op != V_PHI || seen.len() > MOST_MEETINGS { return .None }
+        if seen.contains(k) { continue }
+        seen.push(k)
+        for q in 0..x.c { open.push(e.args[x.a + q]) }
+    }
+    one
+}
+/// A constant as an address of the program, from its start.
+priv fn Engine.fixed_at(e: Engine, v: u32) -> Option<u32> {
+    let .Some(n) = e.always(v) else { return .None }
+    let r = n.wrapping_sub(e.base)
+    if r < NONE.to_u64() { .Some(r.to_u32()) } else { .None }
+}
+/// How many rows the table of a jump has, 0 if there is none.
+pub fn Engine.table_rows(e: Engine, g: Ground, site: u32) -> u32 { let .Some(t) = e.table_at(g, site) else { return 0 }; t.count }
+/// `x` as an address and an index times `width`: both values, the index 0 if it is not so. A constant part of the address that stands apart is `more`.
+@derive(Copy)
+struct RowAt { at: u32 = 0, index: u32 = 0, more: u64 = 0 }
+priv fn Engine.scaled(e: Engine, v: u32, width: u64) -> u32 {
+    let m = e.vals[v]
+    if (m.op == V_MUL && e.is_const(m.b) && e.vals[m.b].number() == width) || (m.op == V_SHL && e.is_const(m.b) && width > 1 && e.vals[m.b].number() == width.trailing_zeros()) { m.a } else { 0 }
+}
+priv fn Engine.entry_of(e: Engine, x: u32, width: u64) -> RowAt {
+    let a = e.vals[x]
+    if a.op != V_ADD { return RowAt {} }
+    let r = RowAt {}
+    // Of bytes, `(base + index)` can be a sum that is made for something else, and the constant is the whole address.
+    if width == 1 { if e.fixed_at(a.b) is .Some(_) { r.at = a.b; r.index = a.a; return r } }
+    // `(base + index * width) + constant`.
+    if e.is_const(a.b) && e.vals[a.a].op == V_ADD && !e.is_const(e.vals[a.a].b) { r.more = e.vals[a.b].number(); a = e.vals[a.a] }
+    if width == 1 {
+        // Which of the two is the address shows only when one is a constant.
+        if e.always(a.b) is .Some(_) { r.at = a.b; r.index = a.a } else if e.always(a.a) is .Some(_) { r.at = a.a; r.index = a.b }
+        return r
+    }
+    let i = e.scaled(a.a, width)
+    if i != 0 { r.at = a.b; r.index = i; return r }
+    i = e.scaled(a.b, width)
+    if i != 0 { r.at = a.a; r.index = i }
+    r
+}
+/// Whether `to` is made as an entry of a table that something is added to: the entry's address, and what is added, or 0.
+priv fn Engine.looks_like(e: Engine, to: u32) -> (u32, u32) {
+    let t = e.vals[to]
+    if t.op != V_ADD { return (0, 0) }
+    for turn in 0..2u32 {
+        let (p, q) = if turn == 0 { (t.a, t.b) } else { (t.b, t.a) }
+        let s = e.vals[p]
+        if s.op != V_SEXT && s.op != V_ZEXT { continue }
+        let l = e.vals[s.a]
+        if l.op == V_LOAD && l.size == 4 { return (l.a, q) }
+    }
+    (0, 0)
+}
+/// The table that `to` comes from, without its length, and the number that chooses, or 0.
+priv fn Engine.find_table(e: Engine, to: u32, b: u32, site: u32) -> (Found, u32) {
+    let t = e.vals[to]
+    let f = Found { site }
+    let r = RowAt {}
+    if t.op == V_LOAD && t.size == 8 { f.width = 8; r = e.entry_of(t.a, 8) } else {
+        let (at, base) = e.looks_like(to)
+        if at == 0 { return (f, 0) }
+        let .Some(b) = e.fixed_at(base) else { return (f, 0) }
+        f.base = b
+        r = e.entry_of(at, 4)
+    }
+    if r.index == 0 { return (f, 0) }
+    let .Some(at) = e.fixed_at(r.at) else { return (f, 0) }
+    f.at = at.wrapping_add(r.more.to_u32())
+    let i = r.index
+    // Behind a table of bytes or words.
+    let z = e.vals[i]
+    let l = e.vals[if z.op == V_ZEXT { z.a } else { i }]
+    // Unless that number is compared itself: then it is the one that chooses, and not all that stand there may come.
+    if z.op == V_ZEXT && l.op == V_LOAD && l.size <= 2 && !e.span(b, i, 0).asked {
+        let k = e.entry_of(l.a, l.size.to_u64())
+        if k.index != 0 { if e.fixed_at(k.at) is .Some(p) { f.second = p.wrapping_add(k.more.to_u32()); f.narrow = l.size.to_u32(); i = k.index } }
+    }
+    (f, i)
+}
+
+/// Between which numbers value `v` is in block `b`, as a number without a sign.
+fn Engine.span(e: Engine, b: u32, v: u32, deep: u32) -> Span {
+    let x = e.vals[v]
+    let s = Span { lo: 0, hi: ones(x.size) }
+    if deep < 8 {
+        match x.op {
+            V_CONST => { let n = x.number(); return Span { lo: n, hi: n, asked: true } }
+            V_ZEXT => s = e.span(b, x.a, deep + 1)
+            // Without its sign: it stays what it is if it has none.
+            V_SEXT => { let y = e.span(b, x.a, deep + 1); if y.hi <= ones(e.vals[x.a].size) >> 1 { s = y } }
+            V_TRUNC => { let y = e.span(b, x.a, deep + 1); if y.hi <= s.hi { s = y } }
+            V_AND => if e.is_const(x.b) { s.hi = std.num.min(s.hi, e.vals[x.b].number()) }
+            V_SHR => if e.is_const(x.b) && e.vals[x.b].number() < 64 { s.hi = s.hi >> e.vals[x.b].number() }
+            V_REM => if e.is_const(x.b) && e.vals[x.b].number() > 0 { s.hi = std.num.min(s.hi, e.vals[x.b].number() - 1) }
+            V_PHI => s = e.span_of_ways(x, s, deep)
+            V_EQ | V_NE | V_LT | V_LE | V_SLT | V_SLE | V_LNOT | V_BOTH | V_EITHER => s.hi = 1
+            // No bit above the highest one of either.
+            V_OR => { let p = e.span(b, x.a, deep + 1); let q = e.span(b, x.b, deep + 1); let top = p.hi | q.hi; if top != 0 { s.hi = std.num.min(s.hi, std.u64.MAX >> top.leading_zeros()) } }
+            // All of them go round or none does.
+            V_ADD => if e.is_const(x.b) {
+                let n = e.vals[x.b].number()
+                let y = e.span(b, x.a, deep + 1)
+                let lo = y.lo.wrapping_add(n) & ones(x.size)
+                let hi = y.hi.wrapping_add(n) & ones(x.size)
+                if y.asked && y.lo <= y.hi && lo <= hi { s = Span { lo, hi, asked: true } }
+            }
+            _ => {}
+        }
+    }
+    let r = e.after_questions(s, b, v)
+    // Ways that meet right here can have asked one by one, each in its own words. The number has to be older than this block.
+    let l = e.blocks[b]
+    if r.asked || b == 0 || x.block == b || l.preds < 2 || l.preds > MOST_WAYS { return r }
+    let all = Span { lo: std.u64.MAX, hi: 0, asked: true }
+    for k in 0..l.preds {
+        let p = e.preds[l.pred + k]
+        let w = e.on_way_to(e.after_questions(s, p, v), p, b, v)
+        if !w.asked { return r }
+        all.lo = std.num.min(all.lo, w.lo)
+        all.hi = std.num.max(all.hi, w.hi)
+    }
+    all
+}
+/// What is left of `s` for `v` behind block `p` on the way to `to`, by what `p` asks at its end.
+priv fn Engine.on_way_to(e: Engine, s: Span, p: u32, to: u32, v: u32) -> Span {
+    let q = e.blocks[p]
+    if q.on == q.to || q.end <= q.fx { return s }
+    let c = e.fx[q.end - 1]
+    if c.kind == E_BRANCH && (q.to == to || q.on == to) { e.narrowed(s, c.a, q.to == to, v, 0) } else { s }
+}
+/// Where ways meet: what the number is on each of them, at the end of the block that it comes from.
+priv fn Engine.span_of_ways(e: Engine, x: Value, whole: Span, deep: u32) -> Span {
+    let l = e.blocks[x.block]
+    if x.c != l.preds || x.c == 0 || x.c > MOST_WAYS { return whole }
+    let r = Span { lo: std.u64.MAX, hi: 0 }
+    for k in 0..x.c {
+        let a = e.args[x.a + k]
+        if a == 0 { return whole }
+        let p = e.preds[l.pred + k]
+        // Each turn costs two steps of the depth, so that a row of such places comes to an end.
+        let s = e.on_way_to(e.span(p, a, deep + 3), p, x.block, a)
+        if s.hi >= whole.hi { return whole }
+        r = Span { lo: std.num.min(r.lo, s.lo), hi: std.num.max(r.hi, s.hi), asked: r.asked || s.asked }
+    }
+    r
+}
+priv const MOST_WAYS: u32 = 12
+/// What is left of `s` for `v` in block `b` after everything that was asked on the way there.
+priv fn Engine.after_questions(e: Engine, from: Span, b: u32, v: u32) -> Span {
+    let s = from
+    // Every way to `d` comes from one block, which has asked something.
+    let d = b
+    while d != 0 {
+        let p = e.blocks[d].idom
+        let l = e.blocks[p]
+        if e.blocks[d].preds == 1 && l.on != l.to && l.end > l.fx {
+            let c = e.fx[l.end - 1]
+            if c.kind == E_BRANCH && (l.to == d || l.on == d) { s = e.narrowed(s, c.a, l.to == d, v, 0) }
+        }
+        d = p
+    }
+    s
+}
+/// A value without what only makes it wider.
+priv fn Engine.bare(e: Engine, v: u32) -> u32 { let x = v; while e.vals[x].op == V_ZEXT { x = e.vals[x].a }; x }
+/// Whether two values are the same number, but for what makes them wider. Two reads of one place are, if nobody has written to memory in between.
+priv fn Engine.reads_same(e: Engine, a: u32, b: u32) -> bool {
+    let p = e.bare(a)
+    let q = e.bare(b)
+    let x = e.vals[p]
+    let y = e.vals[q]
+    p == q || x.op == V_LOAD && y.op == V_LOAD && x.a == y.a && x.b == y.b && x.size == y.size
+}
+/// If two values are one number `x` made wider, with its sign or without: the largest `x` that has none. As long as one of the two is not above that, both are `x`.
+priv fn Engine.signless(e: Engine, a: u32, b: u32) -> Option<u64> {
+    let p = a
+    let q = b
+    while e.vals[p].op == V_ZEXT || e.vals[p].op == V_SEXT { p = e.vals[p].a }
+    while e.vals[q].op == V_ZEXT || e.vals[q].op == V_SEXT { q = e.vals[q].a }
+    if e.reads_same(p, q) { .Some(ones(e.vals[p].size) >> 1) } else { .None }
+}
+/// How much `b`, of as many bytes, is above `a`, if both are one number with a constant added; it can go round.
+priv fn Engine.far_apart(e: Engine, a: u32, b: u32) -> Option<u64> {
+    let n = e.vals[a].size
+    let p = e.without_constant(a, n)
+    let q = e.without_constant(b, n)
+    if e.reads_same(p.0, q.0) { .Some(q.1.wrapping_sub(p.1) & ones(n)) } else { .None }
+}
+/// A value without what does not change its lowest `n` bytes.
+priv fn Engine.low_part(e: Engine, v: u32, n: u8) -> u32 {
+    let x = v
+    while (e.vals[x].op == V_ZEXT || e.vals[x].op == V_SEXT || e.vals[x].op == V_TRUNC) && e.vals[e.vals[x].a].size >= n { x = e.vals[x].a }
+    x
+}
+/// The lowest `n` bytes of a value as another one and a constant.
+priv fn Engine.without_constant(e: Engine, v: u32, n: u8) -> (u32, u64) {
+    let x = e.low_part(v, n)
+    let c: u64 = 0
+    while e.vals[x].op == V_ADD && e.is_const(e.vals[x].b) { c = c.wrapping_add(e.vals[e.vals[x].b].number()); x = e.low_part(e.vals[x].a, n) }
+    (x, c)
+}
+/// What is left of `s` for `v` if condition `c` is `true_`.
+priv fn Engine.narrowed(e: Engine, s: Span, c: u32, true_: bool, v: u32, deep: u32) -> Span {
+    if deep > 8 { return s }
+    let y = e.vals[c]
+    match y.op {
+        V_LNOT => return e.narrowed(s, y.a, !true_, v, deep + 1)
+        V_BOTH => return if true_ { let t = e.narrowed(s, y.a, true, v, deep + 1); e.narrowed(t, y.b, true, v, deep + 1) } else { s }
+        V_EITHER => return if true_ { s } else { let t = e.narrowed(s, y.a, false, v, deep + 1); e.narrowed(t, y.b, false, v, deep + 1) }
+        V_LT | V_LE | V_EQ | V_NE | V_SLT | V_SLE => {}
+        _ => return s
+    }
+    let left = e.is_const(y.b) && e.reads_same(y.a, v)
+    // `x + n == k` for `x + m`.
+    if (y.op == V_EQ || y.op == V_NE) && (y.op == V_EQ) == true_ && !left && e.is_const(y.b) && e.vals[y.a].size == e.vals[v].size {
+        if e.far_apart(y.a, v) is .Some(d) { let k = e.vals[y.b].number().wrapping_add(d) & ones(e.vals[v].size); return Span { lo: k, hi: k, asked: true } }
+    }
+    // `v + n` was compared, which is not above `k`: then `v` goes from `-n` to `k - n`, if that does not go round.
+    if !left {
+        let up = (y.op == V_LT || y.op == V_LE) && (if true_ { e.is_const(y.b) } else { e.is_const(y.a) })
+        if up {
+            let z = e.vals[if true_ { y.a } else { y.b }]
+            let last = e.vals[if true_ { y.b } else { y.a }].number()
+            let strict = if true_ { y.op == V_LT } else { y.op == V_LE }
+            let up: Option<u64> = if z.size == e.vals[v].size { e.far_apart(if true_ { y.a } else { y.b }, v) } else { .None }
+            if up is .Some(lo) && !(strict && last == 0) {
+                if strict { last -= 1 }
+                let hi = lo.wrapping_add(last) & ones(z.size)
+                if lo <= hi && last <= ones(z.size) { return Span { lo: std.num.max(s.lo, lo), hi: std.num.min(s.hi, hi), asked: true } }
+            }
+        }
+    }
+    if !left && !(e.is_const(y.a) && e.reads_same(y.b, v)) {
+        // `sext4(x) <= 6` for `sext8(x)`: then `x` has no sign, and both are the same. Only an upper end says that.
+        let low = e.is_const(y.b)
+        if !low && !e.is_const(y.a) || (y.op != V_LT && y.op != V_LE) || low != true_ { return s }
+        let .Some(most) = e.signless(if low { y.a } else { y.b }, v) else { return s }
+        let k = e.vals[if low { y.b } else { y.a }].number()
+        if (y.op == V_LT) == true_ { if k == 0 { return s }; k -= 1 }
+        return if k <= most { Span { lo: s.lo, hi: std.num.min(s.hi, k), asked: true } } else { s }
+    }
+    let k = e.vals[if left { y.b } else { y.a }].number()
+    let r = s
+    if y.op == V_EQ || y.op == V_NE {
+        if (y.op == V_EQ) == true_ { return Span { lo: k, hi: k, asked: true } }
+        // Not this one: that counts at either end.
+        if k == r.lo && r.lo < r.hi { r.lo += 1 } else if k == r.hi && r.lo < r.hi { r.hi -= 1 }
+        return r
+    }
+    if y.op == V_SLT || y.op == V_SLE {
+        // The same as without signs if both have none.
+        let half = ones(e.vals[y.a].size) >> 1
+        if s.hi > half || k > half { return s }
+    }
+    let strict = y.op == V_LT || y.op == V_SLT
+    // `v < k`, `v <= k`, `k < v`, `k <= v`, or the other way round.
+    if left == true_ {
+        // Not above `k`, or below it: `v < k`; not `k <= v`.
+        let below = if true_ { strict } else { !strict }
+        if below { if k == 0 { return s }; k -= 1 }
+        r.hi = std.num.min(r.hi, k)
+        r.asked = true
+    } else {
+        let above = if true_ { strict } else { !strict }
+        if above { if k == std.u64.MAX { return s }; k += 1 }
+        r.lo = std.num.max(r.lo, k)
+    }
+    r
+}
+
+/// A jump that is taken for one through a table until all blocks are built.
+@derive(Copy)
+struct Later { block: u32, to: u32, site: u32, effect: u32, entries: u32, more: u32 }
+
+/// The end of a block with a jump whose target is calculated. False if it does not go through a table: then it is a call through a pointer. What the table is
+/// says `check_tables`, because what comes round a loop is not known yet.
+fn Engine.table(mut e: Engine, g: Ground, exe: [u8], w: Where, x: Ins) -> bool fails { Refused } {
+    let l = e.blocks[w.block]
+    let new = l.entries == 0
+    if new && x.how & H_CELL != 0 { return false }
+    let to = e.read_rm(w, x, 8)
+    // Whole addresses: a table only if its address stands here, for `[object + 8 * i]` is a call.
+    if new && e.looks_like(to).0 == 0 {
+        let (t, i) = e.find_table(to, w.block, x.at)
+        // Or one of whole functions, which it goes on in: that is a call as well.
+        if i == 0 || g.leads_away(exe, t) { return false }
+    }
+    let sp = e.reg(w, RSP, 8)
+    // Below `_alloca` its distance is not known, and a jump inside of the function does not need it.
+    if e.rooms == 0 { e.on_stack(sp, x.at)? }
+    e.later.push(Later { block: w.block, to, site: x.at, effect: e.fx.len().to_u32(), entries: l.entries, more: l.more })
+    e.effect(Effect { kind: E_TRAP, at: x.at })
+    true
+}
+/// Whether all rows of a table lead into this function.
+priv fn Engine.leads_inside(e: Engine, t: Found, g: Ground, exe: [u8]) -> bool { for q in 0..t.count { let to = t.goal(g, exe, q); if to.wrapping_sub(e.at) >= e.size && spot(e.far, e.at, e.size, to) == NONE { return false } }; true }
+/// Whether the length that the index gives may be taken without a proof.
+priv fn Engine.is_guess(e: Engine, g: Ground, site: u32) -> bool {
+    for t in e.tables { if t.site == site { return false } }
+    let k = lower(g.switch_at, site)
+    k < g.switch_same.len() && g.switch_at[k] == site && g.switch_same[k]
+}
+/// For who.blood: which table this jump goes through as far as it is known, and where the number is that chooses.
+pub fn Engine.table_story(e: Engine, g: Ground, exe: [u8], l: Later) -> str {
+    let (t, i) = e.find_table(l.to, l.block, l.site)
+    if i == 0 { return "no table is seen" }
+    let s = e.span(l.block, i, 0)
+    let used = e.table_at(g, l.site) ?? Found {}
+    let all = t
+    all.count = if s.lo <= s.hi && s.hi < MOST_ENTRIES { s.hi.to_u32() + 1 } else { 0 }
+    let out: u32 = 0
+    while out < all.count && all.goal(g, exe, out).wrapping_sub(e.at) < e.size { out += 1 }
+    let ways = ""
+    let x = e.vals[i]
+    while x.op == V_SEXT || x.op == V_ZEXT || x.op == V_TRUNC { x = e.vals[x.a] }
+    if x.op == V_PHI {
+        let l = e.blocks[x.block]
+        ways = "; it is one of"
+        for k in 0..x.c { let p = if k < l.preds { e.preds[l.pred + k] } else { 0 }; let q = e.span(p, e.args[x.a + k], 0); ways.push(" ${e.args[x.a + k]} (block $p: ${q.lo} to ${q.hi}${if q.asked { ", asked" } else { "" }})") }
+    }
+    "table of ${t.width} bytes a row at ${t.at}${if t.second != NONE { ", behind one of ${t.narrow} bytes at ${t.second}" } else { "" }}; value $i is from ${s.lo} to ${s.hi}${if s.asked { ", asked" } else { "" }}; the first $out rows of ${all.count} lead inside; read with ${used.count} rows at ${used.at}$ways"
+}
+/// Whether some way to the jump asks for just as many rows as the index says, and none for another number. A compiler that keeps the number in a register and in the
+/// frame asks one of them and reads the other, and a call in between could have written there, as far as anybody can see.
+priv fn Engine.is_half_asked(e: Engine, g: Ground, site: u32, b: u32, v: u32, count: u32) -> bool {
+    for t in e.tables { if t.site == site { return false } }
+    let k = lower(g.switch_at, site)
+    if count < 2 || k >= g.switch_at.len() || g.switch_at[k] != site { return false }
+    let x = v
+    while e.vals[x].op == V_SEXT || e.vals[x].op == V_ZEXT || e.vals[x].op == V_TRUNC { x = e.vals[x].a }
+    let y = e.vals[x]
+    let l = e.blocks[b]
+    let joins = y.op == V_PHI && y.block == b && y.c == l.preds
+    let some = false
+    for q in 0..l.preds {
+        let p = e.preds[l.pred + q]
+        let a = if joins { e.args[y.a + q] } else { x }
+        if a == 0 { return false }
+        let s = e.on_way_to(e.span(p, a, 1), p, b, a)
+        if !s.asked { continue }
+        if s.lo != 0 || s.hi != (count - 1).to_u64() { return false }
+        some = true
+    }
+    some
+}
+/// When all blocks are built: whether each table is proven to be the one that `read` took. Notes what it is if not, for the next reading.
+fn Engine.check_tables(mut e: Engine, g: Ground, exe: [u8]) fails { Refused } {
+    e.unproven = 0
+    for k in 0..e.later.len() {
+        let l = e.later[k]
+        let (t, i) = e.find_table(l.to, l.block, l.site)
+        if i == 0 { e.culprit = l.to; fail Refused { why: W_JUMP, at: l.site } }
+        let s = e.span(l.block, i, 0)
+        // Two comparisons that cannot both be true: nobody ever comes here, and what one of them says is enough.
+        if s.asked && s.lo > s.hi { s.lo = 0 }
+        let used = e.table_at(g, l.site) ?? Found {}
+        let open = false
+        // The rows for all numbers that may come, and no others: in front of the first one can stand anything.
+        let whole = s.lo <= s.hi && s.hi - s.lo < MOST_ENTRIES && s.lo < NONE.to_u64()
+        if whole {
+            let lo = s.lo.to_u32()
+            t.count = (s.hi - s.lo).to_u32() + 1
+            if t.second != NONE { t.second = t.second.wrapping_add(lo.wrapping_mul(t.narrow)) } else { t.at = t.at.wrapping_add(lo.wrapping_mul(t.width)) }
+            whole = e.leads_inside(t, g, exe)
+            if whole && lo > 0 {
+                let w = Where { block: l.block, at: l.effect }
+                let size = e.vals[i].size
+                let n = e.number(w, size, (0u64).wrapping_sub(s.lo))
+                i = e.add(w, size, i, n)
+            }
+        }
+        // Somebody asks, and lets through what leads out of the function: then this is not understood.
+        if !whole && s.asked { e.culprit = i; fail Refused { why: W_JUMP, at: l.site } }
+        if !whole {
+            // No comparison: the compiler knew that nothing else can come. Then the index says how long it is, if the port ends it there too, and the C says that
+            // nothing proves it.
+            open = true
+            if !e.is_guess(g, l.site) && !e.is_half_asked(g, l.site, l.block, i, used.count) || t.second != NONE || used != (Found { count: used.count, ..t }) { e.culprit = i; fail Refused { why: W_JUMP, at: l.site } }
+        } else {
+            if used != t {
+                for q in 0..e.tables.len() { if e.tables[q].site == l.site { let _ = e.tables.swap_remove(q) catch { std.NotFound { .. } => Found {} }; break } }
+                e.tables.push(t)
+                e.new_table = true
+                continue
+            }
+        }
+        for q in l.more..l.more + l.entries { if e.cases[q] == NONE { fail Refused { why: W_JUMP, at: l.site } } }
+        let age = e.fx[l.effect].age
+        e.fx[l.effect] = Effect { age, doubt: if open { 1 } else { 0 }, ..e.chooser(i, l.site) }
+        if open { e.unproven += 1 }
+    }
+}

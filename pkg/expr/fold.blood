@@ -1,0 +1,109 @@
+namespace expr
+
+// Working out ops on constants, and finding ops that compute the same thing. Ported from op.cc and funcdata_op.cc.
+
+/// `PcodeOp::collapse`: the value of an op whose inputs are constants (see `fd.is_collapsible`), and whether an input that
+/// counts has a symbol. It asks nothing about the inputs: the caller has to say `fd.is_folded` of the new constant. Fails for an op with no value; `is_evaluation` tells the failures a caller has to survive.
+pub fn collapse<R: ir.Reader>(fd: R, op: u32) -> (u64, bool) fails { num.EvalFault } {
+    let o = fd.o(op)
+    let a = fd.arg(op, 0)
+    let v = fd.v(a)
+    let kind = o.get_eval_type()
+    if kind == ir.of.UNARY { return (num.eval1(o.code, fd.v(o.out).size, v.size, v.passed_on())?, fd.symbol(a) != ir.NONE) }
+    if kind != ir.of.BINARY { fail .NoBinary }
+    let b = fd.arg(op, 1)
+    (num.eval2(o.code, fd.v(o.out).size, v.size, v.passed_on(), fd.v(b).passed_on())?, fd.symbol(a) != ir.NONE || fd.symbol(b) != ir.NONE)
+}
+
+/// `PcodeOp::executeSimple`: the value of an op for given inputs. `None` is the original's `evalError`.
+pub fn execute_simple(fd: ir.Fd, op: u32, values: [u64]) -> Option<u64> fails { num.EvalFault } {
+    let o = fd.o(op)
+    let kind = o.get_eval_type()
+    if kind != ir.of.UNARY && kind != ir.of.BINARY && kind != ir.of.TERNARY { fail .NoUnary }
+    let out = fd.v(o.out).size
+    let size = fd.v(fd.arg(op, 0)).size
+    let r = try {
+        if kind == ir.of.UNARY { num.eval1(o.code, out, size, values[0])? }
+        else { if kind == ir.of.BINARY { num.eval2(o.code, out, size, values[0], values[1])? }
+        else { num.eval3(o.code, out, size, values[0], values[1], values[2])? } }
+    } catch { e => { if e.is_evaluation() { return .None }; fail e } }
+    .Some(r)
+}
+
+/// `Varnode::copySymbolIfValid`: a new constant keeps the equate of the one it was worked out from, if its value is close.
+pub fn copy_symbol_if_valid(mut fd: ir.Fd, now: u32, from: u32) {
+    let e = fd.symbol(from)
+    if e == ir.NONE { return }
+    let v = fd.v(now)
+    let s = fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol)
+    let close = s.kind is .Equate && s.is_value_close(v.off(fd), v.size.to_i32())
+    if close { fd.copy_symbol(now, from) }
+}
+/// `PcodeOp::collapseConstantSymbol`: `now` is the value of `op`, whose inputs are constants and one or both have a symbol.
+pub fn collapse_constant_symbol(mut fd: ir.Fd, op: u32, now: u32) {
+    let from = symbol_source(fd, op)
+    if from != ir.NONE { copy_symbol_if_valid(mut fd, now, from) }
+}
+/// The constant input whose symbol the value of an op may keep, or `NONE`.
+pub fn symbol_source<R: ir.Reader>(fd: R, op: u32) -> u32 {
+    let c = fd.o(op).code
+    let vn = fd.arg(op, 0)
+    if c == ir.opc.SUBPIECE { if !fd.v(fd.arg(op, 1)).equals(fd.plain(), 0) { return ir.NONE } }
+    else { if c == ir.opc.INT_ADD || c == ir.opc.INT_MULT || c == ir.opc.INT_AND || c == ir.opc.INT_OR || c == ir.opc.INT_XOR {
+        if fd.symbol(vn) == ir.NONE { vn = fd.arg(op, 1) }
+    } else { if c != ir.opc.COPY && c != ir.opc.INT_ZEXT && c != ir.opc.INT_NEGATE && c != ir.opc.INT_2COMP
+        && c != ir.opc.INT_LEFT && c != ir.opc.INT_RIGHT && c != ir.opc.INT_SRIGHT { return ir.NONE } } }
+    if fd.symbol(vn) == ir.NONE { ir.NONE } else { vn }
+}
+
+/// `Funcdata::cseFindInBlock`: a reader of `vn` in block `bl`, other than `op` and not after `earliest` (which may be `NONE`),
+/// that computes the same value as `op`.
+pub fn cse_find_in_block<R: ir.Reader>(fd: R, op: u32, vn: u32, bl: u32, earliest: u32) -> u32 {
+    let bare = fd.plain()
+    let out = fd.o(op).out
+    let latest = if earliest == ir.NONE { 0xffff_ffff } else { fd.o(earliest).order }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let r = bare.reader(it)
+        it = bare.next_descend(it)
+        if r == op { continue }
+        let o = fd.o(r)
+        if o.block == bl && o.out != ir.NONE && o.order <= latest && functional_equality(fd, out, o.out) { return r }
+    }
+    ir.NONE
+}
+
+/// Ops that may compute the same thing. Keep one and use it again: it only allocates to grow.
+@derive(Default)
+pub struct CseList {
+    /// Hash of an op and its place in the list, so that sorting keeps the order of ops with one hash.
+    priv items: Vec<(u64, u32)> = []
+    /// Outputs of the ops that remained when others were merged into them.
+    pub outs: Vec<u32> = []
+}
+pub fn CseList.clear(mut l: CseList) { l.items.clear(); l.outs.clear() }
+@inline
+pub fn CseList.len(l: CseList) -> u64 { l.items.len() }
+/// Add an op with its `fd.get_cse_hash`.
+pub fn CseList.add(mut l: CseList, hash: u32, op: u32) { l.items.push(((hash.to_u64() << 32) | l.items.len(), op)) }
+/// `Funcdata::cseEliminateList`: merge ops that are neighbours by hash and compute the same thing, if heritage has seen the places
+/// of both outputs.
+pub fn CseList.eliminate_heritaged(mut l: CseList, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    l.sort()
+    for i in 1..l.items.len() { if l.pair(fd, i) is .Some(p) { l.outs.push(fd.o(fd.cse_elimination(p.0, p.1)?).out) } }
+}
+/// The same for a rule.
+pub fn CseList.eliminate_traced(mut l: CseList, mut fd: ir.Traced) fails { ir.Lowlevel } {
+    l.sort()
+    for i in 1..l.items.len() { if l.pair(fd, i) is .Some(p) { l.outs.push(fd.o(fd.now.cse_elimination(p.0, p.1)?).out) } }  // unrecorded: the rule applies
+}
+priv fn CseList.sort(mut l: CseList) { l.items.sort_unstable_by { a, b => a.0.cmp(b.0) } }
+/// The op at place `i` and the one before it, if they compute the same thing and heritage has seen both.
+priv fn CseList.pair<R: ir.Reader>(l: CseList, fd: R, i: u64) -> Option<(u32, u32)> {
+    fd.see_state()
+    let bare = fd.plain()
+    let a = l.items[i - 1]
+    let b = l.items[i]
+    if a.0 >> 32 != b.0 >> 32 || fd.o(a.1).is_dead() || fd.o(b.1).is_dead() || !fd.is_cse_match(a.1, b.1) { return .None }
+    if bare.heritage_pass(fd.v(fd.o(a.1).out).at(fd.plain())) >= 0 && bare.heritage_pass(fd.v(fd.o(b.1).out).at(fd.plain())) >= 0 { .Some((a.1, b.1)) } else { .None }
+}

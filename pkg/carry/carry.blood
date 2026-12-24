@@ -1,0 +1,126 @@
+namespace carry
+
+// Files that a program of ours carries at the end of its own executable, so that nobody has to lay them down beside it: the libraries of types, and the signatures of
+// open libraries if it was packed with them. tools/carry.py puts them there after the build. The system loads only what the ELF headers name, and never looks at them.
+//
+// They are packed. The first command that wants one unpacks it into a cache, `~/.cache/gb/libraries/`, under a name that has its checksum in it, and every later one
+// maps that file. Two that start at once both write the same bytes under names of their own, and the last rename wins; nobody ever sees half a file.
+//
+//   packed files | a record of 128 bytes for each | `gbcarry1`, how many, bytes from the first packed one to here, first 8 bytes of the SHA-256 of the records
+//   a record: name (48, zeros behind it), size, packed size, where it begins, SHA-256 (32), CRC-32 of the samples (8), nothing (16). Numbers are little-endian.
+
+priv const RECORD: u64 = 128
+priv const FOOT: u64 = 32
+/// Nothing that we carry is larger than this when it is unpacked.
+priv const MOST: u64 = 256 << 20
+
+@derive(Copy)
+struct Entry { name: [u8; 48], size: u64, packed: u64, at: u64, sum: [u8; 32], samples: u64 }
+
+/// How long the program itself is, without what it carries: what comes from the same code has the same bytes up to there.
+pub fn own_length(d: [u8]) -> u64 { let (from, _) = table(d) ?? return d.len(); from }
+
+/// Where the packed files begin, and how many there are; or nothing if this is no such program.
+priv fn table(d: [u8]) -> Option<(u64, u64)> {
+    if d.len() < FOOT { return .None }
+    let foot = d[d.len() - FOOT..]
+    if foot[0..8] != b"gbcarry1" { return .None }
+    let count = std.bytes.load_u64_le(foot, 8)
+    let all = std.bytes.load_u64_le(foot, 16)
+    if count > 64 || all > d.len() - FOOT || count * RECORD > all { return .None }
+    let to = d.len() - FOOT
+    if std.crypto.sha256(d[to - count * RECORD..to])[0..8] != foot[24..32] { return .None }
+    .Some((to - all, count))
+}
+fn entry(d: [u8], name: str) -> Option<Entry> {
+    let .Some((from, count)) = table(d) else { return .None }
+    let to = d.len() - FOOT
+    let want = std.bytes.of_str(name)
+    if want.len() > 47 { return .None }
+    for i in 0..count {
+        let r = d[to - (count - i) * RECORD..to - (count - i - 1) * RECORD]
+        if r[0..want.len()] != want || r[want.len()] != 0 { continue }
+        let e = Entry { name: [0; 48], size: std.bytes.load_u64_le(r, 48), packed: std.bytes.load_u64_le(r, 56), at: std.bytes.load_u64_le(r, 64), sum: [0; 32], samples: std.bytes.load_u64_le(r, 104) }
+        for k in 0..32u64 { e.sum[k] = r[72 + k] }
+        for k in 0..want.len() { e.name[k] = want[k] }
+        if e.size > MOST || e.at > to - from || e.packed > to - from - e.at { return .None }
+        e.at += from
+        return .Some(e)
+    }
+    .None
+}
+/// A file that `d` carries, unpacked. Nothing if it does not, or if what comes out is not what went in.
+pub fn unpacked(d: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some(e) = entry(d, name) else { return .None }
+    let out = std.compress.deflate.inflate_zlib(d[e.at..e.at + e.packed], std.compress.deflate.Options { max_out: e.size, size_hint: e.size }) catch { _ => return .None }
+    if out.len() != e.size || std.crypto.sha256(out) != e.sum { return .None }
+    .Some(move out)
+}
+/// The CRC-32 of 512 bytes at 16 places: whether a file of the right size has been written to its end, at the price of a few pages. A machine that lost its power can leave
+/// zeros where the bytes were still on their way.
+fn samples(d: [u8]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for i in 0..16u64 { let at = if d.len() <= 512 { 0 } else { (d.len() - 512) * i / 15 }; b.push_bytes(d[at..std.num.min(at + 512, d.len())]) }
+    std.hash.crc32(b).to_u64()
+}
+
+fn own(path: str) -> Option<std.ReadMap> needs { std.sys.Fs } { (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))).ok() }
+priv const SELF: str = "/proc/self/exe"
+
+/// The path of the file `name`, such as `win64.types`, or an empty text: the one that this program carries, unpacked if nobody has done that yet; or else the one
+/// in `folder`. The carried one goes first, because it belongs to this very build, and a file that somebody laid down by hand may be old.
+pub fn find(folder: Option<str>, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = carried(SELF, name)
+    if p.len() > 0 { return p }
+    if folder is .Some(f) { let q = "$f/$name"; if std.sys.Fs.exists(q) ?? false { return q } }
+    ""
+}
+/// The same, as bytes in memory: for a server, which has no folder of its own to write to. Empty if there is none.
+pub fn bytes(folder: Option<str>, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    if own(SELF) is .Some(m) { let r = unpacked(m.view_of(), name); let _ = try m.close(); if r is .Some(b) { return move b } }
+    if folder is .Some(f) { std.sys.Fs.read("$f/$name") ?? [] } else { [] }
+}
+/// Whether the running program carries anything.
+pub fn carries() -> bool needs { std.sys.Fs } { let .Some(m) = own(SELF) else { return false }; let r = table(m.view_of()) is .Some(_); let _ = try m.close(); r }
+
+/// Folders for the cache, the best one first. GB_DIR is the last: it belongs to one program, but it can be written, and it is all that a service without a home has.
+priv fn places() -> Vec<str> needs { std.sys.Env } {
+    let v: Vec<str> = []
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") { v.push("$x/gb/libraries") } }
+    if std.sys.Env.var("HOME") is .Some(x) { if x.starts_with("/") { v.push("$x/.cache/gb/libraries") } }
+    if std.sys.Env.var("GB_DIR") is .Some(x) { if x.len() > 0 { v.push("$x/libraries") } }
+    v
+}
+/// The unpacked file `name` of what the program at `program` carries, or an empty text.
+fn carried(program: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(m) = own(program) else { return "" }
+    let r = lay_out(m.view_of(), name, places())
+    let _ = try m.close()
+    r
+}
+fn lay_out(d: [u8], name: str, places: Vec<str>) -> str needs { std.sys.Fs } {
+    let .Some(e) = entry(d, name) else { return "" }
+    let tag = std.bytes.Bytes.new()
+    for i in 0..8u64 { tag.push_hex(e.sum[i].to_u64(), 2, .Lower) }
+    let file = "${tag.to_str() ?? ""}-$name"
+    for p in places { if is_whole("$p/$file", e) { return "$p/$file" } }
+    let data: Vec<Vec<u8>> = []
+    for p in places {
+        if (try std.sys.Fs.make_dir_all(p)).is_err() { continue }
+        if data.is_empty() { let .Some(b) = unpacked(d, name) else { return "" }; data.push(move b) }
+        if (try std.sys.Fs.write_atomic("$p/$file", data[0])).is_err() { continue }
+        // What the files say comes from others, who want their licence beside every copy.
+        if name != LICENCES { let _ = lay_out(d, LICENCES, [p.clone()]) }
+        return "$p/$file"
+    }
+    ""
+}
+pub const LICENCES: str = "licences.txt"
+priv fn is_whole(path: str, e: Entry) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    if st.len != e.size { return false }
+    let .Some(m) = own(path) else { return false }
+    let r = samples(m.view_of()) == e.samples
+    let _ = try m.close()
+    r
+}

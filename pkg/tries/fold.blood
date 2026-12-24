@@ -1,0 +1,955 @@
+namespace tries
+
+// From branches in front of calls (pkg/flow/throws.blood) to `try { } catch { }`. Runs when variables are merged, before the last structuring.
+//
+// For each block that catches, inner ones first:
+//
+//   1. The branches of its calls to the handlers are cut, and the handlers from each other.
+//   2. Its body is every basic block from one of these calls to another, and what can only be reached that way: one way in. Its first call is
+//      where it begins, since what stands before that cannot throw. If the function goes on inside of that after a handler, it is smaller.
+//   3. A handler is every basic block that only it leads to.
+//   4. Both leave `fd.flow` for graphs of their own. One empty block stands for all of it. It leads to where the body and the handlers go on; flow
+//      to anywhere else becomes a goto, or the return that is there.
+//
+// Nothing moves over a call. If the body has more than one way in that cannot be joined, or a call in it that is not in the block, the block
+// is not folded. Then its branches stay as they are, `if (next_call_throws())`, and a comment says why.
+
+/// A call that may throw: the operation that asks, its block, the branch, and which exit goes to the handlers.
+@derive(Copy)
+struct Site { op: u32, block: u32, tried: u32, slot: u32, call: u32 }
+/// One handler of a block: where it is entered, and `TAKES` with its block, if it has one.
+@derive(Copy)
+struct Hand { index: u32 = ir.NONE, entry: u32 = ir.NONE, asks: u32 = ir.NONE, slot: u32 = 0 }
+
+@derive(Default)
+pub struct Work {
+    sites: Vec<Site> = []
+    order: Vec<(u64, u32)> = []
+    hands: Vec<Hand> = []
+    /// Of each basic block: exits that an exception takes, one bit each.
+    thrown: Vec<u32> = []
+    mark: Vec<u8> = []
+    other: Vec<u8> = []
+    stack: Vec<u32> = []
+    body: Vec<u32> = []
+    hot: Vec<u32> = []
+    /// Where the function goes on after the handlers of the block at hand.
+    ends: Vec<u32> = []
+    /// The body of the block at hand is what runs from its beginning to one of its calls without coming to the beginning again.
+    once: bool = false
+    /// Values that were taken from a MULTIEQUAL, with it.
+    held: Vec<(u32, u32)> = []
+    /// Flow graphs that were made, with their structured graphs, inner ones first.
+    pieces: Vec<Piece> = []
+    /// A graph for what is not printed.
+    graves: u32 = ir.NONE
+    names: eh.Namer = eh.Namer {}
+    /// Which test in `close` said no, for whoever looks into it.
+    pub stuck: u32 = 0
+    /// How many blocks were folded, and how many were not, since this was made.
+    pub folded: u64 = 0
+    pub refused: u64 = 0
+}
+@derive(Copy)
+struct Piece { flow: u32, structure: u32 }
+
+/// Every call in a block has turned out to be code that never runs, and with it the handlers.
+priv const GONE: str = "gone"
+/// There are calls in the body that the tables have elsewhere.
+priv const AGAIN: str = "again"
+/// Fold all blocks of a function. The number of blocks folded.
+pub fn fold(mut fd: ir.Fd, env: ir.Env, data: eh.Data, mut w: Work, mut s: structure.Work) -> i32 fails { ir.Lowlevel } {
+    w.pieces.clear()
+    w.held.clear()
+    w.graves = ir.NONE
+    w.sites.clear()
+    let good = w.find_sites(fd)
+    // Before anything is cut: who reads a value is only known now.
+    hide(mut fd)
+    w.order.clear()
+    for k in 0..data.tries.len() { w.order.push((data.extent(k.to_u32()), k.to_u32())) }
+    w.order.sort()
+    let n: i32 = 0
+    let gone: u32 = 0
+    let had = fd.blocks[fd.flow].parts.len()
+    // Each `__finally` by itself, the smallest first.
+    if data.kind is .Scopes && fd.tries.told.len() > 0 {
+        let list: Vec<(u64, u32)> = []
+        for i in 0..data.scopes.len() { let s = data.scopes[i]; if s.target == 0 { list.push((s.end.wrapping_sub(s.first), i.to_u32())) } }
+        list.sort()
+        for x in list { if w.fold_finally(mut fd, data, x.1)? { n += 1 } }
+    }
+    for i in 0..w.order.len() {
+        let k = w.order[i].1
+        if !w.find_hands(fd, env, data, k) { if fd.tries.asked.contains(k) { gone += 1 }; continue }
+        let why = if good { w.fold_one(mut fd, env, data, k)? } else { "a branch to its handlers has changed" }
+        if why.len() == 0 { n += 1; continue }
+        if why == GONE { gone += 1; continue }
+        w.refused += 1
+        // No `catch (T &e)` gives it a name.
+        for c in data.tries[k].first..data.tries[k].first + data.tries[k].count { if fd.tries.caught[c].name.starts_with("e") { fd.tries.caught[c] = ir.Caught { name: "caught_exception()" } } }
+        let at = w.first_site(fd, k)
+        fd.warning("Not shown as a try block: $why", at)
+    }
+    w.folded += n.to_u64()
+    // Calls that turned out never to run.
+    ir.eh.say_idle(mut fd, gone)
+    for s in w.sites { ask_plainly(mut fd, s.op)? }
+    if n == 0 && w.graves == ir.NONE {
+        // One that was refused may have cut a block in two before that.
+        if fd.blocks[fd.flow].parts.len() != had { fd.structure_reset()?; fd.number_blocks() }
+        return 0
+    }
+    w.close_rest(mut fd)
+    // The graph that a way out leads into does not see it. Such a block may need a label, and in the middle of a condition is no place for one.
+    for i in 0..fd.tries.leaves.len() { if !(fd.tries.leaves[i].how is .Return) { fd.block_set_flags(fd.tries.leaves[i].to, ir.bf.INTERIOR_GOTOIN) } }
+    // Each piece is structured like a function, inner ones first.
+    let (flow, whole) = (fd.flow, fd.structure)
+    let r = try {
+        for i in 0..w.pieces.len() {
+            fd.flow = w.pieces[i].flow
+            fd.structure = fd.new_graph()
+            w.pieces[i].structure = fd.structure
+            fd.structure_reset()?
+            let _ = structure.late_do_nothing(mut fd, mut s)?
+            let _ = structure.block_structure(mut fd, env, mut s)?
+            let _ = structure.prefer_complement(mut fd, mut s, false)?
+            let _ = structure.structure_transform(mut fd, env, false)?
+        }
+    }
+    fd.flow = flow
+    fd.structure = whole
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    // Graphs were numbered before they were structured.
+    for k in 0..fd.tries.blocks.len() {
+        fd.tries.blocks[k].body = w.structure_of(fd.tries.blocks[k].body)
+        for h in 0..fd.tries.blocks[k].handlers.len() { fd.tries.blocks[k].handlers[h].body = w.structure_of(fd.tries.blocks[k].handlers[h].body) }
+    }
+    fd.structure_reset()?
+    n
+}
+/// A branch that stays: `if (next_call_throws())`, without the numbers that only the passes need, and without a variable.
+fn ask_plainly(mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    if fd.ops[op].is_dead() || fd.ops[op].out == ir.NONE { return }
+    while fd.num_input(op) > 1 { fd.op_remove_input(op, fd.num_input(op) - 1) }
+    let .Some(b) = branch_of(fd, op) else { return }
+    // The old result shares a variable with those of other branches.
+    let r = fd.reader(fd.begin_descend(fd.ops[op].out))
+    let old = fd.ops[op].out
+    let to = r
+    if fd.ops[r].code == ir.opc.CAST { old = fd.ops[r].out; to = fd.reader(fd.begin_descend(old)) }
+    let slot = fd.get_slot(to, old)
+    let vn = fd.new_unique(1)
+    let _ = fd.update_type(vn, fd.high_type(old))
+    fd.op_uninsert(op)
+    fd.op_unset_output(op)
+    fd.op_set_output(op, vn)?
+    fd.set_implied(vn)
+    fd.op_insert_before(op, fd.last_op(b.0))
+    fd.op_set_input(to, vn, slot)?
+    if to != r { fd.op_destroy(r) }
+}
+/// Blocks that were not folded still have exits for exceptions. One that leads out of a graph is a jump like others. What nothing leads to any more,
+/// because every way there ends in a copy of its return, is not printed.
+fn Work.close_rest(mut w: Work, mut fd: ir.Fd) {
+    for n in 0..w.pieces.len() + 1 {
+        let g = if n < w.pieces.len() { w.pieces[n].flow } else { fd.flow }
+        let count = fd.blocks[g].parts.len()
+        for k in 0..count {
+            let bl = fd.blocks[g].parts[k]
+            for i in 0..fd.blocks[bl].size_out() {
+                let to = fd.blocks[bl].get_out(i)
+                if fd.blocks[to].parent == g { continue }
+                let there = w.empty(mut fd, g, to)
+                fd.tries.leaves.push(ir.Leave { block: there, to })
+                w.turn_exit(mut fd, bl, i, there)
+            }
+        }
+    }
+    if w.graves == ir.NONE { w.graves = fd.new_graph() }
+    for i in 0..fd.tries.leaves.len() {
+        let to = fd.tries.leaves[i].to
+        let g = fd.blocks[to].parent
+        if g == w.graves || !only_returns(fd, to) { continue }
+        fd.tries.leaves[i].how = .Return
+        if fd.blocks[to].size_in() == 0 && !fd.blocks[to].is_entry_point() { fd.move_block(g, w.graves, to) }
+    }
+    for i in 0..fd.tries.leaves.len() { if fd.blocks[fd.tries.leaves[i].to].parent == w.graves { fd.tries.leaves[i].how = .Return } }
+}
+fn Work.structure_of(w: Work, flow: u32) -> u32 { for p in w.pieces { if p.flow == flow { return p.structure } }; ir.NONE }
+
+/// After the last structuring: all basic blocks belong to the flow graph again, for the passes that walk them, and pieces get their final touches.
+pub fn finish(mut fd: ir.Fd, mut w: Work, mut s: structure.Work) fails { ir.Lowlevel } {
+    if w.pieces.is_empty() { return }
+    let whole = fd.structure
+    let r = try { for i in 0..w.pieces.len() { fd.structure = w.pieces[i].structure; let _ = structure.final_structure(mut fd, mut s)? } }
+    fd.structure = whole
+    r?
+    for i in 0..fd.tries.leaves.len() {
+        let l = fd.tries.leaves[i]
+        let how = leaving(fd, l)
+        fd.tries.leaves[i].how = how
+        // Does anybody still come to what stands behind the whole block?
+        if how is .Return && fd.blocks[l.to].size_in() == 1 && fd.tries.block_at(fd.blocks[l.to].get_in(0)) != ir.NONE && !fd.tries.silent.contains(l.to) { fd.tries.silent.push(l.to) }
+        if how is .Goto { let c = fd.copy_of_basic(l.to); if c == ir.NONE { fail ir.Lowlevel { why: "a way out of a try block leads nowhere" } }; fd.mark_copy_block(c, ir.bf.UNSTRUCTURED_TARG) }
+    }
+    // A block has one label, whoever leads there: the graph around, or a piece.
+    fd.settle_labels()
+    still_reached(mut fd)
+}
+/// Take back those that some way out falls through to.
+fn still_reached(mut fd: ir.Fd) { for l in fd.tries.leaves { if l.how is .Nothing | .Goto { fd.tries.silent.retain { x => x != l.to } } } }
+/// How a way out has to be written, now that everything has its place.
+fn leaving(fd: ir.Fd, l: ir.Leave) -> ir.Leaving {
+    let to = fd.copy_of_basic(l.to)
+    let at = fd.copy_of_basic(l.block)
+    // Loops and switches between here and there.
+    let breaks: u32 = 0
+    let loop_ = ir.NONE
+    // Whether nothing more is printed behind `at` in the pieces and loops that were left already.
+    let last = true
+    for n in 0..100000u32 {
+        let _ = n
+        let up = fd.blocks[at].parent
+        if up == ir.NONE { break }
+        let b = fd.blocks[up]
+        let p = b.parts
+        match b.kind {
+            .Graph | .List => {
+                let i: u64 = 0
+                while i < p.len() && p[i] != at { i += 1 }
+                if i + 1 < p.len() {
+                    // What comes next can be the end of the piece around, which leads to the same place.
+                    let next = fd.get_front_leaf(p[i + 1])
+                    let l2 = if next == ir.NONE { ir.NONE } else { fd.tries.leave_at(fd.blocks[next].copy_of) }
+                    if last && l2 != ir.NONE && fd.tries.leaves[l2].to == l.to { return if breaks == 0 { .Nothing } else { .Break } }
+                    if to != ir.NONE && next == to && last { return if breaks == 0 { .Nothing } else { .Break } }
+                    last = false
+                }
+            }
+            .If | .IfElse => if p[0] == at { last = false },
+            .IfNoExit => if p[2] != at { if p[1] == at && fd.get_front_leaf(p[2]) == to && last { return if breaks == 0 { .Nothing } else { .Break } }; last = false },
+            .WhileDo | .DoWhile | .InfLoop => {
+                // To the beginning of the innermost loop: nothing, if its body ends here.
+                if breaks == 0 && !(b.kind is .DoWhile) && !(b.kind is .WhileDo && fd.get_iterate_op(up) != ir.NONE) && to != ir.NONE && fd.get_front_leaf(up) == to { return if last { .Nothing } else { .Continue } }
+                breaks += 1
+                last = breaks == 1
+            }
+            .Switch => {
+                let c = b.cases
+                if c.len() > 0 && c[c.len() - 1].block == at && breaks == 0 && last {} else { breaks += 1; last = breaks == 1 }
+            }
+            _ => last = false,
+        }
+        loop_ = up
+        at = up
+        if b.kind is .Graph {
+            // The end of a piece: go on where its block stands.
+            let stand = ir.NONE
+            for t in fd.tries.blocks { if t.body == up { stand = t.block }; for h in t.handlers { if h.body == up { stand = t.block } } }
+            if stand == ir.NONE { break }
+            at = fd.copy_of_basic(stand)
+            if at == ir.NONE { break }
+        }
+    }
+    let _ = loop_
+    if l.how is .Return { .Return } else { .Goto }
+}
+/// Right after the last structuring.
+pub fn reunite(mut fd: ir.Fd, mut w: Work) fails { ir.Lowlevel } {
+    if w.graves == ir.NONE { return }
+    w.give_back(mut fd)?
+    while fd.blocks[w.graves].parts.len() > 0 { fd.move_block(w.graves, fd.flow, fd.blocks[w.graves].parts[0]) }
+    for p in w.pieces { while fd.blocks[p.flow].parts.len() > 0 { fd.move_block(p.flow, fd.flow, fd.blocks[p.flow].parts[0]) } }
+    fd.number_blocks()
+}
+
+/// What only stands for the runtime's part prints nothing: the called function's last deeds, and an exception that the handler does not look at.
+fn hide(mut fd: ir.Fd) {
+    for i in 0..fd.calls.len() { let op = fd.calls[i].op; if op != ir.NONE && fd.calls[i].entry.offset == ir.eh.THROWN && !fd.ops[op].is_dead() { fd.op_mark_non_printing(op) } }
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && is_op(fd, op, ir.eh.CAUGHT) { let out = fd.ops[op].out; if out == ir.NONE || fd.vars[out].has_no_descend() { fd.op_mark_non_printing(op) } }
+        op = fd.next_op_code(op)
+    }
+}
+
+// ---- What there is
+
+fn is_op(fd: ir.Fd, op: u32, which: u64) -> bool { fd.ops[op].code == ir.opc.CALLOTHER && fd.vars[fd.input(op, 0)].equals(fd, which) }
+/// The branch that a condition made by `op` leads to: its block, and the exit that is taken if the condition holds.
+fn branch_of(fd: ir.Fd, op: u32) -> Option<(u32, u32)> {
+    let vn = fd.ops[op].out
+    let turned = false
+    for n in 0..6u32 {
+        let _ = n
+        if vn == ir.NONE { return .None }
+        let r = fd.begin_descend(vn)
+        if r == ir.NONE || fd.next_descend(r) != ir.NONE { return .None }
+        let x = fd.reader(r)
+        let o = fd.ops[x]
+        if o.code == ir.opc.CBRANCH {
+            let bl = o.block
+            if fd.last_op(bl) != x || fd.blocks[bl].size_out() != 2 { return .None }
+            let to = if turned { fd.blocks[bl].get_false_out() } else { fd.blocks[bl].get_true_out() }
+            if o.is_boolean_flip() { to = if turned { fd.blocks[bl].get_true_out() } else { fd.blocks[bl].get_false_out() } }
+            if fd.blocks[bl].get_true_out() == fd.blocks[bl].get_false_out() { return .None }
+            return .Some((bl, fd.blocks[bl].get_out_index(to)))
+        }
+        if o.code == ir.opc.BOOL_NEGATE { turned = !turned } else if o.code != ir.opc.COPY && o.code != ir.opc.CAST { return .None }
+        vn = o.out
+    }
+    .None
+}
+/// False if a branch is not as it was made.
+fn Work.find_sites(mut w: Work, fd: ir.Fd) -> bool {
+    w.thrown.clear()
+    for i in 0..fd.blocks.len() + 64 { let _ = i; w.thrown.push(0) }
+    let good = true
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE {
+        let x = op
+        op = fd.next_op_code(op)
+        if fd.ops[x].is_dead() { continue }
+        let site = is_op(fd, x, ir.eh.MAY_THROW)
+        if !site && !is_op(fd, x, ir.eh.TAKES) { continue }
+        let .Some((bl, slot)) = branch_of(fd, x) else { good = false; continue }
+        // Of a handler, it is the exit for those that it does not take that leads elsewhere.
+        let away = if site { slot } else { 1 - slot }
+        w.thrown[bl] = w.thrown[bl] | (1u32 << away)
+        if site { w.sites.push(Site { op: x, block: bl, tried: fd.vars[fd.input(x, 1)].off(fd).to_u32(), slot: away, call: fd.blocks[bl].get_out((1 - away).to_u64()) }) }
+    }
+    good
+}
+/// The handlers of a block as they are in the graph, in `hands`. False if none is there: then nothing in the block can throw.
+fn Work.find_hands(mut w: Work, fd: ir.Fd, env: ir.Env, data: eh.Data, k: u32) -> bool {
+    w.hands.clear()
+    let t = data.tries[k]
+    for i in t.first..t.first + t.count { w.hands.push(Hand { index: i }) }
+    let any = false
+    for c in fd.calls {
+        if c.op == ir.NONE || c.entry.offset != ir.eh.THROWN || fd.ops[c.op].is_dead() { continue }
+        for h in mut w.hands { if data.catches[h.index].handler == fd.op_addr(c.op).offset || ir.eh.stub_at(env.facts.base, h.index) == fd.op_addr(c.op).offset { h.entry = fd.ops[c.op].block; any = true } }
+    }
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && is_op(fd, op, ir.eh.TAKES) {
+            for h in mut w.hands { if h.index.to_u64() == fd.vars[fd.input(op, 1)].off(fd) { if branch_of(fd, op) is .Some(b) { h.asks = op; h.entry = b.0; h.slot = 1 - b.1 } } }
+        }
+        op = fd.next_op_code(op)
+    }
+    any
+}
+fn Work.first_site(w: Work, fd: ir.Fd, k: u32) -> ir.Addr { for s in w.sites { if s.tried == k { return fd.op_addr(s.op) } }; fd.addr }
+
+// ---- Changing the graph
+
+/// The input of each MULTIEQUAL of `bl` for one way in goes away. One always stays, so that what it makes has a source. The variable still gets its value on
+/// that way: `give_back` puts them in again once everything is structured.
+fn Work.drop_inputs(mut w: Work, mut fd: ir.Fd, bl: u32, slot: u64) {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        if fd.num_input(op) > 1 && slot < fd.num_input(op) { w.held.push((op, fd.input(op, slot))); fd.op_remove_input(op, slot) }
+        op = fd.next_in_block(op)
+    }
+}
+/// Give the MULTIEQUALs back what was taken from them, behind the inputs that belong to ways in: a variable gets these values too, though the way there is now
+/// written in another manner. Whoever asks for the input of a way still finds it at its number.
+fn Work.give_back(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    for i in 0..w.held.len() {
+        let (op, vn) = w.held[i]
+        if fd.ops[op].is_dead() || fd.ops[op].code != ir.opc.MULTIEQUAL || !fd.vars[vn].is_live() || fd.vars[vn].is_constant() { continue }
+        fd.op_insert_input(op, vn, fd.num_input(op))?
+    }
+    w.held.clear()
+}
+/// Give the MULTIEQUALs of a block an input for a new way in, the last one: what they had for a way that went where this one goes now.
+fn Work.give_inputs(w: Work, mut fd: ir.Fd, bl: u32) fails { ir.Lowlevel } {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        if fd.num_input(op) < fd.blocks[bl].size_in() {
+            let vn = fd.input(op, 0)
+            for h in w.held { if h.0 == op { vn = h.1 } }
+            if fd.vars[vn].is_constant() { vn = fd.new_constant(fd.vars[vn].size, fd.vars[vn].off(fd)) }
+            fd.op_insert_input(op, vn, fd.num_input(op))?
+        }
+        op = fd.next_in_block(op)
+    }
+}
+/// An exit of a block leads to another one instead.
+fn Work.turn_exit(mut w: Work, mut fd: ir.Fd, bl: u32, slot: u64, to: u32) {
+    let e = fd.blocks[bl].outs[slot]
+    let old = e.block
+    let i = e.reverse.to_u64()
+    fd.replace_out_edge(bl, slot, to)
+    w.drop_inputs(mut fd, old, i)
+}
+/// Remove an exit that only an exception takes, with its branch and what asked.
+fn Work.cut(mut w: Work, mut fd: ir.Fd, bl: u32, slot: u64, asks: u32) {
+    let last = fd.last_op(bl)
+    let e = fd.blocks[bl].outs[slot]
+    fd.remove_out_edge(bl, slot)
+    w.drop_inputs(mut fd, e.block, e.reverse.to_u64())
+    // The branch, and what is between it and the question.
+    let vn = fd.input(last, 1)
+    fd.op_destroy(last)
+    while vn != ir.NONE && fd.vars[vn].is_written() && fd.vars[vn].has_no_descend() {
+        let op = fd.vars[vn].def
+        let next = if op == asks { ir.NONE } else { fd.input(op, 0) }
+        fd.op_destroy(op)
+        vn = next
+    }
+    w.thrown[bl] = 0
+}
+/// The ops of a block behind `op` go to a new one, with all exits.
+fn Work.split(mut w: Work, mut fd: ir.Fd, bl: u32, op: u32) -> u32 {
+    let new = fd.new_block_basic(fd.flow)
+    while w.thrown.len() <= new { w.thrown.push(0) }
+    let x = fd.next_in_block(op)
+    let first = fd.op_addr(x)
+    let last = first
+    while x != ir.NONE { let next = fd.next_in_block(x); last = fd.op_addr(x); fd.op_uninsert(x); fd.op_insert_end(x, new); x = next }
+    fd.set_basic_block_range(new, first, if last.lt(first) { first } else { last })
+    while fd.blocks[bl].size_out() > 0 { fd.move_out_edge(bl, 0, new) }
+    if fd.blocks[bl].is_switch_out() { fd.block_clear_flags(bl, ir.bf.SWITCH_OUT); fd.block_set_flags(new, ir.bf.SWITCH_OUT) }
+    fd.add_edge(bl, new)
+    // What was behind the block is behind its second half.
+    for i in 0..fd.blocks[fd.flow].parts.len() { let x = fd.blocks[fd.flow].parts[i]; if fd.blocks[x].idom == bl { fd.set_idom(x, new) } }
+    fd.set_idom(new, bl)
+    w.thrown[new] = w.thrown[bl]
+    w.thrown[bl] = 0
+    // The question about the next call stands at the end.
+    for s in mut w.sites { if s.block == bl { s.block = new } }
+    new
+}
+/// An empty block, at the address of another.
+fn Work.empty(mut w: Work, mut fd: ir.Fd, graph: u32, like: u32) -> u32 {
+    let bl = fd.new_block_basic(graph)
+    while w.thrown.len() <= bl { w.thrown.push(0) }
+    let a = fd.get_start(like)
+    fd.set_basic_block_range(bl, a, a)
+    bl
+}
+
+// ---- Which blocks belong together
+
+const SEEN: u8 = 1
+const BARRED: u8 = 2
+priv const BACK: u8 = 4
+priv const IN: u8 = 8
+
+/// Whether only an exception takes this exit.
+@inline
+fn Work.is_away(w: Work, bl: u32, slot: u32) -> bool { slot < 2 && bl < w.thrown.len() && (w.thrown[bl] >> slot) & 1 != 0 }
+fn Work.clear_marks(mut w: Work, fd: ir.Fd) { w.mark.clear(); for i in 0..fd.blocks.len() + 8 { let _ = i; w.mark.push(0) } }
+/// Mark all that can be reached from what is on the stack, by ways that no exception takes, but not over barred blocks.
+fn Work.flood(mut w: Work, fd: ir.Fd, bit: u8, forward: bool) {
+    while w.stack.try_pop() is .Some(bl) {
+        let n = if forward { fd.blocks[bl].size_out() } else { fd.blocks[bl].size_in() }
+        for i in 0..n {
+            let e = if forward { fd.blocks[bl].outs[i] } else { fd.blocks[bl].ins[i] }
+            let from = if forward { bl } else { e.block }
+            let slot = if forward { i.to_u32() } else { e.reverse }
+            if w.is_away(from, slot) || w.mark[e.block] & (bit | BARRED) != 0 { continue }
+            w.mark[e.block] = w.mark[e.block] | bit
+            w.stack.push(e.block)
+        }
+    }
+}
+/// The op whose statement a value is part of: it has no result, or one that is a variable.
+fn statement_of(fd: ir.Fd, op: u32) -> u32 {
+    let x = op
+    for n in 0..200u32 {
+        let _ = n
+        let out = fd.ops[x].out
+        if out == ir.NONE || !fd.vars[out].is_implied() { return x }
+        let r = fd.begin_descend(out)
+        while r != ir.NONE && fd.ops[fd.reader(r)].is_marker() { r = fd.next_descend(r) }
+        if r == ir.NONE { return x }
+        x = fd.reader(r)
+    }
+    x
+}
+/// Whether an expression has a call in it, other than `but`.
+fn has_call(fd: ir.Fd, op: u32, but: u32, depth: u32) -> bool {
+    if op != but && calls(fd, op) { return true }
+    if depth > 200 { return true }
+    for i in 0..fd.num_input(op) {
+        let vn = fd.input(op, i)
+        if fd.vars[vn].is_annotation() || !fd.vars[vn].is_written() || !fd.vars[vn].is_implied() { continue }
+        if has_call(fd, fd.vars[vn].def, but, depth + 1) { return true }
+    }
+    false
+}
+/// Whether an op calls something: also under a name of pkg/idioms, such as `operator_new`.
+fn calls(fd: ir.Fd, op: u32) -> bool { let c = fd.ops[op].code; c == ir.opc.CALL || c == ir.opc.CALLIND || c == ir.opc.CALLOTHER && ir.idiom.changes_memory(fd.vars[fd.input(op, 0)].off(fd)) }
+/// The first call in a block that begins with one that may throw.
+fn call_in(fd: ir.Fd, bl: u32) -> u32 {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE { if calls(fd, op) { return op }; op = fd.next_in_block(op) }
+    ir.NONE
+}
+fn is_printed(fd: ir.Fd, op: u32) -> bool { let o = fd.ops[op]; !o.is_marker() && !o.not_printed() && (o.out == ir.NONE || !fd.vars[o.out].is_implied()) }
+/// Whether a block does nothing but return.
+fn only_returns(fd: ir.Fd, bl: u32) -> bool {
+    if fd.blocks[bl].size_out() != 0 || fd.tries.block_at(bl) != ir.NONE { return false }
+    let op = fd.begin_op(bl)
+    while op != ir.NONE { if is_printed(fd, op) && fd.ops[op].code != ir.opc.RETURN || fd.ops[op].is_call() && fd.ops[op].code != ir.opc.CALLOTHER { return false }; op = fd.next_in_block(op) }
+    true
+}
+
+/// Leave the statement with the call at the front of `bl` in it, and what only passes its result on. The rest goes to a new block, which is the
+/// result; `NONE` if there is no rest.
+fn Work.trim(mut w: Work, mut fd: ir.Fd, bl: u32) -> u32 {
+    let call = call_in(fd, bl)
+    if call == ir.NONE { return ir.NONE }
+    let root = statement_of(fd, call)
+    // Another call around it is not in the block. Its argument gets a variable.
+    if root != call && (fd.ops[root].block != bl || has_call(fd, root, call, 0)) { fd.clear_implied(fd.ops[call].out); fd.set_explicit(fd.ops[call].out); root = call }
+    if fd.ops[root].is_branch() || fd.ops[root].code == ir.opc.RETURN { return ir.NONE }
+    let end = root
+    let op = fd.next_in_block(root)
+    let out = fd.ops[root].out
+    while op != ir.NONE {
+        if fd.ops[op].is_branch() || fd.ops[op].code == ir.opc.RETURN { break }
+        if is_printed(fd, op) {
+            // `x = call(); y = x;`
+            let passes = out != ir.NONE && fd.ops[op].code == ir.opc.COPY && fd.input(op, 0) == out
+            if !passes { break }
+        }
+        end = op
+        op = fd.next_in_block(op)
+    }
+    // Values that are part of a later statement go with it, and what stands in front of it about the places that it may change.
+    if op == ir.NONE { return ir.NONE }
+    // The mark that nothing follows stays behind its call.
+    if fd.ops[op].code == ir.opc.RETURN && fd.ops[op].get_halt_type() != 0 { return ir.NONE }
+    if fd.ops[op].code == ir.opc.BRANCH { return ir.NONE }
+    end = fd.previous_op(op)
+    while end != root && (fd.ops[end].code == ir.opc.INDIRECT || fd.ops[end].out != ir.NONE && fd.vars[fd.ops[end].out].is_implied()) { end = fd.previous_op(end) }
+    w.split(mut fd, bl, end)
+}
+
+/// Fold one block. "" if it was done, or why not; then nothing has changed but that some blocks are cut in two.
+fn Work.fold_one(mut w: Work, mut fd: ir.Fd, env: ir.Env, data: eh.Data, k: u32) -> str fails { ir.Lowlevel } {
+    let hands = std.mem.take(mut w.hands)
+    let r = try {
+        w.once = false
+        let why = ""
+        loop {
+            why = w.fold_with(mut fd, env, data, k, hands)?
+            if why.len() == 0 || why == GONE { break }
+            // Tables of the newer format come from a compiler that is not exact at the end of a block. At most once for each call.
+            if (why != AGAIN || data.kind is .Frame4) && w.let_go(mut fd, k, data.kind is .Frame4) { w.once = false; continue }
+            if w.once { break }
+            w.once = true
+        }
+        move why
+    }
+    w.hands = move hands
+    match r { .Ok(why) => why.clone(), .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+}
+/// A compiler that knows that a function never throws leaves the state as it is, so the tables can have calls in a block that stand behind it, or in another branch
+/// that only lies next to it. What runs after a handler has done its work is behind the block; and with `reach`, what does not come after the first call of the
+/// block, by address, is no part of it. If there are such calls, they no longer lead to the handlers, and a comment tells.
+fn Work.let_go(mut w: Work, mut fd: ir.Fd, k: u32, reach: bool) -> bool {
+    let mine: Vec<u32> = []
+    for i in 0..w.sites.len() { let s = w.sites[i]; if s.tried == k && !fd.ops[s.op].is_dead() && fd.blocks[s.call].parent == fd.flow { mine.push(i.to_u32()) } }
+    if mine.len() < 2 { return false }
+    let e = mine[0]
+    for i in mine { if fd.op_addr(w.sites[i].op).lt(fd.op_addr(w.sites[e].op)) { e = i } }
+    let late: Vec<u32> = []
+    for turn in 0..3u32 {
+        if turn < 2 && w.ends.is_empty() || turn == 2 && !reach { continue }
+        w.clear_marks(fd)
+        // If the whole block is in a loop, everything comes behind it. Then it begins with its first call.
+        if turn == 1 { w.mark[w.sites[e].call] = BARRED }
+        w.stack.clear()
+        if turn == 2 { w.mark[w.sites[e].call] = SEEN; w.stack.push(w.sites[e].call) } else { for x in w.ends { if w.mark[x] == 0 { w.mark[x] = SEEN; w.stack.push(x) } } }
+        w.flood(fd, SEEN, true)
+        late.clear()
+        for i in mine { if (w.mark[w.sites[i].call] & SEEN != 0) != (turn == 2) { late.push(i) } }
+        if late.len() > 0 && late.len() < mine.len() { break }
+    }
+    if late.is_empty() || late.len() == mine.len() { return false }
+    let first = fd.op_addr(w.sites[late[0]].op)
+    for i in late {
+        let s = w.sites[i]
+        let at = fd.op_addr(s.op)
+        if at.lt(first) { first = at }
+        fd.tries.late.push(at.offset)
+        w.cut(mut fd, s.block, s.slot.to_u64(), s.op)
+    }
+    let _ = fd.add_comment(ir.cm.USER2, first, if late.len() == 1 { "The tables have this call in the try block too, but it stands outside of it" } else { "The tables have this call and ${late.len() - 1} more in the try block too, but they stand outside of it" })
+    true
+}
+fn Work.fold_with(mut w: Work, mut fd: ir.Fd, env: ir.Env, data: eh.Data, k: u32, hands: Vec<Hand>) -> str fails { ir.Lowlevel } {
+    let graph = fd.flow
+    for h in hands { if h.entry == ir.NONE || fd.blocks[h.entry].parent != graph { return "a handler of it is missing" } }
+    // Everybody who comes to a handler has to be a call in the block, or the handler before it.
+    for h in hands {
+        for i in 0..fd.blocks[h.entry].size_in() {
+            let from = fd.blocks[h.entry].get_in(i)
+            let known = false
+            for o in hands { if o.entry == from && w.is_thrown(fd, h.entry, i) { known = true } }
+            for s in w.sites { if s.block == from && s.tried == k && !fd.ops[s.op].is_dead() { known = true } }
+            if !known { return "a block inside of it is not shown as one either, and leads to its handler" }
+        }
+    }
+    w.hot.clear()
+    for s in w.sites { if s.tried == k && !fd.ops[s.op].is_dead() && fd.blocks[s.call].parent == graph { w.hot.push(s.call) } }
+    // Blocks inside of it that were folded already.
+    for i in 0..fd.tries.blocks.len() {
+        let bl = fd.tries.blocks[i].block
+        if fd.blocks[bl].parent != graph { continue }
+        let inner = fd.vars[fd.input(fd.begin_op(bl), 1)].off(fd).to_u32()
+        // A `__finally` is none of the blocks that catch.
+        if inner < data.tries.len() && data.around(inner) == k { w.hot.push(bl) }
+    }
+    // Handlers that this one cannot be told from are not folded: every handler needs an entry of its own.
+    let entry = fd.get_start_block(graph)?
+    // Where the function goes on after a handler, for telling a loop in the block from a block in a loop.
+    let ends: Vec<u32> = []
+    let insides: Vec<Vec<u32>> = []
+    for i in 0..hands.len() {
+        w.clear_marks(fd)
+        w.stack.clear()
+        // Everybody else.
+        w.mark[entry] = SEEN
+        w.stack.push(entry)
+        w.mark[hands[i].entry] = BARRED
+        for s in w.all_roots(fd, data) { if s != hands[i].entry && w.mark[s] == 0 { w.mark[s] = SEEN; w.stack.push(s) } }
+        w.flood(fd, SEEN, true)
+        for m in mut w.mark { m = if m & SEEN != 0 { BARRED } else { 0 } }
+        let mine: Vec<u32> = [hands[i].entry]
+        w.mark[hands[i].entry] = IN
+        w.stack.push(hands[i].entry)
+        w.flood(fd, IN, true)
+        for bl in fd.blocks[graph].parts { if w.mark[bl] & IN != 0 && bl != hands[i].entry { mine.push(bl) } }
+        for bl in mine { for n in 0..fd.blocks[bl].size_out() { let to = fd.blocks[bl].get_out(n); if !w.is_away(bl, n.to_u32()) && w.mark[to] & IN == 0 && !ends.contains(to) { ends.push(to) } } }
+        insides.push(move mine)
+    }
+    w.ends.clear()
+    w.ends.append_copy(ends)
+    if w.hot.is_empty() {
+        for s in w.sites { if s.tried == k && !fd.ops[s.op].is_dead() { return "its calls are part of another block" } }
+        for i in 0..hands.len() { w.bury(mut fd, insides[i]) }
+        return GONE
+    }
+    // The body.
+    w.clear_marks(fd)
+    for x in ends { w.mark[x] = w.mark[x] | BARRED }
+    for x in w.hot { if w.mark[x] & BARRED != 0 { return "a handler goes back into the middle of it" } }
+    let begin = ir.NONE
+    if w.once {
+        begin = w.common(fd, data, entry, w.hot)
+        if begin == ir.NONE { return "there is no block that all its calls come from" }
+        w.mark[begin] = w.mark[begin] | SEEN | BACK
+    }
+    w.stack.clear()
+    if begin != ir.NONE { w.stack.push(begin) }
+    for x in w.hot { w.mark[x] = w.mark[x] | SEEN; if x != begin { w.stack.push(x) } }
+    w.flood(fd, SEEN, true)
+    w.stack.clear()
+    for x in w.hot { w.mark[x] = w.mark[x] | BACK; if x != begin { w.stack.push(x) } }
+    w.flood(fd, BACK, false)
+    // Only the branch at its end belongs to the body, if anything of it does: `close` sees to that.
+    if begin != ir.NONE && !w.hot.contains(begin) { w.mark[begin] = w.mark[begin] & BARRED }
+    w.body.clear()
+    for bl in fd.blocks[graph].parts { if w.mark[bl] & SEEN != 0 && w.mark[bl] & BACK != 0 { w.body.push(bl) } }
+    // A `try` is entered at one place, so what lies between two of its calls is in it, whatever the tables say: a destructor never throws. But something else can
+    // come in between if a loop begins the block anew.
+    if !w.once && w.has_strangers(fd, data, k) { return AGAIN }
+    let first = w.close(mut fd, data, entry)?
+    if first == ir.NONE { return "it has more than one way in (${w.stuck})" }
+    if !w.once && w.has_strangers(fd, data, k) { return AGAIN }
+    // Cut the last calls off from what follows them.
+    for i in 0..w.hot.len() {
+        let bl = w.hot[i]
+        if fd.tries.block_at(bl) != ir.NONE { continue }
+        let leaves = true
+        for n in 0..fd.blocks[bl].size_out() { if w.body.contains(fd.blocks[bl].get_out(n)) { leaves = false } }
+        if leaves { let _ = w.trim(mut fd, bl) }
+    }
+    // From here on nothing can go wrong.
+    for i in 0..w.sites.len() { let s = w.sites[i]; if s.tried == k && !fd.ops[s.op].is_dead() { w.cut(mut fd, s.block, s.slot.to_u64(), s.op) } }
+    for h in hands { if h.asks != ir.NONE { w.cut(mut fd, h.entry, h.slot.to_u64(), h.asks) } }
+    w.note_strangers(mut fd)
+    let on = w.goes_on(fd, insides)
+    let stand = w.empty(mut fd, graph, first)
+    let mark = fd.new_op(2, fd.get_start(first))
+    fd.op_set_opcode(mark, ir.opc.CALLOTHER)
+    let a = fd.new_constant(4, ir.eh.BLOCK)
+    let b = fd.new_constant(4, k.to_u64())
+    fd.op_set_input(mark, a, 0)?
+    fd.op_set_input(mark, b, 1)?
+    fd.op_insert_end(mark, stand)
+    fd.op_mark_non_printing(mark)
+    // Who came to the first block comes to the stand-in.
+    let i: u64 = 0
+    while i < fd.blocks[first].size_in() {
+        let from = fd.blocks[first].ins[i].block
+        if w.body.contains(from) { i += 1; continue }
+        w.turn_exit(mut fd, from, fd.blocks[first].ins[i].reverse.to_u64(), stand)
+    }
+    // So does flow from blocks that were folded before, unless they are in this one: nobody may jump into the middle of it.
+    for i in 0..fd.tries.leaves.len() {
+        if fd.tries.leaves[i].to != first { continue }
+        let up = climb(fd, fd.tries.leaves[i].block)
+        if up == ir.NONE || !w.body.contains(up) { fd.tries.leaves[i].to = stand }
+    }
+    if on != ir.NONE {
+        fd.add_edge(stand, on)
+        w.give_inputs(mut fd, on)?
+    }
+    if first == entry { fd.set_start_block(graph, stand) }
+    fd.set_idom(stand, fd.blocks[first].idom)
+    for i in 0..fd.blocks[graph].parts.len() {
+        let x = fd.blocks[graph].parts[i]
+        if x == stand || w.body.contains(x) { continue }
+        let up = fd.blocks[x].idom
+        let inside = up != ir.NONE && w.body.contains(up)
+        for h in insides { if up != ir.NONE && h.contains(up) { inside = true } }
+        if inside || x == on && fd.blocks[x].size_in() == 1 { fd.set_idom(x, stand) }
+    }
+    let t = ir.TryBlock { block: stand, head: if data.kind is .Scopes { "__try" } else { "try" } }
+    let body = std.mem.take(mut w.body)
+    t.body = w.piece(mut fd, body, first, on)?
+    w.body = move body
+    for i in 0..hands.len() { let filter = filter_of(fd, hands[i].index); t.handlers.push(ir.Handler { head: if filter == ir.NONE { w.head_of(fd, env, data, hands[i]) } else { "__except" }, body: w.piece(mut fd, insides[i], hands[i].entry, on)?, filter }) }
+    fd.tries.blocks.push(move t)
+    ""
+}
+/// The op with the expression of an `__except`, if it is known.
+fn filter_of(fd: ir.Fd, c: u32) -> u32 {
+    if fd.tries.filters.is_empty() { return ir.NONE }
+    let k: u64 = 0
+    while k < fd.tries.filters.len() && fd.tries.filters[k].catch_ != c { k += 1 }
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE { if !fd.ops[op].is_dead() && is_op(fd, op, ir.eh.FILTER) && fd.vars[fd.input(op, 1)].equals(fd, k) { return op }; op = fd.next_op_code(op) }
+    ir.NONE
+}
+/// The block in the graph at hand that a block is in or stands in.
+fn climb(fd: ir.Fd, bl: u32) -> u32 {
+    let x = bl
+    for n in 0..200u32 {
+        let _ = n
+        let g = fd.blocks[x].parent
+        if g == fd.flow { return x }
+        let up = ir.NONE
+        for t in fd.tries.blocks { if t.body == g { up = t.block }; for h in t.handlers { if h.body == g { up = t.block } } }
+        if up == ir.NONE { return up }
+        x = up
+    }
+    ir.NONE
+}
+/// Blocks that nothing leads to are not printed.
+fn Work.bury(mut w: Work, mut fd: ir.Fd, blocks: Vec<u32>) {
+    if w.graves == ir.NONE { w.graves = fd.new_graph() }
+    for bl in blocks { if fd.blocks[bl].parent != fd.flow { return } }
+    for bl in blocks {
+        let i = fd.blocks[bl].size_out()
+        while i > 0 { i -= 1; if !blocks.contains(fd.blocks[bl].get_out(i)) { let e = fd.blocks[bl].outs[i]; fd.remove_out_edge(bl, i); w.drop_inputs(mut fd, e.block, e.reverse.to_u64()) } }
+    }
+    for bl in blocks { fd.move_block(fd.flow, w.graves, bl) }
+}
+/// The first block of every handler that is not folded yet.
+fn Work.all_roots(w: Work, fd: ir.Fd, data: eh.Data) -> Vec<u32> {
+    let _ = (w.folded, data.function)
+    let r: Vec<u32> = []
+    for c in fd.calls {
+        if c.op == ir.NONE || c.entry.offset != ir.eh.THROWN || fd.ops[c.op].is_dead() { continue }
+        let bl = fd.ops[c.op].block
+        // What asks whether the handler takes it stands in front.
+        if fd.blocks[bl].size_in() == 1 && w.thrown[fd.blocks[bl].get_in(0)] != 0 && asks_in(fd, fd.blocks[bl].get_in(0)) { bl = fd.blocks[bl].get_in(0) }
+        if fd.blocks[bl].parent == fd.flow { r.push(bl) }
+    }
+    move r
+}
+fn asks_in(fd: ir.Fd, bl: u32) -> bool { let op = fd.begin_op(bl); while op != ir.NONE { if is_op(fd, op, ir.eh.TAKES) { return true }; op = fd.next_in_block(op) }; false }
+/// Whether there are calls in the body that the tables certainly have outside of the block. A state begins with the first call that needs it, so that one is not just a call of which the
+/// compiler knows that it never throws, and which keeps the state that happens to be there.
+fn Work.has_strangers(w: Work, fd: ir.Fd, data: eh.Data, k: u32) -> bool {
+    if data.kind is .Scopes { return false }
+    let t = data.tries[k]
+    for bl in w.body {
+        let mine = false
+        for s in w.sites { if s.call == bl && !fd.ops[s.op].is_dead() { mine = true } }
+        let op = fd.begin_op(bl)
+        while op != ir.NONE {
+            let x = op
+            op = fd.next_in_block(op)
+            if !calls(fd, x) || fd.ops[x].not_printed() { continue }
+            if mine { mine = false; continue }
+            // No call is longer than that.
+            let at = fd.op_addr(x).offset
+            let i = data.place_at(at + 2)
+            if i == ir.NONE { continue }
+            let p = data.places[i]
+            if p.state >= t.low && p.state <= t.high || fd.tries.late.contains(at) { continue }
+            // Another call between the beginning of the state and this one?
+            let begins = true
+            for y in fd.calls { if y.op != ir.NONE && y.op != x && !y.entry.is_invalid() && y.entry.offset != ir.eh.THROWN { let z = fd.op_addr(y.op).offset; if z + 2 >= p.at && z < at { begins = false } } }
+            if begins { return true }
+        }
+    }
+    false
+}
+/// Calls that stand in the body although the program's tables do not have them in the block. A compiler that knows that a function never throws leaves it out;
+/// or an exception from it goes past this block. A comment at the first one says how many there are.
+fn Work.note_strangers(mut w: Work, mut fd: ir.Fd) {
+    let n: u32 = 0
+    let first = ir.Addr {}
+    for bl in w.body {
+        let mine = false
+        for s in w.sites { if s.call == bl { mine = true } }
+        let op = fd.begin_op(bl)
+        while op != ir.NONE {
+            if calls(fd, op) && !fd.ops[op].not_printed() {
+                if mine { mine = false } else { let at = fd.op_addr(statement_of(fd, op)); n += 1; if n == 1 || at.lt(first) { first = at } }
+            }
+            op = fd.next_in_block(op)
+        }
+    }
+    if n > 0 { let _ = fd.add_comment(ir.cm.USER2, first, if n == 1 { "The tables do not have this call in the block" } else { "The tables do not have this call and ${n - 1} more in the block" }) }
+}
+/// The nearest block that everybody passes who comes to one of these from the entry or, in a handler, from its beginning; `NONE` if there is none. The
+/// graph changes with every block that is folded, so this is worked out anew: Cooper, Harvey and Kennedy, "A simple, fast dominance algorithm".
+fn Work.common(w: Work, fd: ir.Fd, data: eh.Data, entry: u32, list: Vec<u32>) -> u32 {
+    let n = fd.blocks.len()
+    // Of each block: its place in the order in which a walk leaves them, from 1, and what dominates it.
+    // Behind the last one is one more, which leads to the entry and to all handlers.
+    let above = n.to_u32()
+    let place: Vec<u32> = Vec.filled(n + 1, 0)
+    let up: Vec<u32> = Vec.filled(n + 1, ir.NONE)
+    let order: Vec<u32> = []
+    let walk: Vec<(u32, u32)> = []
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let roots = w.all_roots(fd, data)
+    if !roots.contains(entry) { roots.push(entry) }
+    for r in roots { if !seen[r] { seen[r] = true; walk.push((r, 0)) } }
+    while walk.len() > 0 {
+        let top = walk.len() - 1
+        let (bl, i) = walk[top]
+        if i.to_u64() >= fd.blocks[bl].size_out() { order.push(bl); place[bl] = order.len().to_u32(); walk.truncate(top); continue }
+        walk[top].1 = i + 1
+        let to = fd.blocks[bl].outs[i].block
+        if !seen[to] && !w.is_away(bl, i) { seen[to] = true; walk.push((to, 0)) }
+    }
+    up[above] = above
+    place[above] = order.len().to_u32() + 1
+    for r in roots { up[r] = above }
+    let changed = true
+    while changed {
+        changed = false
+        let k = order.len()
+        while k > 0 {
+            k -= 1
+            let bl = order[k]
+            if roots.contains(bl) { continue }
+            let now = ir.NONE
+            for e in fd.blocks[bl].ins { if e.block < n && up[e.block] != ir.NONE && !w.is_away(e.block, e.reverse) { now = if now == ir.NONE { e.block } else { meet(up, place, now, e.block) } } }
+            if now != up[bl] { up[bl] = now; changed = true }
+        }
+    }
+    let x = ir.NONE
+    for bl in list { if up[bl] == ir.NONE { return ir.NONE }; x = if x == ir.NONE { bl } else { meet(up, place, x, bl) } }
+    if x == above { ir.NONE } else { x }
+}
+fn meet(up: Vec<u32>, place: Vec<u32>, a: u32, b: u32) -> u32 {
+    let (x, y) = (a, b)
+    while x != y { while place[x] < place[y] { x = up[x] }; while place[y] < place[x] { y = up[y] } }
+    x
+}
+/// Make the body have one way in, by adding blocks in front of it. That way in, or `NONE`.
+fn Work.close(mut w: Work, mut fd: ir.Fd, data: eh.Data, entry: u32) -> u32 fails { ir.Lowlevel } {
+    for turn in 0..64u32 {
+        let _ = turn
+        let first = ir.NONE
+        let more = false
+        for bl in w.body {
+            let outside = bl == entry
+            for i in 0..fd.blocks[bl].size_in() { let from = fd.blocks[bl].get_in(i); if !w.body.contains(from) && !w.is_thrown(fd, bl, i) { outside = true } }
+            if !outside { continue }
+            if first == ir.NONE { first = bl } else { more = true; break }
+        }
+        if !more { return first }
+        // The block that all come from, and everything between.
+        let up = w.common(fd, data, entry, w.body)
+        if up == ir.NONE { w.stuck = 1; return ir.NONE }
+        if !w.body.contains(up) {
+            if w.is_barred(up) { w.stuck = 2; return ir.NONE }
+            // Only the branch at its end belongs to the body.
+            let last = fd.last_op(up)
+            if last == ir.NONE || !fd.ops[last].is_branch() { w.stuck = 3; return ir.NONE }
+            let before = fd.previous_op(last)
+            if before != ir.NONE { while before != ir.NONE && fd.ops[before].out != ir.NONE && fd.vars[fd.ops[before].out].is_implied() { before = fd.previous_op(before) } }
+            if before != ir.NONE { let old = up; up = w.split(mut fd, old, before); while w.mark.len() <= up { w.mark.push(0) } }
+        }
+        // Everything on a way from there to the body.
+        for m in mut w.mark { m = m & BARRED }
+        w.mark[up] = w.mark[up] | SEEN
+        w.stack.clear()
+        w.stack.push(up)
+        w.flood(fd, SEEN, true)
+        w.stack.clear()
+        if w.once { w.mark[up] = w.mark[up] | BACK }
+        for bl in w.body { w.mark[bl] = w.mark[bl] | BACK; if !w.once || bl != up { w.stack.push(bl) } }
+        w.flood(fd, BACK, false)
+        let had = w.body.len()
+        for bl in fd.blocks[fd.flow].parts { if w.mark[bl] & SEEN != 0 && w.mark[bl] & BACK != 0 && !w.body.contains(bl) { w.body.push(bl) } }
+        if w.body.len() == had { w.stuck = 4; return ir.NONE }
+    }
+    w.stuck = 9
+    ir.NONE
+}
+@inline
+fn Work.is_barred(w: Work, bl: u32) -> bool { bl < w.mark.len() && w.mark[bl] & BARRED != 0 }
+fn Work.is_thrown(w: Work, fd: ir.Fd, bl: u32, i: u64) -> bool { let e = fd.blocks[bl].ins[i]; w.is_away(e.block, e.reverse) }
+
+/// Where the function goes on behind the whole block: where most ways out of the body lead, if it has any, else out of the handlers.
+fn Work.goes_on(w: Work, fd: ir.Fd, insides: Vec<Vec<u32>>) -> u32 {
+    let votes: Vec<(u32, u32)> = []
+    for bl in w.body { w.vote(fd, bl, w.body, 1000, mut votes) }
+    for h in insides { for bl in h { w.vote(fd, bl, h, 1, mut votes) } }
+    let best = ir.NONE
+    let most: u32 = 0
+    for v in votes { let n = v.1 - (if only_returns(fd, v.0) && v.1 % 1000 == 0 { 1 } else { 0 }); if n > most { most = n; best = v.0 } }
+    best
+}
+fn Work.vote(w: Work, fd: ir.Fd, bl: u32, own: Vec<u32>, weight: u32, mut votes: Vec<(u32, u32)>) {
+    for i in 0..fd.blocks[bl].size_out() {
+        let to = fd.blocks[bl].get_out(i)
+        if own.contains(to) || w.is_away(bl, i.to_u32()) { continue }
+        let known = false
+        for v in mut votes { if v.0 == to { v.1 += weight; known = true } }
+        if !known { votes.push((to, weight)) }
+    }
+}
+/// Move blocks to a graph of their own. Ways out to `on` lead to its end.
+fn Work.piece(mut w: Work, mut fd: ir.Fd, blocks: Vec<u32>, first: u32, on: u32) -> u32 fails { ir.Lowlevel } {
+    let g = fd.new_graph()
+    let end = ir.NONE
+    for bl in blocks {
+        for i in 0..fd.blocks[bl].size_out() {
+            let to = fd.blocks[bl].get_out(i)
+            // An exception that a block further out sees: its turn comes.
+            if blocks.contains(to) || w.is_away(bl, i.to_u32()) { continue }
+            let there = if to == on && end != ir.NONE { end } else { w.empty(mut fd, g, to) }
+            if to != on || end == ir.NONE { fd.tries.leaves.push(ir.Leave { block: there, to }) }
+            if to == on { end = there }
+            w.turn_exit(mut fd, bl, i, there)
+        }
+    }
+    for bl in blocks { fd.move_block(fd.flow, g, bl) }
+    let front = first
+    if fd.blocks[first].size_in() > 0 {
+        front = w.empty(mut fd, g, first)
+        fd.add_edge(front, first)
+        // Loops ask what a variable is before the first round.
+        w.give_inputs(mut fd, first)?
+    }
+    fd.set_start_block(g, front)
+    w.pieces.push(Piece { flow: g, structure: ir.NONE })
+    g
+}

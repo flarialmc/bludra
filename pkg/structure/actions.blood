@@ -1,0 +1,263 @@
+namespace structure
+
+// The actions that change the flow graph or build the structured one. Ported from blockaction.cc and coreaction.cc.
+// Each returns the number of changes the original would report.
+
+// ---- The structured graph
+
+/// Turn the flow graph into nested statements, unless that is still done from before. `ActionBlockStructure`.
+pub fn block_structure(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    fd.forget_labels()
+    if !fd.has_no_struct_blocks() { return 0 }
+    for i in 0..fd.jumps.len() {
+        let to = fd.jumps[i].default_block
+        if to == -1 { continue }
+        let bl = fd.ops[fd.jumps[i].op].block
+        // The original writes past the end of the edges then.
+        if to.to_u64() >= fd.blocks[bl].size_out() { fail ir.Lowlevel { why: "a switch has lost its default case" } }
+        fd.set_default_switch(bl, to.to_u64())
+    }
+    if !fd.is_one_block() { w.better = env.options.better != ir.Better {} }
+    w.whole = env.options.better.whole
+    w.continues = env.options.better.gotos || env.options.better.early_exits
+    w.turned.clear()
+    w.collapse_all(mut fd, env.options.max_implied_ref.to_u32())?
+}
+/// Exchange the two sides of conditions where that reads better. `ActionPreferComplement`; `allow_mods` is `allowOpMods`.
+pub fn prefer_complement(mut fd: ir.Fd, mut w: Work, allow_mods: bool) -> i32 fails { ir.Lowlevel } {
+    // From here on the structure is not what `Work.net` says.
+    w.fresh = false
+    w.settle(mut fd)
+    if fd.has_no_struct_blocks() || fd.blocks[fd.structure].has_final_transform() { return 0 }
+    let made = w.made(fd)?
+    if (made & SIDES) == 0 { fd.clear_dead_ops(); return 0 }
+    let count: i32 = 0
+    w.list.clear()
+    w.list.push(fd.structure)
+    let at: u64 = 0
+    while at < w.list.len() {
+        let bl = w.list[at]
+        at += 1
+        for p in fd.blocks[bl].parts { if !(fd.blocks[p].kind is .Copy | .Basic) { w.list.push(p) } }
+        if fd.prefer_complement(bl, allow_mods)? { count += 1 }
+    }
+    // The flow graph has changed with it, but not the kinds.
+    if made != 0xffff_ffff { w.kinds_of = fd.flow_version() }
+    fd.clear_dead_ops()
+    count
+}
+/// Settle conditions and find `for` loops. `ActionStructureTransform`.
+pub fn structure_transform(mut fd: ir.Fd, env: ir.Env, allow_moves: bool) -> i32 fails { ir.Lowlevel } {
+    let graph = fd.structure
+    fd.final_transform(graph, allow_moves, env.options.analyze_for_loops)?
+    0
+}
+/// Make conditions use the preferred comparisons, when no structure is built. `ActionNormalizeBranches`.
+pub fn normalize_branches(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[i]
+        let last = fd.last_op(bl)
+        if fd.blocks[bl].size_out() != 2 || last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH { continue }
+        w.list.clear()
+        if fd.op_flip_in_place_test(last, mut w.list, true) != 0 { continue }
+        fd.op_flip_in_place_execute(w.list)?
+        fd.flip_in_place_execute(bl)
+        count += 1
+    }
+    fd.clear_dead_ops()
+    count
+}
+
+// ---- Copies of a return block
+
+/// Structured blocks with a goto to the block of a RETURN. `gatherReturnGotos`.
+priv fn return_gotos(mut fd: ir.Fd, to: u32, mut out: Vec<u32>) {
+    out.clear()
+    for i in 0..fd.blocks[to].size_in() {
+        let bl = fd.blocks[fd.blocks[to].get_in(i)].copy_map
+        while bl != ir.NONE {
+            if !fd.blocks[bl].is_mark() {
+                let kind = fd.blocks[bl].kind
+                let target = if kind is .IfGoto || (kind is .Goto && fd.goto_prints(bl)) { fd.blocks[bl].target } else { ir.NONE }
+                while target != ir.NONE && !(fd.blocks[target].kind is .Basic) { target = fd.sub_block(target, 0) }
+                if target == to { fd.block_set_mark(bl); out.push(bl) }
+            }
+            bl = fd.blocks[bl].parent
+        }
+    }
+}
+/// Whether a block only copies values and returns.
+fn is_splittable(fd: ir.Fd, bl: u32) -> bool {
+    let it = fd.begin_op(bl)
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_in_block(it)
+        let code = fd.ops[op].code
+        if code == ir.opc.MULTIEQUAL { continue }
+        if code != ir.opc.COPY && code != ir.opc.RETURN { return false }
+        for vn in fd.inputs_of(op) { let v = fd.vars[vn]; if !v.is_constant() && !v.is_annotation() && v.is_free() { return false } }
+    }
+    true
+}
+/// Give gotos to a RETURN their own copy of it. `ActionReturnSplit`.
+pub fn return_split(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.has_no_struct_blocks() || (w.made(fd)? & GOTOS) == 0 { return 0 }
+    w.settle(mut fd)
+    // Block and edge, in the order they are split: from the last edge on, so that the others keep their numbers.
+    let splits = std.mem.take(mut w.splits)
+    splits.clear()
+    let r = try find_splits(mut fd, mut splits, mut w.list)
+    w.splits = move splits
+    r?
+}
+priv fn find_splits(mut fd: ir.Fd, mut splits: Vec<(u32, u32)>, mut list: Vec<u32>) -> i32 fails { ir.Lowlevel } {
+    let it = fd.begin_op_code(ir.opc.RETURN)
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_op_code(it)
+        if fd.ops[op].is_dead() { continue }
+        let to = fd.ops[op].block
+        let n = fd.blocks[to].size_in()
+        if n <= 1 || !is_splittable(fd, to) { continue }
+        return_gotos(mut fd, to, mut list)
+        if list.len() == 0 { continue }
+        let count: u64 = 0
+        for k in 0..n {
+            let bl = fd.blocks[fd.blocks[to].get_in(n - 1 - k)].copy_map
+            while bl != ir.NONE && !fd.blocks[bl].is_mark() { bl = fd.blocks[bl].parent }
+            if bl != ir.NONE { splits.push((to, (n - 1 - k).to_u32())); count += 1 }
+        }
+        for bl in list { fd.block_clear_mark(bl) }
+        if count == n { splits.truncate(splits.len() - 1) }
+    }
+    for s in splits {
+        // Two edges from one block move together, and then the original uses a number that is past the last edge. That is undefined.
+        if s.1 >= fd.blocks[s.0].size_in() { fail ir.Lowlevel { why: "an edge to split is gone" } }
+        fd.node_split(s.0, s.1.to_u64())?
+    }
+    splits.len().to_i32()
+}
+
+// ---- Removing blocks and branches
+
+/// Remove blocks that cannot be reached. `ActionUnreachable`.
+pub fn unreachable(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } { if fd.remove_unreachable_blocks(true, false)? { 1 } else { 0 } }
+priv fn warn_empty_loop(mut fd: ir.Fd, bl: u32) {
+    if fd.blocks[bl].is_donothing_loop() { return }
+    fd.block_set_donothing_loop(bl)
+    let at = fd.get_start(bl)
+    fd.warning("Do nothing block with infinite loop", at)
+}
+/// Remove the first block that does nothing. `ActionDoNothing`. It is called again until there is none.
+pub fn do_nothing(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    // The last call may have been the one that removed a block. What it found out about the blocks before that still holds, except for
+    // those that led to the removed one, or to where that led: they have another target, or other ways in beside them.
+    let i = if w.idle.version == fd.flow_version() { w.idle.until } else { 0 }
+    // Good for this one call only: later, a block may have lost its ops without any change of the graph.
+    w.idle.version = 0
+    if w.check && i > 0 { check_idle(fd, i)? }
+    let n = fd.blocks[fd.flow].parts.len()
+    while i < n {
+        let bl = fd.blocks[fd.flow].parts[i]
+        i += 1
+        if fd.blocks[bl].size_out() != 1 && !fd.blocks[bl].is_delayed_donothing() { continue }
+        let later = false
+        if fd.is_do_nothing(bl) {
+            if fd.blocks[bl].get_out(0) == bl { warn_empty_loop(mut fd, bl) }
+            else { if fd.unblocked_multi(bl, 0) {
+                if (fd.flags & ir.ff.NORMALIZATION_ON) != 0 || fd.has_no_immediate_copy(bl, 0) {
+                    let from = i - 1
+                    for x in [bl, fd.blocks[bl].get_out(0)] { for e in fd.blocks[x].ins { from = std.num.min(from, fd.blocks[e.block].index.to_u64()) } }
+                    fd.block_clear_flags(bl, ir.bf.DELAYED_DONOTHING)
+                    // The order stays only if the gap can be closed.
+                    let kept = fd.remove_do_nothing_block(bl)?
+                    w.idle = Idle { version: if kept { fd.flow_version() } else { 0 }, until: from }
+                    return 1
+                }
+                // Only copies are in the way: it may go later.
+                later = true
+            } }
+        }
+        // The original clears the flag first. That would make a new version of the graph every time.
+        if later { fd.block_set_flags(bl, ir.bf.DELAYED_DONOTHING) } else { fd.block_clear_flags(bl, ir.bf.DELAYED_DONOTHING) }
+    }
+    0
+}
+/// Where `do_nothing` goes on, in this version of the graph.
+@derive(Copy)
+struct Idle { version: u64 = 0, until: u64 = 0 }
+/// Fail if one of the first `n` blocks could go, or would be marked otherwise.
+priv fn check_idle(fd: ir.Fd, n: u64) fails { ir.Lowlevel } {
+    for i in 0..n {
+        let bl = fd.blocks[fd.flow].parts[i]
+        let free = fd.is_do_nothing(bl) && fd.blocks[bl].get_out(0) != bl && fd.unblocked_multi(bl, 0)
+        let now = (fd.flags & ir.ff.NORMALIZATION_ON) != 0 || !free || fd.has_no_immediate_copy(bl, 0)
+        if (free && now) || free != fd.blocks[bl].is_delayed_donothing() { fail ir.Lowlevel { why: "structure check: a block that does nothing was passed over" } }
+    }
+}
+/// Whether some block before `bl` would be left with all its exits to one place. `removingCreatesRedundancy`.
+priv fn removal_leaves_branch(fd: ir.Fd, bl: u32) -> bool {
+    let to = fd.blocks[bl].get_out(0)
+    for e in fd.blocks[bl].ins {
+        if fd.blocks[e.block].size_out() == 1 { continue }
+        let all = true
+        for o in fd.blocks[e.block].outs { if o.block != bl && o.block != to { all = false; break } }
+        if all { return true }
+    }
+    false
+}
+/// Remove the blocks that `do_nothing` left for later. `ActionLateDoNothing`.
+pub fn late_do_nothing(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.find_shapes(fd)?
+    w.list.clear()
+    for at in w.shapes.late {
+        let bl = fd.blocks[fd.flow].parts[at]
+        if !fd.is_do_nothing(bl) || removal_leaves_branch(fd, bl) { continue }
+        if fd.blocks[bl].get_out(0) == bl { warn_empty_loop(mut fd, bl) } else { if fd.unblocked_multi(bl, 0) { w.list.push(bl) } }
+    }
+    for bl in w.list { let _ = fd.remove_do_nothing_block(bl)? }
+    w.list.len().to_i32()
+}
+/// Join blocks that always follow one another, and drop branches whose exits are the same. `ActionRedundBranch`.
+pub fn redund_branch(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.find_shapes(fd)?
+    if w.shapes.redundant == ir.NONE { return 0 }
+    let count: i32 = 0
+    let i = w.shapes.redundant.to_u64()
+    while i < fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[i]
+        i += 1
+        if !is_redundant(fd, bl) { continue }
+        count += 1
+        if fd.blocks[bl].size_out() > 1 { fd.remove_branch(bl, 1)?; continue }
+        fd.splice_block_basic(bl)?
+        i = 0
+    }
+    count
+}
+/// Drop the exit that a constant condition never takes. `ActionDeterminedBranch`.
+pub fn determined_branch(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.find_shapes(fd)?
+    let i: u64 = NOWHERE
+    for x in w.shapes.branches { if fd.vars[fd.input(x.1, 1)].is_constant() { i = x.0.to_u64(); break } }
+    if i == NOWHERE { return 0 }
+    let count: i32 = 0
+    while i < fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[i]
+        i += 1
+        let last = fd.last_op(bl)
+        if last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH { continue }
+        let v = fd.vars[fd.input(last, 1)]
+        if !v.is_constant() { continue }
+        let gone: u64 = if (!v.equals(fd, 0)) != fd.ops[last].is_boolean_flip() { 0 } else { 1 }
+        fd.remove_branch(bl, gone)?
+        count += 1
+    }
+    count
+}
+/// Apply the gotos the user has forced. `ActionForceGoto`.
+pub fn force_goto(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    for i in 0..fd.overrides.gotos.len() { let g = fd.overrides.gotos[i]; let _ = fd.force_goto(g.0, g.1)? }
+    0
+}

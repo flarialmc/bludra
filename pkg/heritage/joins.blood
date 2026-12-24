@@ -1,0 +1,144 @@
+namespace heritage
+
+// Values kept in several places, or small floats kept in big registers. They live in a space of their own, and here they are
+// taken apart into the places. Ported from the functions about JoinRecord in heritage.cc.
+
+/// A piece of the record, which goes on being changed while its varnodes are made.
+@inline
+priv fn piece(fd: ir.Fd, j: proto.Join, i: u64) -> ir.Place { ir.place_of(fd.storage.joins.pieces[j.first.to_u64() + i]) }
+priv fn addr(p: ir.Place) -> ir.Addr { ir.Addr { space: p.space, offset: p.offset } }
+
+/// `processJoins`.
+fn Work.link_joins(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let space = env.arch.machine.join
+    if space == ir.NONE { return }
+    // Nothing new in the space means nothing to do, and it is the usual case.
+    let it = fd.begin_loc_space(space)
+    if it == ir.NONE { return }
+    w.odd = true
+    // Varnodes made meanwhile would be met too if they came later in the order, so step first, as the original does.
+    while it != ir.NONE {
+        let vn = it
+        it = fd.next_loc(it)
+        let j = fd.storage.joins.find(fd.vars[vn].off(fd)) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+        if j.whole.size != fd.vars[vn].size { fail ir.Lowlevel { why: "Joined varnode does not match size of record" } }
+        let small_float = j.count == 1
+        if fd.vars[vn].is_free() { if small_float { float_read(mut fd, vn, j)? } else { w.split_read(mut fd, vn, j)? } }
+        // Too soon for the space of the pieces.
+        if fd.heritage.pass != fd.heritage.info[piece(fd, j, 0).space].delay { continue }
+        if small_float { float_write(mut fd, vn, j)? } else { w.split_write(mut fd, vn, j)? }
+    }
+}
+
+/// `splitJoinLevel`: halves for each of `combo`, in `level`, two for each. `NONE` as the second where nothing is split.
+priv fn Work.next_level(mut w: Work, mut fd: ir.Fd, j: proto.Join) fails { ir.Lowlevel } {
+    w.level.clear()
+    let n = j.count.to_u64()
+    let at: u64 = 0
+    for i in 0..w.combo.len() {
+        let vn = w.combo[i]
+        let size = fd.vars[vn].size
+        if size == piece(fd, j, at).size {
+            w.level.push(vn)
+            w.level.push(ir.NONE)
+            at += 1
+            continue
+        }
+        let sum: u32 = 0
+        let end = at
+        while end < n {
+            sum += piece(fd, j, end).size
+            end += 1
+            if sum == size { break }
+        }
+        let half = (end - at) / 2
+        sum = 0
+        for k in 0..half { sum += piece(fd, j, at + k).size }
+        let most = if half == 1 { fd.new_varnode(sum, addr(piece(fd, j, at)))? } else { fd.new_unique(sum) }
+        let p = piece(fd, j, if end - at == 2 { at + 1 } else { at })
+        let least = if end - at == 2 { fd.new_varnode(p.size, addr(p))? } else { fd.new_unique(size - sum) }
+        w.level.push(most)
+        w.level.push(least)
+        at = end
+    }
+}
+priv fn Work.take_level(mut w: Work) { w.combo.clear(); for vn in w.level { if vn != ir.NONE { w.combo.push(vn) } } }
+/// `splitJoinRead`: something reads a joined value. Put it together from the pieces.
+priv fn Work.split_read(mut w: Work, mut fd: ir.Fd, vn: u32, j: proto.Join) fails { ir.Lowlevel } {
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE { fail ir.Lowlevel { why: "the original crashes: a joined varnode that nothing reads" } }
+    let primitive = !fd.vars[vn].is_type_lock() || fd.types.is_primitive_whole(fd.ty(vn))
+    w.combo.clear()
+    w.combo.push(vn)
+    while w.combo.len() < j.count {
+        w.next_level(mut fd, j)?
+        for i in 0..w.combo.len() {
+            let most = w.level[2 * i]
+            let least = w.level[2 * i + 1]
+            if least == ir.NONE { continue }
+            let new = op_with(mut fd, 2, fd.op_addr(op), ir.opc.PIECE)
+            fd.op_set_output(new, w.combo[i])?
+            fd.op_set_input(new, most, 0)?
+            fd.op_set_input(new, least, 1)?
+            fd.op_insert_before(new, op)
+            if primitive { fd.set_precis_hi(most); fd.set_precis_lo(least) } else { fd.op_mark_no_collapse(new) }
+            // The earliest one so far.
+            op = new
+        }
+        w.take_level()
+    }
+}
+/// `splitJoinWrite`: something writes a joined value, or it is an input. Take it apart after that.
+priv fn Work.split_write(mut w: Work, mut fd: ir.Fd, vn: u32, j: proto.Join) fails { ir.Lowlevel } {
+    let op = fd.vars[vn].def
+    let bb = block_at(fd, 0)
+    let primitive = !fd.vars[vn].is_type_lock() || fd.types.is_primitive_whole(fd.ty(vn))
+    w.combo.clear()
+    w.combo.push(vn)
+    while w.combo.len() < j.count {
+        w.next_level(mut fd, j)?
+        for i in 0..w.combo.len() {
+            let from = w.combo[i]
+            let most = w.level[2 * i]
+            let least = w.level[2 * i + 1]
+            if least == ir.NONE { continue }
+            for low in [false, true] {
+                // The original takes the address of the block for every first half of an input.
+                let at = if fd.vars[vn].is_input() && !low { fd.get_start(bb) } else { fd.op_addr(op) }
+                let new = op_with(mut fd, 2, at, ir.opc.SUBPIECE)
+                fd.op_set_output(new, if low { least } else { most })?
+                fd.op_set_input(new, from, 0)?
+                let cut = fd.new_constant(4, if low { 0 } else { fd.vars[least].size.to_u64() })
+                fd.op_set_input(new, cut, 1)?
+                if op == ir.NONE { fd.op_insert_begin(new, bb) } else { fd.op_insert_after(new, op) }
+                // The latest one so far.
+                op = new
+            }
+            if primitive { fd.set_precis_hi(most); fd.set_precis_lo(least) }
+        }
+        w.take_level()
+    }
+}
+/// `floatExtensionRead`: the value is a big float cut down.
+priv fn float_read(mut fd: ir.Fd, vn: u32, j: proto.Join) fails { ir.Lowlevel } {
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE { fail ir.Lowlevel { why: "the original crashes: a joined varnode that nothing reads" } }
+    let new = fd.new_op(1, fd.op_addr(op))
+    let p = piece(fd, j, 0)
+    let big = fd.new_varnode(p.size, addr(p))?
+    fd.op_set_opcode(new, ir.opc.FLOAT_FLOAT2FLOAT)
+    fd.op_set_output(new, vn)?
+    fd.op_set_input(new, big, 0)?
+    fd.op_insert_before(new, op)
+}
+/// `floatExtensionWrite`.
+priv fn float_write(mut fd: ir.Fd, vn: u32, j: proto.Join) fails { ir.Lowlevel } {
+    let op = fd.vars[vn].def
+    let bb = block_at(fd, 0)
+    let new = fd.new_op(1, if fd.vars[vn].is_input() { fd.get_start(bb) } else { fd.op_addr(op) })
+    let p = piece(fd, j, 0)
+    fd.op_set_opcode(new, ir.opc.FLOAT_FLOAT2FLOAT)
+    let _ = fd.new_varnode_out(p.size, addr(p), new)?
+    fd.op_set_input(new, vn, 0)?
+    if op == ir.NONE { fd.op_insert_begin(new, bb) } else { fd.op_insert_after(new, op) }
+}

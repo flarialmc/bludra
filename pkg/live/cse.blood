@@ -1,0 +1,259 @@
+namespace live
+
+// MULTIEQUALs of one block that hold the same value. Ported from `ActionMultiCse` and `ActionShadowVar` in coreaction.cc.
+
+/// The source of a COPY, or the varnode itself.
+@inline(always)
+priv fn past_copy(fd: ir.Fd, vn: u32) -> u32 {
+    let v = fd.vars[vn]
+    if v.is_written() && fd.ops[v.def].code == ir.opc.COPY { fd.input(v.def, 0) } else { vn }
+}
+priv fn is_returned(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { if fd.ops[fd.reader(it)].code == ir.opc.RETURN { return true }; it = fd.next_descend(it) }
+    false
+}
+/// Whether `b` is the better one to keep. `preferredOutput`.
+priv fn prefers_second(fd: ir.Fd, a: u32, b: u32) -> bool {
+    if is_returned(fd, a) { return false }
+    if is_returned(fd, b) { return true }
+    if fd.vars[a].is_addr_tied() { return false }
+    if fd.vars[b].is_addr_tied() { return true }
+    fd.space_kind(fd.vars[a].space) == ir.sk.INTERNAL && fd.space_kind(fd.vars[b].space) != ir.sk.INTERNAL
+}
+/// The first op of the block before `target` that reads `vn` and gives the same value. `findMatch`.
+priv fn find_match(fd: ir.Fd, bl: u32, target: u32, vn: u32) -> u32 {
+    let op = fd.begin_op(bl)
+    while op != target {
+        let n = fd.num_input(op)
+        let reads = false
+        for i in 0..n { if past_copy(fd, fd.input(op, i)) == vn { reads = true; break } }
+        if reads {
+            let same = true
+            for i in 0..n {
+                let a = past_copy(fd, fd.input(op, i))
+                let b = past_copy(fd, fd.input(target, i))
+                if a != b && !expr.functional_equality(fd, a, b) { same = false; break }
+            }
+            if same { return op }
+        }
+        op = fd.next_in_block(op)
+    }
+    ir.NONE
+}
+/// Merge the first pair of equal MULTIEQUALs in a block. `processBlock`.
+priv fn Work.merge_pair(mut w: Work, mut fd: ir.Fd, bl: u32) -> bool fails { ir.Lowlevel } {
+    w.list.clear()
+    let target = ir.NONE
+    let pair = ir.NONE
+    let it = fd.begin_op(bl)
+    while it != ir.NONE && target == ir.NONE {
+        let op = it
+        it = fd.next_in_block(it)
+        let c = fd.ops[op].code
+        if c == ir.opc.COPY { continue }
+        if c != ir.opc.MULTIEQUAL { break }
+        let from = w.list.len()
+        for i in 0..fd.num_input(op) {
+            let vn = past_copy(fd, fd.input(op, i))
+            w.list.push(vn)
+            if !fd.vars[vn].is_mark() { continue }
+            pair = find_match(fd, bl, op, vn)
+            if pair != ir.NONE { target = op; break }
+        }
+        if target == ir.NONE { for i in from..w.list.len() { fd.set_mark(w.list[i]) } }
+    }
+    for vn in w.list { fd.clear_mark(vn) }
+    if target == ir.NONE { return false }
+    let a = fd.ops[pair].out
+    let b = fd.ops[target].out
+    if prefers_second(fd, a, b) { fd.total_replace(a, b)?; fd.op_destroy(pair) } else { fd.total_replace(b, a)?; fd.op_destroy(target) }
+    true
+}
+/// `ActionMultiCse` just as the original does it.
+pub fn multi_cse_plain(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    for i in 0..fd.blocks[fd.flow].parts.len() { while w.merge_pair(mut fd, fd.blocks[fd.flow].parts[i])? { count += 1 } }
+    count
+}
+
+/// MULTIEQUALs at the start of a block whose first input is that of another one there.
+priv fn Work.find_shadows(mut w: Work, mut fd: ir.Fd, bl: u32) {
+    w.list.clear()
+    let start = fd.get_start(bl).offset
+    let it = fd.begin_op(bl)
+    while it != ir.NONE {
+        let op = it
+        it = fd.next_in_block(it)
+        if fd.op_addr(op).offset != start { break }
+        if fd.ops[op].code != ir.opc.MULTIEQUAL { continue }
+        let vn = fd.input(op, 0)
+        if fd.vars[vn].is_mark() { w.found.push(op) } else { fd.set_mark(vn); w.list.push(vn) }
+    }
+    for vn in w.list { fd.clear_mark(vn) }
+}
+/// Turn MULTIEQUALs with the inputs of an earlier one into COPYs of that.
+priv fn Work.copy_shadows(mut w: Work, mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    for k in 0..w.found.len() {
+        let op = w.found[k]
+        let other = fd.previous_op(op)
+        while other != ir.NONE {
+            if fd.ops[other].code == ir.opc.MULTIEQUAL {
+                let same = true
+                for i in 0..fd.num_input(op) { if fd.input(op, i) != fd.input(other, i) { same = false; break } }
+                if same {
+                    // The original goes on with the COPY, which can be like a MULTIEQUAL of one input.
+                    w.list.clear()
+                    w.list.push(fd.ops[other].out)
+                    fd.op_set_opcode(op, ir.opc.COPY)
+                    fd.op_set_all_input(op, w.list)?
+                    count += 1
+                }
+            }
+            other = fd.previous_op(other)
+        }
+    }
+    count
+}
+/// `ActionShadowVar` just as the original does it.
+pub fn shadow_var_plain(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.found.clear()
+    for i in 0..fd.blocks[fd.flow].parts.len() { let bl = fd.blocks[fd.flow].parts[i]; if fd.blocks[bl].size_in() > 1 { w.find_shadows(mut fd, bl) } }
+    w.copy_shadows(mut fd)?
+}
+
+// ---- Only MULTIEQUALs that changed
+//
+// Two that are equal read a varnode in common. So only those that read what a changed one reads are compared with it, and a block is gone
+// through as in the original only if one of them is equal.
+
+/// Note an op if it is a MULTIEQUAL, once.
+@inline
+priv fn Work.note_phi(mut w: Work, fd: ir.Fd, op: u32) {
+    let o = fd.ops[op]
+    if o.code == ir.opc.MULTIEQUAL && o.block != ir.NONE && w.tags[op] == 0 { w.tags[op] = 1; w.found.push(op) }
+}
+/// Whether another MULTIEQUAL of the block, `other`, has the same inputs, but for COPYs and ops that compute the same.
+priv fn is_twin(fd: ir.Fd, op: u32, other: u32) -> bool {
+    if other == op || fd.ops[other].code != ir.opc.MULTIEQUAL || fd.ops[other].block != fd.ops[op].block { return false }
+    for i in 0..fd.num_input(op) {
+        let a = past_copy(fd, fd.input(op, i))
+        let b = past_copy(fd, fd.input(other, i))
+        if a != b && !expr.functional_equality(fd, a, b) { return false }
+    }
+    true
+}
+/// Whether a MULTIEQUAL has a twin. Also true if there are too many to look at.
+priv fn has_twin(fd: ir.Fd, op: u32) -> bool {
+    let left: u32 = 200
+    for i in 0..fd.num_input(op) {
+        let vn = past_copy(fd, fd.input(op, i))
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let r = fd.reader(it)
+            it = fd.next_descend(it)
+            left -= 1
+            if left == 0 || is_twin(fd, op, r) { return true }
+            if fd.ops[r].code != ir.opc.COPY || fd.ops[r].out == ir.NONE { continue }
+            let next = fd.begin_descend(fd.ops[r].out)
+            while next != ir.NONE {
+                left -= 1
+                if left == 0 || is_twin(fd, op, fd.reader(next)) { return true }
+                next = fd.next_descend(next)
+            }
+        }
+    }
+    false
+}
+/// Whether another MULTIEQUAL of the block has the same first input.
+priv fn has_shadow(fd: ir.Fd, op: u32) -> bool {
+    let it = fd.begin_descend(fd.input(op, 0))
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        if r != op && fd.ops[r].code == ir.opc.MULTIEQUAL && fd.ops[r].block == fd.ops[op].block { return true }
+        it = fd.next_descend(it)
+    }
+    false
+}
+/// Put the blocks in the order of the flow graph, each once.
+priv fn Work.sort_blocks(mut w: Work, fd: ir.Fd) {
+    let list = std.mem.take(mut w.found)
+    if list.len() > 1 {
+        list.sort_unstable_by { a, b => fd.blocks[a].index.cmp(fd.blocks[b].index) }
+        let n: u64 = 1
+        for i in 1..list.len() { if list[i] != list[i - 1] { list[n] = list[i]; n += 1 } }
+        list.truncate(n)
+    }
+    w.found = move list
+}
+/// `ActionMultiCse`, looking only at MULTIEQUALs of which something changed, or of what computes their inputs, or of a COPY between them.
+pub fn multi_cse(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.blocks[fd.flow].parts.len() < 2 { return 0 }
+    let n = fd.changed(ir.on.PHIS)
+    if n == 0 && !w.always_full { w.idle += 1; return w.check_multi_cse(mut fd, 0)? }
+    let parts = fd.blocks[fd.flow].parts.len()
+    if !w.takes(mut fd, ir.on.PHIS, true) { let count = multi_cse_plain(mut fd, mut w)?; return w.check_multi_cse(mut fd, count)? }
+    w.found.clear()
+    refill(mut w.tags, fd.num_ops(), 0)
+    for i in 0..w.ops.len() {
+        let op = w.ops[i]
+        if !fd.op_is_live(op) || fd.ops[op].is_dead() { continue }
+        w.note_phi(fd, op)
+        let out = fd.ops[op].out
+        if out == ir.NONE { continue }
+        let it = fd.begin_descend(out)
+        while it != ir.NONE {
+            let r = fd.reader(it)
+            it = fd.next_descend(it)
+            w.note_phi(fd, r)
+            if fd.ops[r].code != ir.opc.COPY || fd.ops[r].out == ir.NONE { continue }
+            let next = fd.begin_descend(fd.ops[r].out)
+            while next != ir.NONE { w.note_phi(fd, fd.reader(next)); next = fd.next_descend(next) }
+        }
+    }
+    let m: u64 = 0
+    for i in 0..w.found.len() { let op = w.found[i]; if has_twin(fd, op) { w.found[m] = fd.ops[op].block; m += 1 } }
+    w.found.truncate(m)
+    w.sort_blocks(fd)
+    for k in 0..w.found.len() {
+        let bl = w.found[k]
+        let count: i32 = 0
+        while w.merge_pair(mut fd, bl)? { count += 1 }
+        if count == 0 { continue }
+        // That may have made others equal, further on too. It is rare, so look at all of the rest.
+        for i in (fd.blocks[bl].index + 1).to_u64()..parts { while w.merge_pair(mut fd, fd.blocks[fd.flow].parts[i])? { count += 1 } }
+        return w.check_multi_cse(mut fd, count)?
+    }
+    w.check_multi_cse(mut fd, 0)?
+}
+/// Blocks that had nothing to merge must still have nothing. Merging can leave a new pair in a block passed before, for the next
+/// time, so this only holds when there was none.
+priv fn Work.check_multi_cse(mut w: Work, mut fd: ir.Fd, count: i32) -> i32 fails { ir.Lowlevel } {
+    if w.checking && count == 0 { let n = multi_cse_plain(mut fd, mut w)?; if n != 0 { fail ir.Lowlevel { why: "check: $n equal MULTIEQUALs were missed" } } }
+    count
+}
+
+/// `ActionShadowVar`, looking only at blocks where a MULTIEQUAL changed and reads what another one there does.
+pub fn shadow_var(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.blocks[fd.flow].parts.len() < 2 { return 0 }
+    let n = fd.changed(ir.on.SHADOWS)
+    if n == 0 && !w.always_full { w.idle += 1; return w.check_shadows(mut fd, 0)? }
+    if !w.takes(mut fd, ir.on.SHADOWS, true) { let count = shadow_var_plain(mut fd, mut w)?; return w.check_shadows(mut fd, count)? }
+    w.found.clear()
+    for i in 0..w.ops.len() { let op = w.ops[i]; let o = fd.ops[op]; if o.code == ir.opc.MULTIEQUAL && o.block != ir.NONE && fd.op_is_live(op) && !o.is_dead() && has_shadow(fd, op) { w.found.push(o.block) } }
+    if w.found.len() == 0 { return w.check_shadows(mut fd, 0)? }
+    w.sort_blocks(fd)
+    let blocks = std.mem.take(mut w.vars)
+    blocks.clear()
+    for bl in w.found { blocks.push(bl) }
+    w.found.clear()
+    for bl in blocks { w.find_shadows(mut fd, bl) }
+    w.vars = move blocks
+    let count = w.copy_shadows(mut fd)?
+    w.check_shadows(mut fd, count)?
+}
+priv fn Work.check_shadows(mut w: Work, mut fd: ir.Fd, count: i32) -> i32 fails { ir.Lowlevel } {
+    if w.checking && count == 0 { let n = shadow_var_plain(mut fd, mut w)?; if n != 0 { fail ir.Lowlevel { why: "check: $n MULTIEQUALs like another were missed" } } }
+    count
+}

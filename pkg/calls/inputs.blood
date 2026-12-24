@@ -1,0 +1,301 @@
+namespace calls
+
+// What the function itself takes. Ported from coreaction.cc.
+
+/// `ActionUnjustifiedParams`: an input that is a part of a parameter, but not its low part, becomes a part of the whole one.
+pub fn unjustified_params(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < fd.inputs.len() {
+        let v = fd.vars[fd.inputs[i]]
+        i += 1
+        let .Some(at) = fd.proto.unjustified(env.arch, v.at(fd).to_proto(), v.size.to_i32()) else { continue }
+        if at.space == ir.NONE { fail ir.Lowlevel { why: "the original uses a place that was never set" } }
+        loop {
+            // Inputs up to this one that reach into the place from below make it bigger.
+            let bigger = false
+            for back in 0..i {
+                let x = fd.vars[fd.inputs[i - 1 - back]]
+                if x.space != at.space || x.off(fd) >= at.offset || x.off(fd).wrapping_add((x.size - 1).to_u64()) < at.offset { continue }
+                bigger = true
+                at.size = (at.offset + at.size.to_u64() - x.off(fd)).to_u32()
+                at.offset = x.off(fd)
+            }
+            if !bigger { break }
+            // The bigger place may be only a part again.
+            let .Some(more) = fd.proto.unjustified(env.arch, at.addr(), at.size.to_i32()) else { break }
+            if more.space != ir.NONE { at = more }
+        }
+        let addr = ir.Addr { space: at.space, offset: at.offset }
+        fd.adjust_input_varnodes(addr, at.size)?
+        i = 0
+        while i < fd.inputs.len() && fd.vars[fd.inputs[i]].at(fd).lt(addr) { i += 1 }
+        count += 1
+    }
+    count
+}
+
+/// `ActionInternalStorage`: a STORE of one of the compiler's constants is not a variable.
+pub fn internal_storage(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    for at in env.arch.models[fd.proto.model].internal {
+        let addr = ir.Addr { space: at.space, offset: at.offset }
+        let vn = fd.begin_loc_size(at.size, addr)
+        while vn != ir.NONE && fd.vars[vn].is_at(fd, addr) && fd.vars[vn].size == at.size {
+            let it = fd.begin_descend(vn)
+            while it != ir.NONE {
+                let op = fd.reader(it)
+                it = fd.next_descend(it)
+                if fd.ops[op].code == ir.opc.STORE && fd.is_eventual_constant(vn, 3, 0) { fd.op_set_store_unmapped(op) }
+            }
+            vn = fd.next_loc(vn)
+        }
+    }
+    0
+}
+
+// ---- ActionLikelyTrash
+
+/// Inputs of the op that the walk has reached, also through INDIRECTs. `countMarks`.
+priv fn count_marks(fd: ir.Fd, op: u32) -> u64 {
+    let n: u64 = 0
+    for x in fd.inputs_of(op) {
+        let vn = x
+        loop {
+            if fd.vars[vn].is_mark() { n += 1; break }
+            if !fd.vars[vn].is_written() { break }
+            let def = fd.vars[vn].def
+            if def == op { n += 1; break }
+            if fd.ops[def].code != ir.opc.INDIRECT { break }
+            vn = fd.input(def, 0)
+        }
+    }
+    n
+}
+/// Whether the value only flows to calls that may change it. `w.ops` gets the INDIRECTs and ANDs that it ends in, `w.vars` the
+/// varnodes on the way and `w.outs` the ops that put values together. `traceTrash`.
+priv fn trace_trash(mut fd: ir.Fd, mut w: Work, start: u32) -> bool {
+    w.ops.clear()
+    w.vars.clear()
+    w.outs.clear()
+    fd.set_mark(start)
+    w.vars.push(start)
+    let trash = follow_trash(mut fd, mut w)
+    for op in w.outs {
+        // Some of its inputs were never seen.
+        if !fd.vars[fd.ops[op].out].is_mark() { trash = false }
+        fd.op_clear_mark(op)
+    }
+    for vn in w.vars { fd.clear_mark(vn) }
+    trash
+}
+priv fn follow_trash(mut fd: ir.Fd, mut w: Work) -> bool {
+    let i: u64 = 0
+    while i < w.vars.len() {
+        let it = fd.begin_descend(w.vars[i])
+        i += 1
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.ops[op]
+            let on = false
+            match o.code {
+                ir.opc.INDIRECT => {
+                    if fd.vars[o.out].is_persist() { return false }
+                    if o.is_indirect_store() { on = true } else { w.ops.push(op) }
+                }
+                ir.opc.SUBPIECE => { if fd.vars[o.out].is_persist() { return false }; on = true }
+                ir.opc.MULTIEQUAL | ir.opc.PIECE => {
+                    if fd.vars[o.out].is_persist() { return false }
+                    if !o.is_mark() { fd.op_set_mark(op); w.outs.push(op) }
+                    on = count_marks(fd, op) == fd.num_input(op)
+                }
+                ir.opc.INT_AND => {
+                    // One that keeps only the most significant bytes.
+                    let c = fd.vars[fd.input(op, 1)]
+                    let m = num.mask(c.size)
+                    if !c.is_constant() || !(c.off(fd) == (m << 8) & m || c.off(fd) == (m << 16) & m || c.off(fd) == (m << 32) & m) { return false }
+                    w.ops.push(op)
+                }
+                _ => return false,
+            }
+            if on && !fd.vars[o.out].is_mark() { fd.set_mark(o.out); w.vars.push(o.out) }
+        }
+    }
+    true
+}
+/// `ActionLikelyTrash`: a register that a function may leave dirty, and that nobody really reads, is no input.
+pub fn likely_trash(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    for k in 0..fd.proto.all_trash(env.arch).len() {
+        let at = fd.proto.all_trash(env.arch)[k]
+        let vn = fd.find_covered_input(at.size, ir.Addr { space: at.space, offset: at.offset })
+        if vn == ir.NONE || fd.vars[vn].is_type_lock() || fd.vars[vn].is_name_lock() || !trace_trash(mut fd, mut w, vn) { continue }
+        for i in 0..w.ops.len() {
+            let op = w.ops[i]
+            let code = fd.ops[op].code
+            if code == ir.opc.INDIRECT {
+                // From here on the call has made the value.
+                let zero = fd.new_constant(fd.vars[fd.ops[op].out].size, 0)
+                fd.op_set_input(op, zero, 0)?
+                fd.mark_indirect_creation(op, false)?
+            } else { if code == ir.opc.INT_AND { let zero = fd.new_constant(fd.vars[fd.input(op, 1)].size, 0); fd.op_set_input(op, zero, 1)? } }
+            count += 1
+        }
+    }
+    count
+}
+
+// ---- ActionInputPrototype
+
+/// ActionInputPrototype::InputRef: a pointer to a parameter on the stack, and the type it points to.
+@derive(Copy)
+struct InputRef { at: ir.Addr = ir.Addr {}, ty: u32 = ir.NONE }
+
+/// `InputRef::operator<`, which says "before" both ways for two types that compare as equal.
+priv fn ref_before(f: types.Factory, a: InputRef, b: InputRef) -> bool {
+    if a.at != b.at { return a.at.lt(b.at) }
+    if a.ty == b.ty { return false }
+    let x = f.at(a.ty).size
+    let y = f.at(b.ty).size
+    if x != y { y < x } else { f.order(a.ty, b.ty) <= 0 }
+}
+/// `std::list::sort`: join runs of 1, 2, 4 ... from the front. An element of the later run goes first only if it is before one
+/// of the earlier run. The comparison above is no proper order, so this has to be the same algorithm.
+fn list_sort<T: std.Copy>(mut v: Vec<T>, mut spare: Vec<T>, before: (T, T) -> bool) {
+    let n = v.len()
+    for done in 1..n + 1 {
+        // After element number `done`, runs that have become equally long are joined.
+        let run: u64 = 1
+        while done % (2 * run) == 0 { merge_runs(mut v, done - 2 * run, done - run, done, mut spare, before); run *= 2 }
+    }
+    // Then the runs that are left, from the last and shortest.
+    let from = n
+    let bit: u64 = 1
+    while bit <= n {
+        if n & bit != 0 {
+            let start = from - bit
+            if from != n { merge_runs(mut v, start, from, n, mut spare, before) }
+            from = start
+        }
+        bit *= 2
+    }
+}
+priv fn merge_runs<T: std.Copy>(mut v: Vec<T>, a: u64, b: u64, end: u64, mut spare: Vec<T>, before: (T, T) -> bool) {
+    spare.clear()
+    let i = a
+    let j = b
+    while i < b && j < end { if before(v[j], v[i]) { spare.push(v[j].clone()); j += 1 } else { spare.push(v[i].clone()); i += 1 } }
+    while i < b { spare.push(v[i].clone()); i += 1 }
+    for k in 0..spare.len() { v[a + k] = spare[k].clone() }
+}
+/// `gatherParamSpacebaseRefs` and `dedup`.
+priv fn gather_refs(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let base = fd.find_spacebase_input(fd.syms.local.space)
+    if base == ir.NONE { return }
+    let ptr = fd.types.at(fd.ty(base))
+    if ptr.meta != types.TYPE_PTR { return }
+    let whole = fd.types.at(ptr.elem)
+    if whole.meta != types.TYPE_SPACEBASE { return }
+    let space = whole.space
+    let model = fd.proto.model
+    let it = fd.begin_descend(base)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let code = fd.ops[op].code
+        if code != ir.opc.PTRSUB && code != ir.opc.PTRADD { continue }
+        let c = fd.vars[fd.input(op, 1)]
+        let off = c.off(fd)
+        if code == ir.opc.PTRADD {
+            if !c.is_constant() { continue }
+            off = off.wrapping_mul(fd.vars[fd.input(op, 2)].off(fd))
+        }
+        let at = fd.resolve_constant(env, space, off, c.size.to_i32(), fd.op_addr(op))?.0
+        if !env.arch.models[model].params.has(at.to_proto(), 1) { continue }
+        let out = fd.ops[op].out
+        let ty = fd.ty(out)
+        if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { ty = fd.find_resolve(ty, op, -1) }
+        ty = if fd.types.at(ty).meta == types.TYPE_PTR { fd.types.at(ty).elem } else { ir.NONE }
+        if ty == ir.NONE || fd.types.at(ty).size == 0 { ty = fd.types.base(1, types.TYPE_UNKNOWN) }
+        let size = fd.types.at(ty).size
+        if !fd.proto.possible_input(env.arch, at.to_proto(), size) {
+            // On a big-endian machine a type of the right size may fit.
+            if fd.proto.unjustified(env.arch, at.to_proto(), size) is .Some(x) && x.addr() == at.to_proto() && x.size > size.to_u32() { ty = fd.types.base(x.size.to_i32(), types.TYPE_UNKNOWN) }
+        }
+        w.refs.push(InputRef { at, ty })
+    }
+    list_sort(mut w.refs, mut w.spare_refs, { a, b => ref_before(fd.types, a, b) })
+    // Drop what overlaps the one before it.
+    let n: u64 = 0
+    for i in 0..w.refs.len() {
+        let r = w.refs[i]
+        if n > 0 { let last = w.refs[n - 1]; if fd.addr_overlap(r.at, 0, last.at, fd.types.at(last.ty).size.to_u32()) >= 0 { continue } }
+        w.refs[n] = r
+        n += 1
+    }
+    w.refs.truncate(n)
+}
+
+/// `ActionInputPrototype`: what the function takes, from the inputs that are left.
+pub fn input_prototype(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let s = fd.syms.local_scope()
+    fd.syms.clear_category(fd.base, s, symbols.cat.FAKE_INPUT)
+    if !fd.proto.input_locked() { clear_params(mut fd) }
+    w.refs.clear()
+    if fd.syms.local.open_params { gather_refs(mut fd, env, mut w)? }
+    if !fd.proto.input_locked() { recover_inputs(mut fd, env, mut w)? }
+    // `addRefOnlySymbols`: parameters that only a pointer mentions.
+    for i in 0..w.refs.len() {
+        let r = w.refs[i]
+        let at = r.at.to_proto()
+        if fd.syms.find_overlap(fd.base, s, at, fd.types.at(r.ty).size) != ir.NONE { continue }
+        let _ = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, s, "", r.ty, at, proto.Addr {}) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+    }
+    fd.note_symbols()
+    fd.clear_unread(mut w.ins)?
+    if w.checking { fd.check_unread()? }
+    0
+}
+priv fn recover_inputs(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let m = env.arch.machine
+    let high = fd.is_high_on()
+    w.active.reset(false)
+    // The type for each trial, by slot.
+    w.vars.clear()
+    for i in 0..fd.inputs.len() {
+        let vn = fd.inputs[i]
+        let v = fd.vars[vn]
+        if !fd.proto.possible_input(env.arch, v.at(fd).to_proto(), v.size.to_i32()) { continue }
+        let at = v.at(fd)
+        let size = v.size
+        if v.is_persist() { let c = fd.find_disjoint_cover(vn); at = c.0; size = c.1 }
+        let ty = if size != v.size { fd.types.base(size.to_i32(), types.TYPE_UNKNOWN) } else { if high { fd.high_type(vn) } else { fd.ty(vn) } }
+        w.active.register(m, at.to_proto(), size.to_i32())
+        w.vars.push(ty)
+        if !v.has_no_descend() { let last = w.active.trials.len() - 1; w.active.trials[last].set_active() }
+    }
+    // `markActiveInputRefs`.
+    for r in w.refs {
+        let size = fd.types.at(r.ty).size
+        if fd.has_input_intersection(size.to_u32(), r.at) || !fd.proto.possible_input(env.arch, r.at.to_proto(), size) { continue }
+        w.active.register(m, r.at.to_proto(), size)
+        w.vars.push(r.ty)
+        let last = w.active.trials.len() - 1
+        w.active.trials[last].set_active()
+    }
+    let model = fd.proto.model
+    try {
+        fd.proto.resolve_model(env.arch, mut fd.storage, w.active)?
+        env.arch.models[fd.proto.model].input.fill(m, mut fd.storage, mut w.active)?
+    } catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    if fd.proto.model != model { fd.set_effects(env) }
+    // Parameters between others that nothing reads.
+    for i in 0..w.active.trials.len() {
+        let t = w.active.trials[i]
+        if !t.has(proto.UNREF) || !t.has(proto.USED) { continue }
+        if fd.has_input_intersection(t.size.to_u32(), ir.addr_of(t.at)) { w.active.trials[i].set_not_used(); continue }
+        w.vars.push(fd.types.base(t.size, types.TYPE_UNKNOWN))
+        w.active.trials[i].slot = w.vars.len().to_i32()
+    }
+    set_params(mut fd, env, w.vars, w.active)?
+}

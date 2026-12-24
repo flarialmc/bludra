@@ -1,0 +1,281 @@
+namespace pdb
+
+// Classes with everything that is in them: members of their bases in place, and tables of virtual functions whose entries have
+// names and types. With `Options.bases`. This is our own, not Ghidra's: its default leaves all of this out, and the layout it
+// has for it, which no menu offers, gives up on many classes. Offsets come from the PDB; only where a virtual base lies stands in
+// the executable, in the table that `Pdb.read_tables` reads.
+//
+// Members of bases become members of the class itself, so that code reads `this->health` whatever class declared it. A name
+// that occurs twice gets that of its class in front.
+
+/// An entry of a table of virtual functions.
+struct Slot { at: i32, name: str, ty: u32 }
+
+/// Members that stay together, from `first` to where the next run begins.
+@derive(Copy)
+struct Group { offset: i32, first: u64 }
+
+/// What a class hands on to classes derived from it.
+struct Class {
+    /// Its members without those of virtual bases, and the class each was declared in.
+    flat: Vec<Raw> = []
+    from: Vec<u32> = []
+    /// Where runs of them start: one for each base, one for each pointer to a table, one for what the class itself declares.
+    runs: Vec<Group> = []
+    /// Its first table of virtual functions, or nothing.
+    slots: Vec<Slot> = []
+    table_at: i32 = -1
+    /// Where its pointer to the table of virtual bases is, or -1, and the class that has it first.
+    bases_at: i32 = -1
+    bases_from: u32 = NONE
+    /// Bytes without virtual bases, and the largest alignment of a member.
+    size: i32 = 0
+    align: i32 = 1
+}
+
+/// The offsets in one table of virtual bases, by the table's mangled name.
+pub struct BaseTable { pub name: str, pub offsets: Vec<i32> }
+
+/// The part of a class's mangled name that names it: `Foo@@` of `.?AVFoo@@`.
+priv fn core(unique: [u8]) -> str { if unique.len() > 4 { std.text.from_utf8_lossy(unique[4..]) } else { "" } }
+
+/// Read all tables of virtual bases from the executable that this PDB belongs to. Few programs have more than some dozens.
+pub fn Pdb.read_tables(mut p: Pdb, d: [u8], exe: [u8]) needs { std.tasks.Tasks } fails { Bad } {
+    let h = p.hash(d, true)?
+    let work: Vec<(u32, u32)> = []
+    let i: u32 = 0
+    while i < h.count { let j = std.num.min(h.count, i + 16384); work.push((i, j)); i = j }
+    let done = std.tasks.par_map_dynamic(work, 1) { w => try p.some_tables(d, exe, h, w.0, w.1) }
+    p.tables.clear()
+    for r in done { match r { .Ok(v) => for x in v { p.tables.insert(x.name.clone(), x.offsets.clone()) }, .Err(e) => fail Bad { why: e.why.clone() } } }
+}
+
+priv fn Pdb.some_tables(p: Pdb, d: [u8], exe: [u8], h: Hash, from: u32, to: u32) -> Vec<BaseTable> fails { Bad } {
+    let out: Vec<BaseTable> = []
+    let near = Near {}
+    let more = Near {}
+    let buf = std.bytes.Bytes.new()
+    for i in from..to {
+        let at = u32_at(p.msf.bytes(d, h.stream, h.at + 8 * i, 4, mut near, mut buf)?, 0)?.wrapping_sub(1)
+        let r = p.msf.symbol(d, p.records, at, p.records.size, mut more, mut buf)?
+        let s = read_symbol(r)?
+        let name = s.name.of(r)
+        if !name.starts_with(b"??_8") { continue }
+        let .Some(rva) = p.rva(d, s.section, s.offset) else { continue }
+        let .Some(file) = file_offset(exe, rva)? else { continue }
+        let t = BaseTable { name: std.text.from_utf8_lossy(name), offsets: [] }
+        // The table does not say how long it is. What follows it does no harm.
+        for k in 0u64..64 { let v = (try u32_at(exe, file + 4 * k)).ok() ?? 0; t.offsets.push(v.to_i32()) }
+        out.push(move t)
+    }
+    move out
+}
+
+/// Where the byte at `rva` is in an executable file.
+fn file_offset(exe: [u8], rva: u32) -> Option<u64> fails { Bad } {
+    let nt = u32_at(exe, 60)?.to_u64()
+    let table = nt + 24 + u16_at(exe, nt + 20)?.to_u64()
+    for i in 0..u16_at(exe, nt + 6)?.to_u64() {
+        let s = table + 40 * i
+        let start = u32_at(exe, s + 12)?
+        if rva >= start && rva - start < u32_at(exe, s + 16)? { return .Some(u32_at(exe, s + 20)?.to_u64() + (rva - start).to_u64()) }
+    }
+    .None
+}
+
+priv fn Raw.moved(r: Raw, by: i32) -> Raw { Raw { name: r.name.clone(), ty: r.ty, offset: r.offset + by, comment: r.comment.clone(), empty_array: r.empty_array } }
+
+/// Fill class `s` with members and bases.
+fn Types.fill_class(mut t: Types, p: Pdb, d: [u8], s: u32) fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, t.dts[s].record, mut buf)?
+    let g = read_tag(r)?
+    let size = if g.size > 0x7fff_ffff { std.i32.MAX } else { g.size.to_i32() }
+    let c = Class {}
+    let own: Vec<Raw> = []
+    let intro: Vec<Slot> = []
+    // Virtual bases: the class, where the pointer to their table is, and which entry is theirs.
+    let far: Vec<(u32, i32, u64)> = []
+    let has_table: i32 = -1
+    let list = g.fields
+    let more: u32 = 0
+    let lists = std.bytes.Bytes.new()
+    while list != 0 {
+        let f = p.types.record(p.msf, d, list, mut lists)?
+        if u16_at(f, 0)? != LF_FIELDLIST { return bad("a type's list of members is something else")? }
+        let k = Take {}
+        list = 0
+        while next_member(f, mut k)? is .Some(m) {
+            if m.offset > 0x7fff_ffff && m.kind != LF_ONEMETHOD { return bad("a member lies too far from the start")? }
+            let at = if m.kind == LF_ONEMETHOD { 0 } else { m.offset.to_i32() }
+            match m.kind {
+                LF_INDEX => { list = m.ty; more += 1; if more > 100_000 { return bad("a list of members has no end")? } }
+                LF_BCLASS | LF_BINTERFACE => {
+                    let b = t.of(p, d, m.ty)?
+                    t.complete(p, d, b)?
+                    if t.dts[b].kind != .Struct { return bad("a base class is none")? }
+                    let .Some(x) = t.classes.get_view(b) else { continue }
+                    if at > 0x4000_0000 || x.size > 0x3fff_ffff { return bad("a member lies too far from the start")? }
+                    c.runs.push(Group { offset: at, first: c.flat.len() })
+                    for q in 0..x.flat.len() { c.flat.push(x.flat[q].moved(at)); c.from.push(if x.from[q] == NONE { b } else { x.from[q] }) }
+                    if x.table_at >= 0 && (c.table_at < 0 || at + x.table_at < c.table_at) { c.table_at = at + x.table_at; c.slots = [Slot { at: q.at, name: q.name.clone(), ty: q.ty } for q in x.slots] }
+                    if x.bases_at >= 0 && c.bases_at < 0 { c.bases_at = at + x.bases_at; c.bases_from = b }
+                    c.size = std.num.max(c.size, at + x.size)
+                    c.align = std.num.max(c.align, x.align)
+                }
+                LF_VBCLASS | LF_IVBCLASS => { let b = t.of(p, d, m.ty)?; t.complete(p, d, b)?; if t.dts[b].kind != .Struct { return bad("a base class is none")? }; far.push((b, at, m.slot)) }
+                LF_VFUNCTAB | LF_VFUNCOFF => has_table = at,
+                LF_MEMBER => {
+                    let ty = t.of(p, d, m.ty)?
+                    t.complete(p, d, ty)?
+                    let x = Raw { name: field_name(f, m.name), ty, offset: at, comment: p.member_note(d, m.ty)? }
+                    if t.dts[ty].kind == .Array && t.dts[ty].count == 0 && p.is_empty_array(d, m.ty)? { x.empty_array = true }
+                    own.push(move x)
+                }
+                LF_ONEMETHOD => if is_intro(m.attributes) && m.offset < 0x10_0000 { intro.push(Slot { at: m.offset.to_i32(), name: tame(m.name.of(f)), ty: m.ty }) },
+                LF_METHOD => {
+                    let name = tame(m.name.of(f))
+                    let methods = std.bytes.Bytes.new()
+                    let l = p.types.record(p.msf, d, m.ty, mut methods)?
+                    let q = Take {}
+                    while next_overload(l, mut q)? is .Some(x) { if is_intro(x.attributes) && x.offset < 0x10_0000 { intro.push(Slot { at: x.offset.to_i32(), name: name.clone(), ty: x.ty }) } }
+                }
+                _ => {}
+            }
+        }
+    }
+    // A pointer to a table of its own comes only when no base has one to share.
+    if c.table_at < 0 && has_table >= 0 { c.table_at = has_table; c.runs.push(Group { offset: has_table, first: c.flat.len() }); c.flat.push(Raw { name: "vfptr", ty: NONE, offset: has_table }); c.from.push(NONE) }
+    for x in intro { let ty = t.of(p, d, x.ty)?; let k = t.pointer(ty, 8); c.put_slot(Slot { at: x.at, name: slot_name(x.name), ty: k }) }
+    if far.len() > 0 && c.bases_at < 0 {
+        c.bases_at = far[0].1
+        let to = t.plain("int")
+        let ty = t.pointer(to, 8)
+        c.runs.push(Group { offset: far[0].1, first: c.flat.len() })
+        c.flat.push(Raw { name: "vbptr", ty, offset: far[0].1 })
+        c.from.push(NONE)
+    }
+    if own.len() > 0 { let least = own[0].offset; for x in own { least = std.num.min(least, x.offset) }; c.runs.push(Group { offset: least, first: c.flat.len() }) }
+    for x in own { c.size = std.num.max(c.size, x.offset + t.part_length(x.ty)); c.align = std.num.max(c.align, t.align(x.ty)); c.flat.push(x.moved(0)); c.from.push(NONE) }
+    if c.table_at >= 0 { c.size = std.num.max(c.size, c.table_at + 8); c.align = std.num.max(c.align, 8) }
+    if c.bases_at >= 0 { c.size = std.num.max(c.size, c.bases_at + 8); c.align = std.num.max(c.align, 8) }
+    // The pointer to the first table is to this class's own version of it.
+    if c.table_at >= 0 && c.slots.len() > 0 {
+        let v = t.make_table(s, c.slots)
+        let ty = t.pointer(v, 8)
+        for q in 0..c.flat.len() { if c.flat[q].offset == c.table_at && (c.flat[q].ty == NONE || c.flat[q].name.starts_with("vfptr")) { c.flat[q].ty = ty; break } }
+    }
+    let void = t.plain("void")
+    let any = t.pointer(void, 8)
+    for q in 0..c.flat.len() { if c.flat[q].ty == NONE { c.flat[q].ty = any } }
+    c.in_order()
+    let all: Vec<Raw> = [x.moved(0) for x in c.flat]
+    let from = c.from.clone()
+    let runs = c.runs.clone()
+    t.place_far(p, d, c, g.unique.of(r), far, size, mut all, mut from, mut runs)?
+    let order = run_order(runs, all.len())
+    let sorted: Vec<Raw> = []
+    let names: Map<str, u32> = Map.new()
+    for k in order { if all[k].name.len() > 0 { let n = names.remove(all[k].name) ?? 0; names.insert(all[k].name.clone(), n + 1) } }
+    for k in order {
+        let x = all[k].moved(0)
+        if x.name.len() > 0 && from[k] != NONE { if (names.lookup(x.name) ?? 0) > 1 { x.name = "${t.dts[from[k]].name}_${x.name}" } }
+        sorted.push(move x)
+    }
+    t.change(s) { mut q, _ => q.clear() }
+    t.build(s, size, sorted)
+    t.classes.insert(s, move c)
+}
+
+/// The members by offset, but a run stays as it is: within a union the offsets go back.
+priv fn run_order(runs: Vec<Group>, count: u64) -> Vec<u64> {
+    let list: Vec<(Group, u64)> = [(runs[i], if i + 1 < runs.len() { runs[i + 1].first } else { count }) for i in 0..runs.len()]
+    list.sort_by { a, b => if a.0.offset != b.0.offset { a.0.offset.cmp(b.0.offset) } else { a.0.first.cmp(b.0.first) } }
+    let out: Vec<u64> = []
+    for r in list { for k in r.0.first..r.1 { out.push(k) } }
+    move out
+}
+
+/// Put the members of the class in the order of their offsets, as one run.
+priv fn Class.in_order(mut c: Class) {
+    let order = run_order(c.runs, c.flat.len())
+    c.flat = [c.flat[k].moved(0) for k in order]
+    c.from = [c.from[k] for k in order]
+    c.runs = [Group { offset: 0, first: 0 }]
+}
+
+priv fn Class.put_slot(mut c: Class, move s: Slot) {
+    let i = c.slots.len()
+    while i > 0 && c.slots[i - 1].at >= s.at { i -= 1 }
+    if i < c.slots.len() && c.slots[i].at == s.at { c.slots[i] = move s } else { insert_in(mut c.slots, i, move s) }
+}
+
+/// A method's name as that of a member. A destructor has none that C could write.
+priv fn slot_name(s: str) -> str { if s.starts_with("~") { "destructor" } else { clean_name(s) } }
+
+/// The table of virtual functions of class `s` as a structure of pointers to functions, in the scope of the class.
+fn Types.make_table(mut t: Types, s: u32, slots: Vec<Slot>) -> u32 {
+    let v = t.new_composite(false, "vftable")
+    let space = scoped(t.dts[s].space, t.dts[s].name)
+    t.dts[v].space = move space
+    // Two classes of one name, of two versions of the C++ library, have different tables.
+    t.dts[v].inside = t.dts[s].record
+    let used: Map<str, u32> = Map.new()
+    let end: i32 = 0
+    for x in slots {
+        let n = used.remove(x.name) ?? 0
+        used.insert(x.name.clone(), n + 1)
+        let name = if n == 0 { x.name.clone() } else { "${x.name}_$n" }
+        t.change(v) { mut c, _ => c.insert_at(Part { offset: x.at, len: 8, ty: x.ty, name: name.clone() }) }
+        end = std.num.max(end, x.at + 8)
+    }
+    t.change(v) { mut c, _ => { c.len = end; c.min = 8; c.settle() } }
+    v
+}
+
+/// Add the members of virtual bases.
+priv fn Types.place_far(mut t: Types, p: Pdb, d: [u8], c: Class, unique: [u8], far: Vec<(u32, i32, u64)>, size: i32, mut all: Vec<Raw>, mut from: Vec<u32>, mut runs: Vec<Group>) fails { Bad } {
+    if far.is_empty() { return () }
+    // The table is named after the class, and after the base that has the pointer, if it is not the class's own.
+    let table: Vec<i32> = []
+    let name = core(unique)
+    if p.tables.get_view_str("??_8${name}7B@") is .Some(v) { table = v.to_owned() } else if c.bases_from != NONE {
+        let b = c.bases_from
+        let steps: u32 = 0
+        while b != NONE && steps < 100 && table.is_empty() {
+            let buf = std.bytes.Bytes.new()
+            let r = p.types.record(p.msf, d, t.dts[b].record, mut buf)?
+            if p.tables.get_view_str("??_8${name}7B${core(read_tag(r)?.unique.of(r))}@") is .Some(v) { table = v.to_owned() }
+            b = if t.classes.get_view(b) is .Some(x) { x.bases_from } else { NONE }
+            steps += 1
+        }
+    }
+    let list = far.clone()
+    list.sort_by { a, b => a.2.cmp(b.2) }
+    // Without the table a place is known only when the bases fit in one way: the same counted from the front and from the end. The
+    // compiler may put 4 bytes in front of a virtual base, for calls while it is being built, and nothing in the PDB says so.
+    let whole: i32 = std.num.max(c.align, 1)
+    for f in list { if t.classes.get_view(f.0) is .Some(x) { whole = std.num.max(whole, x.align) } }
+    let back: Vec<i32> = []
+    let end = size
+    for k in 0..list.len() {
+        let f = list[list.len() - 1 - k]
+        let .Some(x) = t.classes.get_view(f.0) else { back.push(-1); continue }
+        let a = std.num.max(x.align, 1)
+        end = if end < 0 || x.size > end { -1 } else { (end - aligned(a, x.size)) / a * a }
+        back.push(end)
+    }
+    let front = c.size
+    for k in 0..list.len() {
+        let (b, pointer, slot) = list[k]
+        let .Some(x) = t.classes.get_view(b) else { continue }
+        let a = std.num.max(x.align, 1)
+        front = aligned(a, front)
+        let from_end = back[list.len() - 1 - k]
+        let place: i32 = if slot < table.len() { pointer.wrapping_add(table[slot]) } else if front == from_end || list.len() == 1 && a == whole { from_end } else { -1 }
+        front += x.size
+        if place < 0 || place > size || x.size > size - place { continue }
+        runs.push(Group { offset: place, first: all.len() })
+        for q in 0..x.flat.len() { all.push(x.flat[q].moved(place)); from.push(if x.from[q] == NONE { b } else { x.from[q] }) }
+    }
+}

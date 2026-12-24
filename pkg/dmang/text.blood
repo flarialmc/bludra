@@ -1,0 +1,966 @@
+namespace dmang
+
+// Prints a parsed name. Ported from the insert methods of mdemangler.*.
+//
+// The original builds text by adding to both ends of string buffers, and what it adds depends on
+// the characters already there, so this does the same. It also keeps some names as finished text
+// made while parsing, under the default style. Here those are printed again when needed, which
+// `Pen.frozen` does.
+
+/// Text that grows at both ends.
+struct Text { d: std.bytes.Bytes, lo: u64, hi: u64 }
+
+const START: u64 = 256
+
+priv fn Text.new() -> Text { Text { d: std.bytes.Bytes.zeroed(START * 2), lo: START, hi: START } }
+
+@inline
+fn Text.view(t: Text) -> [u8] { t.d.view_range(t.lo, t.hi) }
+
+@inline
+fn Text.is_empty(t: Text) -> bool { t.lo == t.hi }
+
+/// The first byte, or 0.
+@inline
+priv fn Text.first(t: Text) -> u8 { if t.lo == t.hi { 0 } else { t.d.byte(t.lo) } }
+
+@inline
+priv fn Text.last(t: Text) -> u8 { if t.lo == t.hi { 0 } else { t.d.byte(t.hi - 1) } }
+
+@cold
+priv fn Text.grow(mut t: Text, more: u64) {
+    let len = t.hi - t.lo
+    let room = len + more + START
+    let d = std.bytes.Bytes.zeroed(len + room * 2)
+    d.copy_from_slice(room, t.d.view_range(t.lo, t.hi), 0, len)
+    t.d = move d
+    t.lo = room
+    t.hi = room + len
+}
+
+/// Cut the text at the first zero byte, which stands for a mistake the original erases text with.
+priv fn Text.clean(mut t: Text) { t.hi = std.bytes.find_byte(t.d.view_of(), t.lo, t.hi, 0) }
+
+/// Reusable buffers, the style in force and what is left of the limits.
+struct Pen { pool: Vec<Text>, style: Style, work: u64, depth: u32, max_output: u64 }
+
+fn Pen.new() -> Pen { Pen { pool: [], style: Style {}, work: 0, depth: 0, max_output: 0 } }
+
+fn Pen.refill(mut p: Pen, o: Options) {
+    p.style = Style {}
+    p.work = o.max_work
+    p.max_output = o.max_output.to_u64()
+    // Back references can nest printing deeper than parsing went.
+    p.depth = o.max_depth * 2
+}
+
+fn Pen.open(mut p: Pen) -> Text {
+    if p.pool.len() == 0 { return Text.new() }
+    let t = p.pool.pop() ?? Text.new()
+    let mid = t.d.len() / 2
+    t.lo = mid
+    t.hi = mid
+    move t
+}
+
+fn Pen.close(mut p: Pen, move t: Text) { p.pool.push(move t) }
+
+@inline
+priv fn Pen.charge(mut p: Pen, t: Text, more: u64) fails { Fault } {
+    let cost = more + 16
+    if p.work < cost || t.hi - t.lo + more > p.max_output { fail .TooLarge }
+    p.work -= cost
+}
+
+/// Add in front as it is.
+priv fn Pen.put_front(mut p: Pen, mut t: Text, s: [u8]) fails { Fault } {
+    p.charge(t, s.len())?
+    if t.lo < s.len() { t.grow(s.len()) }
+    t.lo -= s.len()
+    t.d.copy_from_slice(t.lo, s, 0, s.len())
+}
+
+/// Add behind as it is.
+fn Pen.put_back(mut p: Pen, mut t: Text, s: [u8]) fails { Fault } {
+    p.charge(t, s.len())?
+    if t.d.len() - t.hi < s.len() { t.grow(s.len()) }
+    t.d.copy_from_slice(t.hi, s, 0, s.len())
+    t.hi += s.len()
+}
+
+/// Add in front. Two spaces that would meet become one.
+fn Pen.ins(mut p: Pen, mut t: Text, s: [u8]) fails { Fault } {
+    if s.len() == 0 { return }
+    if t.first() == ' ' && s[s.len() - 1] == ' ' { t.lo += 1 }
+    p.put_front(mut t, s)?
+}
+
+/// Add in front with exactly one space between, unless either side is empty.
+fn Pen.ins_spaced(mut p: Pen, mut t: Text, s: [u8]) fails { Fault } {
+    if s.len() == 0 { return }
+    if !t.is_empty() {
+        let space = s[s.len() - 1] == ' '
+        if t.first() == ' ' { if space { t.lo += 1 } } else if !space { p.put_front(mut t, " ")? }
+    }
+    p.put_front(mut t, s)?
+}
+
+/// Add behind. Two spaces that would meet become one.
+fn Pen.app(mut p: Pen, mut t: Text, s: [u8]) fails { Fault } {
+    if s.len() == 0 { return }
+    if t.last() == ' ' && s[0] == ' ' { t.hi -= 1 }
+    p.put_back(mut t, s)?
+}
+
+@inline
+priv fn Pen.enter(mut p: Pen) fails { Fault } {
+    if p.depth == 0 { fail .TooDeep }
+    p.depth -= 1
+}
+
+@inline
+fn Symbol.slice(s: Symbol, t: Span) -> [u8] { s.source[t.at..t.at + t.len] }
+
+/// Switch to the default style, for what the original printed before the style was chosen.
+@inline
+priv fn Pen.freeze(mut p: Pen) -> Style { let was = p.style; p.style = Style {}; was }
+
+// Numbers.
+
+/// The digits of a number, without its sign.
+fn Pen.put_magnitude(mut p: Pen, s: Symbol, n: Num, mut t: Text) fails { Fault } {
+    let d = s.slice(n.digits)
+    let from: u64 = 0
+    while from < d.len() && d[from] == 'A' { from += 1 }
+    let buf: [u8; 20] = [0; 20]
+    if d.len() - from <= 16 {
+        let v = n.low
+        let i: u64 = 20
+        loop {
+            i -= 1
+            buf[i] = '0' + (v % 10).to_u8()
+            v = v / 10
+            if v == 0 { break }
+        }
+        p.put_front(mut t, buf[i..20])?
+        return
+    }
+    // Limbs of 18 decimal digits, least significant first.
+    let limbs: Vec<u64> = []
+    for c in d[from..] {
+        if p.work < limbs.len() { fail .TooLarge }
+        p.work -= limbs.len()
+        let carry = (c - 'A').to_u64()
+        for x in mut limbs {
+            let y = x * 16 + carry
+            carry = y / 1_000_000_000_000_000_000
+            x = y % 1_000_000_000_000_000_000
+        }
+        if carry != 0 { limbs.push(carry) }
+    }
+    for k in 0..limbs.len() {
+        let v = limbs[k]
+        let i: u64 = 20
+        while i > 2 && (v != 0 || k + 1 < limbs.len()) { i -= 1; buf[i] = '0' + (v % 10).to_u8(); v = v / 10 }
+        p.put_front(mut t, buf[i..20])?
+    }
+}
+
+/// Add a number behind.
+fn Pen.app_num(mut p: Pen, s: Symbol, num: u32, mut t: Text) fails { Fault } {
+    let n = s.nums[num]
+    let d = p.open()
+    p.put_magnitude(s, n, mut d)?
+    if n.negative { p.put_front(mut d, "-")? }
+    p.put_back(mut t, d.view())?
+    p.close(move d)
+}
+
+/// Add numbers behind, with commas between.
+fn Pen.app_nums(mut p: Pen, s: Symbol, nums: List, mut t: Text) fails { Fault } {
+    for i in 0..nums.count {
+        if i > 0 { p.put_back(mut t, ",")? }
+        p.app_num(s, nums.first + i, mut t)?
+    }
+}
+
+// Names.
+
+/// An unnamed namespace's own identifier, or any plain name, under `Style.anonymous_ids`.
+/// The original treats every name that starts like one as one, and crashes if it is not.
+priv fn Pen.ins_plain(mut p: Pen, mut t: Text, name: [u8]) fails { Fault } {
+    if !p.style.anonymous_ids { p.ins(mut t, name)?; return }
+    let from: u64 = if name.starts_with(b"A0x") { 3 } else if name.starts_with(b"`") { 1 } else { p.ins(mut t, name)?; return }
+    let d = name[from..]
+    let i: u64 = 0
+    let negative = d.len() > 0 && d[0] == '-'
+    if d.len() > 0 && (d[0] == '-' || d[0] == '+') { i = 1 }
+    if i == d.len() { fail .Unprintable }
+    let v: u64 = 0
+    while i < d.len() {
+        let c = std.bytes.decode_utf8_at(d, i) catch { std.Malformed { .. } => fail .NotUtf8 }
+        let x = digit_of(c.c)
+        if x > 15 || v >> 60 != 0 { fail .Unprintable }
+        v = (v << 4) | x.to_u64()
+        i += c.len
+    }
+    if v > 0x7fffffffffffffff && !(negative && v == 0x8000000000000000) { fail .Unprintable }
+    if negative { v = 0u64.wrapping_sub(v) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("_anon_")
+    b.push_hex(v, 8, .Upper)
+    p.ins(mut t, b)?
+}
+
+/// A part of a scope, or a reusable name.
+fn Pen.put_name(mut p: Pen, s: Symbol, n: u32, mut t: Text) fails { Fault } {
+    match s.names[n] {
+        .Plain(text) => p.ins_plain(mut t, s.slice(text))?,
+        .Ref(to) => match s.names[to] {
+            .Plain(text) | .Anonymous(text) => p.ins_plain(mut t, s.slice(text))?,
+            .Guard { text, .. } => p.ins_plain(mut t, s.slice(text))?,
+            _ => {
+                let r = p.open()
+                let was = p.freeze()
+                p.put_name(s, to, mut r)?
+                p.style = was
+                r.clean()
+                p.ins_plain(mut t, r.view())?
+                p.close(move r)
+            }
+        },
+        .Guard { text, skip } => {
+            let r = p.open()
+            let name = s.slice(text)
+            p.put_back(mut r, if name[1] == 'S' { "`nonvisible static guard{" } else if name[1] == 'T' { "`thread safe static guard{" } else { "`reference temporary{" })?
+            p.put_back(mut r, name[skip.to_u64()..])?
+            p.put_back(mut r, "}'")?
+            p.ins(mut t, r.view())?
+            p.close(move r)
+        }
+        .Template { base, args } => {
+            p.enter()?
+            let a = p.open()
+            p.put_template_args(s, args, mut a)?
+            p.ins(mut t, ">")?
+            if a.last() == '>' { p.ins(mut t, " ")? }
+            p.ins(mut t, a.view())?
+            p.ins(mut t, "<")?
+            p.close(move a)
+            p.put_name(s, base, mut t)?
+            p.depth += 1
+        }
+        .Special { group, code, sub, named, of } => {
+            p.enter()?
+            p.put_special(s, group, code, sub, named, of, mut t)?
+            p.depth += 1
+        }
+        .Embedded(object) => p.put_object(s, object, mut t)?,
+        .Anonymous(text) => if p.style.anonymous_ids { p.ins_plain(mut t, s.slice(text))? } else { p.ins(mut t, "`anonymous namespace'")? },
+        .Interface(name) => p.put_name(s, name, mut t)?,
+        .Nested { object, .. } => {
+            let r = p.open()
+            p.put_object(s, object, mut r)?
+            r.clean()
+            p.ins(mut t, "'")?
+            p.ins(mut t, r.view())?
+            p.ins(mut t, "`")?
+            p.close(move r)
+        }
+        .Block(num) => {
+            let r = p.open()
+            p.put_back(mut r, "`")?
+            p.app_num(s, num, mut r)?
+            p.put_back(mut r, "'")?
+            p.ins(mut t, r.view())?
+            p.close(move r)
+        }
+        .Group(scope) => {
+            p.enter()?
+            let r = p.open()
+            p.put_scope(s, scope, mut r)?
+            p.ins(mut r, "[")?
+            p.app(mut r, "]")?
+            p.ins(mut t, r.view())?
+            p.close(move r)
+            p.depth += 1
+        }
+    }
+}
+
+priv fn Pen.put_special(mut p: Pen, s: Symbol, group: u8, code: u8, sub: u8, named: bool, of: u32, mut t: Text) fails { Fault } {
+    let name = special_name(group, code, sub)
+    if group == 0 {
+        if code == '0' || code == '1' {
+            if of != NONE { p.put_name(s, of, mut t)? } else { p.ins(mut t, if code == '0' { "ctor" } else { "dtor" })? }
+            if code == '1' { p.ins(mut t, "~")? }
+            return
+        }
+        p.ins(mut t, name)?
+        if code == 'B' && of != NONE {
+            let r = p.open()
+            let was = p.freeze()
+            p.put_type(s, of, false, mut r)?
+            p.style = was
+            r.clean()
+            p.app(mut t, " ")?
+            p.app(mut t, r.view())?
+            p.close(move r)
+        }
+        return
+    }
+    let built = if group == 1 { code == 'C' || code == 'P' || (code == 'R' && (sub == '0' || sub == '1')) } else { code == 'E' || code == 'F' || code == 'K' }
+    if !built {
+        // An unset name can only be added to an empty buffer.
+        if group == 1 && code == 'R' && (sub < '0' || sub > '4') && !t.is_empty() { fail .Unprintable }
+        p.ins(mut t, name)?
+        return
+    }
+    let r = p.open()
+    let was = p.freeze()
+    match code {
+        'C' => { p.put_literal(s, s.literals[of], mut r)?; r.clean() }
+        'P' => { p.put_name(s, of, mut r)?; p.ins(mut r, name)? }
+        'R' if sub == '0' => { p.put_type(s, of, false, mut r)?; p.app(mut r, name)? }
+        'R' => {
+            p.put_back(mut r, name)?
+            p.put_back(mut r, "(")?
+            p.app_nums(s, List { first: of, count: 4 }, mut r)?
+            p.put_back(mut r, ")'")?
+        }
+        'K' => { p.put_name(s, of, mut r)?; p.ins(mut r, name)? }
+        _ => {
+            if named { p.put_name(s, of, mut r)? } else { p.put_object(s, of, mut r)? }
+            p.app(mut r, "''")?
+            p.ins(mut r, name)?
+        }
+    }
+    p.style = was
+    p.ins(mut t, r.view())?
+    p.close(move r)
+}
+
+/// Scopes with `::` between, outermost first.
+priv fn Pen.put_scope(mut p: Pen, s: Symbol, scope: List, mut t: Text) fails { Fault } {
+    let interface = false
+    for i in 0..scope.count {
+        let n = s.items[scope.first + i]
+        if interface { p.ins(mut t, "[")? }
+        interface = s.names[n] is .Interface(_)
+        if interface { p.ins(mut t, "]")? }
+        p.put_name(s, n, mut t)?
+        if i + 1 < scope.count { p.ins(mut t, "::")? }
+    }
+    if interface { p.ins(mut t, "[")? }
+}
+
+fn Pen.put_path(mut p: Pen, s: Symbol, path: Path, mut t: Text) fails { Fault } {
+    p.put_name(s, path.name, mut t)?
+    if path.scope.count > 0 { p.ins(mut t, "::")?; p.put_scope(s, path.scope, mut t)? }
+}
+
+priv fn Pen.put_template_args(mut p: Pen, s: Symbol, args: List, mut t: Text) fails { Fault } {
+    for i in 0..args.count {
+        let a = s.items[args.first + i]
+        // MSVC writes a comma before a back reference even if it comes first.
+        if i > 0 || s.types[a] is .Ref(_) { p.app(mut t, ",")? }
+        let r = p.open()
+        p.put_type(s, a, true, mut r)?
+        p.app(mut t, r.view())?
+        p.close(move r)
+    }
+}
+
+// Objects.
+
+fn Pen.put_object(mut p: Pen, s: Symbol, object: u32, mut t: Text) fails { Fault } {
+    p.enter()?
+    let o = s.objects[object]
+    if o.hash.len != 0 {
+        p.put_back(mut t, "`")?
+        p.put_back(mut t, s.slice(o.hash))?
+        p.put_back(mut t, "'")?
+    } else {
+        p.put_object_name(s, o, mut t)?
+        if o.path.scope.count > 0 { p.ins(mut t, "::")?; p.put_scope(s, o.path.scope, mut t)? }
+        if o.info != NONE { p.put_info(s, s.infos[o.info], mut t)? }
+    }
+    p.depth += 1
+}
+
+/// The object's own name and what its kind adds to it.
+fn Pen.put_object_name(mut p: Pen, s: Symbol, o: Object, mut t: Text) fails { Fault } {
+    p.put_name(s, o.path.name, mut t)?
+    if o.info != NONE { p.put_suffix(s, s.infos[o.info], mut t)? }
+}
+
+/// The numbers of a thunk or guard, or the bases of a table.
+priv fn Pen.put_suffix(mut p: Pen, s: Symbol, i: Info, mut t: Text) fails { Fault } {
+    match i.kind {
+        .Guard => { p.put_back(mut t, "{")?; p.app_nums(s, i.nums, mut t)?; p.put_back(mut t, "}'")? }
+        .Adjustor | .Vtordisp | .VtordispEx => {
+            p.put_back(mut t, match i.kind { .Adjustor => "`adjustor{", .Vtordisp => "`vtordisp{", _ => "`vtordispex{" })?
+            p.app_nums(s, i.nums, mut t)?
+            p.put_back(mut t, "}' ")?
+        }
+        .VCall => {
+            if s.options.bits != 16 {
+                if i.model != 'A' { return }
+                p.put_back(mut t, "{")?
+                p.app_nums(s, i.nums, mut t)?
+                p.put_back(mut t, ",{flat}}' }'")?
+                return
+            }
+            let k = i.model - 'A'
+            p.put_back(mut t, "{")?
+            p.app_nums(s, i.nums, mut t)?
+            p.put_back(mut t, if k & 2 == 0 { ",{__near this, " } else { ",{__far this, " })?
+            p.put_back(mut t, if k & 1 == 0 { "__near call, " } else { "__far call, " })?
+            if k < 4 { p.put_back(mut t, "__near ")? } else if k < 8 { p.put_back(mut t, "__far ")? } else {
+                let r = p.open()
+                let _ = p.put_base(s, s.bases[i.base], mut r)?
+                r.clean()
+                if !r.is_empty() { p.put_back(mut t, r.view())?; p.put_back(mut t, " ")? }
+                p.close(move r)
+            }
+            p.put_back(mut t, "vfptr}}' }'")?
+        }
+        .VfTable | .VbTable | .Locator => {
+            if !i.closed { p.put_back(mut t, "{for ??}")?; return }
+            if i.bases.count == 0 { return }
+            let r = p.open()
+            p.put_back(mut r, "{for `")?
+            for k in 0..i.bases.count {
+                if k > 0 { p.app(mut r, "'s `")? }
+                if s.names[s.items[i.bases.first + k]] is .Group(scope) {
+                    let q = p.open()
+                    p.put_scope(s, scope, mut q)?
+                    p.app(mut r, q.view())?
+                    p.close(move q)
+                }
+            }
+            p.app(mut r, "'}")?
+            p.put_back(mut t, r.view())?
+            p.close(move r)
+        }
+        _ => {}
+    }
+}
+
+/// The type around a name, then access and storage in front.
+priv fn Pen.put_info(mut p: Pen, s: Symbol, i: Info, mut t: Text) fails { Fault } {
+    match i.kind {
+        .VfTable | .VbTable | .Locator => { p.put_cv(s, s.cvs[i.cv], mut t)?; return }
+        .Data => {
+            p.ins_spaced(mut t, " ")?
+            p.put_cv(s, s.cvs[i.cv], mut t)?
+            p.put_type(s, i.type, false, mut t)?
+        }
+        _ => if i.func != NONE { p.put_func(s, s.funcs[i.func], false, mut t)? },
+    }
+    let r = p.open()
+    if i.extern_c { p.put_back(mut r, "extern \"C\" ")? }
+    if i.thunk { p.put_back(mut r, "[thunk]:")? }
+    p.put_back(mut r, match i.access { .Unstated => "", .Private => "private: ", .Protected => "protected: ", .Public => "public: " })?
+    p.put_back(mut r, match i.storage { .Unstated => "", .Static => "static ", .Virtual => "virtual " })?
+    p.ins_spaced(mut t, r.view())?
+    p.close(move r)
+}
+
+// Types.
+
+/// Add a type around what is there. `arg` is set in argument lists, where the style may drop tags.
+fn Pen.put_type(mut p: Pen, s: Symbol, index: u32, arg: bool, mut t: Text) fails { Fault } {
+    match s.type_at(index) {
+        .Basic { kind, sign } => {
+            p.put_word(mut t, basic_name(kind))?
+            if !(sign is .Plain) { p.ins_spaced(mut t, if sign is .Signed { "signed " } else { "unsigned " })? }
+        }
+        .Named { tag, base, path } => {
+            if !t.is_empty() && t.first() != ' ' { p.ins(mut t, " ")? }
+            p.put_path(s, path, mut t)?
+            if !arg || p.style.tags { p.put_word(mut t, tag_name(tag, base))? }
+        }
+        .Custom { path, .. } => {
+            let r = p.open()
+            p.put_path(s, path, mut r)?
+            r.clean()
+            p.put_word(mut t, r.view())?
+            p.close(move r)
+        }
+        .Wrap(mod) => {
+            p.enter()?
+            p.put_wrap(s, s.mods[mod], arg, mut t)?
+            p.depth += 1
+        }
+        .Function(func) => p.put_func(s, s.funcs[func], false, mut t)?,
+        .Array { bounds, of } => {
+            if !t.is_empty() { p.ins(mut t, "(")?; p.app(mut t, ")")? }
+            p.app_bounds(s, bounds, mut t)?
+            p.put_type(s, of, false, mut t)?
+        }
+        .W64(of) => {
+            p.enter()?
+            p.put_type(s, of, false, mut t)?
+            p.put_word(mut t, "__w64")?
+            p.depth += 1
+        }
+        .Value(value) => {
+            p.enter()?
+            let r = p.open()
+            let was = p.freeze()
+            p.put_value(s, s.values[value], mut r)?
+            p.style = was
+            p.put_word(mut t, r.view())?
+            p.close(move r)
+            p.depth += 1
+        }
+        .Param(num) => {
+            let r = p.open()
+            p.put_back(mut r, "`template-parameter-")?
+            p.app_num(s, num, mut r)?
+            p.put_back(mut r, "'")?
+            p.put_word(mut t, r.view())?
+            p.close(move r)
+        }
+        .Ref(_) | .External(_) => fail .Unprintable,
+    }
+}
+
+/// Add a type's name in front, set off by a space.
+priv fn Pen.put_word(mut p: Pen, mut t: Text, word: [u8]) fails { Fault } {
+    if word.len() == 0 { return }
+    if !t.is_empty() { p.ins(mut t, " ")? }
+    p.ins(mut t, word)?
+}
+
+priv fn Pen.app_bounds(mut p: Pen, s: Symbol, bounds: List, mut t: Text) fails { Fault } {
+    for i in 0..bounds.count {
+        p.put_back(mut t, "[")?
+        p.app_num(s, bounds.first + i, mut t)?
+        p.put_back(mut t, "]")?
+    }
+}
+
+fn Pen.put_value(mut p: Pen, s: Symbol, v: Value, mut t: Text) fails { Fault } {
+    match v.code {
+        '0' => p.app_nums(s, v.nums, mut t)?,
+        '1' => { p.put_object(s, v.object, mut t)?; p.ins(mut t, "&")? }
+        '2' => {
+            if !v.float {
+                p.put_type(s, v.type, false, mut t)?
+                t.clean()
+                p.put_back(mut t, "{}")?
+                return
+            }
+            // The first number's digits are the mantissa, with the point after the first digit.
+            let n = s.nums[v.nums.first]
+            let d = p.open()
+            p.put_magnitude(s, n, mut d)?
+            if n.negative { p.put_back(mut t, "-")? }
+            p.put_back(mut t, d.view()[0..1])?
+            p.put_back(mut t, ".")?
+            p.put_back(mut t, d.view()[1..])?
+            p.close(move d)
+            p.put_back(mut t, "e")?
+            p.app_num(s, v.nums.first + 1, mut t)?
+        }
+        'D' | 'Q' => {
+            p.put_back(mut t, if v.code == 'D' { "`template-parameter" } else { "`non-type-template-parameter" })?
+            p.app_nums(s, v.nums, mut t)?
+            p.put_back(mut t, "'")?
+        }
+        'E' => p.put_object(s, v.object, mut t)?,
+        'F' | 'G' => { p.put_back(mut t, "{")?; p.app_nums(s, v.nums, mut t)?; p.put_back(mut t, "}")? }
+        'H' | 'I' | 'J' => {
+            p.put_object(s, v.object, mut t)?
+            p.ins(mut t, "{")?
+            p.put_back(mut t, ",")?
+            p.app_nums(s, v.nums, mut t)?
+            p.put_back(mut t, "}")?
+        }
+        _ => p.put_back(mut t, s.slice(v.text))?,
+    }
+}
+
+/// A pointer, reference or other wrapper, and what it refers to.
+priv fn Pen.put_wrap(mut p: Pen, s: Symbol, m: Mod, arg: bool, mut t: Text) fails { Fault } {
+    let cv = s.cvs[m.cv]
+    if !cv.cli_array {
+        if m.is_volatile { p.ins_spaced(mut t, "volatile")? }
+        if m.is_const { p.ins_spaced(mut t, "const")? }
+    }
+    // Whether a function type needs parentheses around what is already written.
+    let wrapped = cv.mark is .Pointer | .Reference | .Array || !t.is_empty()
+    if !(m.kind is .Array) {
+        if cv.function && m.kind is .Pointer | .Reference | .Rvalue {
+            let r = p.open()
+            p.put_cv(s, cv, mut r)?
+            p.ins(mut t, r.view())?
+            p.close(move r)
+        } else { p.put_cv(s, cv, mut t)? }
+        t.clean()
+    }
+    let void = s.types[m.to] is .Basic { kind: .Void | .NoReturn, .. }
+    if s.types[m.to] is .Array { .. } || !(cv.pin || cv.cli_array) { p.put_target(s, m, arg, wrapped, mut t)?; return }
+    let r = p.open()
+    p.put_target(s, m, arg, wrapped, mut r)?
+    if cv.pin {
+        p.app(mut r, " ")?
+        if !(cv.mark is .Question || (cv.mark is .Pointer && void)) { p.put_managed(cv, true, mut r)? }
+        p.ins(mut t, r.view())?
+    } else {
+        p.put_managed(cv, !void, mut r)?
+        p.ins_spaced(mut t, r.view())?
+    }
+    p.close(move r)
+}
+
+/// C++/CLI's pointer and array templates around a type. `front` is off for arrays of void.
+priv fn Pen.put_managed(mut p: Pen, cv: Cv, front: bool, mut t: Text) fails { Fault } {
+    if !cv.cli_array { p.ins(mut t, "cli::pin_ptr<")?; p.app(mut t, ">")?; return }
+    if front { p.ins(mut t, "cli::array<")? }
+    p.app(mut t, " ")?
+    if cv.rank > 1 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(',')
+        b.push_i64(cv.rank.to_i64())
+        p.app(mut t, b)?
+    }
+    p.app(mut t, ">^")?
+}
+
+/// What a wrapper refers to.
+priv fn Pen.put_target(mut p: Pen, s: Symbol, m: Mod, arg: bool, wrapped: bool, mut t: Text) fails { Fault } {
+    if !(m.kind is .Array) {
+        if s.types[m.to] is .Function(func) { p.put_func(s, s.funcs[func], wrapped, mut t)? } else { p.put_type(s, m.to, arg, mut t)? }
+        return
+    }
+    // The bounds of arrays below this one come together, and pointers in between are lost.
+    let r = p.open()
+    p.put_back(mut r, "[]")?
+    let to = m.to
+    loop {
+        match s.types[to] {
+            .Array { bounds, of } => { p.app_bounds(s, bounds, mut r)?; to = of }
+            .Wrap(mod) if s.mods[mod].kind is .Pointer && !(s.cvs[s.mods[mod].cv].function && s.cvs[s.mods[mod].cv].mark is .Pointer) => { to = s.mods[mod].to }
+            _ => break,
+        }
+    }
+    if s.types[to] is .Function(func) { p.put_func(s, s.funcs[func], wrapped, mut t)? } else { p.put_type(s, to, false, mut t)? }
+    t.clean()
+    p.app(mut t, r.view())?
+    p.close(move r)
+}
+
+/// Qualifiers and the `*` or `&` they go with.
+priv fn Pen.put_cv(mut p: Pen, s: Symbol, cv: Cv, mut t: Text) fails { Fault } {
+    if cv.cli_array { return }
+    let m = p.open()
+    if cv.rvalue { p.ins(mut m, "&& ")? }
+    if cv.lvalue { p.ins(mut m, "& ")? }
+    if cv.prefix.count > 0 {
+        let r = p.open()
+        let i = cv.prefix.count
+        while i > 0 {
+            i -= 1
+            match s.items[cv.prefix.first + i] {
+                'E' => p.ins_spaced(mut r, " __ptr64")?,
+                'I' => p.ins_spaced(mut r, " __restrict")?,
+                _ => {}
+            }
+        }
+        p.ins(mut m, r.view())?
+        p.close(move r)
+    }
+    let mark = match cv.mark {
+        .Pointer => if cv.property { "%" } else if cv.gc { "^" } else { "*" },
+        .Reference => if cv.property || cv.gc { "%" } else { "&" },
+        .Rvalue => if cv.property || cv.gc { "%" } else { "&&" },
+        .Array => "",
+        _ => if cv.property { "%" } else { "" },
+    }
+    p.ins_spaced(mut m, mark)?
+    for i in 0..cv.prefix.count { if s.items[cv.prefix.first + i] == 'F' { p.ins_spaced(mut m, "__unaligned ")? } }
+    let based = false
+    if cv.member && !(cv.mark is .Plain) {
+        let r = p.open()
+        p.put_path(s, cv.class, mut r)?
+        if !r.is_empty() { p.put_back(mut r, "::")?; p.ins(mut m, r.view())? }
+        p.close(move r)
+    }
+    if cv.based { based = p.put_base(s, s.bases[cv.base], mut m)? }
+    if !based {
+        if cv.is_volatile { p.ins_spaced(mut m, "volatile ")? }
+        if cv.is_const { p.ins_spaced(mut m, "const ")? }
+    }
+    p.ins_spaced(mut t, m.view())?
+    p.close(move m)
+}
+
+/// Add `__based(...)` in front. True for a base that erases everything and stops there.
+priv fn Pen.put_base(mut p: Pen, s: Symbol, b: Base, mut t: Text) -> bool fails { Fault } {
+    if b is .Pointer { t.hi = t.lo; p.put_back(mut t, "\0")?; return true }
+    p.ins_spaced(mut t, ")")?
+    let r = p.open()
+    p.put_base_name(s, b, mut r)?
+    p.ins(mut t, r.view())?
+    p.close(move r)
+    p.ins(mut t, "__based(")?
+    false
+}
+
+fn Pen.put_base_name(mut p: Pen, s: Symbol, b: Base, mut t: Text) fails { Fault } {
+    let was = p.freeze()
+    match b {
+        .Void => p.put_back(mut t, "void")?,
+        .Own => p.put_back(mut t, "__self")?,
+        .Path(path) => p.put_path(s, path, mut t)?,
+        .Segment(name) => {
+            p.put_name(s, name, mut t)?
+            p.app(mut t, "\")")?
+            p.ins(mut t, "__segmname(\"")?
+        }
+        .Fixed(code) => p.put_back(mut t, match code { '2' => "NYI:__near*", '3' => "NYI:__far*", '4' => "NYI:__huge*", '6' => "NYI:__segment", _ => "NYI:<segment-address-of-variable>" })?,
+        .Pointer | .Other => {}
+    }
+    p.style = was
+}
+
+// Functions.
+
+priv fn Pen.put_func(mut p: Pen, s: Symbol, f: Func, wrapped: bool, mut t: Text) fails { Fault } {
+    p.enter()?
+    if !t.is_empty() {
+        let c = t.first()
+        if !(c == '*' || c == '&' || c == '(' || c == ' ') { p.ins(mut t, " ")? }
+    }
+    if f.base == NONE { p.ins(mut t, convention_name(f.convention))? } else if !(s.bases[f.base] is .Pointer) {
+        let r = p.open()
+        p.put_back(mut r, convention_name(f.convention))?
+        p.app(mut r, " ")?
+        p.app(mut r, "__based(")?
+        let b = p.open()
+        p.put_base_name(s, s.bases[f.base], mut b)?
+        p.app(mut r, b.view())?
+        p.close(move b)
+        p.app(mut r, ")")?
+        r.clean()
+        p.ins(mut t, r.view())?
+        p.close(move r)
+    }
+    if wrapped { p.ins(mut t, "(")?; p.app(mut t, ")")? }
+    if f.has_args {
+        p.app(mut t, "(")?
+        p.put_args(s, f.args, mut t)?
+        p.app(mut t, ")")?
+    }
+    if f.this_cv != NONE {
+        let r = p.open()
+        p.put_cv(s, s.cvs[f.this_cv], mut r)?
+        p.app(mut t, r.view())?
+        p.close(move r)
+    }
+    if f.has_return && !f.conversion { p.put_type(s, f.returns, false, mut t)? }
+    match f.throws {
+        .Nothing => p.app(mut t, " noexcept")?,
+        .Types(args) => {
+            let r = p.open()
+            p.put_back(mut r, " throw(")?
+            p.put_args(s, args, mut r)?
+            p.app(mut r, ")")?
+            r.clean()
+            p.app(mut t, r.view())?
+            p.close(move r)
+        }
+        _ => {}
+    }
+    p.depth += 1
+}
+
+fn Pen.put_args(mut p: Pen, s: Symbol, args: List, mut t: Text) fails { Fault } {
+    for i in 0..args.count {
+        if i > 0 { p.app(mut t, ",")? }
+        let r = p.open()
+        p.put_type(s, s.items[args.first + i], true, mut r)?
+        while !r.is_empty() && r.first() <= ' ' { r.lo += 1 }
+        while !r.is_empty() && r.last() <= ' ' { r.hi -= 1 }
+        p.app(mut t, r.view())?
+        p.close(move r)
+    }
+}
+
+// String literals.
+
+/// A string's text up to its first zero, decoded the way Java decodes it.
+priv fn Pen.put_literal(mut p: Pen, s: Symbol, l: Literal, mut t: Text) fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    decode_literal(s.bytes[l.bytes.at..l.bytes.at + l.bytes.len], l.length, l.kind == '1', mut out)
+    p.put_back(mut t, out)?
+}
+
+/// `length` counts zero bytes past the end of `d`, which the name leaves out.
+fn decode_literal(d: [u8], length: u32, wide: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = length.to_u64()
+    if wide {
+        let little = n >= 2 && at(d, 0) == 0xff && at(d, 1) == 0xfe
+        if little || (n >= 2 && at(d, 0) == 0xfe && at(d, 1) == 0xff) { i = 2 }
+        let hi: u64 = if little { 1 } else { 0 }
+        while i < n {
+            if i + 1 == n { let _ = out.push_scalar(0xfffd); return }
+            let c = (at(d, i + hi).to_u32() << 8) | at(d, i + 1 - hi).to_u32()
+            i += 2
+            if c == 0 { return }
+            if c >= 0xd800 && c < 0xdc00 && i + 1 < n {
+                let e = (at(d, i + hi).to_u32() << 8) | at(d, i + 1 - hi).to_u32()
+                i += 2
+                c = if e >= 0xdc00 && e < 0xe000 { 0x10000 + ((c - 0xd800) << 10) + (e - 0xdc00) } else { 0xfffd }
+            } else if c >= 0xd800 && c < 0xe000 {
+                if c < 0xdc00 { i = n }
+                c = 0xfffd
+            }
+            let _ = out.push_scalar(c)
+        }
+        return
+    }
+    while i < n {
+        let b = at(d, i).to_u32()
+        if b == 0 { return }
+        i += 1
+        if b < 0x80 { out.push_byte(b.to_u8()); continue }
+        // How many bytes follow, and the range the first of them must be in.
+        let more: u64 = if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { 0 }
+        let low: u32 = match b { 0xe0 => 0xa0, 0xf0 => 0x90, _ => 0x80 }
+        let high: u32 = if b == 0xf4 { 0x8f } else { 0xbf }
+        let v = match more { 1 => b & 31, 2 => b & 15, _ => b & 7 }
+        let got: u64 = 0
+        while got < more && i < n {
+            let c = at(d, i).to_u32()
+            if c < (if got == 0 { low } else { 0x80 }) || c > (if got == 0 { high } else { 0xbf }) { break }
+            v = (v << 6) | (c & 63)
+            got += 1
+            i += 1
+        }
+        if more == 0 || got < more || (v >= 0xd800 && v < 0xe000) { v = 0xfffd }
+        let _ = out.push_scalar(v)
+    }
+}
+
+@inline
+priv fn at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+// The whole name.
+
+priv fn Pen.put_root(mut p: Pen, s: Symbol, mut t: Text) fails { Fault } {
+    match s.root {
+        .Nothing => fail .Bad,
+        .Type(type) => p.put_type(s, type, false, mut t)?,
+        .Object(object) => p.put_object(s, object, mut t)?,
+        .CodeView(object) => { p.put_object(s, object, mut t)?; p.ins_spaced(mut t, "CV:")? }
+        .Template(name) => p.put_name(s, name, mut t)?,
+        .C { text, convention, bytes } => {
+            let named = convention >= 1 && convention <= 3
+            if named { p.put_back(mut t, match convention { 1 => "__stdcall ", 2 => "__fastcall ", _ => "__vectorcall " })? }
+            let r = p.open()
+            p.ins_plain(mut r, s.slice(text))?
+            p.put_back(mut t, r.view())?
+            p.close(move r)
+            if named {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(',')
+                b.push_i64(bytes.to_i64())
+                p.put_back(mut t, b)?
+            }
+        }
+        .Reserved { kind, text, type, objects } => {
+            if kind is .Unknown { p.put_back(mut t, s.slice(text))?; return }
+            if kind is .Bracket {
+                p.put_object(s, s.items[objects.first], mut t)?
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                for c in s.slice(text) { b.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+                b.push_byte(']')
+                p.ins_spaced(mut t, b)?
+                return
+            }
+            p.put_back(mut t, "[")?
+            p.put_back(mut t, reserved_name(kind))?
+            if !(kind is .TryBlocks | .UnwindTable | .Handler) { p.put_back(mut t, ",")?; p.put_back(mut t, s.slice(text))? }
+            p.put_back(mut t, "]")?
+            let r = p.open()
+            if type != NONE {
+                p.put_type(s, type, false, mut r)?
+                r.clean()
+                p.put_back(mut t, "{")?
+                p.put_back(mut t, r.view())?
+                p.put_back(mut t, "}")?
+            }
+            for i in 0..objects.count {
+                r.hi = r.lo
+                p.put_object(s, s.items[objects.first + i], mut r)?
+                r.clean()
+                p.put_back(mut t, "{")?
+                p.put_back(mut t, r.view())?
+                p.put_back(mut t, "}")?
+            }
+            p.close(move r)
+        }
+    }
+}
+
+fn reserved_name(kind: Reserved) -> str {
+    match kind {
+        .ThrowInfo => "ThrowInfo",
+        .CatchableTypes => "CatchableTypeArray",
+        .CatchableType => "CatchableType",
+        .Catch => "Catch",
+        .CatchSym => "CatchSym",
+        .UnwindFunclet => "UnwindFunclet",
+        .TryBlocks => "TryblockTable",
+        .UnwindTable => "UnwindTable",
+        .Handler => "EHHandler",
+        _ => "",
+    }
+}
+
+/// Append the name as C++ text. On failure `out` is as it was.
+pub fn Symbol.print(mut s: Symbol, style: Style, mut out: std.bytes.Bytes) fails { Fault } {
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.refill(s.options)
+    pen.style = style
+    let t = pen.open()
+    let r = try pen.put_root(s, mut t)
+    t.clean()
+    if r is .Ok(_) { out.push_bytes(t.view()) }
+    pen.close(move t)
+    s.pen = move pen
+    if r is .Err(e) { fail e }
+}
+
+/// Append one type of the parsed name, such as an argument's.
+pub fn Symbol.print_type(mut s: Symbol, type: u32, style: Style, mut out: std.bytes.Bytes) fails { Fault } {
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.refill(s.options)
+    pen.style = style
+    let t = pen.open()
+    let r = try pen.put_type(s, type, true, mut t)
+    t.clean()
+    if r is .Ok(_) { out.push_bytes(t.view()) }
+    pen.close(move t)
+    s.pen = move pen
+    if r is .Err(e) { fail e }
+}
+
+/// Print and drop, to learn whether the original would have crashed here.
+fn Pen.try_name(mut p: Pen, s: Symbol, n: u32) fails { Fault } { let t = p.open(); p.put_name(s, n, mut t)?; p.close(move t) }
+
+fn Pen.try_type(mut p: Pen, s: Symbol, i: u32) fails { Fault } { let t = p.open(); p.put_type(s, i, false, mut t)?; p.close(move t) }
+
+fn Pen.object_is_empty(mut p: Pen, s: Symbol, o: u32) -> bool fails { Fault } {
+    let t = p.open()
+    p.put_object(s, o, mut t)?
+    let empty = t.is_empty()
+    p.close(move t)
+    empty
+}

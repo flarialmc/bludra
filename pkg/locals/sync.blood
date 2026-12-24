@@ -1,0 +1,231 @@
+namespace locals
+
+// Telling the varnodes on the stack what their symbols say. Ported from syncVarnodesWithSymbols in funcdata_varnode.cc, and from
+// ActionRestructureVarnode, ActionMappedLocalSync and ActionRestrictLocal in coreaction.cc.
+
+/// `isUnmappedUnaliased`: a place outside the scope that no parameter passed to a called function can be.
+@inline
+priv fn is_out_of_reach(fd: ir.Fd, off: u64) -> bool { let l = fd.syms.local; l.max_param < l.min_param || off < l.min_param || off > l.max_param }
+
+/// Flags and type for the varnodes of one place. The type is `NONE` where there is nothing to say.
+@overflow(wrap)
+fn verdict(mut fd: ir.Fd, offset: u64, bytes: u32, with_types: bool, reach: bool) -> (u32, u32) {
+    let s = fd.syms.local_scope()
+    let at = stack_addr(fd.syms.local.space, offset)
+    let size = bytes.to_i32()
+    let e = fd.syms.find_overlap(fd.base, s, at, size)
+    if e != ir.NONE {
+        let flags = fd.syms.all_flags(fd.base, e)
+        // A small locked symbol in something bigger. The lock is not for all of it.
+        if fd.syms.entry(fd.base, e).size < size { return (flags & ~(ir.vf.TYPELOCK | ir.vf.NAMELOCK), ir.NONE) }
+        let ty = if with_types { fd.syms.sized_type(fd.base, mut fd.types, e, at, size) } else { ir.NONE }
+        return (flags, if ty != ir.NONE && fd.types.at(ty).meta == types.TYPE_UNKNOWN { ir.NONE } else { ty })
+    }
+    (unmapped(fd, offset, bytes, reach), ir.NONE)
+}
+/// The flags where there is no symbol.
+fn unmapped(fd: ir.Fd, offset: u64, bytes: u32, reach: bool) -> u32 {
+    // Everything in the scope should have one.
+    if fd.syms.owns(fd.base, fd.syms.local_scope(), stack_addr(fd.syms.local.space, offset), bytes.to_i32()) { return ir.vf.MAPPED | ir.vf.ADDRTIED }
+    if reach && is_out_of_reach(fd, offset) { ir.vf.NOLOCALALIAS } else { 0 }
+}
+
+/// `markIndirectAliasUpdate`: the op whose effect this varnode is has to be looked at again.
+priv fn note_effect(mut fd: ir.Fd, vn: u32) {
+    let def = fd.vars[vn].def
+    if def == ir.NONE || fd.ops[def].code != ir.opc.INDIRECT { return }
+    let v = fd.vars[fd.input(def, 1)]
+    if fd.space_kind(v.space) == ir.sk.IOP { fd.op_set_alias_update(v.off(fd).to_u32()) }
+}
+
+/// The bits that symbols decide. They may be set or cleared, but `addrtied` only cleared and `nolocalalias` only set, and
+/// `addrforce` goes with both.
+@inline
+fn mask_of(flags: u32) -> u32 {
+    let mask = ir.vf.MAPPED
+    if flags & ir.vf.ADDRTIED == 0 { mask |= ir.vf.ADDRTIED | ir.vf.ADDRFORCE }
+    if flags & ir.vf.NOLOCALALIAS != 0 { mask |= ir.vf.NOLOCALALIAS | ir.vf.ADDRFORCE }
+    mask
+}
+/// Make the bits of `mask` in a varnode's flags like those of `flags`. True if they were not.
+@inline
+fn settle_flags(mut fd: ir.Fd, vn: u32, flags: u32, mask: u32) -> bool {
+    // A varnode with a symbol of its own stays mapped.
+    let m = if fd.symbol(vn) != ir.NONE { mask & ~ir.vf.MAPPED } else { mask }
+    if (fd.vars[vn].get_flags() ^ flags) & m == 0 { return false }
+    if flags & m & ~fd.vars[vn].get_flags() & ir.vf.ADDRTIED != 0 { fd.set_flags(vn, ir.vf.ADDRTIED); fd.note_tied(vn) }
+    fd.set_flags(vn, flags & m)
+    fd.clear_flags(vn, ~flags & m)
+    note_effect(mut fd, vn)
+    true
+}
+
+/// `syncVarnodesWithSymbols`: true if anything changed.
+fn sync(mut fd: ir.Fd, with_types: bool, reach: bool) -> bool {
+    let changed = false
+    let it = fd.begin_loc_space(fd.syms.local.space)
+    while it != ir.NONE {
+        let first = fd.vars[it]
+        let (flags, ty) = verdict(mut fd, first.off(fd), first.size, with_types, reach)
+        let mask = mask_of(flags)
+        // All of one place and size, which come one after another.
+        while it != ir.NONE {
+            let vn = it
+            let v = fd.vars[vn]
+            if !v.has_offset_of(fd, first) || v.size != first.size { break }
+            it = fd.next_loc(it)
+            if v.is_free() { continue }
+            if settle_flags(mut fd, vn, flags, mask) { changed = true }
+            if ty != ir.NONE && fd.update_type(vn, ty) { changed = true }
+        }
+    }
+    changed
+}
+
+// ---- Switches
+
+priv fn is_constant_copy(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    v.is_constant() || (v.is_written() && fd.ops[v.def].code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant())
+}
+/// `isDelayedConstant`: a constant once rules have been at it.
+priv fn is_constant_soon(fd: ir.Fd, vn: u32) -> bool {
+    if is_constant_copy(fd, vn) { return true }
+    let v = fd.vars[vn]
+    v.is_written() && fd.ops[v.def].code == ir.opc.INT_ADD && is_constant_copy(fd, fd.input(v.def, 1)) && is_constant_copy(fd, fd.input(v.def, 0))
+}
+/// `protectSwitchPathIndirects`: when all that a switch depends on is a constant that passed through INDIRECTs, the first of them
+/// must stay, or the switch would have one case.
+priv fn protect_switch(mut fd: ir.Fd, branch: u32) {
+    let last = ir.NONE
+    let vn = fd.input(branch, 0)
+    while fd.vars[vn].is_written() {
+        let op = fd.vars[vn].def
+        let o = fd.ops[op]
+        let kind = o.get_eval_type()
+        if kind & (ir.of.BINARY | ir.of.TERNARY) != 0 {
+            if fd.num_input(op) > 1 && !is_constant_soon(fd, fd.input(op, 1)) {
+                if !is_constant_soon(fd, fd.input(op, 0)) { return }
+                vn = fd.input(op, 1)
+            } else { vn = fd.input(op, 0) }
+            continue
+        }
+        if kind & ir.of.UNARY != 0 { vn = fd.input(op, 0); continue }
+        if o.code == ir.opc.INDIRECT { last = op; vn = fd.input(op, 0); continue }
+        if o.code == ir.opc.LOAD { vn = fd.input(op, 1); continue }
+        if o.code == ir.opc.MULTIEQUAL {
+            // Perhaps the ways of one constant part and meet again. Keep the first INDIRECT that comes in here.
+            for i in 0..fd.num_input(op) {
+                let v = fd.vars[fd.input(op, i)]
+                if v.is_written() && fd.ops[v.def].code == ir.opc.INDIRECT { fd.op_set_no_indirect_collapse(v.def); break }
+            }
+        }
+        return
+    }
+    if fd.vars[vn].is_constant() && last != ir.NONE { fd.op_set_no_indirect_collapse(last) }
+}
+
+// ---- Actions
+
+/// Ghidra's ActionRestructureVarnode. `pass` counts how often it ran for this function.
+pub fn restructure_varnode(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut pass: i32) -> i32 fails { ir.Lowlevel } {
+    // What is known about pointers is not reliable at first.
+    let changed = restructure(mut fd, env, mut w, pass != 0, pass == 0)?
+    if fd.flags & ir.ff.JUMPTABLERECOVERY_ON != 0 {
+        for i in 0..fd.blocks[fd.flow].parts.len() {
+            let op = fd.last_op(fd.blocks[fd.flow].parts[i])
+            if op != ir.NONE && fd.ops[op].code == ir.opc.BRANCHIND { protect_switch(mut fd, op) }
+        }
+    }
+    pass += 1
+    if changed { 1 } else { 0 }
+}
+
+/// Ghidra's ActionMappedLocalSync: the types of the last layout go to the varnodes.
+pub fn mapped_local_sync(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.map.scan(mut fd, env, mut w.scan, false, false)
+    let changed = w.scan.sync(mut fd, true, true)
+    if w.checked && sync(mut fd, true, true) { fail bad("check of mapped_local_sync: a varnode on the stack was left out") }
+    if fd.syms.local.overlaps { fd.warning_header("Could not reconcile some variable overlaps") }
+    if changed { 1 } else { 0 }
+}
+
+/// Ghidra's ActionRestrictLocal: what is no variable. That is where arguments are passed, and where registers are saved.
+pub fn restrict_local(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    for i in 0..fd.calls.len() {
+        if !fd.calls[i].proto.input_locked() || fd.calls[i].stack_offset == ir.OFFSET_UNKNOWN { continue }
+        // Not in the original, where a call that never returns has no prototype. Compilers put its arguments over variables: nobody reads those afterwards.
+        if env.options.better.imports && fd.calls[i].proto.has(proto.NO_RETURN) { continue }
+        let base = fd.calls[i].stack_offset
+        for j in 0..fd.calls[i].proto.ins.len() {
+            let (at, size) = { let p = fd.calls[i].proto.ins[j]; (p.at, p.size) }
+            if at.space != env.arch.machine.join { pass_argument(mut fd, at.space, base, at.offset, size); continue }
+            let rec = fd.storage.joins.find(at.offset) catch { proto.Bad { why } => fail bad(why) }
+            for k in 0..rec.count.to_u64() { let p = fd.storage.joins.of(rec)[k]; pass_argument(mut fd, p.space, base, p.offset, p.size.to_i32()) }
+        }
+    }
+    // Registers that the function gives back as they were. Few inputs are copied to the stack, so look for those first.
+    let space = fd.syms.local.space
+    let saved: [u32; 8] = [ir.NONE; 8]
+    let n: u64 = 0
+    let news = false
+    for vn in fd.inputs { if fd.vars[vn].is_unaffected() { let x = saved_on(fd, vn, space); if x != 0 { if n < 8 { saved[n] = vn }; n += 1; if x == 2 { news = true } } } }
+    // Mostly an earlier run has done it all.
+    if !news { return 0 }
+    // Both are in order of address, but for a specification that says otherwise.
+    let i: u64 = 0
+    let k: u64 = 0
+    while n <= 8 && i < fd.effects.len() && k < n {
+        let x = fd.effects[i]
+        let a = ir.addr_of(x.at.addr())
+        if i > 0 && a.lt(ir.addr_of(fd.effects[i - 1].at.addr())) { break }
+        let v = fd.vars[saved[k]]
+        let b = v.at(fd)
+        if a.lt(b) || (a == b && (x.kind == proto.KILLED || x.at.size != v.size)) { i += 1; continue }
+        if a == b { unmap_saved(mut fd, saved[k], space); i += 1; continue }
+        k += 1
+    }
+    if n <= 8 && (k == n || i == fd.effects.len()) { return 0 }
+    // From the start: to unmap a place twice does nothing.
+    for i in 0..fd.effects.len() {
+        let x = fd.effects[i]
+        if x.kind == proto.KILLED { continue }
+        let vn = fd.find_input(x.at.size, ir.addr_of(x.at.addr()))
+        if vn != ir.NONE && fd.vars[vn].is_unaffected() { unmap_saved(mut fd, vn, space) }
+    }
+    0
+}
+/// There is no variable where a COPY of this varnode is.
+priv fn unmap_saved(mut fd: ir.Fd, vn: u32, space: u32) {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let o = fd.ops[fd.reader(it)]
+        it = fd.next_descend(it)
+        if o.code != ir.opc.COPY { continue }
+        let v = fd.vars[o.out]
+        if v.space == space { fd.mark_not_mapped(space, v.off(fd), v.size.to_i32(), false) }
+    }
+}
+/// Whether a COPY of this varnode is on the stack: 0 if not, 1 if all places of such COPYs are already known to hold no variable, 2 otherwise.
+@overflow(wrap)
+priv fn saved_on(fd: ir.Fd, vn: u32, space: u32) -> u32 {
+    let found: u32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let o = fd.ops[fd.reader(it)]
+        it = fd.next_descend(it)
+        if o.code != ir.opc.COPY { continue }
+        let v = fd.vars[o.out]
+        if v.space != space { continue }
+        found = 1
+        let s = fd.syms.local_scope()
+        let from = v.off(fd)
+        let last = from + v.size.to_u64() - 1
+        if last < from || fd.syms.scope(fd.base, s).ranges.meets(space, from, last) || fd.syms.find_overlap(fd.base, s, stack_addr(space, from), v.size.to_i32()) != ir.NONE { return 2 }
+    }
+    found
+}
+@overflow(wrap)
+priv fn pass_argument(mut fd: ir.Fd, space: u32, base: u64, off: u64, size: i32) {
+    if fd.space_kind(space) == ir.sk.SPACEBASE { let at = fd.wrap(space, base + off); fd.mark_not_mapped(space, at, size, true) }
+}

@@ -1,0 +1,172 @@
+namespace know
+
+// The log as a file, and the one object through which a process reads and changes what is known.
+
+/// Something could not be done. `line` is the number of the change that is wrong, from 0, or `NONE`.
+pub struct Refused { pub why: str, pub line: u64 = NONE }
+
+/// What `Desk.lock` guards.
+pub struct Inner {
+    pub base: Base
+    file: Option<std.os.Fd>
+    path: str
+    /// Bytes in the file, all of them on disk, and the last seal.
+    end: u64
+    chain: u64
+    /// Why nothing can be written any more, or "".
+    broken: str = ""
+}
+
+/// What is known, for a whole process. Its functions can be called from any thread.
+///
+///     desk.lock.with { mut i => i.base.name_at(program, address).to_vec() }
+///
+/// asks a question. Others wait meanwhile, so be short, and change nothing.
+pub linear struct Desk { pub lock: std.sync.Mutex<Inner> }
+
+/// What became of a group of changes.
+pub struct Written {
+    /// For each change the id of its record. A change that says what holds already has the id of the record that said it.
+    pub ids: Vec<u64> = []
+    /// How many records were written.
+    pub new: u64 = 0
+    /// What now holds that did not before.
+    pub moved: Vec<Moved> = []
+    /// How many of them count for nothing, because of a character that nobody sees or that acts. Only an import has such.
+    pub void: u64 = 0
+}
+
+priv fn io(e: std.sys.IoError, path: str) -> Refused { let _ = e; Refused { why: "cannot read or write $path" } }
+
+/// Open a log, or begin one. What was not finished when the machine stopped is put aside. Without `write` nothing is changed, and
+/// another process may be writing.
+pub fn Desk.open(path: str, write: bool, now: u64) -> Desk needs { std.sys.Fs } fails { Refused } {
+    let i = if write { open_inner(path, now)? } else {
+        let d = std.sys.Fs.read(path) catch { e => fail io(e, path) }
+        let s = scan(d) catch { BadLog { why } => fail Refused { why: "$path: $why" } }
+        let b = Base.new()
+        let _ = b.read(d.view_of()[0..s.good])
+        Inner { base: move b, file: .None, path: path.clone(), end: s.good, chain: s.chain, broken: "$path was opened for reading only" }
+    }
+    Desk { lock: std.sync.Mutex.new(move i) }
+}
+priv fn open_inner(path: str, now: u64) -> Inner needs { std.sys.Fs } fails { Refused } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io(e, path) }
+    let r = try prepare(fd, path, now)
+    match move r {
+        .Ok(x) => Inner { base: move x.0, file: .Some(move fd), path: path.clone(), end: x.1, chain: x.2 },
+        .Err(e) => { std.sys.Fs.close_quiet(move fd); fail Refused { why: e.why.clone() } }
+    }
+}
+/// What is in the file, where it ends, and its last seal.
+priv fn prepare(fd: std.os.Fd, path: str, now: u64) -> (Base, u64, u64) needs { std.sys.Fs } fails { Refused } {
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail Refused { why: "another process is writing $path" } }
+    let d = std.sys.Fs.read(path) catch { e => fail io(e, path) }
+    let s = scan(d) catch { BadLog { why } => fail Refused { why: "$path: $why" } }
+    if s.damaged != NONE { fail Refused { why: "$path is damaged at byte ${s.damaged}, in what was written long ago. Get a copy of it, or save what is left with `know salvage`" } }
+    if s.good < d.len() {
+        if s.good > 0 { std.sys.Fs.write_durable("$path.torn-$now", d.view_of()[s.good..], .Stable) catch { e => fail io(e, path) } }
+        std.sys.Fs.truncate(fd, s.good) catch { e => fail io(e, path) }
+    }
+    let b = Base.new()
+    let (_, bad) = b.read(d.view_of()[0..s.good])
+    if bad.len() > 0 { fail Refused { why: "$path: ${bad[0]}" } }
+    b.watch()
+    let end = s.good
+    if end == 0 {
+        put_bytes(fd, 0, std.bytes.of_str(HEAD)) catch { e => fail io(e, path) }
+        std.sys.Fs.sync(fd, .Stable) catch { e => fail io(e, path) }
+        // The name of a new file is on disk only when its folder is.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ".")) catch { _ => {} }
+        end = std.bytes.of_str(HEAD).len()
+    }
+    (move b, end, s.chain)
+}
+priv fn put_bytes(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    while n < d.len() {
+        let k = std.sys.Fs.write_at(fd, at + n, d[n..])?
+        if k == 0 { fail std.sys.io(.Invalid, "") }
+        n += k
+    }
+}
+/// Whether nothing can be written any more because the disk refused something. Opening the log again finds out what it has.
+pub fn Desk.is_broken(d: Desk) -> bool { d.lock.with { mut i => !i.broken.is_empty() } }
+
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs } {
+    let Desk { lock } = move d
+    let i = std.sync.Mutex.into_inner(move lock)
+    let Inner { file, .. } = move i
+    match move file { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+/// Write changes down as one group: all of them or, if one is refused, none. Returns when the disk has them. `now` is the time in
+/// microseconds; a clock that went back is not believed.
+pub fn Desk.write(d: Desk, changes: Vec<Change>, now: u64) -> Written needs { std.sys.Fs } fails { Refused } { d.lock.with_try { mut i => i.write(changes, now)? } }
+
+fn Inner.write(mut i: Inner, changes: Vec<Change>, now: u64) -> Written needs { std.sys.Fs } fails { Refused } {
+    if i.broken.len() > 0 { fail Refused { why: i.broken.clone() } }
+    let w = Written {}
+    let time = std.num.max(now, i.base.latest + 1)
+    let out = std.bytes.Bytes.new()
+    for k in 0..changes.len() {
+        check_words(i.base, changes[k]) catch { Refused { why, .. } => fail Refused { why: why.clone(), line: k } }
+        let said = i.base.said(changes[k])
+        if said != NO { w.ids.push(i.base.record(said).id); continue }
+        w.ids.push(put_change(mut out, changes[k], time))
+        w.new += 1
+        time += 1
+    }
+    if w.new > 0 { i.append(mut out, w.new)?; w.moved = i.base.take_moved() }
+    move w
+}
+/// Put lines on disk and then into the base.
+priv fn Inner.append(mut i: Inner, mut out: std.bytes.Bytes, n: u64) needs { std.sys.Fs } fails { Refused } {
+    let size = out.len()
+    let chain = put_seal(mut out, 0, n, i.chain)
+    let .Some(fd) = i.file else { fail Refused { why: "${i.path} is not open" } }
+    if (try put_bytes(fd, i.end, out)).is_err() {
+        let gone = (try std.sys.Fs.truncate(fd, i.end)).is_ok()
+        if !gone { i.broken = "an earlier write to ${i.path} failed and could not be taken back. Open it again" }
+        fail Refused { why: "cannot write to ${i.path}. Is the disk full?" }
+    }
+    if (try std.sys.Fs.sync(fd, .Stable)).is_err() {
+        // Nobody knows what the disk has now. Reading the file again is the only way to find out.
+        i.broken = "the disk refused to keep what was written to ${i.path}. Open it again"
+        fail Refused { why: i.broken.clone() }
+    }
+    i.end += out.len()
+    i.chain = chain
+    let at: u64 = 0
+    while line_at(out, at) is .Some(e) { if at < size { let _ = try i.base.add(out.view_of()[at..e]) }; at = e + 1 }
+    i.base.settle()
+}
+
+/// Take the records of an exported file or of another log, as they are, with their own time and author. Those that are there already
+/// are passed over. Nothing is taken if a line is damaged.
+pub fn Desk.import(d: Desk, text: [u8]) -> Written needs { std.sys.Fs } fails { Refused } { d.lock.with_try { mut i => i.import(text)? } }
+priv fn Inner.import(mut i: Inner, text: [u8]) -> Written needs { std.sys.Fs } fails { Refused } {
+    if i.broken.len() > 0 { fail Refused { why: i.broken.clone() } }
+    let out = std.bytes.Bytes.new()
+    let w = Written {}
+    let seen: Set<u64> = Set.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        let e = std.bytes.find_byte(text, at, text.len(), '\n')
+        // Git and editors on Windows may have added carriage returns.
+        let to = if e > at && text[e - 1] == '\r' { e - 1 } else { e }
+        n += 1
+        if is_record_line(text[at..to]) {
+            let r = read_record(text[at..to]) catch { BadRecord { why } => fail Refused { why: why.clone(), line: n - 1 } }
+            if r.time == 0 { fail Refused { why: "this was derived from a program, and nobody has said it", line: n - 1 } }
+            let had = i.base.by_id(r.id)
+            if had != NO && !same(i.base.line(had), text[at..to]) { fail Refused { why: "two records have the same id", line: n - 1 } }
+            if had == NO && seen.insert(r.id) { out.push_bytes(text[at..to]); out.push_byte('\n'); w.ids.push(r.id); w.new += 1 }
+        }
+        at = e + 1
+    }
+    if w.new > 0 { i.append(mut out, w.new)?; w.moved = i.base.take_moved() }
+    for id in w.ids { if i.base.is_void(i.base.by_id(id)) { w.void += 1 } }
+    move w
+}

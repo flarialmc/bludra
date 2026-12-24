@@ -1,0 +1,214 @@
+namespace flow
+
+// All of a function's raw p-code, and basic blocks from it. Ported from flow.cc and `followFlow`, `truncatedFlow`.
+
+/// `RAW_MARK` in `Raw.flags` while edges of a switch are collected: this op is already a target.
+priv const TARGETED: u32 = ir.of.MARKER
+
+/// Everything that can be reached from the function's first instruction. `generateOps`.
+fn Flow.follow<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) fails { ir.Lowlevel } {
+    f.flags &= ~(UNIMPLEMENTED_PRESENT | BADDATA_PRESENT | OUTOFBOUNDS_PRESENT)
+    f.addrs.push(fd.addr)
+    while f.addrs.len() > 0 { f.fall(mut fd, env, mut w.tools)? }
+    if f.injects.len() > 0 { f.replace_all(mut fd, env, mut w, mut s)? }
+    if f.tables.is_empty() && fd.jumps.is_empty() { f.contained_calls(mut fd, env)?; if f.injects.is_empty() { return } }
+    let later: Vec<u32> = []
+    loop {
+        while f.tables.len() > 0 {
+            let found = std.mem.take(mut w.jump.found)
+            f.recover_tables(mut fd, env, mut w, mut s, mut found, mut later)?
+            f.tables.clear()
+            for j in found {
+                if j == ir.NONE { continue }
+                let from = f.op_at(fd.jumps[j].op)
+                for i in 0..fd.jumps[j].addresses.len() { let to = fd.jumps[j].addresses[i]; f.new_address(mut fd, env, from, to)? }
+                while f.addrs.len() > 0 { f.fall(mut fd, env, mut w.tools)? }
+            }
+            w.jump.found = move found
+        }
+        f.contained_calls(mut fd, env)?
+        for j in 0..fd.jumps.len() { if check_for_multistage(mut fd, j) { f.tables.push(fd.jumps[j].op) } }
+        for op in later { f.tables.push(op) }
+        later.clear()
+        if f.injects.len() > 0 { f.replace_all(mut fd, env, mut w, mut s)? }
+        if f.tables.is_empty() { return }
+    }
+}
+/// `getSize`.
+fn Flow.size(f: Flow) -> u32 { f.high.offset.wrapping_sub(f.low.offset).to_u32() }
+
+/// Halts for addresses that have no p-code: `fillinBranchStubs`.
+priv fn Flow.fill_stubs(mut f: Flow, fd: ir.Fd) fails { ir.Lowlevel } {
+    for i in 0..f.addrs.len() {
+        let a = f.addrs[i]
+        if f.seen_at(a) != ir.NONE { let op = f.target(fd, a)?; f.mark_block(op) } else { f.unprocessed.push(a) }
+    }
+    if f.unprocessed.is_empty() { return }
+    f.unprocessed.sort_by { a, b => if a.lt(b) { .Less } else { if b.lt(a) { .Greater } else { .Equal } } }
+    let last: Option<ir.Addr> = .None
+    for i in 0..f.unprocessed.len() {
+        let a = f.unprocessed[i]
+        if last == .Some(a) { continue }
+        last = .Some(a)
+        let op = f.halt(a, ir.of.MISSING)
+        f.raw.flags[op] |= ir.of.STARTBASIC | ir.of.STARTMARK
+        f.raw.runs.push((a.offset, op))
+    }
+}
+@inline
+priv fn Flow.edge(mut f: Flow, from: u32, to: u32, ends: bool) { if !ends || !f.starts_block(to) { f.crossed = true }; f.edges.push((from, to)) }
+/// `collectEdges`, as pairs of ops.
+fn Flow.collect_edges(mut f: Flow, fd: ir.Fd) fails { ir.Lowlevel } {
+    f.edges.clear()
+    let op = f.raw.first()
+    while op != ir.NONE {
+        let next = f.raw.next(op)
+        let code = f.code(op)
+        // Only the last op of a block has edges.
+        let ends = next == ir.NONE || f.starts_block(next)
+        if !ends && (code > num.BRANCHIND || code < num.BRANCH) { op = next; continue }
+        match code {
+            num.BRANCH => { let t = f.branch_target(fd, op)?; f.edge(op, t, ends) }
+            num.CBRANCH => {
+                let t = f.fall_through(fd, op)?
+                if t == ir.NONE { fail low("the original crashes: a branch that cannot fall through") }
+                f.edge(op, t, ends)
+                t = f.branch_target(fd, op)?
+                f.edge(op, t, ends)
+            }
+            num.BRANCHIND => {
+                let j = find_jump(fd, f.op_at(op))
+                if j != ir.NONE {
+                    let from = f.edges.len()
+                    for i in 0..fd.jumps[j].addresses.len() {
+                        let t = f.target(fd, fd.jumps[j].addresses[i])?
+                        if (f.raw.flags[t] & TARGETED) != 0 { continue }
+                        f.raw.flags[t] |= TARGETED
+                        f.edge(op, t, ends)
+                    }
+                    for i in from..f.edges.len() { let t = f.edges[i].1; f.raw.flags[t] &= ~TARGETED }
+                }
+            }
+            num.RETURN => {}
+            _ => {
+                let t = f.fall_through(fd, op)?
+                if t == ir.NONE { fail low("the original crashes: an instruction that was never read") }
+                f.edge(op, t, ends)
+            }
+        }
+        op = next
+    }
+}
+/// Technique 5, with the judge if that is asked for.
+priv fn Flow.leave_out(mut f: Flow, env: ir.Env, mut w: Work) {
+    // For the last: a temporary goes from the entry to every handler.
+    if f.crossed || env.arch.splits.len() > 0 || w.throws.on { w.lean_work.spaces = 0; return }
+    if !w.check { if w.long_way || !f.drop_by_form(env, mut w.lean_work, mut w.form_work, w.tools.lifters) { f.drop_unread(env, mut w.lean_work) }; return }
+    let order: Vec<u32> = []
+    let op = f.raw.first()
+    while op != ir.NONE { order.push(op); op = f.raw.next(op) }
+    f.drop_compared(env, mut w.lean_work, mut w.form_work, w.tools.lifters, mut w.unlike)
+    f.judge(env, w.lean_work, order, mut w.verdict)
+}
+/// Whether two instructions share a byte: then an immediate of one can be code of the other. `reinterpreted` notices only some of these.
+priv fn Flow.has_overlaps(f: Flow) -> bool {
+    let list: Vec<(u64, u32)> = []
+    for x in f.seen { if x.size != 0 { list.push((x.at, x.size)) } }
+    list.sort_unstable()
+    for i in 1..list.len() { if list[i - 1].0 + list[i - 1].1.to_u64() > list[i].0 { return true } }
+    false
+}
+/// Basic blocks for the raw p-code, in an empty `fd`: the ops, their varnodes and the edges. `generateBlocks`.
+fn Flow.build(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    if fd.is_recorded() && f.has_overlaps() { fd.forbid_templates() }
+    f.fill_stubs(fd)?
+    f.collect_edges(fd)?
+    if f.ends.on { f.resolve_registers(mut fd, env) }
+    if w.lean { f.leave_out(env, mut w); fd.missing = w.lean_work.spaces }
+    w.raw.long_way = w.long_way
+    fd.take_raw(mut f.raw, w.lean, mut w.raw)?
+    if w.lean {
+        for i in 0..fd.calls.len() { fd.calls[i].op = w.raw.to[fd.calls[i].op] }
+        for i in 0..fd.jumps.len() { if fd.jumps[i].op != ir.NONE { fd.jumps[i].op = w.raw.to[fd.jumps[i].op] } }
+        for e in f.edges { fd.add_edge(fd.ops[w.raw.to[e.0]].block, fd.ops[w.raw.to[e.1]].block) }
+    } else { for e in f.edges { fd.add_edge(fd.ops[e.0].block, fd.ops[e.1].block) } }
+    set_front(mut fd)
+    if (f.flags & POSSIBLE_UNREACHABLE) != 0 { let _ = fd.remove_unreachable_blocks(false, true)? }
+}
+/// The start block, with an empty one before it if something jumps back to it.
+fn set_front(mut fd: ir.Fd) {
+    let graph = fd.flow
+    if fd.blocks[graph].parts.len() > 0 {
+        let first = fd.blocks[graph].parts[0]
+        fd.set_start_block(graph, first)
+        if fd.blocks[first].size_in() != 0 {
+            let front = fd.new_block_basic(graph)
+            fd.add_edge(front, first)
+            fd.set_start_block(graph, front)
+            fd.set_basic_block_range(front, fd.addr, fd.addr)
+        }
+    }
+}
+
+// ---- A partial function
+
+/// Fill `to`, a new function, with what is known of `fd` so far, and make blocks of it. `truncatedFlow`.
+fn Flow.build_partial(mut f: Flow, fd: ir.Fd, mut part: Flow, mut to: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    part.start(to, f.flags & POSSIBLE_UNREACHABLE, f.max)
+    part.first = f.first
+    part.last = f.last
+    // Ops keep their numbers, varnodes get new ones in the order of the list.
+    for i in 0..f.raw.at.len() {
+        part.raw.code.ops.push(sleigh.Op { first: 0, ..f.raw.code.ops[i] })
+        part.raw.at.push(f.raw.at[i])
+        part.raw.flags.push(f.raw.flags[i] & (ir.RAW_GONE | ir.of.STARTMARK | ir.of.STARTBASIC | ir.of.BOOLEAN_FLIP))
+    }
+    for r in f.raw.runs { part.raw.runs.push(r) }
+    for l in f.raw.links { part.raw.links.push(l) }
+    part.raw.ends = f.raw.ends
+    for x in f.extras { part.extras.push(x) }
+    let op = f.raw.first()
+    while op != ir.NONE {
+        let o = f.raw.code.ops[op]
+        part.raw.code.ops[op].first = part.raw.code.vars.len().to_u32()
+        if o.outs != 0 { part.raw.code.vars.push(f.raw.code.vars[o.first]) }
+        for i in 0..o.ins.to_u32() { part.raw.code.vars.push(f.arg(op, i)) }
+        let k = ir.raw_list(o.code)
+        if k != 4 { part.raw.lists[k].push(op) }
+        op = f.raw.next(op)
+    }
+    let copied = part.raw.code.vars.len().to_u32()
+    if copied > 0 { part.raw.copied.push((0, copied)) }
+    for i in 0..fd.calls.len() {
+        let c = to.spare_call()
+        let x = fd.calls[i].op
+        c.op = x
+        copy_call(mut c, fd.calls[i], f.code(x) == num.CALL)
+        to.calls.push(move c)
+        if to.space_kind(f.arg(x, 0).space) == ir.sk.FSPEC {
+            // The copy that named the old call is gone at once.
+            part.name_call(to, x, i.to_u32())
+            let _ = try part.raw.orphans.pop()
+        }
+    }
+    for i in 0..fd.jumps.len() {
+        let x = fd.jumps[i].op
+        if x == ir.NONE { continue }
+        if f.gone(x) { fail low("Could not trace jumptable across partial clone") }
+        let j = to.spare_jump()
+        j.copy_partly(fd.jumps[i])
+        j.op = x
+        j.addr = f.op_at(x)
+        to.jumps.push(move j)
+    }
+    for a in f.unprocessed { part.unprocessed.push(a) }
+    for a in f.addrs { part.addrs.push(a) }
+    // Where instructions are is the same for both.
+    std.mem.swap(mut part.seen, mut f.seen)
+    std.mem.swap(mut part.places, mut f.places)
+    let r = try part.build(mut to, env, mut w)
+    std.mem.swap(mut part.seen, mut f.seen)
+    std.mem.swap(mut part.places, mut f.places)
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    to.flags |= ir.ff.BLOCKS_GENERATED
+}

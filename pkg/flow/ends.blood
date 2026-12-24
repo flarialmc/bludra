@@ -1,0 +1,444 @@
+namespace flow
+
+// Where functions start and end, and where guarded calls go: improvements 1 and 2 of docs/QUALITY.md. Not Ghidra's. Each part has
+// its switch in `ir.Options.better`, and `ir.Env.facts` says what is known of the program.
+//
+// - A call or jump through the dispatch stub of Control Flow Guard, which is only `jmp rax`, becomes one of `rax`. The stub that only
+//   returns, and the stack probe, change nothing: their calls go away with the return address that they push.
+// - A jump to the start of another function becomes a call and a return. The exception table proves that it is one: the target unwinds
+//   as a function of its own, or has no unwind data, and then the stack pointer must be where a caller's return address is.
+// - Nothing follows a call of a function that is proven never to return. Where only a trap or the end of the function stands behind a
+//   call, the compiler took it for one that does not return; the C then says so in a comment.
+
+/// What a function's flow needs of all this. Filled by `Flow.expect`.
+struct Ends {
+    /// Any of it is on.
+    on: bool = false
+    better: ir.Better = ir.Better {}
+    at: u64 = 0
+    /// The function's own code, from and to, without parts that lie elsewhere. Both 0 if it is not known.
+    first: u64 = 0
+    end: u64 = 0
+    /// `ir.fact` bits of the function.
+    facts: u8 = 0
+    /// Calls taken not to return because a trap follows, with the address behind the call.
+    doubts: Vec<Doubt> = []
+    /// Indirect calls through a register, and a list of the edges by where they lead: scratch.
+    through: Vec<u32> = []
+    into: Vec<(u32, u32)> = []
+    /// `Work.strict`, and the function as a position in `Facts.starts`, or `NONE`.
+    strict: bool = false
+    own: u32 = ir.NONE
+    /// For tables.blood: `into` has the edges of what was read so far.
+    edged: bool = false
+    walk: Vec<u32> = []
+    been: Vec<u32> = []
+}
+@derive(Copy)
+struct Doubt { halt: u32, next: u64 }
+
+/// Called by `Flow.start`: a `Flow` serves one function after another, and partial ones, which need nothing of this.
+fn Ends.forget(mut e: Ends) {
+    e.on = false
+    e.better = ir.Better {}
+    e.doubts.clear()
+    e.through.clear()
+}
+/// Called after `Flow.start`, for the function at `at`.
+fn Flow.expect(mut f: Flow, env: ir.Env, at: ir.Addr) {
+    let b = env.options.better
+    f.ends.better = b
+    f.ends.on = b.guarded_calls || b.tail_calls || b.no_return || b.stack_probe || b.outlined
+    f.ends.first = 0
+    f.ends.end = 0
+    f.ends.facts = 0
+    f.ends.doubts.clear()
+    f.ends.at = at.offset
+    if !f.ends.on || at.space != env.arch.machine.code { f.ends.on = false; return }
+    let k = env.facts.function_at(at.offset)
+    if k == ir.NONE { return }
+    f.ends.first = at.offset
+    f.ends.end = at.offset + env.facts.sizes[k].to_u64()
+    f.ends.facts = env.facts.facts[k]
+}
+@inline
+priv fn is_one_of(v: [u64; 4], at: u64) -> bool { at != 0 && (at == v[0] || at == v[1] || at == v[2] || at == v[3]) }
+/// The variable that holds the target of guarded calls.
+priv fn target(env: ir.Env) -> sleigh.Var { let t = env.facts.target; sleigh.Var { offset: t.offset, space: t.space, size: t.size } }
+
+/// The cell that an indirect call or jump reads its target from, as a position in `code.vars`, or `NONE`. A call copies it into a
+/// temporary before it pushes the return address.
+priv fn Flow.cell(f: Flow, op: u32) -> u32 {
+    let v = f.arg(op, 0)
+    if v.space == f.raw.space { return f.raw.first_input(op) }
+    let at = f.raw.at[op]
+    let i = op
+    while i > 0 && f.raw.at[i - 1] == at {
+        i -= 1
+        let o = f.raw.code.ops[i]
+        if o.outs == 0 || f.gone(i) { continue }
+        let w = f.raw.code.vars[o.first]
+        if w.space != v.space || w.offset != v.offset { continue }
+        if o.code != num.COPY || f.arg(i, 0).space != f.raw.space { return ir.NONE }
+        return f.raw.first_input(i)
+    }
+    ir.NONE
+}
+/// All ops of the instruction that `op` belongs to go away, and with them the instruction as a place to jump to.
+priv fn Flow.forget_instruction(mut f: Flow, op: u32) {
+    let at = f.raw.at[op]
+    let i = op
+    while i > 0 && f.raw.at[i - 1] == at { i -= 1 }
+    while i < f.raw.at.len() && f.raw.at[i] == at { if !f.gone(i) { f.destroy(i) }; i += 1 }
+    let k = f.places.get(at)
+    if k != ir.NONE { f.seen[k].op = ir.NONE }
+}
+/// Bytes of code times bytes of stack up to which `stack_probe` does something. Once the frame is known, each call may change each
+/// variable in it, and Ghidra's way to say so needs up to ten GB for the largest: 29 of 550 functions in Bedrock are over this.
+priv const PROBED: u64 = 500_000_000
+/// The size of the function times the size of the frame that the probe called at `op` is asked for, `mov eax, size` right before it.
+/// 0 where the size is not to be seen.
+priv fn Flow.probed(f: Flow, env: ir.Env, op: u32) -> u64 {
+    let b = env.memory.bytes(ir.Addr { space: f.raw.space, offset: f.raw.at[op].wrapping_sub(5) }, 5)
+    if b.len() < 5 || b[0] != 0xb8 { return 0 }
+    let frame = b[1].to_u64() | b[2].to_u64() << 8 | b[3].to_u64() << 16 | b[4].to_u64() << 24
+    frame * (f.ends.end - f.ends.first)
+}
+/// A RETURN behind an op of the same instruction.
+priv fn Flow.return_after(mut f: Flow, op: u32) {
+    let r = f.new_op(num.RETURN, f.raw.at[op], sleigh.Var { offset: 0, space: 0, size: 1 })
+    f.raw.move_after(r, r, op)
+}
+
+/// A jump becomes a RETURN.
+priv fn Flow.only_returns(mut f: Flow, op: u32) { f.raw.set_first_input(op, sleigh.Var { offset: 0, space: 0, size: 1 }); f.set_code(op, num.RETURN) }
+
+/// What became of an op that `Flow.look` came to. After `Changed` and `Same` it is looked at with the opcode it has now.
+@derive(Copy, Eq)
+enum Turn {
+    /// Nothing: go on as Ghidra does.
+    Same,
+    /// It has another opcode now. Look at it again.
+    Changed,
+    /// The whole instruction is gone.
+    Gone,
+}
+/// An op of `look` that jumps or calls.
+@inline(never)
+fn Flow.turn(mut f: Flow, env: ir.Env, op: u32) -> Turn {
+    let b = f.ends.better
+    match f.code(op) {
+        num.CALL => {
+            let v = f.arg(op, 0)
+            if v.space != f.raw.space { return .Same }
+            if b.guarded_calls {
+                if is_one_of(env.facts.dispatch, v.offset) { f.raw.set_first_input(op, target(env)); f.set_code(op, num.CALLIND); return .Changed }
+                if is_one_of(env.facts.check, v.offset) { f.forget_instruction(op); return .Gone }
+            }
+            if b.stack_probe && ir.has_address(env.facts.probes, v.offset) && f.probed(env, op) <= PROBED { f.forget_instruction(op); return .Gone }
+            .Same
+        }
+        num.CALLIND => {
+            if !b.guarded_calls { return .Same }
+            let k = f.cell(op)
+            if k == ir.NONE { if env.facts.dispatch[0] != 0 && f.arg(op, 0).space != env.facts.target.space { f.ends.through.push(op) }; return .Same }
+            let at = f.raw.code.vars[k].offset
+            if is_one_of(env.facts.check, at) { f.forget_instruction(op); return .Gone }
+            // In place, so that the copy into the temporary now reads the register.
+            if is_one_of(env.facts.dispatch, at) { f.raw.code.vars[k] = target(env) }
+            .Same
+        }
+        num.BRANCHIND => {
+            let k = f.cell(op)
+            // A piece that clang took out of functions is straight, so it has no table: whoever calls it has said where to go.
+            if k == ir.NONE && b.tail_calls && env.facts.words && (f.ends.facts & ir.fact.OUTLINED != 0 || f.loads_target(env, op)) {
+                f.set_code(op, num.CALLIND)
+                f.return_after(op)
+                return .Changed
+            }
+            if k == ir.NONE {
+                // `jmp rdx`, where RDX has just been loaded from the cell. That no other way leads in between is looked at later.
+                if !b.guarded_calls || !f.just_loaded(env, op) { return .Same }
+                f.set_code(op, num.CALLIND)
+                f.return_after(op)
+                f.ends.through.push(op)
+                return .Changed
+            }
+            if b.guarded_calls && b.tail_calls && is_one_of(env.facts.check, f.raw.code.vars[k].offset) { f.only_returns(op); return .Changed }
+            let guarded = is_one_of(env.facts.dispatch, f.raw.code.vars[k].offset)
+            // One cell has one target, so this is no switch.
+            if !(guarded && b.guarded_calls) && !b.tail_calls { return .Same }
+            if guarded && b.guarded_calls { f.raw.code.vars[k] = target(env) }
+            f.set_code(op, num.CALLIND)
+            f.return_after(op)
+            .Changed
+        }
+        num.BRANCH | num.CBRANCH => {
+            let v = f.arg(op, 0)
+            if v.space != f.raw.space { return .Same }
+            let dispatch = b.guarded_calls && f.code(op) == num.BRANCH && is_one_of(env.facts.dispatch, v.offset)
+            if dispatch {
+                f.raw.set_first_input(op, target(env))
+                f.set_code(op, num.CALLIND)
+                f.return_after(op)
+                return .Changed
+            }
+            if !b.tail_calls || !f.leaves_for_function(env, v.offset) { return .Same }
+            // The stub that checks a target is a RET, and linkers let whoever wants one jump there. As a call it would go, and with it the condition and the return.
+            let returns = b.guarded_calls && is_one_of(env.facts.check, v.offset)
+            if f.code(op) == num.BRANCH {
+                if returns { f.only_returns(op); return .Changed }
+                f.set_code(op, num.CALL)
+                f.return_after(op)
+                return .Changed
+            }
+            // The condition is turned round and leads to the next instruction, over the call.
+            let at = f.raw.at[op]
+            if returns { f.return_after(op) } else {
+                let call = f.new_op(num.CALL, at, sleigh.Var { offset: v.offset, space: v.space, size: ir.CODE_REF | 1 })
+                f.raw.move_after(call, call, op)
+                f.return_after(call)
+            }
+            f.raw.flags[op] ^= ir.of.BOOLEAN_FLIP
+            f.raw.set_first_input(op, sleigh.Var { offset: BEYOND, space: 0, size: 4 })
+            .Same
+        }
+        _ => .Same,
+    }
+}
+/// The import that an indirect call goes to straight through its slot, or an invalid address.
+fn Flow.import_at(f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32) -> ir.Addr {
+    let c = f.cell(op)
+    if c == ir.NONE { return ir.Addr {} }
+    let at = ir.Addr { space: f.raw.space, offset: f.raw.code.vars[c].offset.wrapping_add(ir.OUTSIDE) }
+    if env.function_at(at) == ir.NONE { return ir.Addr {} }
+    if fd.asked.on { fd.asked.note_place(symbols.ask.EXTERNAL, at.space, at.offset - ir.OUTSIDE, at.offset - ir.OUTSIDE) }
+    at
+}
+/// ARM64: whether `br x8` goes to what `ldr x8,[x9,#0x10]` has read just before, as a call of a virtual function does. A table of jumps is read with an index.
+priv fn Flow.loads_target(f: Flow, env: ir.Env, op: u32) -> bool {
+    let at = f.raw.at[op]
+    let w = f.word_at(env, at)
+    // BR alone, not RET.
+    if w & 0xffff_fc1f != 0xd61f_0000 { return false }
+    let r = (w >> 5) & 31
+    for i in 1..9u64 {
+        let v = f.word_at(env, at.wrapping_sub(4 * i))
+        // Before a branch or a call anything can have happened.
+        if v & 0x1c00_0000 == 0x1400_0000 || v == 0 { return false }
+        if v & 31 != r { continue }
+        // LDR with a number, also one that is no multiple of 8. What only stores or compares this register does not set it.
+        if v & 0xffc0_0000 == 0xf940_0000 || v & 0xffe0_0c00 == 0xf840_0000 { return true }
+        if v & 0x3b40_0000 == 0x3900_0000 { continue }
+        return false
+    }
+    false
+}
+priv fn Flow.word_at(f: Flow, env: ir.Env, at: u64) -> u32 { let b = env.memory.bytes(ir.Addr { space: f.raw.space, offset: at }, 4); if b.len() < 4 { 0 } else { std.bytes.load_u32_le(b, 0) } }
+/// Whether the instructions right before `op`, one behind the other, load the register that it goes to from the cell of the stub.
+priv fn Flow.just_loaded(f: Flow, env: ir.Env, op: u32) -> bool {
+    let v = f.arg(op, 0)
+    if v.space != env.facts.target.space || v.size != 8 || env.facts.dispatch[0] == 0 { return false }
+    let i = op
+    for n in 0..64u32 {
+        let _ = n
+        if i == 0 || f.starts_block(i) || f.gone(i) { return false }
+        i -= 1
+        let o = f.raw.code.ops[i]
+        if o.code >= num.BRANCH && o.code <= num.RETURN { return false }
+        if o.outs == 0 { continue }
+        let t = f.raw.code.vars[o.first]
+        if t.space != v.space || t.offset >= v.offset + 8 || v.offset >= t.offset + t.size.to_u64() { continue }
+        let from = f.arg(i, 0)
+        return o.code == num.COPY && t == v && from.space == f.raw.space && is_one_of(env.facts.dispatch, from.offset)
+    }
+    false
+}
+/// How far a branch inside an instruction has to go to lead out of it: more ops than any function has.
+priv const BEYOND: u64 = 0x4000_0000
+
+/// Whether an address is the start of another function and not a part of this one.
+priv fn Flow.leaves_for_function(f: Flow, env: ir.Env, to: u64) -> bool {
+    if to >= f.ends.first && to < f.ends.end || to == f.ends.at { return false }
+    let k = env.facts.function_at(to)
+    k != ir.NONE && is_function(env.facts.facts[k])
+}
+priv fn is_function(facts: u8) -> bool { facts & ir.fact.INNER == 0 }
+
+/// A claim that the called function never returns, which the code contradicts, does not end flow here, unless a person has made it. The C says so in any case.
+@inline(never)
+fn Flow.weigh_claim(f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, call: u32) {
+    if fd.calls[call].entry.is_invalid() || !fd.calls[call].proto.has(proto.NO_RETURN) { return }
+    let k = env.facts.denied_at(fd.calls[call].entry.offset & (ir.OUTSIDE - 1))
+    if k == ir.NONE { return }
+    let x: ir.Denied = env.facts.denied[k]
+    if !x.kept { fd.calls[call].proto.flags &= ~proto.NO_RETURN }
+    fd.warning(x.remark(), f.op_at(op))
+}
+/// Called when a call has its entry in `fd.calls`, before Ghidra's own look at whether it returns. A proof makes it a call that does
+/// not, also if a handler can go on behind it: with `try_blocks` that is a way of its own. A trap behind it ends the block as well, but `settle_doubts` looks at that again.
+@inline(never)
+fn Flow.judge_call(mut f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, call: u32) {
+    if f.ends.better.outlined && fd.calls[call].known {
+        let i = env.facts.function_at(fd.calls[call].entry.offset)
+        if i != ir.NONE && env.facts.facts[i] & ir.fact.OUTLINED != 0 { fd.calls[call].proto.flags |= proto.IS_INLINE; return }
+    }
+    if !f.ends.better.no_return || fd.calls[call].proto.has(proto.NO_RETURN) { return }
+    let k = f.around(f.raw.at[op])
+    if k == ir.NONE { return }
+    let next = f.seen[k].at + f.seen[k].size.to_u64()
+    let to = fd.calls[call].entry.offset
+    if fd.calls[call].entry.is_invalid() {
+        let c = f.cell(op)
+        to = if c == ir.NONE { 0 } else { f.raw.code.vars[c].offset }
+    }
+    let trap = next == f.code_end(env, next - 1) || f.is_trap(env, next) || f.is_nop(env, next) && f.is_trap(env, next + 1)
+    // An import that was found in an earlier run stands `OUTSIDE`; what is known is known of its cell.
+    if to >= ir.OUTSIDE && !ir.has_address(env.facts.dead, to) { to -= ir.OUTSIDE }
+    if to != 0 && ir.has_address(env.facts.dead, to) && (trap || f.ends.facts & ir.fact.RESUMED == 0 || f.ends.better.try_blocks) { fd.calls[call].proto.flags |= proto.NO_RETURN; return }
+    // A jump that became a call has a RETURN behind it already.
+    let r = f.raw.next(op)
+    if !trap || r != ir.NONE && f.raw.at[r] == f.raw.at[op] { return }
+    let h = f.halt(f.op_at(op), ir.of.NORETURN)
+    f.raw.move_after(h, h, op)
+    f.ends.doubts.push(Doubt { halt: h, next })
+}
+/// Where the stretch of this function's code ends that has an address: the function itself, or a part of it elsewhere. 0 if unknown.
+priv fn Flow.code_end(f: Flow, env: ir.Env, at: u64) -> u64 {
+    if at >= f.ends.first && at < f.ends.end { return f.ends.end }
+    let v: [(u64, u64)] = env.facts.parts
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid].0 <= at { lo = mid + 1 } else { hi = mid } }
+    if lo > 0 && at < v[lo - 1].1 { v[lo - 1].1 } else { 0 }
+}
+priv fn Flow.is_trap(f: Flow, env: ir.Env, at: u64) -> bool {
+    // BRK, UDF.
+    if env.facts.words { let w = f.word_at(env, at); return w & 0xffe0_001f == 0xd420_0000 || w >> 16 == 0 }
+    let b = env.memory.bytes(ir.Addr { space: f.raw.space, offset: at }, 1)
+    b.len() == 1 && b[0] == 0xcc
+}
+/// Compilers put a NOP behind a call that ends a block of exception handling.
+priv fn Flow.is_nop(f: Flow, env: ir.Env, at: u64) -> bool {
+    if env.facts.words { return false }
+    let b = env.memory.bytes(ir.Addr { space: f.raw.space, offset: at }, 1)
+    b.len() == 1 && b[0] == 0x90
+}
+/// A trap behind a call can also be a breakpoint that somebody wrote there, with more code behind it. If nothing else leads to that
+/// code, flow has to go on through the trap: then the result is true, and `Flow.follow` has more to do. Otherwise the C gets a comment.
+fn Flow.settle_doubts(mut f: Flow, mut fd: ir.Fd, env: ir.Env) -> bool fails { ir.Lowlevel } {
+    let more = false
+    let doubts = std.mem.take(mut f.ends.doubts)
+    for d in doubts {
+        let end = f.code_end(env, d.next - 1)
+        let at = d.next
+        if f.is_nop(env, at) && f.is_trap(env, at + 1) { at += 1 }
+        while at != end && f.is_trap(env, at) { at += 1 }
+        if at == end || f.seen_at(ir.Addr { space: f.raw.space, offset: at }) != ir.NONE || env.facts.function_at(at) != ir.NONE {
+            fd.warning("Taken not to return: only a trap follows this call", f.op_at(d.halt))
+            continue
+        }
+        let call = f.op_at(d.halt)
+        f.destroy(d.halt)
+        f.new_address(mut fd, env, call, ir.Addr { space: f.raw.space, offset: d.next })?
+        more = true
+    }
+    doubts.clear()
+    f.ends.doubts = move doubts
+    more
+}
+/// `follow` again, after more addresses were found. What was present in the first round still is.
+fn Flow.go_on<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) fails { ir.Lowlevel } {
+    let had = f.flags & (UNIMPLEMENTED_PRESENT | BADDATA_PRESENT | OUTOFBOUNDS_PRESENT)
+    f.follow(mut fd, env, mut w, mut s)?
+    f.flags |= had
+}
+
+/// Calls through a register that holds the guard pointer: compilers load it once for several calls. On every way back from the call the
+/// last thing that wrote the register has to be a load of the cell. Called when `f.edges` is complete.
+fn Flow.resolve_registers(mut f: Flow, mut fd: ir.Fd, env: ir.Env) {
+    if f.ends.through.is_empty() { return }
+    let calls = std.mem.take(mut f.ends.through)
+    f.ends.into.clear()
+    for op in calls {
+        if f.gone(op) { continue }
+        let v = f.arg(op, 0)
+        if v.space == env.facts.target.space {
+            // A jump that became a call.
+            if f.holds_guard(env, v, op) { let k = f.raw.first_input(op); f.raw.code.vars[k] = target(env) } else { fd.warning("The target of this jump is not known on every way to it", f.op_at(op)) }
+            continue
+        }
+        // The copy into the temporary that the call reads.
+        let i = op
+        let at = f.raw.at[op]
+        while i > 0 && f.raw.at[i - 1] == at {
+            i -= 1
+            let o = f.raw.code.ops[i]
+            if o.outs == 0 || f.gone(i) { continue }
+            let t = f.raw.code.vars[o.first]
+            if t.space != v.space || t.offset != v.offset { continue }
+            let from = f.arg(i, 0)
+            if o.code == num.COPY && from.space == env.facts.target.space && f.holds_guard(env, from, i) { let k = f.raw.first_input(i); f.raw.code.vars[k] = target(env) }
+            break
+        }
+    }
+    calls.clear()
+    f.ends.through = move calls
+}
+/// Whether the register `v` holds the address of the dispatch stub just before `op`.
+priv fn Flow.holds_guard(mut f: Flow, env: ir.Env, v: sleigh.Var, op: u32) -> bool {
+    f.ends.walk.clear()
+    f.ends.been.clear()
+    let kept = env.arch.models[env.arch.default_model].effect(env.arch.machine, proto.Addr { space: v.space, offset: v.offset }, v.size.to_i32()) == proto.UNAFFECTED
+    // At the first op of its block: whoever leads there comes next.
+    let i = op
+    let steps: u32 = 0
+    loop {
+        let found = false
+        loop {
+            if f.starts_block(i) { break }
+            i = f.raw.previous(i)
+            if i == ir.NONE { return false }
+            steps += 1
+            // Not worth more; the call then stays as Ghidra has it.
+            if steps > MOST_STEPS { return false }
+            let o = f.raw.code.ops[i]
+            if (o.code == num.CALL || o.code == num.CALLIND) && !kept { return false }
+            // The question whether the call throws, from throws.blood, writes to no register.
+            if o.code == num.CALLOTHER && !ir.eh.is_one(f.arg(i, 0).offset) { return false }
+            if o.outs == 0 { continue }
+            let t = f.raw.code.vars[o.first]
+            if t.space != v.space || t.offset >= v.offset + v.size.to_u64() || v.offset >= t.offset + t.size.to_u64() { continue }
+            if o.code != num.COPY || t != v { return false }
+            let from = f.arg(i, 0)
+            if from.space != f.raw.space || !is_one_of(env.facts.dispatch, from.offset) { return false }
+            found = true
+            break
+        }
+        if !found {
+            if f.ends.into.is_empty() { for e in f.edges { f.ends.into.push((e.1, e.0)) }; f.ends.into.sort_by { a, b => a.0.cmp(b.0) } }
+            let lo: u64 = 0
+            let hi = f.ends.into.len()
+            while lo < hi { let mid = (lo + hi) / 2; if f.ends.into[mid].0 < i { lo = mid + 1 } else { hi = mid } }
+            // The function's first block, or one that nothing leads to.
+            if lo == f.ends.into.len() || f.ends.into[lo].0 != i || i == f.raw.first() { return false }
+            while lo < f.ends.into.len() && f.ends.into[lo].0 == i {
+                let from = f.ends.into[lo].1
+                lo += 1
+                if f.ends.been.contains(from) { continue }
+                f.ends.been.push(from)
+                f.ends.walk.push(from)
+            }
+        }
+        if f.ends.walk.is_empty() { return true }
+        // The last op of a block that leads here counts too.
+        let last = f.ends.walk[f.ends.walk.len() - 1]
+        f.ends.walk.truncate(f.ends.walk.len() - 1)
+        i = last
+        let o = f.raw.code.ops[i]
+        if (o.code == num.CALL || o.code == num.CALLIND) && !kept { return false }
+        if o.outs != 0 { let t = f.raw.code.vars[o.first]; if t.space == v.space && t.offset < v.offset + v.size.to_u64() && v.offset < t.offset + t.size.to_u64() { return false } }
+    }
+    false
+}
+priv const MOST_STEPS: u32 = 4096

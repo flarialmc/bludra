@@ -1,0 +1,318 @@
+namespace know
+
+// Which stored C is out of date after a change. For that one has to know what the decompiler asked about the program while it worked:
+// addresses and names, whether or not anything was known there. Everything else follows from what is known: a changed type leads to the
+// declarations that have it in them, these to addresses, and these to the functions that asked.
+//
+// Nearly everything that a function asks about is its own code, or what the program's index has as its references anyway. A *note*
+// has the rest, a few bytes for each function, which are stored beside its C.
+
+/// What the index of a program says about its functions. Each is called by the address where it starts.
+pub trait Index {
+    /// Functions with an instruction that refers to an address from `from` to `to`.
+    fn refer(x: Self, from: u64, to: u64, mut out: Stale);
+    /// Functions with code from `from` to `to`.
+    fn inside(x: Self, from: u64, to: u64, mut out: Stale);
+}
+
+/// Questions about more bytes than this behind a reference are in the note.
+pub const COVERED: u64 = 8
+
+fn put_number(mut out: Vec<u8>, x: u64) { let v = x; while v >= 128 { out.push(v.to_u8() | 128); v = v >> 7 }; out.push(v.to_u8()) }
+fn take_number(d: [u8], mut at: u64) -> u64 {
+    let (v, sh): (u64, u64) = (0, 0)
+    while at < d.len() && sh < 64 { let b = d[at]; at += 1; v = v | ((b & 127).to_u64() << sh); if b < 128 { break }; sh += 7 }
+    v
+}
+/// 31 bits of a hash, and whether names that go on with `_` count too.
+fn name_word(n: [u8], more: bool) -> u32 { (std.hash.wyhash(n, 5).to_u32() & ~1u32) | (if more { 1 } else { 0 }) }
+
+/// Append the note of a function. `base` and `size` are those of the program in memory. `own` is where the function's code is, from
+/// and to. `refs` are the addresses that its instructions refer to by the program's index, less `base`, in order. `places` and `names`
+/// are what it asked, from `Decompiler.asked`; `space` is that of the program.
+pub fn put_note(mut out: Vec<u8>, base: u64, size: u64, own: [(u64, u64)], refs: [u32], space: u32, places: Vec<symbols.AskedPlace>, names: Vec<symbols.AskedName>) {
+    let r = Rest {}
+    r.set(base, size, own, space, places, names, { at => has_ref(refs, at) })
+    r.write(mut out)
+}
+/// What goes into a note: addresses less `base` with how many bytes more, and names. A program that uses the C of one function for another
+/// changes the addresses.
+@derive(Default)
+pub struct Rest { pub places: Vec<(u64, u64)> = [], names: Vec<u32> = [] }
+/// Fill it anew. Arguments as for `put_note`, but that `refers` says whether the function's instructions refer to an address, less `base`.
+pub fn Rest.set(mut r: Rest, base: u64, size: u64, own: [(u64, u64)], space: u32, places: Vec<symbols.AskedPlace>, names: Vec<symbols.AskedName>, refers: |u32| -> bool) {
+    r.places.clear()
+    r.names.clear()
+    for q in places {
+        if q.space != space || q.last < q.first || q.last < base || q.first >= base + size { continue }
+        let first = std.num.max(q.first, base)
+        let last = std.num.min(q.last, base + size - 1)
+        let mine = false
+        for o in own { if first >= o.0 && last < o.1 { mine = true } }
+        if mine || (last - first < COVERED && refers((first - base).to_u32())) { continue }
+        r.places.push((first - base, last - first))
+    }
+    // A name that is made from an address is only wanted by those who ask about the address.
+    for q in names { if address_in(std.bytes.of_str(q.name)) == 0 { r.names.push(name_word(std.bytes.of_str(q.name), q.more)) } }
+    r.names.sort_unstable()
+    r.names.dedup()
+}
+/// Append the note. Nothing if there is nothing to say.
+pub fn Rest.write(mut r: Rest, mut out: Vec<u8>) {
+    if r.places.is_empty() && r.names.is_empty() { return }
+    r.places.sort_unstable()
+    r.places.dedup()
+    put_number(mut out, r.places.len())
+    let before: u64 = 0
+    for x in r.places { put_number(mut out, x.0 - before); put_number(mut out, x.1); before = x.0 }
+    for w in r.names { for k in 0..4u32 { out.push((w >> (8 * k)).to_u8()) } }
+}
+/// The address at the end of a name such as `xRam00000001538e3bf8` or `DAT_1538e3bf8`, or 0.
+fn address_in(n: [u8]) -> u64 {
+    let k = n.len()
+    while k > 0 && ((n[k - 1] >= '0' && n[k - 1] <= '9') || (n[k - 1] >= 'a' && n[k - 1] <= 'f')) { k -= 1 }
+    if n.len() - k < 8 || k == 0 { 0 } else { read_hex(n[k..]) ?? 0 }
+}
+priv fn has_ref(refs: [u32], at: u32) -> bool {
+    let lo: u64 = 0
+    let hi = refs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if refs[mid] < at { lo = mid + 1 } else { hi = mid } }
+    lo < refs.len() && refs[lo] == at
+}
+
+/// The notes of all functions whose C is stored, and what changes in them.
+pub struct Uses {
+    pub program: u64
+    base: u64
+    /// Places by their start, with how many bytes more: `(start - base) * 2^32 + more`. And who asked: the start of the function less `base`.
+    places: Sorted = Sorted {}
+    /// Places of more than `NEAR` bytes: from, to, who.
+    wide: Vec<(u64, u64, u32)> = []
+    /// Names by their words.
+    names: Sorted = Sorted {}
+    /// How large each global was at any time, by its thing.
+    sizes: Map<u32, u64> = Map.new()
+    largest: u64 = 1
+    kin: Kin = Kin {}
+    /// Functions of which a claim that they never return has changed since the last run of `gb all`, each with the last record that did it. The code weighs such claims, and
+    /// one can rest on another, so the C of those who call others can be another one too: `aged.may_change`.
+    pub shaken: Vec<(u64, u32)> = []
+}
+/// How far back from a change the start of a place that reaches it can be, for nearly all. Longer ones are few and have a list.
+priv const NEAR: u64 = 256
+
+pub fn Uses.new(program: u64, base: u64) -> Uses { Uses { program, base } }
+/// How many places and names are kept.
+pub fn Uses.size(u: Uses) -> u64 { u.places.len() + u.wide.len() + u.names.len() }
+
+/// Take the note of the function at an address. Each function once. False if it is damaged: its C has to count as old.
+pub fn Uses.take(mut u: Uses, at: u64, note: [u8]) -> bool {
+    if note.is_empty() { return true }
+    let who = (at - u.base).to_u32()
+    let k: u64 = 0
+    let n = take_number(note, mut k)
+    if n > note.len() { return false }
+    let first: u64 = 0
+    for _ in 0..n {
+        let step = take_number(note, mut k)
+        let more = take_number(note, mut k)
+        if step > 0xffff_ffff - first || more > 0xffff_ffff { return false }
+        first += step
+        if more >= NEAR { u.wide.push((u.base + first, u.base + first + more, who)) } else { u.places.add((first << 32) | more, who) }
+    }
+    if (note.len() - k) % 4 != 0 { return false }
+    while k < note.len() { u.names.add(std.bytes.load_u32_le(note, k).to_u64(), who); k += 4 }
+    true
+}
+/// To be called after `take` and before asking.
+pub fn Uses.settle(mut u: Uses) { u.places.settle(); u.names.settle() }
+
+/// Functions, each once, with the record that is the reason.
+pub struct Stale { pub at: Vec<u64> = [], pub why: Vec<u32> = [], seen: Set<u64> = Set.new(), pub cause: u32 = NO }
+pub fn Stale.new() -> Stale { Stale {} }
+pub fn Stale.clear(mut s: Stale) { s.at.clear(); s.why.clear(); s.seen.clear() }
+pub fn Stale.has(s: Stale, at: u64) -> bool { s.seen.contains(at) }
+pub fn Stale.add(mut s: Stale, at: u64) { if s.seen.insert(at) { s.at.push(at); s.why.push(s.cause) } }
+
+/// Functions that asked about one of `size` bytes from `at`.
+pub fn Uses.who_asked<I: Index>(u: Uses, x: I, at: u64, size: u64, mut out: Stale) {
+    if at < u.base || at - u.base > 0xffff_ffff || size == 0 { return }
+    let to = std.num.min(at + size - 1, u.base + 0xffff_ffff)
+    x.inside(at, to, mut out)
+    x.refer(std.num.max(at, u.base + COVERED - 1) + 1 - COVERED, to, mut out)
+    let r = at - u.base
+    u.places.each((if r > NEAR { r - NEAR } else { 0 }) << 32, ((to - u.base) << 32) | 0xffff_ffff) { k, v => if (k >> 32) + (k & 0xffff_ffff) >= r { out.add(u.base + v.to_u64()) }; true }
+    for w in u.wide { if w.0 <= to && w.1 >= at { out.add(u.base + w.2.to_u64()) } }
+}
+/// Functions that wanted to know whether a name is taken.
+fn Uses.who_named<I: Index>(u: Uses, x: I, name: [u8], mut out: Stale) {
+    // See `Rest.set`: also one that goes on, such as `DAT_1538e3bf8_1`.
+    for i in 0..name.len() + 1 { if i == name.len() || name[i] == '_' { let a = address_in(name[0..i]); if a != 0 { u.who_asked(x, a, 1, mut out) } } }
+    for more in [false, true] { let h = name_word(name, more).to_u64(); u.names.each(h, h) { _, v => out.add(u.base + v.to_u64()); true } }
+    for i in 0..name.len() { if name[i] == '_' { let h = name_word(name[0..i], true).to_u64(); u.names.each(h, h) { _, v => out.add(u.base + v.to_u64()); true } } }
+}
+
+/// Note how large every global is, before anything changes: when a type gets smaller, functions that asked about what was its end have to
+/// be found. To be called when a base was read, and before the first `after`.
+pub fn Uses.measure(mut u: Uses, b: Base, mut c: Checker, env: ir.Env) {
+    for t in 0..b.things.len() { let y = b.things[t]; if y.kind is .Data && y.best != NO && y.program == u.program { let _ = u.extent(b, mut c, env, t.to_u32(), b.value(y.best)) } }
+}
+/// What `measure` found, for whoever makes a new one of the same program.
+pub fn Uses.sizes_of(u: Uses) -> Map<u32, u64> { u.sizes.clone() }
+pub fn Uses.sizes_from(mut u: Uses, m: Map<u32, u64>) { u.sizes = m.clone(); m.for_each { _, n => u.largest = std.num.max(u.largest, n) } }
+priv fn Uses.extent(mut u: Uses, b: Base, mut c: Checker, env: ir.Env, t: u32, source: str) -> u64 {
+    let had = u.sizes.lookup(t) ?? 1
+    let now = c.size_of(b, env, u.program, source)
+    u.largest = std.num.max(u.largest, now)
+    if now > had { u.sizes.insert(t, now); now } else { had }
+}
+/// Only the last global that begins before a place is laid down there (`Base.around`), so one inside of a larger one hides the larger one
+/// from everything behind it. How many bytes from `at` on that can be.
+priv fn Uses.hidden(u: Uses, b: Base, at: u64) -> u64 {
+    let most: u64 = 1
+    if u.largest > 1 && at > 0 { b.each_at(u.program, at - std.num.min(at, u.largest), at - 1) { t => if b.things[t].kind is .Data { let n = u.sizes.lookup(t) ?? 1; let e = b.things[t].at.saturating_add(n); if e > at { most = std.num.max(most, e - at) } }; true } }
+    most
+}
+
+fn Uses.shake(mut u: Uses, at: u64, rec: u32) { for i in 0..u.shaken.len() { if u.shaken[i].0 == at { u.shaken[i].1 = rec; return } }; u.shaken.push((at, rec)) }
+/// What changes in the C of which functions. `moved` is from `Written` or `Base.take_moved`, and `b` has the change already. The checker
+/// is needed for the sizes of globals. Superfluous ones are possible, missing ones are not.
+pub fn Uses.after<I: Index>(mut u: Uses, x: I, b: Base, mut c: Checker, env: ir.Env, moved: Vec<Moved>, mut out: Stale) {
+    let types: Vec<(str, u32)> = []
+    for m in moved {
+        let t = b.things[m.thing]
+        if t.program != u.program && t.program != ALL { continue }
+        let i = if m.new == NO { m.old } else { m.new }
+        out.cause = i
+        if t.kind is .Flag && b.record(i).part(b.line(i)) == "noreturn" { u.shake(t.at, i) }
+        match t.kind {
+            .Type | .Shift => types.push((b.record(i).part(b.line(i)), i)),
+            .Member => types.push((type_of_member(b.record(i).part(b.line(i))), i)),
+            _ => u.after_one(x, b, mut c, env, m.thing, m.old, m.new, mut out),
+        }
+    }
+    u.through(x, b, mut c, env, move types, mut out)
+}
+/// The functions that a change of one type would touch.
+pub fn Uses.touched<I: Index>(mut u: Uses, x: I, b: Base, mut c: Checker, env: ir.Env, name: str, mut out: Stale) { u.through(x, b, mut c, env, [(name.clone(), NO)], mut out) }
+priv fn Uses.through<I: Index>(mut u: Uses, x: I, b: Base, mut c: Checker, env: ir.Env, move types: Vec<(str, u32)>, mut out: Stale) {
+    if types.is_empty() { return }
+    // The types that have one of these in them, and so on; then everything that has one of all those in its declaration.
+    let k: u64 = 0
+    let list: Vec<u32> = []
+    let seen: Set<str> = Set.new()
+    for t in types { let _ = seen.insert(t.0.clone()) }
+    while k < types.len() {
+        out.cause = types[k].1
+        b.mentions_of(types[k].0, mut list)
+        for y in list {
+            let t = b.things[y]
+            if t.program != u.program && t.program != ALL { continue }
+            if t.kind is .Type { let n = b.record(t.best).part(b.line(t.best)); if seen.insert(n.clone()) { types.push((move n, types[k].1)) } }
+            else { u.after_one(x, b, mut c, env, y, t.best, t.best, mut out) }
+        }
+        k += 1
+    }
+}
+priv fn Uses.after_one<I: Index>(mut u: Uses, x: I, b: Base, mut c: Checker, env: ir.Env, thing: u32, old: u32, new: u32, mut out: Stale) {
+    let (kind, at) = (b.things[thing].kind, b.things[thing].at)
+    match kind {
+        .Local | .Comment => { x.inside(at, at, mut out) }
+        .Proto | .Flag => { u.who_asked(x, at, 1, mut out); if kind is .Proto { u.kin_of(at, mut out) } }
+        .Name | .Data => {
+            // A global is found from everywhere inside it, however large it was or is now.
+            let size: u64 = 1
+            if kind is .Data { for i in [old, new] { size = std.num.max(size, u.extent(b, mut c, env, thing, b.value(i))) }; size = std.num.max(size, u.hidden(b, at)) }
+            if kind is .Data { u.kin_of(at, mut out) } else { let t = b.thing(u.program, .Data, at, "", ""); if t != NO { size = u.extent(b, mut c, env, t, b.value(b.things[t].best)) } }
+            u.who_asked(x, at, size, mut out)
+            if kind is .Name { for i in [old, new] { if i != NO { u.who_named(x, b.raw_value(i), mut out) } } }
+        }
+        _ => {}
+    }
+}
+/// Places that stand for one structure, and the functions that have it, by a number for each structure: pkg/aged gives them. What is said of one such place changes the
+/// C of all these functions, whether they ask about it or not.
+@derive(Default)
+pub struct Kin { pub places: Vec<(u64, u32)> = [], pub functions: Vec<(u32, u64)> = [] }
+pub fn Uses.set_kin(mut u: Uses, move k: Kin) { k.places.sort_unstable(); k.functions.sort_unstable(); u.kin = move k }
+priv fn Uses.kin_of(u: Uses, at: u64, mut out: Stale) {
+    let i: u64 = 0
+    let hi = u.kin.places.len()
+    while i < hi { let mid = (i + hi) / 2; if u.kin.places[mid].0 < at { i = mid + 1 } else { hi = mid } }
+    while i < u.kin.places.len() && u.kin.places[i].0 == at {
+        let g = u.kin.places[i].1
+        let k: u64 = 0
+        let end = u.kin.functions.len()
+        while k < end { let mid = (k + end) / 2; if u.kin.functions[mid].0 < g { k = mid + 1 } else { end = mid } }
+        while k < u.kin.functions.len() && u.kin.functions[k].0 == g { out.add(u.kin.functions[k].1); k += 1 }
+        i += 1
+    }
+}
+/// How many bytes a type has, 0 for none or one that does not work.
+pub fn Checker.size_of(mut c: Checker, b: Base, env: ir.Env, p: u64, source: str) -> u64 {
+    if source.is_empty() { return 0 }
+    c.w.pending.clear()
+    c.w.moving.clear()
+    c.w.reset(b)
+    c.f.reset()
+    c.work.reset(env.arch)
+    // As `Giver` does: a type behind a pointer may be broken.
+    let strict = !c.w.lenient
+    c.w.lenient = true
+    let r = try c.w.parse(b, p, mut c.f, env.arch, mut c.work, source)
+    c.w.lenient = !strict
+    match r { .Ok(x) => std.num.max(c.f.at(x.0).size, 1).to_i64().to_u64(), .Err(_) => 0 }
+}
+
+// ---- After a restart
+
+/// How far a log was read when C was made: where the last seal ended, and what it said.
+@derive(Copy, Eq)
+pub struct Mark { pub bytes: u64 = 0, pub chain: u64 = 0 }
+/// Of an open log.
+pub fn Desk.mark(d: Desk) -> Mark { d.lock.with { mut i => Mark { bytes: i.end, chain: i.chain } } }
+pub fn Mark.text(m: Mark) -> str { let b = std.bytes.Bytes.new(); b.push_u64(m.bytes); b.push_byte(' '); put_hex16(mut b, m.chain); b.to_str() ?? "" }
+pub fn read_mark(s: str) -> Option<Mark> {
+    let w = s.split(" ")
+    if w.len() != 2 { return .None }
+    .Some(Mark { bytes: read_int(std.bytes.of_str(w[0]))?.to_u64(), chain: read_hex(std.bytes.of_str(w[1]))? })
+}
+/// Did this log ever end there? A log that was compacted or put together anew did not.
+pub fn Mark.is_of(m: Mark, d: [u8]) -> bool {
+    if m.bytes == std.bytes.of_str(HEAD).len() || m.bytes == 0 { return m.chain == 0 }
+    if m.bytes > d.len() || d[m.bytes - 1] != '\n' { return false }
+    let from = m.bytes - 1
+    while from > 0 && d[from - 1] != '\n' { from -= 1 }
+    if read_seal(d[from..m.bytes - 1]) is .Some(x) { x.1 == m.chain } else { false }
+}
+
+/// Read a log into `b` step by step, and find out which C is out of date. `marks` say how far the log was read each time that C was
+/// made, in order of `bytes`; `run_of` gives for a function which of them its C belongs to, or `NO` if there is none. `b` has what was derived, `d` is what is good in the log,
+/// and all marks are of it. Afterwards `b` has everything, and notes no more what changes unless it did before.
+pub fn Uses.outdated<I: Index>(mut u: Uses, x: I, mut b: Base, mut c: Checker, env: ir.Env, d: [u8], marks: [Mark], run_of: |u64| -> u32, mut out: Stale) {
+    let watched = b.watching
+    let at: u64 = 0
+    let some = Stale.new()
+    for r in 0..marks.len() {
+        // Each run weighs all of them.
+        u.shaken.clear()
+        let to = std.num.max(marks[r].bytes, at)
+        let _ = b.read(d[at..to])
+        at = to
+        if r == 0 { b.watch(); u.measure(b, mut c, env) }
+        let _ = b.take_moved()
+        // What came between this mark and the next one.
+        let next = if r + 1 < marks.len() { std.num.max(marks[r + 1].bytes, at) } else { d.len() }
+        if next == at { continue }
+        let _ = b.read(d[at..next])
+        at = next
+        some.clear()
+        u.after(x, b, mut c, env, b.take_moved(), mut some)
+        for i in 0..some.at.len() {
+            let k = run_of(some.at[i])
+            if k != NO && k <= r.to_u32() { out.cause = some.why[i]; out.add(some.at[i]) }
+        }
+    }
+    if at < d.len() { let _ = b.read(d[at..]) }
+    b.watching = watched
+}

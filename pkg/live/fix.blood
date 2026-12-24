@@ -1,0 +1,292 @@
+namespace live
+
+// Bring the least solution of a system of equations over varnodes up to date after some of them changed.
+//
+// Every pass that uses this gives each varnode a set of bits that only grows with the sets of others: which bits may be one,
+// which are consumed, whether a value is a real write. Computing that from nothing gives the least solution. Adding to it is
+// easy. Taking away is not, because a loop can keep itself alive: each part of it is there because of the others. So:
+//
+// 1. Take away every value that cannot be shown to be sound. It is sound if its equation gives it from constants and from
+//    values that have been shown to be sound themselves, without going in a circle. Ask the same of all that used it.
+// 2. Raise values until every equation holds again.
+//
+// The search for a reason is cut off after a number of steps. That costs time at most: a value that is taken away for nothing
+// comes back in step 2. What comes out is exactly what computing from nothing gives.
+//
+// Only a varnode that is written inside a loop of the flow graph can be there because of itself. For all others it is enough
+// that the equation holds for the values there are now: if one of these is taken away later, its users are looked at again.
+
+/// A value: bits, and for consumed bits whether anything reaches the varnode at all.
+@derive(Copy, Eq)
+struct Bits { m: u64 = 0, on: bool = false }
+@inline(always)
+fn Bits.with(a: Bits, b: Bits) -> Bits { Bits { m: a.m | b.m, on: a.on || b.on } }
+@inline(always)
+fn Bits.covers(a: Bits, b: Bits) -> bool { (b.m & ~a.m) == 0 && (a.on || !b.on) }
+@inline(always)
+fn Bits.is_none(a: Bits) -> bool { a.m == 0 && !a.on }
+
+/// The equations of one pass. The value of a varnode is a constant part joined with what other varnodes contribute, or, if it
+/// is `whole`, a function of the first two inputs of its op.
+trait Equations {
+    fn value(e: Self, fd: ir.Fd, vn: u32) -> Bits;
+    fn put(mut e: Self, mut fd: ir.Fd, vn: u32, x: Bits);
+    /// The value holds whatever the others are.
+    fn is_fixed(e: Self, fd: ir.Fd, vn: u32) -> bool;
+    fn is_whole(e: Self, fd: ir.Fd, vn: u32) -> bool;
+    /// The value of a `whole` varnode, as if inputs that may not be used had none.
+    fn eval(mut e: Self, fd: ir.Fd, vn: u32, first: bool, second: bool) -> Bits;
+    /// The constant part. The varnodes it depends on are added to `out`.
+    fn gather(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, mut out: Vec<u32>) -> Bits;
+    /// What `from` contributes to `vn`.
+    fn part(mut e: Self, fd: ir.Fd, vn: u32, from: u32) -> Bits;
+    /// The value of a varnode that is not `whole`, from what the others have now. It may stop as soon as it covers `enough`.
+    fn total(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, enough: Bits) -> Bits;
+    /// More than this a varnode never has.
+    fn most(e: Self, fd: ir.Fd, vn: u32) -> Bits;
+    /// Varnodes whose equations read this one.
+    fn users(e: Self, fd: ir.Fd, vn: u32, mut out: Vec<u32>);
+}
+
+/// What the solver found out about a varnode: the runs in which it was taken away and in which it was written, the round of proofs
+/// that showed it sound, the search that is looking at it, the run in which it was raised as far as the others allow for now,
+/// and the last list of varnodes that it was on.
+@derive(Copy)
+struct Mark { taken: u32 = 0, touched: u32 = 0, proof: u32 = 0, tried: u32 = 0, done: u32 = 0, listed: u32 = 0 }
+
+@derive(Default)
+struct Fix {
+    marks: Vec<Mark> = []
+    run: u32 = 0
+    /// Goes up when a value is taken away that proofs may have rested on.
+    round: u32 = 0
+    attempt: u32 = 0
+    lists: u32 = 0
+    /// By block: it is on a cycle. For the flow graph with this version.
+    cycles: Vec<u8> = []
+    any_cycle: bool = false
+    version: u64 = 0xffff_ffff_ffff_ffff
+    order: Vec<u32> = []
+    low_link: Vec<u32> = []
+    stack: Vec<u32> = []
+    path: Vec<(u32, u32)> = []
+    budget: i32 = 0
+    /// Dependencies of the equations being looked at, one on top of the other.
+    ins: Vec<u32> = []
+    todo: Vec<u32> = []
+    low: Vec<u32> = []
+    /// Each varnode that was written, with its value before.
+    touched: Vec<(u32, Bits)> = []
+    evals: u64 = 0
+}
+const DEEPEST: u32 = 200
+const STEPS: i32 = 200
+
+/// Forget the function: two functions can have a version number of the graph in common.
+fn Fix.reset(mut f: Fix) { f.version = 0xffff_ffff_ffff_ffff }
+/// Room for what was made since, and numbers that are not used up yet: after thousands of millions of runs those of long ago would look
+/// like new ones.
+fn Fix.begin(mut f: Fix, fd: ir.Fd) {
+    extend(mut f.marks, fd.num_vars(), Mark {})
+    if f.run < 0xffff_fff0 && f.round < 0xffff_0000 && f.attempt < 0xffff_0000 && f.lists < 0xffff_0000 { return }
+    for i in 0..f.marks.len() { f.marks[i] = Mark {} }
+    f.run = 0
+    f.round = 0
+    f.attempt = 0
+    f.lists = 0
+}
+/// Leave each varnode that is still there on a list once, from entry `from` on. `from` is 0 for a new list.
+fn Fix.only_once(mut f: Fix, fd: ir.Fd, mut list: Vec<u32>, from: u64) {
+    if from == 0 { f.lists += 1 }
+    let n = from
+    for i in from..list.len() {
+        let vn = list[i]
+        if f.marks[vn].listed == f.lists || !fd.vars[vn].is_live() { continue }
+        f.marks[vn].listed = f.lists
+        list[n] = vn
+        n += 1
+    }
+    list.truncate(n)
+}
+/// Find the blocks on a cycle: strongly connected parts of more than one block, or with an edge to itself.
+priv fn Fix.find_cycles(mut f: Fix, fd: ir.Fd) {
+    f.version = fd.flow_version()
+    f.any_cycle = false
+    let n = fd.num_blocks()
+    refill(mut f.cycles, n, 0)
+    refill(mut f.order, n, 0)
+    refill(mut f.low_link, n, 0)
+    f.stack.clear()
+    let next: u32 = 1
+    for k in 0..fd.blocks[fd.flow].parts.len() {
+        let root = fd.blocks[fd.flow].parts[k]
+        if f.order[root] != 0 { continue }
+        f.path.clear()
+        f.path.push((root, 0))
+        while f.path.len() > 0 {
+            let top = f.path.len() - 1
+            let b = f.path[top].0
+            let i = f.path[top].1
+            if i == 0 { f.order[b] = next; f.low_link[b] = next; next += 1; f.stack.push(b); f.cycles[b] = 2 }
+            if i.to_u64() < fd.blocks[b].size_out() {
+                f.path[top].1 = i + 1
+                let to = fd.blocks[b].get_out(i.to_u64())
+                if f.order[to] == 0 { f.path.push((to, 0)) } else { if f.cycles[to] == 2 && f.order[to] < f.low_link[b] { f.low_link[b] = f.order[to] } }
+                continue
+            }
+            f.path.truncate(top)
+            if top > 0 { let up = f.path[top - 1].0; if f.low_link[b] < f.low_link[up] { f.low_link[up] = f.low_link[b] } }
+            if f.low_link[b] != f.order[b] { continue }
+            // `b` is the first block of its part, which is on the stack from there.
+            let alone = f.stack[f.stack.len() - 1] == b
+            let selfish = false
+            if alone { for i in 0..fd.blocks[b].size_out() { if fd.blocks[b].get_out(i) == b { selfish = true } } }
+            loop {
+                let x = f.stack.try_pop() ?? ir.NONE
+                if x == ir.NONE { break }
+                f.cycles[x] = if alone && !selfish { 0 } else { 1 }
+                if x == b { break }
+            }
+            if !alone || selfish { f.any_cycle = true }
+        }
+    }
+}
+/// Whether a value may keep itself alive.
+@inline(always)
+priv fn Fix.is_cyclic(f: Fix, fd: ir.Fd, vn: u32) -> bool { f.any_cycle && f.is_in_cycle(fd, vn) }
+@inline
+priv fn Fix.is_in_cycle(f: Fix, fd: ir.Fd, vn: u32) -> bool {
+    let def = fd.vars[vn].def
+    if def == ir.NONE { return false }
+    let b = fd.ops[def].block
+    b != ir.NONE && f.cycles[b] != 0
+}
+/// The value of `vn` may be used in a proof as it is.
+@inline(always)
+priv fn Fix.ok<E: Equations>(f: Fix, e: E, fd: ir.Fd, vn: u32) -> bool { !f.is_cyclic(fd, vn) || f.marks[vn].proof == f.round || f.marks[vn].taken == f.run || e.is_fixed(fd, vn) }
+priv fn Fix.put<E: Equations>(mut f: Fix, mut e: E, mut fd: ir.Fd, vn: u32, x: Bits) {
+    if f.marks[vn].touched != f.run { f.marks[vn].touched = f.run; f.touched.push((vn, e.value(fd, vn))) }
+    e.put(mut fd, vn, x)
+}
+/// Whether the equation gives a varnode at least the value it has, from those the others have now.
+priv fn Fix.holds<E: Equations>(mut f: Fix, mut e: E, fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let old = e.value(fd, vn)
+    if old.is_none() { return true }
+    f.evals += 1
+    (if e.is_whole(fd, vn) { e.eval(fd, vn, true, true) } else { e.total(fd, env, vn, old) }).covers(old)
+}
+/// The same without going in a circle, for a varnode on a cycle.
+priv fn Fix.prove<E: Equations>(mut f: Fix, mut e: E, fd: ir.Fd, env: ir.Env, vn: u32, depth: u32) -> bool {
+    if f.ok(e, fd, vn) { return true }
+    if f.marks[vn].tried == f.attempt { return false }
+    let old = e.value(fd, vn)
+    if old.is_none() { f.marks[vn].proof = f.round; return true }
+    f.budget -= 1
+    if f.budget < 0 || depth > DEEPEST { return false }
+    f.marks[vn].tried = f.attempt
+    f.evals += 1
+    if e.is_whole(fd, vn) {
+        let op = fd.vars[vn].def
+        let n = fd.num_input(op)
+        let a = if n > 0 { fd.input(op, 0) } else { ir.NONE }
+        let b = if n > 1 { fd.input(op, 1) } else { ir.NONE }
+        let first = a != ir.NONE && f.ok(e, fd, a)
+        let second = b != ir.NONE && f.ok(e, fd, b)
+        if e.eval(fd, vn, first, second).covers(old) { f.marks[vn].proof = f.round; return true }
+        if a != ir.NONE && !first && f.prove(mut e, fd, env, a, depth + 1) {
+            first = true
+            if e.eval(fd, vn, first, second).covers(old) { f.marks[vn].proof = f.round; return true }
+        }
+        if b != ir.NONE && !second && f.prove(mut e, fd, env, b, depth + 1) && e.eval(fd, vn, first, true).covers(old) { f.marks[vn].proof = f.round; return true }
+        return false
+    }
+    let from = f.ins.len()
+    let acc = e.gather(fd, env, vn, mut f.ins)
+    let to = f.ins.len()
+    let good = acc.covers(old)
+    // First what is known already.
+    let i = from
+    while !good && i < to {
+        let u = f.ins[i]
+        if f.ok(e, fd, u) { acc = acc.with(e.part(fd, vn, u)); f.ins[i] = ir.NONE; good = acc.covers(old) }
+        i += 1
+    }
+    i = from
+    while !good && i < to {
+        let u = f.ins[i]
+        if u != ir.NONE && f.prove(mut e, fd, env, u, depth + 1) { acc = acc.with(e.part(fd, vn, u)); good = acc.covers(old) }
+        i += 1
+    }
+    f.ins.truncate(from)
+    if good { f.marks[vn].proof = f.round }
+    good
+}
+/// Solve again. `changed` has every varnode whose equation may be different now; what is gone is ignored. Varnodes from number
+/// `fresh` on are new: they start from nothing, and so must everything that reads them be in `changed`. The varnodes written
+/// are in `touched` afterwards, with what they had before.
+/// `changed` has been through `only_once`, after `begin`.
+fn Fix.solve<E: Equations>(mut f: Fix, mut e: E, mut fd: ir.Fd, env: ir.Env, changed: Vec<u32>, fresh: u32) {
+    if f.version != fd.flow_version() { f.find_cycles(fd) }
+    f.run += 1
+    f.round += 1
+    f.touched.clear()
+    f.low.clear()
+    f.ins.clear()
+    f.todo.clear()
+    // What a new varnode has by now means nothing, and nobody may look at it.
+    for vn in changed {
+        if vn < fresh { f.todo.push(vn); continue }
+        if f.marks[vn].taken == f.run || e.is_fixed(fd, vn) { continue }
+        f.put(mut e, mut fd, vn, Bits {})
+        f.marks[vn].taken = f.run
+        f.low.push(vn)
+    }
+    while f.todo.try_pop() is .Some(vn) {
+        if f.marks[vn].taken == f.run || e.is_fixed(fd, vn) { continue }
+        if f.marks[vn].proof == f.round { continue }
+        // Without a look around first: most often that is all there is to it.
+        if f.holds(mut e, fd, env, vn) {
+            if !f.is_cyclic(fd, vn) { f.marks[vn].proof = f.round; continue }
+            f.budget = STEPS
+            f.attempt += 1
+            if f.prove(mut e, fd, env, vn, 0) { continue }
+        }
+        f.put(mut e, mut fd, vn, Bits {})
+        f.marks[vn].taken = f.run
+        f.low.push(vn)
+        let from = f.todo.len()
+        e.users(fd, vn, mut f.todo)
+        // Only those that have something to lose. If one on a cycle has been shown to be sound, that and all that rests on it is
+        // in doubt.
+        let n = from
+        let doubt = false
+        for i in from..f.todo.len() {
+            let u = f.todo[i]
+            if f.marks[u].taken == f.run || e.value(fd, u).is_none() { continue }
+            if f.marks[u].proof == f.round { if f.is_cyclic(fd, u) { doubt = true } else { f.marks[u].proof = 0 } }
+            f.todo[n] = u
+            n += 1
+        }
+        f.todo.truncate(n)
+        if doubt { f.round += 1 }
+    }
+    f.todo.append_copy(changed)
+    for i in 0..f.low.len() { f.todo.push(f.low[i]) }
+    while f.todo.try_pop() is .Some(vn) {
+        if f.marks[vn].done == f.run || e.is_fixed(fd, vn) { continue }
+        f.marks[vn].done = f.run
+        let old = e.value(fd, vn)
+        let whole = e.is_whole(fd, vn)
+        let most = e.most(fd, vn)
+        if !whole && old.covers(most) { continue }
+        f.evals += 1
+        let now = if whole { e.eval(fd, vn, true, true) } else { e.total(fd, env, vn, most) }
+        if old.covers(now) { continue }
+        f.put(mut e, mut fd, vn, old.with(now))
+        let from = f.todo.len()
+        e.users(fd, vn, mut f.todo)
+        for i in from..f.todo.len() { f.marks[f.todo[i]].done = 0 }
+    }
+}
+/// Put back what was there before the last `solve`.
+fn Fix.undo<E: Equations>(mut f: Fix, mut e: E, mut fd: ir.Fd) { for i in 0..f.touched.len() { let x = f.touched[i]; e.put(mut fd, x.0, x.1) } }

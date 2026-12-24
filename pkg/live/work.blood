@@ -1,0 +1,171 @@
+namespace live
+
+/// What the passes of this package keep from one run to the next, and scratch memory. One for each thread. `reset` between
+/// functions; a function that another `Work` has seen must be given to `forget` first.
+@derive(Default)
+pub struct Work {
+    /// Do the work that is skipped as well, and fail if it would have changed anything.
+    pub checking: bool = false
+    /// Keep the marks of consumed varnodes in the function, which only this pass reads, as the original does: for comparing states.
+    pub exact: bool = true
+    /// Always compute everything, as on the first run.
+    pub always_full: bool = false
+    /// How often each kind of run was made, for measuring: nothing to do, only changes, everything.
+    pub idle: u64 = 0
+    pub partial: u64 = 0
+    pub full: u64 = 0
+    /// The last two, by work list.
+    by_list: [u64; 16] = [0; 16]
+    /// By list: the part of all varnodes that may have changed if only those are looked at.
+    few: [u64; 16] = [1, 1, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+
+    fix: Fix
+    masks: Masks
+    direct: Direct
+    used: Used
+
+    vars: Vec<u32> = []
+    ops: Vec<u32> = []
+    /// Varnodes from this number on are new to the pass.
+    fresh: u32 = 0
+    /// The pass had not looked before, so that all is new and nothing is listed as changed.
+    first: bool = false
+    /// `unread` is what `find_unread` finds.
+    know_unread: bool = false
+    list: Vec<u32> = []
+    found: Vec<u32> = []
+    /// Varnodes that are read, but of which no bit matters.
+    zeros: Vec<u32> = []
+    /// Varnodes that varnode_props may have to change when something else does.
+    suspects: Vec<u32> = []
+    /// Constants that constant_ptr has not settled, and the number up to which it knows them.
+    constants: Vec<u32> = []
+    constants_seen: u32 = 0
+    some: Vec<u32> = []
+    /// By varnode: a new value and marks, for one pass at a time.
+    next: Vec<u64> = []
+    seen: Vec<u8> = []
+    /// Varnodes that a sweep met and that have to be written afterwards, and those that no op has.
+    alive: Vec<u32> = []
+    /// Varnodes with a value that may be another than before, some more than once.
+    changed: Vec<u32> = []
+    /// A loop brought more to a varnode after its op had been passed.
+    raised: bool = false
+    /// LOADs that get a last chance, and varnodes that are kept for their address although nothing real was written to them.
+    chances: Vec<u32> = []
+    /// Varnodes that are kept for their address, if that is new, for `find_direct`.
+    forced: Vec<u32> = []
+    unforced: Vec<u32> = []
+    unread: Vec<u32> = []
+    /// By op, the same.
+    tags: Vec<u8> = []
+}
+/// Begin with another function.
+pub fn Work.reset(mut w: Work) {
+    w.fix.reset()
+    w.masks.odd = false
+    w.suspects.clear()
+    w.constants.clear()
+    w.constants_seen = 0
+    w.direct.reset()
+    w.forced.clear()
+    w.used.reset()
+}
+/// Varnodes and ops have new numbers. The rest here is made anew in each run, or goes by its stamp.
+pub fn Work.follow(mut w: Work, r: ir.Ranks) {
+    r.list_of_vars(mut w.suspects)
+    r.list_of_vars(mut w.constants)
+    w.constants_seen = r.seen_vars(w.constants_seen)
+    r.list_of_vars(mut w.zeros)
+    r.list_of_vars(mut w.forced)
+    w.direct.follow(r)
+    w.used.follow(r)
+}
+/// Steps saved by this package's solver count: varnodes whose equation was evaluated.
+pub fn Work.evals(w: Work) -> u64 { w.fix.evals }
+
+/// How often each pass looked only at changes, and at everything, for measuring.
+pub fn Work.kinds(w: Work) -> str {
+    let names = ["nonzeromask", "directwrite", "deadcode", "", "varnodeprops", "multicse", "shadowvar"]
+    let s = ""
+    for i in 0..7u64 { if names[i].len() > 0 { s.push(" ${names[i]} ${w.by_list[2 * i]} ${w.by_list[2 * i + 1]}") } }
+    s
+}
+/// Marks for the numbers on a list, below `n`: what checking mode looks things up in.
+fn marks_of(list: Vec<u32>, n: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    for x in list { out[x] = 1 }
+    move out
+}
+fn Work.clear_scratch(mut w: Work, n: u32) { refill(mut w.next, n, 0); refill(mut w.seen, n, 0) }
+/// Set the first `n` elements to one value. The vector never gets shorter, so its length means nothing.
+@inline
+fn refill<T: std.Copy>(mut v: Vec<T>, n: u32, x: T) {
+    extend(mut v, n, x)
+    std.slice.fill(mut v.items.slice_mut(0, n.to_u64()), x)
+}
+/// At least `n` elements, new ones with this value.
+@inline
+fn extend<T: std.Copy>(mut v: Vec<T>, n: u32, x: T) { if v.len() < n.to_u64() { lengthen(mut v, n, x) } }
+@inline(never)
+priv fn lengthen<T: std.Copy>(mut v: Vec<T>, n: u32, x: T) {
+    v.reserve(n.to_u64() - v.len())
+    while v.len() < n.to_u64() { v.push(x.clone()) }
+}
+/// Take what changed for a pass into `vars` and `ops`. True if it is cheaper to look at that than at everything: the list is not
+/// empty before the pass has run once, and also has much that is gone by now.
+fn Work.takes(mut w: Work, mut fd: ir.Fd, list: u32, able: bool) -> bool {
+    w.first = fd.is_first_look(list)
+    let first = !able || w.always_full || w.first
+    let unread = list == ir.on.DIRECT || list == ir.on.CONSUMED
+    // The solver looks at a varnode for less than a sweep only if there are few.
+    let k = w.few[list]
+    let most = fd.changed_most(list)
+    // Some of what is new may be gone. If half of it is too much, that is not worth a closer look.
+    w.fresh = fd.first_new_var(list)
+    if first || (most.0 + 3 * most.1 + most.2) * k >= 2 * fd.var_count.to_u64() {
+        if unread { fd.drop_changes_but_loose(list, list == ir.on.CONSUMED || w.exact || w.checking, mut w.unread, mut w.forced, mut w.vars, mut w.ops) } else { fd.drop_changes(list) }
+        w.know_unread = true
+        return w.counted(list, false)
+    }
+    fd.take_changes(list, mut w.vars, mut w.ops)
+    w.know_unread = false
+    w.counted(list, (w.vars.len() + 3 * w.ops.len()) * k < fd.var_count.to_u64())
+}
+/// Varnodes that nobody writes, if they are inputs or nothing reads them, in `unread`, for a pass that looks at everything after `takes`:
+/// those that were not there, or were not like that, when the pass last looked. At first all.
+fn Work.find_unread(mut w: Work, fd: ir.Fd) {
+    if w.know_unread { return }
+    w.unread.clear()
+    for vn in w.vars { let v = fd.vars[vn]; if ir.is_loose(v) { w.unread.push(vn) } }
+}
+@inline
+fn Work.counted(mut w: Work, list: u32, yes: bool) -> bool {
+    if yes { w.partial += 1 } else { w.full += 1 }
+    if list < 8 { w.by_list[list * 2 + (if yes { 0 } else { 1 })] += 1 }
+    yes
+}
+/// A varnode in a message.
+fn describe(fd: ir.Fd, vn: u32) -> str {
+    let v = fd.vars[vn]
+    if !v.is_live() { return "gone" }
+    let by = if v.is_written() { "${ir.opc.NAMES[fd.ops[v.def].code]} ${v.def}" } else { if v.is_input() { "input" } else { "free" } }
+    "${fd.spaces[v.space].name} ${fd.show_addr(v.at(fd))} size ${v.size}, by $by"
+}
+/// The order of `VarnodeLocSet`: by place, then what is an input, what is written, by op, and what is free, by number.
+fn by_place(fd: ir.Fd, a: u32, b: u32) -> std.Ordering {
+    let v = fd.vars[a]
+    let u = fd.vars[b]
+    if v.space != u.space { return v.space.cmp(u.space) }
+    let c = v.cmp_off(fd, u)
+    if c != .Equal { return c }
+    if v.size != u.size { return v.size.cmp(u.size) }
+    let x: u32 = if v.is_input() { 0 } else { if v.is_written() { 1 } else { 2 } }
+    let y: u32 = if u.is_input() { 0 } else { if u.is_written() { 1 } else { 2 } }
+    if x != y { return x.cmp(y) }
+    if x != 1 { return a.cmp(b) }
+    let p = fd.op_addr(v.def)
+    let q = fd.op_addr(u.def)
+    if p != q { return if p.lt(q) { .Less } else { .Greater } }
+    v.def.cmp(u.def)
+}

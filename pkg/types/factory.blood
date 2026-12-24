@@ -1,0 +1,1275 @@
+namespace types
+
+// The container of data types. Ported from TypeFactory in type.cc.
+//
+// Sharing. Thousands of functions are decompiled at once against one large set of types, and each adds a few of its
+// own: pointers to a field, pieces of a structure. So a factory can lie over another: the one below does not change, and the
+// one on top holds just what its function adds. An index below `first` means a type of the factory below. Each thread has
+// its own copy of that, made once by `over`. It cannot be lent instead: a struct that holds a `view` anywhere, such as an
+// `ir.Fd`, could not change one field while it walks another.
+//
+// What the original changes in place still works on top of a shared factory: the changed type is copied into `patch`,
+// and `at` returns the copy. `gone_*` hide entries of the lookup tables below that no longer hold.
+//
+// Speed. Between functions `reset` empties the upper factory and keeps its memory, so a warm one does not allocate.
+// Type inference asks the same few questions over and over: a pointer to this type, a piece of that one, which of two
+// types is the more specific. `memo` and `ranks` answer those from one integer key. An answer belongs to an epoch.
+// Changing a type in place starts a new one, which voids the answers that could depend on it: answers about types of
+// the factory below live on until one of those is changed, all others also end with `reset`.
+//
+// Order. The original keeps types in a `set` ordered by `compareDependency`, which compares component types by their
+// address in memory. That order decides only two things: where `encode` and the C type listing put types, and which of
+// several equal candidates `cache_core` picks, where no addresses are involved. Decompiled functions do not depend on
+// it. So lookups here use hashing, and `in_order` sorts when an order is asked for, by index in place of address:
+// that is what the original does when memory is handed out in increasing order.
+
+priv const CACHE_10: u64 = 72
+priv const CACHE_16: u64 = 73
+priv const CACHE_NOCHAR: u64 = 74
+priv const CACHE_CHARS: u64 = 75
+
+pub struct Factory {
+    /// Types with a lower index than this are in `under[0].own`. 0 when there are none, when one was changed, and when there
+    /// are two factories below.
+    low: u32 = 0
+    /// The same, for when changes have been dropped.
+    all_low: u32 = 0
+    own: Vec<Type> = []
+    /// Types of an earlier snapshot, whose memory the next one uses.
+    spare: Vec<Type> = []
+    parts: Spares = Spares {}
+    /// Room for sorting.
+    sorted: Vec<u32> = []
+    /// How many types are below this factory.
+    first: u32 = 0
+    /// `cache` differs from that of the factory below.
+    recached: bool = false
+    /// The factory below, or nothing.
+    under: Vec<Factory> = []
+    patch: Map<u32, Type> = Map.new()
+    /// Types by structure and id, by name and id, and pointers by what they point to.
+    tree: Index = Index {}
+    names: Index = Index {}
+    pointers: Index = Index {}
+    gone_tree: Set<u32> = Set.new()
+    gone_names: Set<u32> = Set.new()
+    warnings: Map<u32, str> = Map.new()
+    /// Typedefs of types that were incomplete at the time.
+    pending: Vec<u32> = []
+    /// One entry when this is the bottom factory.
+    archs: Vec<Arch> = []
+    pub sizes: Sizes = Sizes {}
+    /// Lookups already made, and comparisons.
+    memo: Memo = Memo {}
+    ranks: Memo = Memo {}
+    /// Epochs of answers that involve only types below `first`, and of all others.
+    low_epoch: u32 = 1
+    high_epoch: u32 = 2
+    /// Some structure was declared without its members, and which of those somebody looked at. See `lazy.blood`.
+    lazy: bool = false
+    wanted: Vec<u32> = []
+    /// Whoever fills them would rather hear of it at once than after a run whose result is of no use. See `is_short`.
+    pub hurry: bool = false
+    /// Common plain types: 9 sizes by 8 metatypes from float up, then the special ones.
+    cache: [u32; 80]
+}
+
+/// An empty factory. Then load `<data_organization>`, call `setup_sizes`, and add the core types.
+pub fn Factory.new(move arch: Arch) -> Factory { Factory { archs: [move arch], cache: [NONE; 80] } }
+
+/// A factory that starts with every type of `base` and keeps its own additions apart. It takes a copy of `base`: make one for
+/// each thread, and `reset` it between functions.
+pub fn Factory.over(base: Factory) -> Factory {
+    let low = if base.first == 0 { base.len() } else { 0 }
+    Factory { low, all_low: low, under: [base.clone()], first: base.len(), pending: base.pending.clone(), sizes: base.sizes.clone(), lazy: base.lazy, cache: base.cache }
+}
+
+/// Drop this factory's own types and changes, for the next function. Its memory is kept.
+pub fn Factory.reset(mut f: Factory) {
+    if f.first == 0 { f.clear(); return }
+    f.own.clear()
+    f.tree.clear()
+    f.names.clear()
+    f.pointers.clear()
+    if f.patch.len() > 0 || f.gone_tree.len() > 0 || f.gone_names.len() > 0 {
+        f.patch.clear()
+        f.gone_tree.clear()
+        f.gone_names.clear()
+        f.low_epoch = f.high_epoch + 1
+        f.high_epoch = f.low_epoch
+    }
+    if f.warnings.len() > 0 { f.warnings.clear() }
+    if f.lazy { f.wanted.clear() }
+    f.pending.clear()
+    f.high_epoch += 1
+    f.low = f.all_low
+    if f.recached { f.cache = f.under[0].cache; f.recached = false }
+    for k in 0..f.under[0].pending.len() { f.pending.push(f.under[0].pending[k]) }
+}
+
+/// One more than the largest index in use.
+@inline
+pub fn Factory.len(f: Factory) -> u32 { f.first + f.own.len().to_u32() }
+
+/// The type with index `i`.
+@inline(always)
+pub fn Factory.at(f: Factory, i: u32) -> view Type from { f } {
+    if i < f.low { f.under[0].mine(i) } else { f.near(i) }
+}
+@inline(always)
+priv fn Factory.mine(f: Factory, i: u32) -> view Type from { f } { f.own[i] }
+
+@inline
+priv fn Factory.near(f: Factory, i: u32) -> view Type from { f } { if i >= f.first { f.own[i - f.first] } else { f.below(i) } }
+
+priv fn Factory.below(f: Factory, i: u32) -> view Type from { f } {
+    if f.patch.len() > 0 { if f.patch.get_view(i) is .Some(t) { return t } }
+    if f.under.is_empty() { f.own[i] } else { f.under[0].at(i) }
+}
+
+pub fn Factory.arch(f: Factory) -> view Arch from { f } {
+    if f.under.is_empty() { f.archs[0] } else { f.under[0].arch() }
+}
+
+/// `max_basetype_size` of the original: bigger plain types exist only after `set_max_base`.
+const WIDEST: u64 = 10
+/// How big a plain type may be before unknown bytes become an array: `max_basetype_size`. Only before any type is asked for.
+pub fn Factory.set_max_base(mut f: Factory, n: i32) { if f.under.is_empty() { f.archs[0].max_base = n } else { f.under[0].set_max_base(n) } }
+
+/// Take a type out to change it. `put` it back before anything else looks at it.
+fn Factory.take(mut f: Factory, i: u32) -> Type {
+    if i >= f.first { std.mem.replace(mut f.own[i - f.first], Type {}) } else { f.at(i).to_owned() }
+}
+
+fn Factory.put(mut f: Factory, i: u32, move t: Type) {
+    f.high_epoch += 1
+    if i < f.first { f.low_epoch = f.high_epoch; f.low = 0 }
+    if i >= f.first { f.own[i - f.first] = move t } else { f.patch.insert(i, move t) }
+}
+
+// Kinds of question in `memo`, in the key's top byte.
+priv const ASK_POINTER: u64 = 1
+priv const ASK_POINTER_STRIP: u64 = 2
+priv const ASK_ARRAY: u64 = 3
+priv const ASK_PARTIAL_STRUCT: u64 = 4
+priv const ASK_PARTIAL_UNION: u64 = 5
+priv const ASK_PIECE: u64 = 6
+priv const ASK_BASE: u64 = 7
+
+/// The key of a question about type `i` with two small numbers, or 0 if they do not fit.
+@inline
+priv fn ask(kind: u64, a: i32, b: i32, i: u32) -> u64 {
+    if a.to_u32() > 0xffff || b.to_u32() > 0xff { return 0 }
+    (kind << 56) | (a.to_u32().to_u64() << 40) | (b.to_u32().to_u64() << 32) | i.to_u64()
+}
+
+/// How long an answer holds: for every function only if the type asked about and the answer are both the program's. A function's
+/// own type can have a piece that is the program's, and the next function has another type of that number.
+@inline
+priv fn Factory.epoch_of(f: Factory, key: u64, val: u32) -> u32 { if val < f.first && key.to_u32() < f.first { f.low_epoch } else { f.high_epoch } }
+
+/// The answer to `key` if it still holds, else `NONE`.
+@inline
+priv fn Factory.recall(f: Factory, key: u64) -> u32 {
+    let (val, epoch) = f.memo.recall(key)
+    if epoch == f.epoch_of(key, val) && key != 0 { val } else { NONE }
+}
+
+@inline
+priv fn Factory.keep(mut f: Factory, key: u64, val: u32) -> u32 {
+    if key != 0 && val != NONE { f.memo.keep(key, val, f.epoch_of(key, val)) }
+    val
+}
+
+/// `order`, remembering what takes longer than comparing two integers.
+@inline
+pub fn Factory.rank(mut f: Factory, a: u32, b: u32) -> i32 {
+    if a == b { return 0 }
+    f.see(a)
+    let x = f.at(a)
+    let y = f.at(b)
+    if x.sub != y.sub { return if x.sub < y.sub { -1 } else { 1 } }
+    if x.size != y.size { return y.size.wrapping_sub(x.size) }
+    if x.kind is .Base | .Char | .Unicode | .Void { return 0 }
+    f.deep_rank(a, b)
+}
+
+/// `rank` for two types that one variable could have. Not in the original: a structure of a library, such as FILETIME, that comes from a prototype gives way to
+/// a number of its size, because somebody uses the variable as that. A place on the stack can be a FILETIME first and a double later, and C cannot make one of
+/// the other. A union, or a structure of one member, is written with the member that fits.
+/// It stands right behind the last of the numbers, before bytes that nobody knows: so what is better than a number is better than it too. Without that three
+/// types could each be better than the next, and what a variable gets would depend on who asks first.
+@inline
+pub fn Factory.prefer(mut f: Factory, a: u32, b: u32) -> i32 {
+    let r = f.rank(a, b)
+    if r == 0 || (f.at(a).flags | f.at(b).flags) & T_LIBRARY == 0 { return r }
+    f.prefer_number(a, b, r)
+}
+/// `prefer` as `order` is to `rank`: a type that is only compared need not have its members.
+@inline
+pub fn Factory.prefer_order(f: Factory, a: u32, b: u32) -> i32 {
+    let r = f.order(a, b)
+    if r == 0 || (f.at(a).flags | f.at(b).flags) & T_LIBRARY == 0 { return r }
+    f.prefer_number(a, b, r)
+}
+@inline(never)
+priv fn Factory.prefer_number(f: Factory, a: u32, b: u32, r: i32) -> i32 {
+    let x = f.at(a)
+    let y = f.at(b)
+    if x.size != y.size || x.size > 8 || x.is_record() == y.is_record() { return r }
+    if (if x.is_record() { y.sub } else { x.sub }) > SUB_INT_CHAR { r } else if x.is_record() { 1 } else { -1 }
+}
+priv fn Type.is_record(t: Type) -> bool { t.kind is .Struct && t.has(T_LIBRARY) && !t.has(T_NEEDS_RESOLUTION) }
+
+priv fn Factory.deep_rank(mut f: Factory, a: u32, b: u32) -> i32 {
+    let key = (a.to_u64() << 32) | b.to_u64()
+    let now = if a < f.first && b < f.first { f.low_epoch } else { f.high_epoch }
+    let (val, epoch) = f.ranks.recall(key)
+    if epoch == now { return val.to_i32() }
+    let r = f.compare(a, b, 10)
+    f.ranks.keep(key, r.to_u32(), now)
+    r
+}
+
+// ---------------------------------------------------------------------------------------------------- lookup
+
+priv fn mix(h: u64, v: u64) -> u64 { std.hash.wymix(h ^ v, 0x9e37_79b9_7f4a_7c15) }
+
+priv fn mix_str(h: u64, s: str) -> u64 { std.hash.wyhash(s, h) }
+
+/// All that tells a plain type, pointer, array or piece without a name from another. Looking one of those up takes only
+/// this, not a whole `Type`.
+@derive(Copy, Eq)
+priv struct Key { sub: u8, size: i32, elem: u32 = NONE, parent: u32 = NONE, offset: i32 = 0, word: u32 = 1, space: u32 = NONE }
+
+/// Equal keys mean equal types to `compare_key`, which ignores the space of a relative pointer.
+@inline
+priv fn Key.of(t: Type) -> Key {
+    Key { sub: t.sub, size: t.size, elem: t.elem, parent: t.parent, offset: t.offset, word: t.word, space: if t.kind is .PointerRel { NONE } else { t.space } }
+}
+
+@inline
+priv fn Key.hash(k: Key) -> u64 {
+    let a = (k.elem.to_u64() << 32) | k.size.to_u32().to_u64()
+    let b = (k.parent.to_u64() << 32) | k.offset.to_u32().to_u64()
+    std.hash.wymix(a ^ 0x9e37_79b9_7f4a_7c15, b ^ 0xc2b2_ae3d_27d4_eb4f ^ (k.sub.to_u64() << 56) ^ (k.word.to_u64() << 24))
+}
+
+/// Equal for types that `compare_key` calls equal and that have one id.
+priv fn key_hash(t: Type) -> u64 {
+    if t.id == 0 && t.kind is .Base | .Pointer | .PointerRel | .Array | .PartialEnum | .PartialStruct | .PartialUnion { return Key.of(t).hash() }
+    let h = mix(mix(mix(1, t.sub.to_u64()), t.id), t.size.to_u32().to_u64())
+    match t.kind {
+        .Base | .Char | .Unicode | .Void => h,
+        .Pointer | .PointerRel | .Array | .PartialEnum | .PartialStruct | .PartialUnion => mix(h, Key.of(t).hash()),
+        .Enum => { for v in t.values { h = mix_str(mix(h, v.value), v.name) }; h }
+        .Struct | .Union => {
+            for x in t.fields { h = mix(mix_str(h, x.name), x.ty.to_u64()) }
+            for x in t.bits { h = mix(mix_str(h, x.name), x.ty.to_u64()) }
+            h
+        }
+        .Code => {
+            for p in t.proto {
+                h = mix(h, p.out.ty.to_u64())
+                for x in p.params { h = mix(h, x.ty.to_u64()) }
+            }
+            h
+        }
+        .Spacebase => mix(mix(h, t.space.to_u64()), t.scope),
+    }
+}
+
+/// The type without a name that has this key, or `NONE`.
+priv fn Factory.find_plain(f: Factory, k: Key, h: u64) -> u32 {
+    let n: u64 = 0
+    loop {
+        let c = f.tree.probe(h, n)
+        if c == NONE { break }
+        if c != SKIP && f.at(c).id == 0 && Key.of(f.at(c)) == k { return c }
+        n += 1
+    }
+    if f.under.is_empty() { return NONE }
+    let c = f.under[0].find_plain(k, h)
+    if c != NONE && f.gone_tree.len() > 0 && f.gone_tree.contains(c) { NONE } else { c }
+}
+
+@inline
+priv fn same_key(a: Type, b: Type) -> bool { a.id == b.id && a.compare_key(b) == 0 }
+
+priv fn Factory.own_key(f: Factory, t: Type, h: u64) -> u32 {
+    let k: u64 = 0
+    loop {
+        let c = f.tree.probe(h, k)
+        if c == NONE { return NONE }
+        if c != SKIP && same_key(f.at(c), t) { return c }
+        k += 1
+    }
+}
+
+/// The type with this structure and id, or `NONE`.
+priv fn Factory.find_key(f: Factory, t: Type, h: u64) -> u32 {
+    let r = f.own_key(t, h)
+    if r != NONE { return r }
+    if f.under.is_empty() { return NONE }
+    let c = f.under[0].find_key(t, h)
+    if c != NONE && f.gone_tree.len() > 0 && f.gone_tree.contains(c) { NONE } else { c }
+}
+
+/// The listed type equal to `i`, or `i` itself when none is.
+fn Factory.listed_as(f: Factory, i: u32) -> u32 { let r = f.find_key(f.at(i), key_hash(f.at(i))); if r == NONE { i } else { r } }
+
+/// Enter `i` in the structure table. If an equal type is there already, it stays and is returned.
+fn Factory.enter(mut f: Factory, i: u32) -> u32 {
+    let h = key_hash(f.at(i))
+    let old = f.find_key(f.at(i), h)
+    if old != NONE { return old }
+    let x = std.mem.replace(mut f.tree, Index {})
+    x.add(h, i) { k => key_hash(f.at(k)) }
+    f.tree = move x
+    NONE
+}
+
+/// Remove whatever is equal to `i` from the structure table.
+priv fn Factory.leave(mut f: Factory, i: u32) {
+    let h = key_hash(f.at(i))
+    let r = f.own_key(f.at(i), h)
+    if r != NONE { let _ = f.tree.remove(h, r); return }
+    let c = f.find_key(f.at(i), h)
+    if c != NONE { let _ = f.gone_tree.insert(c) }
+}
+
+priv fn name_hash(s: str) -> u64 { mix_str(7, s) }
+
+/// Every type listed under this name.
+priv fn Factory.named(f: Factory, name: str, h: u64, mut out: Vec<u32>) {
+    if !f.under.is_empty() {
+        f.under[0].named(name, h, mut out)
+        if f.gone_names.len() > 0 { out.retain { c => !f.gone_names.contains(c) } }
+    }
+    let k: u64 = 0
+    loop {
+        let c = f.names.probe(h, k)
+        if c == NONE { return }
+        if c != SKIP && f.at(c).name == name { out.push(c) }
+        k += 1
+    }
+}
+
+priv fn Factory.own_name(f: Factory, name: str, id: u64, h: u64) -> u32 {
+    let k: u64 = 0
+    loop {
+        let c = f.names.probe(h, k)
+        if c == NONE { return NONE }
+        if c != SKIP && f.at(c).id == id && f.at(c).name == name { return c }
+        k += 1
+    }
+}
+
+priv fn Factory.exact_name(f: Factory, name: str, id: u64, h: u64) -> u32 {
+    let r = f.own_name(name, id, h)
+    if r != NONE { return r }
+    if f.under.is_empty() { return NONE }
+    let c = f.under[0].exact_name(name, id, h)
+    if c != NONE && f.gone_names.len() > 0 && f.gone_names.contains(c) { NONE } else { c }
+}
+
+/// The type with this name and id. With id 0, the one with the lowest id among those with the name.
+pub fn Factory.find(f: Factory, name: str, id: u64) -> u32 {
+    let h = name_hash(name)
+    if id != 0 { return f.exact_name(name, id, h) }
+    let all: Vec<u32> = []
+    f.named(name, h, mut all)
+    let best = NONE
+    for c in all { if best == NONE || f.goes_before(c, best) { best = c } }
+    best
+}
+
+fn Factory.enter_name(mut f: Factory, i: u32) {
+    let h = name_hash(f.at(i).name)
+    if f.exact_name(f.at(i).name, f.at(i).id, h) != NONE { return }
+    let x = std.mem.replace(mut f.names, Index {})
+    x.add(h, i) { k => name_hash(f.at(k).name) }
+    f.names = move x
+}
+
+priv fn Factory.leave_name(mut f: Factory, i: u32) {
+    let h = name_hash(f.at(i).name)
+    let r = f.own_name(f.at(i).name, f.at(i).id, h)
+    if r != NONE { let _ = f.names.remove(h, r); return }
+    let c = f.exact_name(f.at(i).name, f.at(i).id, h)
+    if c != NONE { let _ = f.gone_names.insert(c) }
+}
+
+/// Pointers, other than relative ones, made to `to` while it was incomplete.
+priv fn Factory.pointers_to(f: Factory, to: u32, mut out: Vec<u32>) {
+    if !f.under.is_empty() { f.under[0].pointers_to(to, mut out) }
+    let k: u64 = 0
+    loop {
+        let c = f.pointers.probe(mix(3, to.to_u64()), k)
+        if c == NONE { return }
+        if c != SKIP && f.at(c).elem == to { out.push(c) }
+        k += 1
+    }
+}
+
+priv fn Factory.listed(f: Factory, mut out: Vec<u32>) {
+    if !f.under.is_empty() {
+        f.under[0].listed(mut out)
+        if f.gone_tree.len() > 0 { out.retain { c => !f.gone_tree.contains(c) } }
+    }
+    for s in f.tree.slots { if s.ty < SKIP { out.push(s.ty) } }
+}
+
+/// Every type, in the order of the original's main set. See "Order" above.
+pub fn Factory.in_order(f: Factory) -> Vec<u32> {
+    let all: Vec<u32> = []
+    f.sort_into(mut all)
+    move all
+}
+priv fn Factory.sort_into(f: Factory, mut all: Vec<u32>) {
+    f.listed(mut all)
+    all.sort_by { (a: u32, b: u32) -> Ordering =>
+        let c = f.at(a).compare_key(f.at(b))
+        if c != 0 { c.cmp(0) } else { f.at(a).id.cmp(f.at(b).id) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- adding
+
+/// List a finished type. Fails if an equal one is listed already.
+priv fn Factory.insert(mut f: Factory, move t: Type) -> u32 fails { Bad } {
+    let i = f.len()
+    let id = t.id
+    f.own.push(move t)
+    let old = f.enter(i)
+    if old != NONE {
+        let s = std.bytes.Bytes.new()
+        s.push_str("Shared type id: ")
+        push_hex(mut s, id)
+        s.push_str("\n  ")
+        f.print_raw(i, mut s)
+        s.push_str(" : ")
+        f.print_raw(old, mut s)
+        f.own.truncate(f.own.len() - 1)
+        fail Bad { why: s.to_str() ?? "" }
+    }
+    if f.at(i).kind is .Pointer { let to = f.at(i).elem; f.note_pointer(i, to) }
+    if id != 0 { f.enter_name(i) }
+    i
+}
+
+/// What the original's copy constructors change.
+priv fn Factory.copied(f: Factory, mut t: Type) {
+    match t.kind {
+        .Char => t.flags |= T_CHAR,
+        .Void => t.flags |= T_CORE,
+        .Struct => { if t.fields.len() == 1 && f.at(t.fields[0].ty).size == t.size { t.flags |= T_NEEDS_RESOLUTION } }
+        _ => {}
+    }
+}
+
+/// The type in this factory that matches `t`, added if there is none. `t` may only refer to types already here.
+pub fn Factory.add(mut f: Factory, move t: Type) -> u32 fails { Bad } {
+    if t.name.len() != 0 {
+        if t.id == 0 { fail Bad { why: "Datatype must have a valid id: ${t.name}" } }
+        let r = f.find(t.name, t.id)
+        if r != NONE {
+            if f.at(r).compare_key(t) != 0 { fail Bad { why: "Trying to alter definition of type: ${t.name}" } }
+            return r
+        }
+    } else {
+        let r = f.find_key(t, key_hash(t))
+        if r != NONE { return r }
+    }
+    f.copied(mut t)
+    if t.align < 0 {
+        t.align_size = f.primitive_align_size(t.size)
+        t.align = f.alignment(t.align_size)
+    }
+    f.insert(move t)?
+}
+
+/// Enter a type that `find_plain` did not find under hash `h`.
+priv fn Factory.add_plain(mut f: Factory, move t: Type, h: u64) -> u32 {
+    if t.align < 0 {
+        t.align_size = f.primitive_align_size(t.size)
+        t.align = f.alignment(t.align_size)
+    }
+    let i = f.len()
+    let to = if t.kind is .Pointer { t.elem } else { NONE }
+    f.own.push(move t)
+    let x = std.mem.replace(mut f.tree, Index {})
+    x.add(h, i) { k => key_hash(f.at(k)) }
+    f.tree = move x
+    f.note_pointer(i, to)
+    i
+}
+
+/// Remember a pointer to a structure whose fields are still to come; see `recalc_pointers`.
+fn Factory.note_pointer(mut f: Factory, i: u32, to: u32) {
+    if to == NONE || !f.at(to).has(T_INCOMPLETE | T_UNFILLED) { return }
+    let x = std.mem.replace(mut f.pointers, Index {})
+    x.add(mix(3, to.to_u64()), i) { k => mix(3, f.at(k).elem.to_u64()) }
+    f.pointers = move x
+}
+
+/// `add` for a type without a name, which cannot fail.
+priv fn Factory.plain(mut f: Factory, move t: Type) -> u32 { f.add(move t) ?? NONE }
+
+/// Alignment of a primitive of this size.
+pub fn Factory.alignment(f: Factory, size: i32) -> i32 {
+    let n = size.to_u32().to_u64()
+    if n >= f.sizes.align.len() { f.sizes.align[f.sizes.align.len() - 1] } else { f.sizes.align[n] }
+}
+
+/// Size of a primitive once padded, as `sizeof` gives it.
+@overflow(wrap)
+pub fn Factory.primitive_align_size(f: Factory, size: i32) -> i32 {
+    let align = f.alignment(size).to_u32()
+    let over = size.to_u32() % align
+    if over != 0 { size + (align - over).to_i32() } else { size }
+}
+
+// ---------------------------------------------------------------------------------------------------- making types
+
+fn plain_type(size: i32, meta: u8) -> Type { Type { meta, sub: BASE_SUB[meta], size, align_size: size } }
+
+fn Type.rename(mut t: Type, name: str) {
+    t.name = name.clone()
+    t.display = name.clone()
+    t.id = hash_name(name)
+}
+
+/// The void type.
+pub fn Factory.void(mut f: Factory) -> u32 {
+    let at = (TYPE_VOID - TYPE_FLOAT).to_u64()
+    if f.cache[at] != NONE { return f.cache[at] }
+    let t = void_type()
+    t.rename("void")
+    let i = f.insert(move t) ?? NONE
+    f.cache[at] = i
+    f.recached = true
+    i
+}
+
+fn void_type() -> Type { Type { kind: .Void, name: "void", display: "void", align: 1, flags: T_CORE, ..plain_type(0, TYPE_VOID) } }
+
+/// A plain type. A one-byte int is `char` if there is one; see `base_no_char`. `size` must not be negative.
+pub fn Factory.base(mut f: Factory, size: i32, meta: u8) -> u32 {
+    let n = size.to_u32().to_u64()
+    if n < 9 {
+        if meta >= TYPE_FLOAT {
+            let c = f.cache[n * 8 + (meta - TYPE_FLOAT).to_u64()]
+            if c != NONE { return c }
+        }
+    } else { if meta == TYPE_FLOAT {
+        if n == 10 { return f.cache[CACHE_10] }
+        if n == 16 { return f.cache[CACHE_16] }
+    } }
+    if size > f.arch().max_base {
+        let byte = f.cache[8 + (TYPE_UNKNOWN - TYPE_FLOAT).to_u64()]
+        return f.array(size, byte) ?? NONE
+    }
+    let key = ask(ASK_BASE, size, meta.to_i32(), 0)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    // Only with `set_max_base`: so many bytes are no number.
+    let kind = if n > WIDEST { TYPE_UNKNOWN } else { meta }
+    let k = Key { sub: BASE_SUB[kind], size }
+    let h = k.hash()
+    let i = f.find_plain(k, h)
+    if i == NONE {
+        let t = plain_type(size, kind)
+        // `undefined16`, as the language calls one such byte `undefined1`. It stays a type without an id, or `find_plain` would not know it.
+        if n > WIDEST { let one = f.at(f.cache[8 + (TYPE_UNKNOWN - TYPE_FLOAT).to_u64()]).name; if one.ends_with("1") { t.rename("${one[0..one.len() - 1]}$n"); t.id = 0 } }
+        i = f.add_plain(move t, h)
+    }
+    f.keep(key, i)
+}
+
+/// What `base` would give without making anything: `NONE` if the type is not there yet.
+pub fn Factory.known_base(f: Factory, size: i32, meta: u8) -> u32 {
+    let n = size.to_u32().to_u64()
+    if n < 9 && meta >= TYPE_FLOAT { let c = f.cache[n * 8 + (meta - TYPE_FLOAT).to_u64()]; if c != NONE { return c } }
+    if meta == TYPE_FLOAT && (n == 10 || n == 16) { return f.cache[if n == 10 { CACHE_10 } else { CACHE_16 }] }
+    let k = Key { sub: BASE_SUB[if n > WIDEST { TYPE_UNKNOWN } else { meta }], size }
+    if size > f.arch().max_base { k.sub = SUB_ARRAY; k.elem = f.cache[8 + (TYPE_UNKNOWN - TYPE_FLOAT).to_u64()] }
+    f.find_plain(k, k.hash())
+}
+/// The plain one-byte integer that `base_no_char` gives, or `NONE`.
+pub fn Factory.known_no_char(f: Factory) -> u32 { f.cache[CACHE_NOCHAR] }
+
+/// `base`, but never `char`.
+pub fn Factory.base_no_char(mut f: Factory, size: i32, meta: u8) -> u32 {
+    if size == 1 && meta == TYPE_INT && f.cache[CACHE_NOCHAR] != NONE { return f.cache[CACHE_NOCHAR] }
+    f.base(size, meta)
+}
+
+/// A row of small lanes, `u8vec8`: as large as a number, and no number in C. `T_WHOLE` says so.
+pub fn Factory.lanes_named(mut f: Factory, size: i32, name: str) -> u32 fails { Bad } {
+    let t = plain_type(size, TYPE_UINT)
+    t.rename(name)
+    t.flags |= T_WHOLE
+    f.add(move t)?
+}
+pub fn Factory.base_named(mut f: Factory, size: i32, meta: u8, name: str) -> u32 fails { Bad } {
+    if size < 0 { fail Bad { why: "Bad data-type size" } }
+    let t = plain_type(size, meta)
+    t.rename(name)
+    f.add(move t)?
+}
+
+/// The core character type of this size.
+pub fn Factory.char(f: Factory, size: i32) -> u32 fails { Bad } {
+    let n = size.to_u32().to_u64()
+    if n < 5 && f.cache[CACHE_CHARS + n] != NONE { return f.cache[CACHE_CHARS + n] }
+    fail Bad { why: "Request for unsupported character data-type" }
+}
+
+/// A one-byte character type.
+pub fn Factory.char_named(mut f: Factory, name: str) -> u32 fails { Bad } {
+    let t = Type { kind: .Char, flags: T_CHAR, ..plain_type(1, TYPE_INT) }
+    t.sub = SUB_INT_CHAR
+    t.rename(name)
+    f.add(move t)?
+}
+
+fn Type.mark_unicode(mut t: Type) {
+    if t.size == 2 { t.flags |= T_UTF16 }
+    if t.size == 4 { t.flags |= T_UTF32 }
+    if t.size == 1 { t.flags |= T_CHAR }
+    t.sub = if t.meta == TYPE_INT { SUB_INT_UNICODE } else { SUB_UINT_UNICODE }
+}
+
+pub fn Factory.unicode_named(mut f: Factory, name: str, size: i32, meta: u8) -> u32 fails { Bad } {
+    if size < 0 { fail Bad { why: "Bad data-type size" } }
+    let t = Type { kind: .Unicode, ..plain_type(size, meta) }
+    t.mark_unicode()
+    t.rename(name)
+    f.add(move t)?
+}
+
+fn code_type() -> Type { Type { kind: .Code, align: 1, flags: T_INCOMPLETE, ..plain_type(1, TYPE_CODE) } }
+
+/// Code without a prototype, for anonymous function pointers.
+pub fn Factory.code(mut f: Factory) -> u32 {
+    let c = f.cache[8 + (TYPE_CODE - TYPE_FLOAT).to_u64()]
+    if c != NONE { return c }
+    f.plain(Type { flags: 0, ..code_type() })
+}
+
+pub fn Factory.code_named(mut f: Factory, name: str) -> u32 fails { Bad } {
+    if name.len() == 0 { return f.code() }
+    let t = Type { flags: 0, ..code_type() }
+    t.rename(name)
+    f.add(move t)?
+}
+
+/// Code with the given prototype.
+pub fn Factory.code_with(mut f: Factory, move p: Proto) -> u32 {
+    f.plain(Type { flags: T_VARIABLE_LENGTH, proto: [move p], ..code_type() })
+}
+
+/// Code with the prototype `p` describes, its parameters placed by `m`.
+pub fn Factory.code_of<M: Models>(mut f: Factory, mut m: M, p: Pieces) -> u32 fails { Bad } {
+    let void = f.void()
+    let x = proto_of(mut m, mut f, p, void)?
+    f.code_with(move x)
+}
+
+/// Settle a pointer's sub-metatype from what it points to.
+fn Factory.settle_pointer(f: Factory, mut t: Type) {
+    let to = f.at(t.elem)
+    let resolve = to.has(T_NEEDS_RESOLUTION)
+    if to.meta == TYPE_STRUCT { t.sub = if resolve { SUB_PTR } else { SUB_PTR_STRUCT } }
+    if to.meta == TYPE_UNION { t.sub = SUB_PTR_STRUCT }
+    if to.meta == TYPE_ARRAY { t.flags |= T_POINTER_TO_ARRAY }
+    if resolve && to.meta != TYPE_PTR { t.flags |= T_NEEDS_RESOLUTION }
+}
+
+priv fn Factory.pointer_type(f: Factory, size: i32, to: u32, word: u32) -> Type {
+    let t = Type { kind: .Pointer, flags: f.at(to).flags & (T_CORE | T_WARNING), elem: to, word, ..plain_type(size, TYPE_PTR) }
+    f.settle_pointer(mut t)
+    move t
+}
+
+/// What stands for `i` in declarations: `i` itself unless it is partial or otherwise temporary.
+@inline
+fn Factory.formal(f: Factory, i: u32) -> u32 { if f.at(i).has(T_HAS_STRIPPED) { f.at(i).stripped } else { i } }
+
+/// Give a far pointer its near form.
+fn Factory.set_truncate(mut f: Factory, mut t: Type) {
+    if t.truncate != NONE || t.size != f.sizes.alt_pointer { return }
+    t.truncate = f.resize_pointer_type(t, f.sizes.pointer)
+    let a = f.arch()
+    if a.spaces[a.data].big { t.flags |= T_TRUNCATE_BIG }
+}
+
+priv fn Factory.resize_pointer_type(mut f: Factory, t: Type, size: i32) -> u32 {
+    let to = f.formal(t.elem)
+    let p = f.pointer_type(size, to, t.word)
+    f.plain(move p)
+}
+
+priv fn Factory.truncate_listed(mut f: Factory, i: u32) -> u32 {
+    if f.at(i).truncate == NONE && f.at(i).size == f.sizes.alt_pointer {
+        let t = f.at(i).to_owned()
+        f.set_truncate(mut t)
+        f.put(i, move t)
+    }
+    i
+}
+
+/// A pointer to `to`. `word` is the number of bytes in the unit it counts.
+pub fn Factory.pointer(mut f: Factory, size: i32, to: u32, word: u32) -> u32 {
+    let key = ask(ASK_POINTER, size, word.to_i32(), to)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let i = f.pointer_listed(size, f.formal(to), word)
+    f.keep(key, i)
+}
+
+priv fn Factory.pointer_listed(mut f: Factory, size: i32, to: u32, word: u32) -> u32 {
+    let e = f.at(to)
+    let sub = if e.meta == TYPE_UNION || (e.meta == TYPE_STRUCT && !e.has(T_NEEDS_RESOLUTION)) { SUB_PTR_STRUCT } else { SUB_PTR }
+    let k = Key { sub, size, elem: to, word }
+    let h = k.hash()
+    let i = f.find_plain(k, h)
+    if i == NONE { let t = f.pointer_type(size, to, word); i = f.add_plain(move t, h) }
+    f.truncate_listed(i)
+}
+
+/// A pointer to `to`, or to its element when it is an array.
+pub fn Factory.pointer_strip_array(mut f: Factory, size: i32, to: u32, word: u32) -> u32 {
+    let key = ask(ASK_POINTER_STRIP, size, word.to_i32(), to)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let e = f.formal(to)
+    if f.at(e).meta == TYPE_ARRAY { e = f.at(e).elem }
+    let i = f.pointer_listed(size, e, word)
+    f.keep(key, i)
+}
+
+pub fn Factory.pointer_named(mut f: Factory, size: i32, to: u32, word: u32, name: str) -> u32 fails { Bad } {
+    let e = f.formal(to)
+    let t = f.pointer_type(size, e, word)
+    t.rename(name)
+    let i = f.add(move t)?
+    f.truncate_listed(i)
+}
+
+/// A named pointer into a particular address space.
+pub fn Factory.pointer_in_space(mut f: Factory, to: u32, space: u32, name: str) -> u32 fails { Bad } {
+    let word = f.arch().spaces[space].word
+    let size = f.arch().spaces[space].addr_size.to_i32()
+    let t = f.pointer_type(size, to, word)
+    t.space = space
+    t.rename(name)
+    let i = f.add(move t)?
+    f.truncate_listed(i)
+}
+
+/// The same pointer with another size.
+pub fn Factory.resize_pointer(mut f: Factory, i: u32, size: i32) -> u32 {
+    let t = Type { elem: f.at(i).elem, word: f.at(i).word }
+    f.resize_pointer_type(t, size)
+}
+
+/// Make a relative pointer stand in for a plain one, which replaces it in declarations.
+fn Factory.mark_ephemeral(mut f: Factory, mut t: Type) {
+    t.stripped = f.pointer(t.size, t.elem, t.word)
+    t.flags |= T_HAS_STRIPPED
+    if f.at(t.elem).meta == TYPE_UNKNOWN { t.sub = SUB_PTRREL_UNK }
+}
+
+priv fn Factory.relative_type(f: Factory, size: i32, to: u32, word: u32, parent: u32, offset: i32) -> Type {
+    let t = f.pointer_type(size, to, word)
+    t.kind = .PointerRel
+    t.parent = parent
+    t.offset = offset
+    t.flags |= T_PTRREL
+    t.sub = SUB_PTRREL
+    move t
+}
+
+/// A temporary pointer to `to`, known to lie `offset` bytes into what `model` points to.
+pub fn Factory.pointer_relative(mut f: Factory, model: u32, to: u32, offset: i32) -> u32 {
+    // Its plain form was made along with it, so that need not be asked for again.
+    let sub = if f.at(to).meta == TYPE_UNKNOWN { SUB_PTRREL_UNK } else { SUB_PTRREL }
+    let k = Key { sub, size: f.at(model).size, elem: to, parent: f.at(model).elem, offset, word: f.at(model).word }
+    let known = f.find_plain(k, k.hash())
+    if known != NONE && f.at(known).stripped != NONE { return known }
+    let t = f.relative_type(f.at(model).size, to, f.at(model).word, f.at(model).elem, offset)
+    f.mark_ephemeral(mut t)
+    f.plain(move t)
+}
+
+/// A named pointer to `to`, `offset` bytes into `parent`.
+pub fn Factory.pointer_relative_named(mut f: Factory, size: i32, parent: u32, to: u32, word: u32, offset: i32, name: str) -> u32 fails { Bad } {
+    let t = f.relative_type(size, to, word, parent, offset)
+    t.rename(name)
+    f.add(move t)?
+}
+
+pub fn Factory.array(mut f: Factory, count: i32, elem: u32) -> u32 fails { Bad } {
+    let key = ask(ASK_ARRAY, count, 0, elem)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let e = f.formal(elem)
+    let size = count.wrapping_mul(f.at(e).align_size)
+    if size < 0 { fail Bad { why: "Bad data-type size" } }
+    let k = Key { sub: SUB_ARRAY, size, elem: e }
+    let h = k.hash()
+    known = f.find_plain(k, h)
+    if known != NONE { return f.keep(key, known) }
+    let flags = if count == 1 { T_NEEDS_RESOLUTION } else { 0 }
+    let i = f.add_plain(Type { kind: .Array, elem: e, count, align: f.at(e).align, flags, ..plain_type(size, TYPE_ARRAY) }, h)
+    f.keep(key, i)
+}
+
+fn struct_type() -> Type { Type { kind: .Struct, flags: T_INCOMPLETE, ..plain_type(0, TYPE_STRUCT) } }
+
+fn union_type() -> Type { Type { kind: .Union, flags: T_INCOMPLETE | T_NEEDS_RESOLUTION, ..plain_type(0, TYPE_UNION) } }
+
+/// A structure with no fields yet.
+pub fn Factory.structure(mut f: Factory, name: str) -> u32 fails { Bad } {
+    let t = struct_type()
+    t.rename(name)
+    f.add(move t)?
+}
+
+/// A union with no fields yet.
+pub fn Factory.r#union(mut f: Factory, name: str) -> u32 fails { Bad } {
+    let t = union_type()
+    t.rename(name)
+    f.add(move t)?
+}
+
+/// An enum with no names yet.
+pub fn Factory.enumeration(mut f: Factory, name: str) -> u32 fails { Bad } {
+    let t = enum_type(f.sizes.enum_size, f.sizes.enum_meta)
+    t.rename(name)
+    f.add(move t)?
+}
+
+fn enum_type(size: i32, meta: u8) -> Type {
+    let t = plain_type(size, meta)
+    t.kind = .Enum
+    t.flags = T_ENUM
+    t.meta = if meta == TYPE_ENUM_INT { TYPE_INT } else { TYPE_UINT }
+    move t
+}
+
+/// `size` bytes from `offset` of a structure or array.
+pub fn Factory.partial_struct(mut f: Factory, whole: u32, offset: i32, size: i32) -> u32 {
+    let key = ask(ASK_PARTIAL_STRUCT, offset, size, whole)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let strip = f.base(size, TYPE_UNKNOWN)
+    let inner = f.at(whole).kind is .PartialStruct
+    let k = Key { sub: SUB_PARTIALSTRUCT, size, parent: if inner { f.at(whole).parent } else { whole }, offset: if inner { offset.wrapping_add(f.at(whole).offset) } else { offset } }
+    let h = k.hash()
+    known = f.find_plain(k, h)
+    if known != NONE { return f.keep(key, known) }
+    let t = Type { kind: .PartialStruct, align: 1, stripped: strip, parent: whole, offset, ..plain_type(size, TYPE_PARTIALSTRUCT) }
+    if f.at(whole).kind is .PartialStruct { t.parent = f.at(whole).parent; t.offset = offset.wrapping_add(f.at(whole).offset) }
+    t.flags = (f.at(t.parent).flags & T_WARNING) | T_HAS_STRIPPED
+    if f.at(t.parent).has(T_BITFIELDS) && f.has_bits_in(t.parent, t.offset, size) { t.flags |= T_BITFIELDS }
+    let i = f.add_plain(move t, h)
+    f.keep(key, i)
+}
+
+/// `size` bytes from `offset` of a union.
+pub fn Factory.partial_union(mut f: Factory, whole: u32, offset: i32, size: i32) -> u32 {
+    let key = ask(ASK_PARTIAL_UNION, offset, size, whole)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let strip = f.base(size, TYPE_UNKNOWN)
+    let flags = (f.at(whole).flags & T_WARNING) | T_HAS_STRIPPED | T_NEEDS_RESOLUTION
+    let i = f.plain(Type { kind: .PartialUnion, align: 1, flags, stripped: strip, parent: whole, offset, ..plain_type(size, TYPE_PARTIALUNION) })
+    f.keep(key, i)
+}
+
+/// `size` bytes from `offset` of an enum.
+pub fn Factory.partial_enum(mut f: Factory, whole: u32, offset: i32, size: i32) -> u32 {
+    let strip = f.base(size, TYPE_UNKNOWN)
+    let t = enum_type(size, TYPE_PARTIALENUM)
+    t.kind = .PartialEnum
+    t.flags |= (f.at(whole).flags & T_WARNING) | T_HAS_STRIPPED
+    t.stripped = strip
+    t.parent = whole
+    t.offset = offset
+    f.plain(move t)
+}
+
+/// The type a pointer into a space's symbols points to. Scope 0 is the global one.
+pub fn Factory.spacebase(mut f: Factory, space: u32, scope: u64) -> u32 {
+    f.plain(Type { kind: .Spacebase, align: 1, space, scope, ..plain_type(0, TYPE_SPACEBASE) })
+}
+
+/// A copy of `i` under another name. With `id` 0 the id comes from the name. `format` forces how constants print.
+pub fn Factory.typedef(mut f: Factory, i: u32, name: str, id: u64, format: u32) -> u32 fails { Bad } {
+    let key = if id == 0 { hash_name(name) } else { id }
+    let old = f.find(name, key)
+    if old != NONE {
+        if f.at(old).typedef_of != i { fail Bad { why: "Trying to create typedef of existing type: ${name}" } }
+        return old
+    }
+    let t = f.at(i).to_owned()
+    f.copied(mut t)
+    t.name = name.clone()
+    t.display = name.clone()
+    t.id = key
+    t.flags = (t.flags & ~(T_CORE | T_FORMAT)) | (format << 12)
+    t.typedef_of = i
+    let r = f.insert(move t)?
+    if f.at(r).has(T_INCOMPLETE) { f.pending.push(r) }
+    r
+}
+
+/// An integer type like `i` of another size.
+pub fn Factory.resize_integer(mut f: Factory, i: u32, size: i32) -> u32 {
+    let t = f.at(i)
+    if size == t.size { return i }
+    let meta = if t.meta == TYPE_INT || t.meta == TYPE_UINT { t.meta } else { TYPE_UINT }
+    if t.is_char_print() { f.base(size, meta) } else { f.base_no_char(size, meta) }
+}
+
+/// The type of `size` bytes at `offset` in `i`: a component that fits exactly, else a partial type. `NONE` if the
+/// range runs past the end or splits a primitive.
+pub fn Factory.exact_piece(mut f: Factory, i: u32, offset: i32, size: i32) -> u32 {
+    let key = ask(ASK_PIECE, offset, size, i)
+    let known = f.recall(key)
+    if known != NONE { return known }
+    let r = f.find_piece(i, offset, size)
+    f.keep(key, r)
+}
+
+priv fn Factory.find_piece(mut f: Factory, i: u32, offset: i32, size: i32) -> u32 {
+    let at = i
+    let last = NONE
+    let last_off: i64 = 0
+    let off = offset.to_i64()
+    while at != NONE {
+        if f.at(at).size.to_i64() < size.to_i64().wrapping_add(off) { break }
+        if f.at(at).size == size { return at }
+        last = at
+        last_off = off
+        let s = f.sub_type(at, off)
+        at = s.ty
+        off = s.off
+    }
+    if last == NONE { return NONE }
+    let t = f.at(last)
+    let from = last_off.to_i32()
+    match t.meta {
+        TYPE_STRUCT | TYPE_ARRAY | TYPE_PARTIALSTRUCT => f.partial_struct(last, from, size),
+        TYPE_UNION => f.partial_union(last, from, size),
+        TYPE_PARTIALUNION => f.partial_union(t.parent, from.wrapping_add(t.offset), size),
+        _ => if t.has(T_ENUM) && !t.has(T_HAS_STRIPPED) { f.partial_enum(last, from, size) } else { NONE },
+    }
+}
+
+/// `i`, or for bare code, which no variable can hold, an unknown of the same size.
+pub fn Factory.concretize(mut f: Factory, i: u32) -> u32 fails { Bad } {
+    if f.at(i).meta != TYPE_CODE { return i }
+    if f.at(i).size != 1 { fail Bad { why: "Primitive code data-type that is not size 1" } }
+    f.base(1, TYPE_UNKNOWN)
+}
+
+/// The type a use of `i` has once its field is chosen; `field` -1 keeps `i`. Ported from ResolvedUnion.
+pub fn Factory.resolved(mut f: Factory, i: u32, field: i32) -> u32 {
+    let t = f.at(i)
+    if t.meta == TYPE_PARTIALUNION {
+        let strip = t.stripped
+        if field < 0 { return strip }
+        let r = f.exact_piece(f.at(t.parent).fields[field.to_u32()].ty, t.offset, t.size)
+        return if r == NONE { strip } else { r }
+    }
+    if field < 0 { return i }
+    if t.meta == TYPE_PTR { return f.pointer_strip_array(t.size, f.depend(t.elem, field.to_u32()), t.word) }
+    f.depend(i, field.to_u32())
+}
+
+// ---------------------------------------------------------------------------------------------------- changing types
+
+/// Print a type under another name than the one by which it is found.
+pub fn Factory.set_display(mut f: Factory, i: u32, name: str) { let t = f.take(i); t.display = name.clone(); f.put(i, move t) }
+/// Give a type a new name. A type with an id keeps it.
+pub fn Factory.set_name(mut f: Factory, i: u32, name: str) {
+    if f.at(i).id != 0 { f.leave_name(i) }
+    f.leave(i)
+    let t = f.take(i)
+    t.name = name.clone()
+    t.display = name.clone()
+    if t.id == 0 { t.id = hash_name(name) }
+    f.put(i, move t)
+    let _ = f.enter(i)
+    f.enter_name(i)
+}
+
+pub fn Factory.set_format(mut f: Factory, i: u32, format: u32) {
+    let t = f.take(i)
+    t.flags = (t.flags & ~T_FORMAT) | (format << 12)
+    f.put(i, move t)
+}
+
+fn Factory.set_core(mut f: Factory, i: u32) {
+    let t = f.take(i)
+    t.flags |= T_CORE
+    f.put(i, move t)
+}
+
+/// Complete a structure. The fields must be in order, with their offsets set.
+pub fn Factory.set_fields(mut f: Factory, i: u32, move fields: Vec<Field>, move bits: Vec<BitField>, size: i32, align: i32, flags: u32) fails { Bad } {
+    if !f.at(i).has(T_INCOMPLETE) { fail Bad { why: "Can only set fields on an incomplete structure" } }
+    f.leave(i)
+    let t = f.take(i)
+    t.fields = move fields
+    t.bits = move bits
+    t.size = size
+    t.align = align
+    f.put(i, move t)
+    let extra = if f.at(i).fields.len() == 1 && f.at(f.at(i).fields[0].ty).size == size { T_NEEDS_RESOLUTION } else { 0 }
+    let tidy = f.at(i).is_tidy(f)
+    let u = f.take(i)
+    u.tidy = tidy
+    u.align_size = round_up(size, align)
+    u.flags = (u.flags & ~T_INCOMPLETE) | extra | (flags & (T_OPAQUE_STRING | T_VARIABLE_LENGTH | T_INCOMPLETE | T_BITFIELDS | T_WHOLE | T_LANES))
+    // Two floats in 8 bytes, of `Better.packed`: pointers and numbers go through the same places and registers, and whatever is known to be one stays one.
+    // This rank is above that of an unknown type and below all others; nothing else of 8 bytes has it.
+    if flags & T_LANES != 0 && size == 8 { u.sub = SUB_INT_CHAR }
+    f.put(i, move u)
+    let _ = f.enter(i)
+    f.recalc_pointers(i, SUB_PTR)
+    f.recalc_pointers(i, SUB_PTR_STRUCT)
+}
+
+/// Complete a union.
+pub fn Factory.set_union_fields(mut f: Factory, i: u32, move fields: Vec<Field>, size: i32, align: i32, flags: u32) fails { Bad } {
+    if !f.at(i).has(T_INCOMPLETE) { fail Bad { why: "Can only set fields on an incomplete union" } }
+    f.leave(i)
+    let t = f.take(i)
+    t.fields = move fields
+    t.size = size
+    t.align = align
+    t.align_size = round_up(size, align)
+    t.flags = (t.flags & ~T_INCOMPLETE) | (flags & (T_VARIABLE_LENGTH | T_INCOMPLETE))
+    f.put(i, move t)
+    let _ = f.enter(i)
+}
+
+/// Complete a code type. `p` holds the prototype, or nothing.
+pub fn Factory.set_proto(mut f: Factory, i: u32, move p: Vec<Proto>, flags: u32) fails { Bad } {
+    if !f.at(i).has(T_INCOMPLETE) { fail Bad { why: "Can only set prototype on incomplete data-type" } }
+    f.leave(i)
+    let t = f.take(i)
+    t.proto = move p
+    t.flags = (t.flags & ~T_INCOMPLETE) | (flags & (T_VARIABLE_LENGTH | T_INCOMPLETE))
+    f.put(i, move t)
+    let _ = f.enter(i)
+}
+
+/// Set an enum's names, which must be in order of value.
+pub fn Factory.set_values(mut f: Factory, i: u32, move values: Vec<Value>) {
+    f.leave(i)
+    let t = f.take(i)
+    t.values = move values
+    f.put(i, move t)
+    let _ = f.enter(i)
+}
+
+/// Pointers made before `to` was complete may have the wrong sub-metatype. Correct those that have `sub`.
+priv fn Factory.recalc_pointers(mut f: Factory, to: u32, sub: u8) {
+    let now = f.pointer_type(1, to, 0).sub
+    if now == sub { return }
+    let all: Vec<u32> = []
+    f.pointers_to(to, mut all)
+    for i in all {
+        if !f.at(i).live || f.at(i).sub != sub { continue }
+        f.leave(i)
+        let t = f.take(i)
+        t.sub = now
+        f.put(i, move t)
+        let _ = f.enter(i)
+    }
+}
+
+/// Give the pointers that were made before `to` was complete what they would have if they had been made after: `needs_resolution`, which
+/// `recalcPointerSubmeta` forgets, so that in the original the order of declarations shows in the C. For `pkg/know`.
+pub fn Factory.mark_pointers(mut f: Factory, to: u32) {
+    if !f.at(to).has(T_NEEDS_RESOLUTION) || f.at(to).meta == TYPE_PTR { return }
+    let all: Vec<u32> = []
+    f.pointers_to(to, mut all)
+    for i in all {
+        if !f.at(i).live || f.at(i).has(T_NEEDS_RESOLUTION) { continue }
+        let t = f.take(i)
+        t.flags |= T_NEEDS_RESOLUTION
+        f.put(i, move t)
+    }
+}
+
+/// Complete typedefs whose type has been completed since.
+fn Factory.resolve_pending(mut f: Factory) fails { Bad } {
+    let k: u64 = 0
+    while k < f.pending.len() {
+        let i = f.pending[k]
+        let of = f.at(i).typedef_of
+        if f.at(i).live && f.at(of).has(T_INCOMPLETE) { k += 1; continue }
+        let t = f.at(of)
+        if f.at(i).live {
+            match f.at(i).meta {
+                TYPE_STRUCT => f.set_fields(i, t.fields.clone(), t.bits.clone(), t.size, t.align, t.flags)?,
+                TYPE_UNION => f.set_union_fields(i, t.fields.clone(), t.size, t.align, t.flags)?,
+                TYPE_CODE => f.set_proto(i, t.proto.clone(), t.flags)?,
+                _ => { k += 1; continue }
+            }
+        }
+        let _ = f.pending.try_remove(k)
+    }
+}
+
+/// Remove a type. Others may still refer to it; its entry stays, marked dead.
+pub fn Factory.destroy(mut f: Factory, i: u32) fails { Bad } {
+    if f.at(i).has(T_CORE) { fail Bad { why: "Cannot destroy core type" } }
+    if f.at(i).has(T_WARNING) { let _ = f.warnings.remove(i) }
+    f.leave_name(i)
+    f.leave(i)
+    let t = f.take(i)
+    t.live = false
+    f.put(i, move t)
+}
+
+/// Remove every type that is not a core type.
+pub fn Factory.clear_noncore(mut f: Factory) {
+    let all: Vec<u32> = []
+    f.listed(mut all)
+    for i in all {
+        if f.at(i).has(T_CORE) { continue }
+        f.leave_name(i)
+        f.leave(i)
+        let t = f.take(i)
+        t.live = false
+        f.put(i, move t)
+    }
+    f.warnings.clear()
+    f.pending.clear()
+}
+
+fn Factory.warn(mut f: Factory, i: u32, move text: str) fails { Bad } {
+    if f.at(i).id == 0 { fail Bad { why: "Can only issue warnings for named data-types" } }
+    let t = f.take(i)
+    t.flags |= T_WARNING
+    f.put(i, move t)
+    f.warnings.insert(i, move text)
+}
+
+/// The warning attached to a type, or to what it points to or is a part of. "" if none.
+pub fn Factory.warning(f: Factory, i: u32) -> str {
+    let at = i
+    while f.at(at).meta == TYPE_PTR { at = f.at(at).elem }
+    while f.at(at).typedef_of != NONE { at = f.at(at).typedef_of }
+    if f.at(at).kind is .PartialEnum | .PartialStruct | .PartialUnion { at = f.at(at).parent }
+    f.warning_at(at)
+}
+
+priv fn Factory.warning_at(f: Factory, i: u32) -> str {
+    if f.warnings.get_view(i) is .Some(s) { return s.to_owned() }
+    if i < f.first { f.under[0].warning_at(i) } else { "" }
+}
+
+// ---------------------------------------------------------------------------------------------------- setting up
+
+/// Fill in sizes the compiler specification left out. Call it after `load_organization`, before adding types.
+pub fn Factory.setup_sizes(mut f: Factory) {
+    let sp = f.arch().stack_pointer
+    let addr = f.arch().spaces[f.arch().data].addr_size.to_i32()
+    let whole = f.arch().spaces[f.arch().code].addr_size.to_i32()
+    let inner = f.arch().far_inner
+    let seg = f.arch().far_base
+    if f.sizes.int == 0 { f.sizes.int = if sp == 0 { 1 } else { if sp > 4 { 4 } else { sp } } }
+    if f.sizes.long == 0 { f.sizes.long = if f.sizes.int == 4 { 8 } else { f.sizes.int } }
+    if f.sizes.char == 0 { f.sizes.char = 1 }
+    if f.sizes.wchar == 0 { f.sizes.wchar = 2 }
+    if f.sizes.pointer == 0 { f.sizes.pointer = addr }
+    if inner != 0 { f.sizes.pointer = inner; f.sizes.alt_pointer = inner + seg }
+    if f.sizes.align.is_empty() { f.sizes.align = [1, 1, 2, 2, 4, 4, 4, 4, 8] }
+    if f.sizes.enum_size == 0 { f.sizes.enum_size = whole; f.sizes.enum_meta = TYPE_ENUM_UINT }
+}
+
+/// Add a core type. Call `cache_core` after the last.
+pub fn Factory.add_core(mut f: Factory, name: str, size: i32, meta: u8, char: bool) fails { Bad } {
+    let i = if char {
+        if size == 1 { f.char_named(name)? } else { f.unicode_named(name, size, meta)? }
+    } else {
+        match meta {
+            TYPE_CODE => f.code_named(name)?,
+            TYPE_VOID => f.void(),
+            _ => f.base_named(size, meta, name)?,
+        }
+    }
+    f.set_core(i)
+}
+
+/// The core types Ghidra's command-line decompiler starts with.
+pub fn Factory.add_default_core(mut f: Factory) fails { Bad } {
+    f.add_core("void", 1, TYPE_VOID, false)?
+    f.add_core("bool", 1, TYPE_BOOL, false)?
+    for n in [1u8, 2u8, 4u8, 8u8] { f.add_core("uint${n}", n.to_i32(), TYPE_UINT, false)? }
+    for n in [1u8, 2u8, 4u8, 8u8] { f.add_core("int${n}", n.to_i32(), TYPE_INT, false)? }
+    for n in [4u8, 8u8, 10u8, 16u8] { f.add_core("float${n}", n.to_i32(), TYPE_FLOAT, false)? }
+    for n in [1u8, 2u8, 4u8, 8u8] { f.add_core("xunknown${n}", n.to_i32(), TYPE_UNKNOWN, false)? }
+    f.add_core("code", 1, TYPE_CODE, false)?
+    f.add_core("char", 1, TYPE_INT, true)?
+    f.add_core("wchar2", 2, TYPE_INT, true)?
+    f.add_core("wchar4", 4, TYPE_INT, true)?
+    f.cache_core()
+}
+
+/// Note the common core types for `base` and `char`.
+pub fn Factory.cache_core(mut f: Factory) {
+    f.recached = true
+    let all = std.mem.take(mut f.sorted)
+    all.clear()
+    f.sort_into(mut all)
+    for i in all {
+        let t = f.at(i)
+        if !t.has(T_CORE) { continue }
+        let n = t.size.to_u32().to_u64()
+        let meta = t.meta
+        if t.size > 8 {
+            if meta == TYPE_FLOAT && n == 10 { f.cache[CACHE_10] = i }
+            if meta == TYPE_FLOAT && n == 16 { f.cache[CACHE_16] = i }
+            continue
+        }
+        if meta < TYPE_FLOAT || meta == TYPE_SPACEBASE { continue }
+        let at = n * 8 + (meta - TYPE_FLOAT).to_u64()
+        if meta == TYPE_INT || meta == TYPE_UINT {
+            let ascii = t.has(T_CHAR)
+            let print = t.is_char_print()
+            let named = t.has(T_ENUM)
+            if meta == TYPE_INT && n == 1 && !ascii { f.cache[CACHE_NOCHAR] = i }
+            if named { continue }
+            if print {
+                if n < 5 { f.cache[CACHE_CHARS + n] = i }
+                if ascii { f.cache[at] = i }
+                continue
+            }
+        }
+        if f.cache[at] == NONE { f.cache[at] = i }
+    }
+    f.sorted = move all
+}
+
+/// Forget every type, keeping the sizes. Only for a bottom factory.
+pub fn Factory.clear(mut f: Factory) {
+    f.high_epoch += 1
+    f.low_epoch = f.high_epoch
+    while f.own.try_pop() is .Some(t) { f.spare.push(move t) }
+    f.tree.clear()
+    f.names.clear()
+    f.pointers.clear()
+    f.warnings.clear()
+    f.pending.clear()
+    f.cache = [NONE; 80]
+}

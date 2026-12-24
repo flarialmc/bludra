@@ -1,0 +1,617 @@
+namespace calls
+
+// What the original does with a FuncCallSpecs: placeholders, trials, and new prototypes for a call. Ported from fspec.cc.
+// `k` is a position in `fd.calls`. What heritage and rules need as well is in pkg/ir/calls.blood.
+
+/// `VarnodeData` of a parameter.
+priv fn place(at: proto.Addr, size: i32) -> ir.Place { ir.Place { space: at.space, offset: at.offset, size: size.to_u32() } }
+fn is_stack(fd: ir.Fd, space: u32) -> bool { fd.space_kind(space) == ir.sk.SPACEBASE }
+
+/// Add an input to the call that will turn into the stack pointer at that point: a LOAD from the top of the stack.
+/// `createPlaceholder`.
+fn create_placeholder(mut fd: ir.Fd, k: u32, space: u32, mut m: ir.CallMold) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    let slot = fd.num_input(op)
+    if fd.is_high_on() || fd.ops[op].block == ir.NONE {
+        let vn = fd.op_stack_load(space, 0, 1, op, ir.NONE, false)?
+        fd.op_insert_input(op, vn, slot)?
+        fd.set_call_placeholder(k, slot.to_i32())
+        fd.set_spacebase_placeholder(vn)
+        return
+    }
+    if m.space != space { m = fd.call_mold(space)? }
+    let vn = fd.add_call_placeholder(m, op)
+    fd.op_insert_input(op, vn, slot)?
+    fd.set_call_placeholder(k, slot.to_i32())
+}
+/// The stack pointer at the call, as the placeholder reads it. `getSpacebaseRelative`.
+priv fn stack_pointer_at(fd: ir.Fd, k: u32) -> u32 {
+    let slot = fd.calls[k].placeholder
+    if slot < 0 { return ir.NONE }
+    let vn = fd.input(fd.calls[k].op, slot.to_u64())
+    if !fd.is_spacebase_placeholder(vn) || fd.def_code(vn) != ir.opc.LOAD { return ir.NONE }
+    fd.input(fd.vars[vn].def, 1)
+}
+
+/// `initActiveInput`.
+fn start_input(mut fd: ir.Fd, env: ir.Env, k: u32) {
+    fd.calls[k].input_active = true
+    fd.calls[k].input.max_pass = if env.arch.models[fd.calls[k].proto.model].input.delay > 0 { 3 } else { 0 }
+}
+
+/// `FuncProto::copy`.
+fn copy_proto(mut c: ir.Call, f: proto.Func, s: ir.Store) {
+    c.proto.assign_from(f)
+    c.store.kind = s.kind
+    c.store.scope = s.scope
+}
+
+// ---- A better prototype for a call that has been linked already
+
+/// Which input of the call holds a parameter: its slot, 0 if it is lost, -1 if it has to be read from the stack.
+/// `transferLockedInputParam`.
+priv fn slot_for(fd: ir.Fd, env: ir.Env, k: u32, p: proto.Param) -> i32 {
+    let last = env.arch.machine.plus(p.at, (p.size - 1).to_i64())
+    for t in fd.calls[k].input.trials {
+        if p.at.before(t.at) || env.arch.machine.plus(t.at, (t.size - 1).to_i64()).before(last) { continue }
+        return if t.has(proto.NOT_USED) { 0 } else { t.slot }
+    }
+    if is_stack(fd, p.at.space) { -1 } else { 0 }
+}
+/// The present inputs of the call for each parameter, `NONE` for one on the stack. False if one is lost. `transferLockedInput`.
+priv fn gather_inputs(fd: ir.Fd, env: ir.Env, k: u32, f: proto.Func, mut out: Vec<u32>) -> bool {
+    let op = fd.calls[k].op
+    out.push(fd.input(op, 0))
+    let base = ir.NONE
+    for p in f.ins {
+        let slot = slot_for(fd, env, k, p)
+        if slot == 0 { return false }
+        if slot > 0 { out.push(fd.input(op, slot.to_u64())); continue }
+        if base == ir.NONE { base = stack_pointer_at(fd, k) }
+        if base == ir.NONE { return false }
+        out.push(ir.NONE)
+    }
+    true
+}
+/// Values the call makes that overlap the return value. `transferLockedOutputParam`.
+priv fn gather_outputs(fd: ir.Fd, k: u32, p: proto.Param, mut out: Vec<u32>) {
+    if p.meta == types.TYPE_VOID { return }
+    let at = ir.addr_of(p.at)
+    let size = p.size.to_u32()
+    let op = fd.calls[k].op
+    let vn = fd.ops[op].out
+    if vn != ir.NONE && nested(fd, at, size, vn) { out.push(vn) }
+    op = fd.prev_in_block(op)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.INDIRECT {
+        if fd.ops[op].is_indirect_creation() && nested(fd, at, size, fd.ops[op].out) { out.push(fd.ops[op].out) }
+        op = fd.prev_in_block(op)
+    }
+}
+priv fn nested(fd: ir.Fd, at: ir.Addr, size: u32, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    fd.addr_justified_contain(at, size, v.at(fd), v.size, false) >= 0 || fd.addr_justified_contain(v.at(fd), v.size, at, size, false) >= 0
+}
+
+/// The value for parameter `p`: `vn`, a part of it, or for `NONE` a LOAD from the stack. `buildParam`.
+priv fn build_param(mut fd: ir.Fd, k: u32, vn: u32, at: proto.Addr, size: u32, base: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    if vn == ir.NONE { return fd.op_stack_load(at.space, at.offset, size, op, base, false)? }
+    if fd.vars[vn].size == size { return vn }
+    let addr = fd.op_addr(op)
+    let cut = fd.new_op(2, addr)
+    fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+    let out = fd.new_unique_out(size, cut)?
+    let from = vn
+    let v = fd.vars[vn]
+    // A free varnode has one reader only.
+    if v.is_free() && !v.is_constant() && !v.has_no_descend() { from = fd.new_varnode(v.size, v.at(fd))? }
+    fd.op_set_input(cut, from, 0)?
+    let zero = fd.new_constant(4, 0)
+    fd.op_set_input(cut, zero, 1)?
+    fd.op_insert_before(cut, op)
+    out
+}
+/// Give the call its locked parameters. `list` has the present values, from `gather_inputs`. `commitNewInputs`.
+priv fn commit_inputs(mut fd: ir.Fd, env: ir.Env, k: u32, mut list: Vec<u32>) fails { ir.Lowlevel } {
+    if !fd.calls[k].proto.input_locked() { return }
+    let op = fd.calls[k].op
+    let base = stack_pointer_at(fd, k)
+    let slot = fd.calls[k].placeholder
+    let holder = if slot >= 0 { fd.input(op, slot.to_u64()) } else { ir.NONE }
+    fd.calls[k].placeholder = -1
+    let passes = fd.calls[k].input.passes
+    fd.calls[k].input.clear()
+    let seen_stack = false
+    for i in 0..fd.calls[k].proto.ins.len() {
+        let at = fd.calls[k].proto.ins[i].at
+        let size = fd.calls[k].proto.ins[i].size
+        if i + 1 >= list.len() { fail ir.Lowlevel { why: "the original reads past the values for parameters" } }
+        let vn = build_param(mut fd, k, list[i + 1], at, size.to_u32(), base)?
+        list[i + 1] = vn
+        fd.calls[k].input.register(env.arch.machine, at, size)
+        fd.calls[k].input.trials[i].set_active()
+        if !seen_stack && is_stack(fd, at.space) {
+            // The first locked parameter on the stack does what the placeholder did.
+            fd.set_spacebase_placeholder(vn)
+            seen_stack = true
+            holder = ir.NONE
+        }
+    }
+    if holder != ir.NONE { list.push(holder); fd.set_call_placeholder(k, (list.len() - 1).to_i32()) }
+    fd.op_set_all_input(op, list)?
+    if !fd.calls[k].proto.has(proto.DOTDOTDOT) { fd.calls[k].input_active = false } else { if passes > 0 { fd.calls[k].input.passes += 1 } }
+}
+
+/// The opcode with which a convention widens a small return value, or COPY, and the whole register.
+fn output_extension(env: ir.Env, f: proto.Func, at: proto.Addr, size: i32, meta: u8) -> (u8, proto.Loc) {
+    let x = env.arch.models[f.model].output.extension(env.arch.machine, at, size)
+    // Decided by the type.
+    (if x.0 != ir.opc.PIECE { x.0 } else { if meta == types.TYPE_INT { ir.opc.INT_SEXT } else { ir.opc.INT_ZEXT } }, x.1)
+}
+
+/// Make the locked return value the output of the call, and compute the values in `list`, which overlap it, from it.
+/// `commitNewOutputs`.
+priv fn commit_outputs(mut fd: ir.Fd, env: ir.Env, k: u32, list: Vec<u32>) fails { ir.Lowlevel } {
+    if !fd.calls[k].proto.output_locked() { return }
+    fd.calls[k].output.clear()
+    if list.len() == 0 { fd.calls[k].output_active = false; return }
+    let op = fd.calls[k].op
+    let at = fd.calls[k].proto.out.at
+    let size = fd.calls[k].proto.out.size
+    let meta = fd.calls[k].proto.out.meta
+    let want = size.to_u32()
+    fd.calls[k].output.register(env.arch.machine, at, size)
+    if size == 1 && meta == types.TYPE_BOOL && fd.is_type_recovery_on() { fd.op_mark_calculated_bool(op) }
+    let exact = ir.NONE
+    for vn in list { if fd.vars[vn].size == want { exact = vn; break } }
+    let real = exact
+    if exact != ir.NONE {
+        let by = fd.vars[exact].def
+        // Otherwise the call has no output yet.
+        if by != op { fd.op_set_output(op, exact)?; fd.op_unlink(by) }
+    } else {
+        fd.op_unset_output(op)
+        real = fd.new_varnode_out(want, ir.addr_of(at), op)?
+    }
+    for i in 0..list.len() {
+        let old = list[i]
+        if old == exact { continue }
+        let by = fd.vars[old].def
+        if by == op { by = ir.NONE }
+        let v = fd.vars[old]
+        if v.size < want { narrow(mut fd, op, by, old, real)? } else {
+            if want < v.size {
+                let low = fd.addr_justified_contain(v.at(fd), v.size, ir.addr_of(at), want, false)
+                let ext = output_extension(env, fd.calls[k].proto, at, size, meta).0
+                if ext != ir.opc.COPY && low == 0 { widen(mut fd, op, by, old, real, ext)? } else { pad(mut fd, op, by, old, real, low)? }
+            }
+        }
+    }
+    fd.calls[k].output_active = false
+}
+/// `old` becomes a part of `real`, the output of the call.
+priv fn narrow(mut fd: ir.Fd, op: u32, by: u32, old: u32, real: u32) fails { ir.Lowlevel } {
+    let cut = by
+    if cut != ir.NONE {
+        fd.op_uninsert(cut)
+        fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+    } else {
+        let addr = fd.op_addr(op)
+        cut = fd.new_op(2, addr)
+        fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+        fd.op_set_output(cut, old)?
+    }
+    let skip = fd.overlap(old, real)
+    fd.op_set_input(cut, real, 0)?
+    let c = fd.new_constant(4, skip.to_i64().to_u64())
+    fd.op_set_input(cut, c, 1)?
+    fd.op_insert_after(cut, op)
+}
+/// `old` becomes `real` extended.
+priv fn widen(mut fd: ir.Fd, op: u32, by: u32, old: u32, real: u32, ext: u8) fails { ir.Lowlevel } {
+    if by != ir.NONE {
+        fd.op_uninsert(by)
+        fd.op_remove_input(by, 1)
+        fd.op_set_opcode(by, ext)
+        fd.op_set_input(by, real, 0)?
+        fd.op_insert_after(by, op)
+        return
+    }
+    let addr = fd.op_addr(op)
+    let now = fd.new_op(1, addr)
+    fd.op_set_opcode(now, ext)
+    fd.op_set_output(now, old)?
+    fd.op_set_input(now, real, 0)?
+    fd.op_insert_after(now, op)
+}
+/// `old` becomes `real` with bytes around it that the call left there by chance; `low` of them are less significant.
+priv fn pad(mut fd: ir.Fd, op: u32, by: u32, old: u32, real: u32, low: i32) fails { ir.Lowlevel } {
+    if by != ir.NONE { fd.op_unlink(by) }
+    let o = fd.vars[old]
+    let r = fd.vars[real]
+    let big = fd.is_big_endian(o.space)
+    let addr = fd.op_addr(op)
+    let high = o.size.to_i32() - low - r.size.to_i32()
+    let last = op
+    if low != 0 {
+        let lo = if big { fd.addr_add(o.at(fd), (o.size.to_i32() - low).to_i64()) } else { o.at(fd) }
+        let made = fd.new_indirect_creation(op, lo, low.to_u32(), true)?
+        let cat = fd.new_op(2, addr)
+        fd.op_set_opcode(cat, ir.opc.PIECE)
+        fd.op_set_input(cat, real, 0)?
+        fd.op_set_input(cat, fd.ops[made].out, 1)?
+        fd.op_insert_after(cat, op)
+        if high != 0 { let _ = fd.new_varnode_out(low.to_u32() + r.size, if big { r.at(fd) } else { lo }, cat)? }
+        last = cat
+    }
+    if high != 0 {
+        let hi = if big { o.at(fd) } else { fd.addr_add(o.at(fd), (r.size.to_i32() + low).to_i64()) }
+        let made = fd.new_indirect_creation(op, hi, high.to_u32(), true)?
+        let cat = fd.new_op(2, addr)
+        fd.op_set_opcode(cat, ir.opc.PIECE)
+        fd.op_set_input(cat, fd.ops[made].out, 0)?
+        fd.op_set_input(cat, fd.ops[last].out, 1)?
+        fd.op_insert_after(cat, last)
+        last = cat
+    }
+    fd.op_set_output(last, old)?
+}
+
+/// Change the call's prototype to a definite one, unless data flow has been lost that it would need. The present values for
+/// inputs and outputs go to `w.ins` and `w.outs`. `lateRestriction`.
+priv fn restrict(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32, f: proto.Func, s: ir.Store) -> bool {
+    w.ins.clear()
+    w.outs.clear()
+    if fd.calls[k].proto.model != ir.NONE {
+        if !fd.calls[k].proto.compatible(env.arch, f) || (f.has(proto.DOTDOTDOT) && !fd.calls[k].input_active) { return false }
+        if f.input_locked() && !gather_inputs(fd, env, k, f, mut w.ins) { return false }
+        if f.output_locked() { gather_outputs(fd, k, f.out, mut w.outs) }
+    }
+    copy_proto(mut fd.calls[k], f, s)
+    true
+}
+
+/// The function an indirect call goes to has been found: call it directly. `deindirect`.
+fn make_direct(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32, g: ir.KnownFunction) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    fd.calls[k].entry = g.entry
+    fd.calls[k].name.clear()
+    fd.calls[k].name.push(g.name)
+    fd.calls[k].known = true
+    let vn = fd.new_varnode_call_specs(k)
+    fd.op_set_input(op, vn, 0)?
+    fd.op_set_opcode(op, ir.opc.CALL)
+    let addr = fd.op_addr(op)
+    fd.overrides.put_direct(addr, g.entry)
+    fd.note_symbols()
+    // Not in the original: with `no_return` the call can be known already as one that does not return, and flow has ended there. The function that is found says
+    // nothing of that. It is no reason to start over, only to get the same.
+    let ends = env.options.better.no_return && fd.calls[k].proto.has(proto.NO_RETURN)
+    if !g.proto.has(proto.IS_INLINE) && (ends || !g.proto.has(proto.NO_RETURN)) {
+        if fd.calls[k].proto.has(proto.IS_OVERRIDE) { return }
+        // Not in the original: a signature that the call has already is not given up for a function of which nothing is known. Its places on the
+        // stack are being worked out, and nobody would finish that.
+        if env.options.better.signatures && fd.calls[k].proto.input_locked() && !g.proto.input_locked() { return }
+        if ends { fd.calls[k].proto.flags = fd.calls[k].proto.flags & ~proto.NO_RETURN | g.proto.flags & proto.NO_RETURN }
+        let fits = restrict(mut fd, env, mut w, k, g.proto, g.store)
+        if ends { fd.calls[k].proto.flags |= proto.NO_RETURN }
+        if fits {
+            commit_inputs(mut fd, env, k, mut w.ins)?
+            commit_outputs(mut fd, env, k, w.outs)?
+            return
+        }
+    }
+    fd.flags |= ir.ff.RESTART_PENDING
+}
+/// Use a prototype that a function pointer's type gives. `forceSet`.
+fn force_proto(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32, f: proto.Func, s: ir.Store) fails { ir.Lowlevel } {
+    let addr = fd.op_addr(fd.calls[k].op)
+    fd.overrides.put_proto(addr, f, s)
+    if restrict(mut fd, env, mut w, k, f, s) {
+        commit_inputs(mut fd, env, k, mut w.ins)?
+        commit_outputs(mut fd, env, k, w.outs)?
+    } else { fd.flags |= ir.ff.RESTART_PENDING }
+    // Whatever happened, do not do it again.
+    fd.calls[k].proto.lock_inputs(true)
+    fd.calls[k].proto.flags = (fd.calls[k].proto.flags & ~(proto.ERROR_INPUT | proto.ERROR_OUTPUT)) | (f.flags & (proto.ERROR_INPUT | proto.ERROR_OUTPUT))
+    fd.note_symbols()
+}
+
+// ---- Trials
+
+/// Look again at trials that only conditional execution could excuse. `finalInputCheck`.
+fn check_conditional(mut fd: ir.Fd, mut w: Work, k: u32) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    for i in 0..fd.calls[k].input.trials.len() {
+        let t = fd.calls[k].input.trials[i]
+        if !t.has(proto.ACTIVE) || !t.has(proto.CONDEXE_EFFECT) { continue }
+        if !w.ancestors.realistic(mut fd, op, t.slot.to_u32(), mut t, false)? { t.set_not_used() }
+        fd.calls[k].input.trials[i] = t
+    }
+}
+
+/// Decide for each trial of a call whether something was put there for it. `checkInputTrialUse`. The alias checker of `w` has
+/// been prepared. If this is the last look at the call, ruled out trials leave empty inputs, which `build_inputs` removes.
+fn check_inputs(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32, last: bool) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    if fd.ops[op].is_dead() { fail ir.Lowlevel { why: "Function call in dead code" } }
+    let n = fd.calls[k].input.trials.len()
+    let from = fd.calls[k].input.checked.to_u64()
+    if from == n { return }
+    // A callee that pops its own parameters says how many there are.
+    let pops: i32 = 0
+    let model = fd.calls[k].proto.model
+    if model != ir.NONE && env.arch.models[model].extrapop == proto.EXTRAPOP_UNKNOWN {
+        pops = fd.calls[k].proto.extrapop
+        if pops == proto.EXTRAPOP_UNKNOWN || pops <= 4 { pops = 0 }
+    }
+    w.taken = if env.options.better.arguments { taken_by(fd, env, k) } else { 0 }
+    for i in from..n { if !fd.calls[k].input.trials[i].has(proto.CHECKED) { look_at(mut fd, env, mut w, k, i, pops, last)? } }
+    fd.calls[k].input.checked = n.to_u32()
+}
+/// A call is about to lose its input `vn`. See `alias_due`.
+fn Work.before_loss(mut w: Work, mut fd: ir.Fd, vn: u32) {
+    if w.alias.calculated { w.alias_due = false; return }
+    let v = fd.vars[vn]
+    // The ways on which `additive_bases` comes to a varnode.
+    let may = if v.def == ir.NONE { v.is_input() } else { match fd.ops[v.def].code { ir.opc.INT_ADD | ir.opc.INT_SUB | ir.opc.PTRADD | ir.opc.PTRSUB | ir.opc.COPY | ir.opc.SEGMENTOP => true, _ => false } }
+    if may { w.alias.gather_now(mut fd); w.alias_due = false }
+}
+/// Decide for trial `i`.
+fn look_at(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32, i: u64, pops: i32, last: bool) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    let levels = env.options.trim_recurse_max
+    let t = fd.calls[k].input.trials[i]
+    let slot = t.slot.to_u32()
+    let vn = fd.input(op, slot.to_u64())
+    let v = fd.vars[vn]
+    if is_stack(fd, v.space) {
+        // The first is not in the original. See signs.blood.
+        if is_no_stack_argument(fd, env, k, t) || !is_stack_argument(fd, env, k, t) && w.alias.has_local_alias(mut fd, vn) || !in_locals(fd, env, v.at(fd)) { t.set_not_used() } else {
+            if pops != 0 {
+                if (t.at.offset.wrapping_add((t.size - 1).to_i64().to_u64())).to_i32() < pops { t.set_active() } else { t.set_not_used() }
+            } else {
+                if !w.ancestors.realistic(mut fd, op, slot, mut t, false)? { t.set_not_used() } else {
+                    if w.ancestors.is_for(mut fd, levels, vn, op, mut t, 0, 0)? {
+                        // Not in the original: halves.blood.
+                        if env.options.better.keeps_wide() && is_half_of_variable(mut fd, vn) { t.set_not_used() } else { t.set_active() }
+                    } else { t.set_inactive() }
+                }
+            }
+        }
+    } else {
+        // Not in the original. See better.blood.
+        let better = env.options.better.arguments
+        let model = fd.calls[k].proto.model
+        let told = told_of(env, model, w.taken, t)
+        // With `guarded_calls` alone too: `mov r8, [guard]; jmp r8` leaves the stub in the register for the third argument.
+        if (better || env.options.better.guarded_calls) && (is_guard(fd, env, vn) || is_cookie(fd, env, vn)) { t.set_inactive() } else
+        if better && (told is .Taken && !is_left_over(fd, vn) || is_object_of(fd, env, k, vn, t)) { t.flags |= proto.ANCESTOR_REALISTIC | proto.ANCESTOR_SOLID; t.set_active() } else
+        // What an earlier call left, the address of the guard and the cookie of the stack are none; one in front of another is there all the same.
+        if better && told is .Unread && env.options.better.signatures && fd.ops[op].code == ir.opc.CALLIND { if comes_before_taken(env, model, w.taken, t) { t.set_inactive() } else { t.set_not_used() } } else
+        // Of the two registers for one argument, the vector one is not it if the called function does not read it.
+        if better && told is .Unread && is_vector(env, model, t) { t.set_inactive() } else
+        if w.ancestors.realistic(mut fd, op, slot, mut t, true)? {
+            if w.ancestors.is_for(mut fd, levels, vn, op, mut t, 0, 0)? {
+                t.set_active()
+                if t.has(proto.CONDEXE_EFFECT) { fd.calls[k].input.needs_final = true }
+            } else { if better && (fd.ops[op].code == ir.opc.CALLIND || env.facts.takes.is_empty()) && is_only_tested(mut w, mut fd, env, model, vn, op, mut t)? { t.set_active(); note_tested(mut fd, env, k, t) } else { t.set_inactive() } }
+        } else { if v.is_input() || better && comes_before_taken(env, model, w.taken, t) { t.set_inactive() } else { t.set_not_used() } }
+    }
+    if w.ancestors.early { return }
+    fd.calls[k].input.trials[i] = t
+    if !t.has(proto.NOT_USED) { return }
+    if w.alias_due { w.before_loss(mut fd, vn) }
+    // From here on nothing may see that the call reads it.
+    if last { fd.op_unset_input(op, slot.to_u64()) } else { fd.op_zero_input(op, slot.to_u64()) }
+}
+/// `getLocalRange().inRange(addr,1)` of the function itself.
+priv fn in_locals(fd: ir.Fd, env: ir.Env, at: ir.Addr) -> bool { env.arch.models[fd.proto.model].locals.has(at.to_proto(), 1) }
+
+/// Collect the values that the call seems to make, in the order of trials, into `w.outs`, and mark those trials.
+/// `checkOutputTrialUse` and `collectOutputTrialVarnodes`.
+fn check_outputs(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    if fd.ops[op].out != ir.NONE { fail ir.Lowlevel { why: "Output of call was determined prematurely" } }
+    w.outs.clear()
+    for t in fd.calls[k].output.trials { let _ = t; w.outs.push(ir.NONE) }
+    let at = fd.prev_in_block(op)
+    while at != ir.NONE && fd.ops[at].code == ir.opc.INDIRECT {
+        if fd.ops[at].is_indirect_creation() {
+            let vn = fd.ops[at].out
+            let addr = fd.vars[vn].at(fd).to_proto()
+            let size = fd.vars[vn].size.to_i32()
+            let i = fd.calls[k].output.which(env.arch.machine, addr, size)
+            if i >= 0 {
+                w.outs[i.to_u64()] = vn
+                // Heritage may have replaced the varnode.
+                fd.calls[k].output.trials[i.to_u64()].at = addr
+                fd.calls[k].output.trials[i.to_u64()].size = size
+            }
+        }
+        at = fd.prev_in_block(at)
+    }
+    for i in 0..w.outs.len() {
+        if fd.calls[k].output.trials[i].has(proto.CHECKED) { fail ir.Lowlevel { why: "Output trial has been checked prematurely" } }
+        if w.outs[i] != ir.NONE { fd.calls[k].output.trials[i].set_active() } else { fd.calls[k].output.trials[i].set_inactive() }
+    }
+}
+
+/// Give the call the inputs its trials ask for. `buildInputFromTrials`.
+fn build_inputs(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    w.ins.clear()
+    w.ins.push(fd.input(op, 0))
+    // The slot each of them has now.
+    w.vars.clear()
+    w.vars.push(0)
+    if fd.calls[k].proto.has(proto.DOTDOTDOT) && fd.calls[k].proto.input_locked() {
+        let model = fd.calls[k].proto.model
+        fd.calls[k].input.sort_fixed(env.arch.models[model].input)
+    }
+    for i in 0..fd.calls[k].input.trials.len() {
+        let t = fd.calls[k].input.trials[i]
+        if !t.has(proto.USED) { continue }
+        let size = t.size.to_u32()
+        let at = ir.addr_of(t.at)
+        let on_stack = is_stack(fd, at.space)
+        // Not in the original. See signs.blood.
+        if on_stack && !env.arch.machine.big { let z = stack_width(fd, env, k, t); if z != 0 { size = z } }
+        // As the caller sees it.
+        if on_stack { at.offset = fd.wrap(at.space, fd.calls[k].stack_offset.wrapping_add(at.offset)) }
+        let vn = ir.NONE
+        let from = ir.NONE
+        if t.has(proto.UNREF) { vn = fd.new_varnode(size, at)? } else {
+            if t.slot < 0 || t.slot.to_u64() >= fd.num_input(op) { fail ir.Lowlevel { why: "the original reads an input that does not exist" } }
+            vn = fd.input(op, t.slot.to_u64())
+            from = t.slot.to_u32()
+            let v = fd.vars[vn]
+            if v.size > size {
+                from = ir.NONE
+                let addr = fd.op_addr(op)
+                let cut = fd.new_op(2, addr)
+                let to = if env.arch.machine.big { fd.addr_add(v.at(fd), (v.size - size).to_i64()) } else { v.at(fd) }
+                let out = fd.new_varnode_out(size, to, cut)?
+                fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+                fd.op_set_input(cut, vn, 0)?
+                let zero = fd.new_constant(1, 0)
+                fd.op_set_input(cut, zero, 1)?
+                fd.op_insert_before(cut, op)
+                vn = out
+            }
+        }
+        w.ins.push(vn)
+        w.vars.push(from)
+        if on_stack && !(env.options.better.imports && fd.calls[k].proto.has(proto.NO_RETURN)) { fd.mark_not_mapped(at.space, at.offset, t.size, true) }
+    }
+    if w.alias_due {
+        let stay: u64 = 0
+        for x in w.vars { if x < 64 { stay |= 1u64 << x } }
+        for i in 1..fd.num_input(op) { let vn = fd.input(op, i); if vn != ir.NONE && (i >= 64 || stay & (1u64 << i.to_u32()) == 0) { w.before_loss(mut fd, vn) } }
+    }
+    if w.exact { fd.op_set_all_input(op, w.ins)? } else { fd.op_keep_inputs(op, w.ins, w.vars)? }
+    fd.calls[k].input.drop_unused()
+}
+
+/// The value that two halves are put together to, if nothing else reads them. `findPreexistingWhole`.
+priv fn whole_of(fd: ir.Fd, a: u32, b: u32) -> u32 {
+    let op = fd.lone_descend(a)
+    if op == ir.NONE || op != fd.lone_descend(b) || fd.ops[op].code != ir.opc.PIECE { ir.NONE } else { fd.ops[op].out }
+}
+/// Make the values whose trials are used the output of the call. `w.outs` is from `check_outputs`. `buildOutputFromTrials`.
+fn build_output(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    w.vars.clear()
+    for t in fd.calls[k].output.trials { if !t.has(proto.USED) { break }; w.vars.push(w.outs[t.slot.to_u64() - 1]) }
+    fd.calls[k].output.drop_unused()
+    let n = fd.calls[k].output.trials.len()
+    if n == 0 || n > 2 { return }
+    w.ops.clear()
+    if n == 1 {
+        let vn = w.vars[0]
+        w.ops.push(fd.vars[vn].def)
+        fd.op_set_output(op, vn)?
+    } else {
+        let back = fd.calls[k].output.join_reverse
+        let hi = w.vars[if back { 0 } else { 1 }]
+        let lo = w.vars[if back { 1 } else { 0 }]
+        if (fd.flags & ir.ff.DOUBLE_PRECIS_ON) != 0 { fd.set_precis_lo(lo); fd.set_precis_hi(hi) }
+        w.ops.push(fd.vars[hi].def)
+        w.ops.push(fd.vars[lo].def)
+        let whole = whole_of(fd, hi, lo)
+        if whole != ir.NONE {
+            w.ops.push(fd.vars[whole].def)
+            fd.op_set_output(op, whole)?
+        } else {
+            let h = fd.vars[hi]
+            let l = fd.vars[lo]
+            let at = fd.join_address(env, ir.Place { space: h.space, offset: h.off(fd), size: h.size }, ir.Place { space: l.space, offset: l.off(fd), size: l.size })?
+            whole = fd.new_varnode(h.size + l.size, at)?
+            fd.op_set_output(op, whole)?
+            half_of(mut fd, op, whole, lo, 0)?
+            half_of(mut fd, op, whole, hi, l.size)?
+        }
+    }
+    for i in 0..w.ops.len() {
+        let dead = w.ops[i]
+        let a = fd.input(dead, 0)
+        let b = fd.input(dead, 1)
+        fd.op_destroy(dead)
+        if a != ir.NONE { fd.delete_unused(a)? }
+        if b != ir.NONE { fd.delete_unused(b)? }
+    }
+}
+/// Compute `half` from the output of the call.
+priv fn half_of(mut fd: ir.Fd, op: u32, whole: u32, half: u32, from: u32) fails { ir.Lowlevel } {
+    let addr = fd.op_addr(op)
+    let cut = fd.new_op(2, addr)
+    fd.op_set_opcode(cut, ir.opc.SUBPIECE)
+    fd.op_set_input(cut, whole, 0)?
+    let c = fd.new_constant(4, from.to_u64())
+    fd.op_set_input(cut, c, 1)?
+    fd.op_set_output(cut, half)?
+    fd.op_insert_after(cut, op)
+}
+
+/// Whether inputs `slot` and the next are the halves of one parameter; `hi_first` if the first is the more significant.
+/// `checkInputJoin`.
+fn can_join_inputs(fd: ir.Fd, env: ir.Env, k: u32, slot: u32, hi_first: bool, a: u32, b: u32) -> bool fails { ir.Lowlevel } {
+    let c = fd.calls[k]
+    if c.input_active || slot >= c.input.trials.len() { return false }
+    let x = trial_at(c.input, slot.to_i32())?
+    let y = trial_at(c.input, slot.to_i32() + 1)?
+    if x.size.to_u32() != fd.vars[a].size || y.size.to_u32() != fd.vars[b].size { return false }
+    let hi = if hi_first { x } else { y }
+    let lo = if hi_first { y } else { x }
+    env.arch.models[c.proto.model].input.can_join(env.arch.machine, hi.at.sized(hi.size.to_u32()), lo.at.sized(lo.size.to_u32()))
+}
+/// Make one trial of the two. `doInputJoin`.
+fn join_inputs(mut fd: ir.Fd, env: ir.Env, k: u32, slot: u32, hi_first: bool) fails { ir.Lowlevel } {
+    if fd.calls[k].proto.input_locked() { fail ir.Lowlevel { why: "Trying to join parameters on locked function prototype" } }
+    let x = trial_at(fd.calls[k].input, slot.to_i32())?
+    let y = trial_at(fd.calls[k].input, slot.to_i32() + 1)?
+    let hi = if hi_first { x } else { y }
+    let lo = if hi_first { y } else { x }
+    let at = fd.join_address(env, place(hi.at, hi.size), place(lo.at, lo.size))?
+    fd.calls[k].input.join(slot.to_i32(), at.to_proto(), x.size + y.size) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+}
+
+// ---- Parameters that a call fixup shifts. 12.2 has these, but the two actions that called them are commented out there.
+
+/// `paramshiftModifyStart`.
+pub fn shift_params(mut fd: ir.Fd, env: ir.Env, k: u32) fails { ir.Lowlevel } {
+    let n = fd.calls[k].param_shift
+    if n == 0 { return }
+    fd.calls[k].proto.shift(env.arch, mut fd.types, mut fd.storage, n) catch { proto.Bad { why } => fail ir.Lowlevel { why }, proto.Unassigned { why, .. } => fail ir.Lowlevel { why } }
+    fd.calls[k].store.kind = .Internal
+}
+/// `paramshiftModifyStop`: true if something changed.
+pub fn unshift_params(mut fd: ir.Fd, k: u32) -> bool fails { ir.Lowlevel } {
+    let n = fd.calls[k].param_shift
+    if n == 0 || fd.calls[k].proto.has(proto.PARAMSHIFT_APPLIED) { return false }
+    fd.calls[k].proto.flags |= proto.PARAMSHIFT_APPLIED
+    let op = fd.calls[k].op
+    if fd.num_input(op).to_i32() < n + 1 { fail ir.Lowlevel { why: "Paramshift mechanism is confused" } }
+    for i in 0..n { let _ = i; fd.op_remove_input(op, 1); fd.calls[k].proto.remove(0) }
+    true
+}
+/// How many calls go to the same function as each call, by position. `countMatchingCalls`; the order in which the original
+/// sorts equal addresses does not show.
+pub fn count_matching(fd: ir.Fd, mut order: Vec<u32>, mut out: Vec<i32>) {
+    order.clear()
+    out.clear()
+    for i in 0..fd.calls.len() { order.push(i.to_u32()); out.push(1) }
+    order.sort_by({ a, b => {
+        let x = fd.calls[a].entry
+        let y = fd.calls[b].entry
+        if x.lt(y) { .Less } else { if y.lt(x) { .Greater } else { .Equal } }
+    } })
+    let i: u64 = 0
+    while i < order.len() {
+        let at = fd.calls[order[i]].entry
+        let end = i + 1
+        while end < order.len() && fd.calls[order[end]].entry == at { end += 1 }
+        if !at.is_invalid() { for j in i..end { out[order[j]] = (end - i).to_i32() } }
+        i = end
+    }
+}

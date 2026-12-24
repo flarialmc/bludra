@@ -1,0 +1,371 @@
+namespace calls
+
+// Which inputs a call really has, which value it returns, and what the function itself returns. Ported from coreaction.cc.
+
+/// `ActionActiveParam`.
+pub fn active_param(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.calls.len() == 0 { return 0 }
+    if w.settled && !w.exact {
+        if w.checking { for i in 0..fd.calls.len() { if fd.calls[i].input_active { fail ir.Lowlevel { why: "check: a call looks for inputs again" } } } }
+        return 0
+    }
+    if w.checking && !w.exact {
+        let (vars, ops) = (fd.num_vars(), fd.num_ops())
+        let shortly = try_shortly(fd, env, w)?
+        let n = look_for_inputs(mut fd, env, mut w)?
+        if shortly is .Some(x) {
+            if x.2 != "" { fail ir.Lowlevel { why: "check: short: ${x.2}" } }
+            if x.1 != n { fail ir.Lowlevel { why: "check: short: result ${x.1}, not $n" } }
+            compare_ways(fd, x.0, vars, ops)?
+        }
+        return n
+    }
+    look_for_inputs(mut fd, env, mut w)?
+}
+priv fn look_for_inputs(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let open = false
+    let stack = env.arch.machine.stack
+    if stack != ir.NONE { w.alias.gather(mut fd, env, stack, true) }
+    w.ancestors.renew(fd)
+    // With `imports` more calls have their parameters from the start: a value that comes to one of those counts as used, also by `xor ecx,ecx`.
+    w.ancestors.better = env.options.better.arguments || env.options.better.imports
+    w.alias_due = false
+    let count: i32 = 0
+    for i in 0..fd.calls.len() {
+        // Not in the original. See signs.blood.
+        if fd.calls[i].ignored != 0 && clear_ignored(mut fd, env, i.to_u32())? { count += 1 }
+        if !fd.calls[i].input_active { continue }
+        let k = i.to_u32()
+        // An indirect call may still turn into a direct one, until the rules have been through once.
+        let ready = fd.calls[i].input.passes > 0 || fd.ops[fd.calls[i].op].code != ir.opc.CALLIND
+        w.ancestors.jumping = false
+        w.ancestors.early = false
+        // Whether the call is done with after this.
+        let last = ready && (fd.calls[i].input.fully_checked || fd.calls[i].input.passes >= fd.calls[i].input.max_pass)
+        let short = last && !w.exact && !w.checking && finish_shortly(mut fd, env, mut w, k)?
+        if !short && !fd.calls[i].input.fully_checked { check_inputs(mut fd, env, mut w, k, last && !w.exact)? }
+        fd.calls[i].input.passes += 1
+        // Something is left to do.
+        if fd.calls[i].input.passes > fd.calls[i].input.max_pass { fd.calls[i].input.fully_checked = true } else { count += 1 }
+        if !ready || !fd.calls[i].input.fully_checked { open = true }
+        if ready && fd.calls[i].input.fully_checked { if !short { finish_inputs(mut fd, env, mut w, k)? }; count += 1 }
+    }
+    // Not in the original either: rest.blood.
+    if env.options.better.signatures && w.rested != fd.heritage.pass { w.rested = fd.heritage.pass; if clear_rest(mut fd, env)? { count += 1 } }
+    w.settled = !open
+    if count != 0 { fd.note_symbols() }
+    count
+}
+priv fn finish_inputs(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32) fails { ir.Lowlevel } {
+    if fd.calls[k].input.needs_final { check_conditional(mut fd, mut w, k)? }
+    // The trials do not use the call's memory while its prototype is changed.
+    let a = std.mem.replace(mut fd.calls[k].input, proto.Active.new(true))
+    fd.calls[k].proto.resolve_model(env.arch, mut fd.storage, a) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    if w.checking { check_choice(env, mut fd.storage, a, fd.calls[k].proto.model)? }
+    try {
+        let varargs = fd.calls[k].proto.has(proto.DOTDOTDOT) && fd.calls[k].proto.input_locked()
+        let model = fd.calls[k].proto.model
+        if w.exact || varargs || !env.arch.models[model].input.choose(env.arch.machine, mut fd.storage, mut a) { env.arch.models[model].input.fill_used(env.arch.machine, mut fd.storage, mut a)? }
+    } catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    fd.calls[k].input = move a
+    build_inputs(mut fd, env, mut w, k)?
+    fd.calls[k].input_active = false
+}
+/// In checking mode: the walk over the slots against sorting and filling gaps.
+priv fn check_choice(env: ir.Env, mut s: proto.Work, a: proto.Active, model: u32) fails { ir.Lowlevel } {
+    let x = a.clone()
+    let y = a.clone()
+    if !env.arch.models[model].input.choose(env.arch.machine, mut s, mut x) { return }
+    env.arch.models[model].input.fill(env.arch.machine, mut s, mut y) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    let n: u64 = 0
+    let same = true
+    for t in y.trials { if t.has(proto.USED) { if n >= x.trials.len() || x.trials[n] != t { same = false; break }; n += 1 } }
+    if !same || n != x.trials.len() { fail ir.Lowlevel { why: "check: other trials are used" } }
+}
+/// What is left to do for a call that is done with after this run, without looking at trials on the stack that cannot be used,
+/// whatever they are. False, and nothing is done but trials in registers, if it is not of the usual form.
+priv fn finish_shortly(mut fd: ir.Fd, env: ir.Env, mut w: Work, k: u32) -> bool fails { ir.Lowlevel } {
+    let model = fd.calls[k].proto.model
+    if model == ir.NONE || !env.arch.models[model].input.plain || fd.calls[k].input.fully_checked { return false }
+    if fd.calls[k].proto.has(proto.DOTDOTDOT) || env.arch.models[model].extrapop == proto.EXTRAPOP_UNKNOWN { return false }
+    let stack = env.arch.models[model].input.stack
+    let n = fd.calls[k].input.trials.len()
+    let op = fd.calls[k].op
+    if fd.ops[op].is_dead() { fail ir.Lowlevel { why: "Function call in dead code" } }
+    w.taken = if env.options.better.arguments { taken_by(fd, env, k) } else { 0 }
+    // First those in registers. One that comes after some on the stack would be looked at after those.
+    let any = false
+    let waits = false
+    for i in 0..n {
+        let t = fd.calls[k].input.trials[i]
+        // Both at once is for `fill`; no pass makes that.
+        if t.has(proto.NOT_USED) && t.has(proto.ACTIVE) { return false }
+        if t.at.space == stack { any = true; if !t.has(proto.CHECKED) { waits = true } else if waits { return false }; continue }
+        if t.has(proto.CHECKED) { if waits { return false }; continue }
+        if waits { return false }
+        look_at(mut fd, env, mut w, k, i, 0, true)?
+    }
+    if waits { w.alias_due = true }
+    if fd.calls[k].input.needs_final { return false }
+    if !env.arch.models[model].input.weigh(env.arch.machine, fd.calls[k].input, any, mut fd.storage.choice) { return false }
+    if any && fd.storage.choice.is_unsure() { return false }
+    // From here on until the call is done with, also if that is the long way.
+    w.ancestors.jumping = any
+    while any {
+        let i = env.arch.models[model].input.next_on_stack(env.arch.machine, fd.calls[k].input, mut fd.storage.choice)
+        if i == proto.NONE { break }
+        if i == proto.BAD_FORM { return false }
+        if !fd.calls[k].input.trials[i].has(proto.CHECKED) {
+            w.ancestors.early = false
+            look_at(mut fd, env, mut w, k, i.to_u64(), 0, true)?
+            if w.ancestors.early {
+                // The walk came to another trial of this call, which the original would have looked at before.
+                w.ancestors.early = false
+                for j in 0..i.to_u64() { if !fd.calls[k].input.trials[j].has(proto.CHECKED) { look_at(mut fd, env, mut w, k, j, 0, true)? } }
+                look_at(mut fd, env, mut w, k, i.to_u64(), 0, true)?
+            }
+        }
+        if !env.arch.models[model].input.take_on_stack(env.arch.machine, fd.calls[k].input, i, mut fd.storage.choice) { return false }
+    }
+    env.arch.models[model].input.settle(mut fd.storage.choice, mut fd.storage.spare, mut fd.calls[k].input)
+    build_inputs(mut fd, env, mut w, k)?
+    fd.calls[k].input_active = false
+    true
+}
+
+/// `ActionActiveReturn`.
+pub fn active_return(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    for i in 0..fd.calls.len() {
+        if !fd.calls[i].output_active { continue }
+        let k = i.to_u32()
+        check_outputs(mut fd, env, mut w, k)?
+        let model = fd.calls[i].proto.model
+        env.arch.models[model].output.fill(env.arch.machine, mut fd.storage, mut fd.calls[i].output) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+        build_output(mut fd, env, mut w, k)?
+        fd.calls[i].output_active = false
+        count += 1
+    }
+    if count != 0 { fd.note_symbols() }
+    count
+}
+
+/// `ActionReturnRecovery`: find out what the function returns.
+pub fn return_recovery(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if !fd.output_active { return 0 }
+    w.ancestors.renew(fd)
+    w.ancestors.jumping = false
+    w.ancestors.early = false
+    w.ancestors.better = env.options.better.arguments || env.options.better.imports
+    let count: i32 = 0
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        // Not at places where the function stops for another reason.
+        if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 {
+            for i in 0..fd.output.trials.len() {
+                let t = fd.output.trials[i]
+                if t.has(proto.CHECKED) { continue }
+                let vn = fd.input(op, t.slot.to_u64())
+                if w.ancestors.realistic(mut fd, op, t.slot.to_u32(), mut t, false)? && w.ancestors.is_for(mut fd, env.options.trim_recurse_max, vn, op, mut t, 0, 0)? { t.set_active() }
+                fd.output.trials[i] = t
+                count += 1
+            }
+        }
+        op = fd.next_op_code(op)
+    }
+    fd.output.passes += 1
+    if fd.output.passes > fd.output.max_pass { fd.output.fully_checked = true }
+    if !fd.output.fully_checked { return count }
+    env.arch.models[fd.proto.model].output.fill(env.arch.machine, mut fd.storage, mut fd.output) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 { build_return(mut fd, env, mut w, op)? }
+        op = fd.next_op_code(op)
+    }
+    fd.output_active = false
+    fd.note_symbols()
+    count + 1
+}
+/// `buildReturnOutput`: leave a RETURN the one value that is returned, put together from pieces if need be.
+priv fn build_return(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32) fails { ir.Lowlevel } {
+    w.ins.clear()
+    w.ins.push(fd.input(op, 0))
+    for t in fd.output.trials {
+        if !t.has(proto.USED) || t.slot.to_u64() >= fd.num_input(op) { break }
+        w.ins.push(fd.input(op, t.slot.to_u64()))
+    }
+    if w.ins.len() <= 2 { fd.op_set_all_input(op, w.ins)?; return }
+    let addr = fd.op_addr(op)
+    if w.ins.len() == 3 {
+        let low = w.ins[1]
+        let high = w.ins[2]
+        let l = fd.output.trials[0]
+        let h = fd.output.trials[1]
+        let at = fd.join_address(env, ir.Place { space: h.at.space, offset: h.at.offset, size: h.size.to_u32() }, ir.Place { space: l.at.space, offset: l.at.offset, size: l.size.to_u32() })?
+        let cat = fd.new_op(2, addr)
+        fd.op_set_opcode(cat, ir.opc.PIECE)
+        let whole = fd.new_varnode_out((h.size + l.size).to_u32(), at, cat)?
+        // Heritage has nothing to do with this one.
+        fd.set_write_mask(whole)
+        fd.op_insert_before(cat, op)
+        w.ins.truncate(1)
+        w.ins.push(whole)
+        fd.op_set_all_input(op, w.ins)?
+        fd.op_set_input(cat, high, 0)?
+        fd.op_set_input(cat, low, 1)?
+        return
+    }
+    // Several pieces of one place.
+    let whole = ir.NONE
+    let end: i32 = 0
+    for i in 0..fd.output.trials.len() {
+        let t = fd.output.trials[i]
+        if !t.has(proto.USED) || t.slot.to_u64() >= fd.num_input(op) { break }
+        let vn = fd.input(op, t.slot.to_u64())
+        if whole == ir.NONE { whole = vn; end = t.offset + t.size; continue }
+        if end != t.offset { break }
+        end += t.size
+        let cat = fd.new_op(2, addr)
+        fd.op_set_opcode(cat, ir.opc.PIECE)
+        let a = fd.vars[whole].at(fd)
+        let b = fd.vars[vn].at(fd)
+        let out = fd.new_varnode_out(fd.vars[whole].size + fd.vars[vn].size, if b.lt(a) { b } else { a }, cat)?
+        fd.set_write_mask(out)
+        fd.op_set_input(cat, vn, 0)?
+        fd.op_set_input(cat, whole, 1)?
+        fd.op_insert_before(cat, op)
+        whole = out
+    }
+    w.ins.truncate(1)
+    if whole != ir.NONE { w.ins.push(whole) }
+    fd.op_set_all_input(op, w.ins)?
+}
+
+/// `ActionParamDouble`: parameters that are passed in two halves.
+pub fn param_double(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.calls.len() == 0 && fd.proto.ins.len() == 0 { return 0 }
+    let count: i32 = 0
+    let pairs = (fd.flags & ir.ff.DOUBLE_PRECIS_ON) != 0
+    let halves = pairs && fd.halves
+    if pairs && !halves && w.checking { check_no_halves(fd)? }
+    if !w.settled || halves || w.exact { for i in 0..fd.calls.len() {
+        if fd.calls[i].input_active { count += split_trials(mut fd, env, i.to_u32())?; continue }
+        if !halves || fd.calls[i].proto.input_locked() { continue }
+        let op = fd.calls[i].op
+        let j: u64 = 1
+        while j + 1 < fd.num_input(op) {
+            let a = fd.input(op, j)
+            let b = fd.input(op, j + 1)
+            let slot = j.to_u32()
+            j += 1
+            let (whole, other, hi_first) = other_half(fd, a)
+            if whole == ir.NONE || other != b || !can_join_inputs(fd, env, i.to_u32(), slot, hi_first, a, b)? { continue }
+            fd.op_set_input(op, whole, slot.to_u64())?
+            fd.op_remove_input(op, slot.to_u64() + 1)
+            join_inputs(mut fd, env, i.to_u32(), slot, hi_first)?
+            count += 1
+        }
+    } }
+    if count != 0 { fd.note_symbols() }
+    if pairs && fd.proto.input_locked() { count += mark_halves(mut fd, env, mut w) }
+    count
+}
+priv fn check_no_halves(fd: ir.Fd) fails { ir.Lowlevel } {
+    for vn in 0..fd.num_vars() { let v = fd.vars[vn]; if v.is_live() && (v.is_precis_lo() || v.is_precis_hi()) { fail ir.Lowlevel { why: "check: varnode $vn is a half, and nobody said so" } } }
+}
+/// The value that `vn` is one half of, the other half, and whether `vn` is the more significant one. `SplitVarnode::inHandHi`
+/// and `inHandLo`.
+priv fn other_half(fd: ir.Fd, vn: u32) -> (u32, u32, bool) {
+    let none = (ir.NONE, ir.NONE, false)
+    let v = fd.vars[vn]
+    if !v.is_precis_hi() && !v.is_precis_lo() || fd.def_code(vn) != ir.opc.SUBPIECE { return none }
+    let whole = fd.input(v.def, 0)
+    let size = fd.vars[whole].size
+    let from = fd.vars[fd.input(v.def, 1)].off(fd)
+    for side in 0..2u32 {
+        let hi = side == 0
+        // A wrong offset in the high half does not keep the original from trying it as the low one.
+        if !(if hi { v.is_precis_hi() && from == (size - v.size).to_u64() } else { v.is_precis_lo() && from == 0 }) { continue }
+        let it = fd.begin_descend(whole)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.ops[op].code != ir.opc.SUBPIECE { continue }
+            let o = fd.vars[fd.ops[op].out]
+            if !(if hi { o.is_precis_lo() } else { o.is_precis_hi() }) || o.size + v.size != size { continue }
+            if fd.vars[fd.input(op, 1)].off(fd) == (if hi { 0 } else { v.size.to_u64() }) { return (whole, fd.ops[op].out, hi) }
+        }
+    }
+    none
+}
+/// The first trial that `split_trials` has to look at closely: one whose value a PIECE makes. Trials that have been checked stay as they
+/// are.
+priv fn first_whole(fd: ir.Fd, k: u32) -> u64 {
+    let vars = fd.inputs_of(fd.calls[k].op)
+    let trials = fd.calls[k].input.trials.view_of()
+    for j in fd.calls[k].input.checked.to_u64()..trials.len() {
+        let slot = trials[j].slot.to_u64()
+        // A slot that is not there is for the caller to stumble over.
+        if trials[j].flags & (proto.CHECKED | proto.UNREF) != 0 { continue }
+        if slot >= vars.len() { return j }
+        let def = fd.vars[vars[slot]].def
+        if def != ir.NONE && fd.ops[def].code == ir.opc.PIECE { return j }
+    }
+    trials.len()
+}
+/// Split trials on the stack that were put together from two parameters.
+priv fn split_trials(mut fd: ir.Fd, env: ir.Env, k: u32) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let op = fd.calls[k].op
+    let j = first_whole(fd, k)
+    while j < fd.calls[k].input.trials.len() {
+        let t = fd.calls[k].input.trials[j]
+        j += 1
+        if t.has(proto.CHECKED | proto.UNREF) || !is_stack(fd, t.at.space) { continue }
+        let slot = t.slot.to_u64()
+        let vn = fd.input(op, slot)
+        if fd.def_code(vn) != ir.opc.PIECE || fd.calls[k].proto.model == ir.NONE { continue }
+        let cat = fd.vars[vn].def
+        let hi = fd.input(cat, 0)
+        let lo = fd.input(cat, 1)
+        let big = fd.is_big_endian(t.at.space)
+        let first = if big { hi } else { lo }
+        let second = if big { lo } else { hi }
+        let size = fd.vars[first].size.to_i32()
+        if !env.arch.models[fd.calls[k].proto.model].input.can_split(env.arch.machine, t.at, t.size, size) { continue }
+        // The first half may be made of two again.
+        j -= 1
+        fd.calls[k].input.split(env.arch.machine, j.to_u32(), size) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+        fd.op_insert_input(op, first, slot)?
+        fd.op_set_input(op, second, slot + 1)?
+        count += 1
+    }
+    count
+}
+/// Mark the halves of locked parameters that are only used in halves.
+priv fn mark_halves(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 {
+    let count: i32 = 0
+    let least = fd.spaces[env.arch.machine.code].addr_size
+    for i in 0..fd.proto.ins.len() {
+        if !fd.types.is_primitive_whole(fd.proto.ins[i].ty) { continue }
+        let vn = fd.find_input(fd.proto.ins[i].size.to_u32(), ir.addr_of(fd.proto.ins[i].at))
+        if vn == ir.NONE || fd.vars[vn].size < least { continue }
+        let half = fd.vars[vn].size / 2
+        // Low halves in `ins`, high ones in `outs`.
+        w.ins.clear()
+        w.outs.clear()
+        let other_use = false
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.ops[op].code != ir.opc.SUBPIECE || fd.vars[fd.ops[op].out].size != half { continue }
+            let from = fd.vars[fd.input(op, 1)].off(fd)
+            if from == 0 { w.ins.push(fd.ops[op].out) } else { if from == half.to_u64() { w.outs.push(fd.ops[op].out) } else { other_use = true; break } }
+        }
+        if other_use || w.ins.len() == 0 || w.outs.len() == 0 { continue }
+        for x in w.ins { if !fd.vars[x].is_precis_lo() { fd.set_precis_lo(x); count += 1 } }
+        for x in w.outs { if !fd.vars[x].is_precis_hi() { fd.set_precis_hi(x); count += 1 } }
+    }
+    count
+}

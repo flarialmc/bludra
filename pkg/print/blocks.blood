@@ -1,0 +1,520 @@
+namespace print
+
+// Statements and the structure around them. Ported from printc.cc.
+
+/// Print a block, by its kind: `FlowBlock::emit`.
+fn Printer.emit_block(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    match fd.blocks[bl].kind {
+        .Basic => if fd.tries.blocks.len() == 0 || !p.emit_stand_in(fd, env, bl)? { p.emit_basic(fd, env, bl)? }
+        .Copy => {
+            p.emit_any_label(fd, env, bl)
+            p.emit_block(fd, env, fd.blocks[bl].copy_of)?
+        }
+        .Graph => for x in fd.blocks[bl].parts { p.emit_block(fd, env, x)? }
+        .Goto => {
+            let first = fd.blocks[bl].parts[0]
+            p.emit_with(fd, env, first, p.mods | NO_BRANCH)?
+            // No goto to what comes next anyway.
+            p.goto_from = first
+            if fd.goto_prints(bl) { p.emit_goto_line(fd, env, fd.blocks[bl].target, fd.blocks[bl].target_kind) }
+        }
+        .MultiGoto => p.emit_block(fd, env, fd.blocks[bl].parts[0])?
+        .List => p.emit_list(fd, env, bl)?
+        .Condition => p.emit_condition(fd, env, bl)?
+        .If | .IfElse | .IfNoExit | .IfGoto => p.emit_if(fd, env, bl)?
+        .WhileDo => p.emit_while(fd, env, bl)?
+        .DoWhile => p.emit_do_while(fd, env, bl)?
+        .InfLoop => p.emit_endless(fd, env, bl)?
+        .Switch => p.emit_switch(fd, env, bl)?
+        .Plain => {}
+    }
+}
+/// Print a block with other modifications, and then go on with the present ones.
+fn Printer.emit_with(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32, mods: u32) fails { ir.Lowlevel } {
+    let saved = p.mods
+    p.mods = mods
+    p.emit_block(fd, env, bl)?
+    p.mods = saved
+}
+
+// ---- Statements
+
+/// `emitStatement`.
+fn Printer.emit_statement(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32) fails { ir.Lowlevel } {
+    p.out.begin()
+    p.emit_marked(fd, env, op)?
+    p.out.end()
+    p.out.print(";")
+}
+
+/// An expression that is a statement, between the marks for that.
+fn Printer.emit_marked(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32) fails { ir.Lowlevel } {
+    p.tag_mark(fd, 's', op)
+    p.emit_expression(fd, env, op)?
+    p.tag_mark(fd, 'z', ir.NONE)
+}
+/// `emitExpression`: a whole expression, with an assignment if there is a result.
+fn Printer.emit_expression(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32) fails { ir.Lowlevel } {
+    let code = fd.ops[op].code
+    p.at_op = op
+    if fd.op_does_special_printing(op) {
+        if fd.ops[op].is_call() {
+            // A constructor.
+            let made = fd.vars[fd.input(op, 1)].def
+            p.push_op(fd, env, ASSIGNMENT)?
+            p.push_symbol_detail(fd, env, fd.ops[made].out, made, false)?
+            p.op_constructor(fd, env, op, true)?
+            p.recurse(fd, env)?
+            return
+        }
+        if code == ir.opc.STORE { p.emit_bit_store(fd, env, op)?; return }
+        if code == ir.opc.INSERT { p.emit_bit_insert(fd, env, op)?; return }
+        if code != ir.opc.SUBPIECE { fail bad("Unsupported special printing") }
+    }
+    let out = fd.ops[op].out
+    if out != ir.NONE {
+        if p.options.inplace && p.emit_inplace(fd, env, op)? { return }
+        p.push_op(fd, env, ASSIGNMENT)?
+        p.push_symbol_detail(fd, env, out, op, false)?
+    }
+    p.push_def(fd, env, op, ir.NONE)?
+    p.recurse(fd, env)?
+}
+
+/// `emitInplaceOp`: `x += y` for `x = x + y`. False if it is something else.
+priv fn Printer.emit_inplace(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32) -> bool fails { ir.Lowlevel } {
+    let oper: u8 = match fd.ops[op].code {
+        ir.opc.INT_MULT => 0,
+        ir.opc.INT_DIV | ir.opc.INT_SDIV => 1,
+        ir.opc.INT_REM | ir.opc.INT_SREM => 2,
+        ir.opc.INT_ADD => 3,
+        ir.opc.INT_SUB => 4,
+        ir.opc.INT_LEFT => 5,
+        ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => 6,
+        ir.opc.INT_AND => 7,
+        ir.opc.INT_OR => 8,
+        ir.opc.INT_XOR => 9,
+        _ => return false,
+    }
+    let vn = fd.input(op, 0)
+    if high_of(fd, fd.ops[op].out)? != high_of(fd, vn)? { return false }
+    p.push_op(fd, env, INPLACE + oper)?
+    p.push_explicit(fd, env, vn, op)?
+    p.push_vn(fd.input(op, 1), op, p.mods)
+    p.recurse(fd, env)?
+    true
+}
+
+/// `emitGotoStatement`: `goto`, `break` or `continue`, by the kind of edge.
+fn Printer.emit_goto(mut p: Printer, fd: ir.Fd, env: ir.Env, to: u32, kind: u32) {
+    p.out.begin()
+    if p.out.tagging { p.tag_mark(fd, 's', if p.goto_from == ir.NONE { ir.NONE } else { fd.last_op(p.goto_from) }); p.tag(fd, 'W', ir.NONE) }
+    if kind == ir.bf.BREAK_GOTO { p.out.print("break") }
+    else if kind == ir.bf.CONTINUE_GOTO { p.out.print("continue") }
+    else if kind == ir.bf.GOTO_GOTO {
+        p.out.print("goto")
+        p.out.spaces(1, 0)
+        p.emit_label(fd, env, to)
+    }
+    p.out.print(";")
+    p.tag_mark(fd, 'z', ir.NONE)
+    p.out.end()
+}
+
+/// The same on a new line.
+fn Printer.emit_goto_line(mut p: Printer, fd: ir.Fd, env: ir.Env, to: u32, kind: u32) {
+    if p.quick_goto(fd, env, to, kind) { return }
+    p.slow()
+    p.out.line()
+    p.emit_goto(fd, env, to, kind)
+}
+
+/// `emitLabel`: the name of a block that is jumped to.
+priv fn Printer.emit_label(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) {
+    let leaf = fd.get_front_leaf(bl)
+    if leaf == ir.NONE { return }
+    let b = fd.blocks[leaf].copy_of
+    let a = fd.get_entry_addr(b)
+    let number = fd.label_of(leaf).1
+    if !fd.blocks[b].has_special_label() && fd.blocks[b].kind is .Basic {
+        p.ask(fd, symbols.ask.LABEL, local_scope(fd), a, 1)
+        let s = label_at(fd, local_scope(fd), a)
+        if s != ir.NONE { p.tag_label(a); p.out.print(shown_name(fd, s)); if number > 0 { p.out.print("_${number + 1}") }; return }
+    }
+    let at = p.out.start_text()
+    p.out.text.push_str(if fd.blocks[b].is_joined() { "joined_" } else if fd.blocks[b].is_duplicated() { "dup_" } else { "code_" })
+    p.out.text.push_byte(env.arch.machine.spaces[a.space].shortcut)
+    p.append_address(fd, a)
+    if number > 0 { p.out.text.push_str("_${number + 1}") }
+    p.tag_label(a)
+    p.out.end_text(at)
+}
+/// `emitLabelStatement`.
+priv fn Printer.emit_label_statement(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) {
+    if p.is_set(ONLY_BRANCH) { return }
+    if p.is_set(FLAT) { if !fd.is_jump_target(bl) { return } }
+    else if !fd.blocks[bl].is_unstructured_target() || !(fd.blocks[bl].kind is .Copy) { return }
+    if p.quick_label(fd, env, bl) { return }
+    p.slow()
+    p.out.line_at(0)
+    p.emit_label(fd, env, bl)
+    p.out.print(":")
+}
+/// `emitAnyLabelStatement`: the label of the block that is entered first.
+fn Printer.emit_any_label(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) {
+    if fd.blocks[bl].is_label_bump_up() { return }
+    let leaf = fd.get_front_leaf(bl)
+    if leaf != ir.NONE { p.emit_label_statement(fd, env, leaf) }
+}
+
+/// The first op from `op` on in a block that is a statement of its own. In big functions most are not, and only stepped over.
+@inline
+fn next_printed(fd: ir.Fd, op: u32) -> u32 {
+    let ops = fd.ops.view_of()
+    let links = fd.in_block.view_of()
+    let vars = fd.vars.view_of()
+    let at = op
+    while at != ir.NONE {
+        let out = ops[at].out
+        if ops[at].flags & (ir.of.MARKER | ir.of.NONPRINTING | ir.of.NORETURN) == 0 && (out == ir.NONE || vars[out].flags & ir.vf.IMPLIED == 0) { break }
+        at = links[at].next
+    }
+    at
+}
+/// `emitBlockBasic`.
+fn Printer.emit_basic(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    p.notes.set_block(fd.blocks[bl].index)
+    // Only a block printed without structure has its own label.
+    if p.is_set(FLAT) { p.emit_label_statement(fd, env, bl) }
+    if p.is_set(ONLY_BRANCH) {
+        let op = fd.last_op(bl)
+        if fd.ops[op].is_branch() { p.emit_expression(fd, env, op)? }
+        return
+    }
+    let first = true
+    let at = p.shown_ops.start(fd, bl)
+    loop {
+        let op = p.shown_ops.next(fd, mut at)
+        if op == ir.NONE { break }
+        if !fd.ops[op].is_branch() || !(p.is_set(NO_BRANCH) || fd.ops[op].code == ir.opc.BRANCH) {
+            if !p.is_set(COMMA_SEPARATE) {
+                if p.notes.inside { p.emit_comments(fd, op) }
+                if is_told(fd, op) { p.emit_told(fd, env, op)?; op = fd.in_block[op].next; continue }
+                if fd.tries.thrown.len() > 0 && fd.tries.thrown_by(op) != ir.NONE { p.emit_throw(fd, env, op)?; first = false; continue }
+                if !p.quick_statement(fd, env, op) {
+                    p.line()
+                    p.attempt<ir.Lowlevel>({ q => q.emit_statement(fd, env, op)? })?
+                }
+            } else {
+                // Stands in front of the whole condition already.
+                if is_told(fd, op) { continue }
+                if !first {
+                    p.out.print(",")
+                    p.out.spaces(1, 0)
+                }
+                p.out.begin()
+                p.emit_marked(fd, env, op)?
+                p.out.end()
+            }
+            first = false
+        }
+    }
+    if p.is_set(FLAT) && p.is_set(NO_FALLTHRU) {
+        let last = fd.last_op(bl)
+        p.slow()
+        p.out.line()
+        p.out.begin()
+        p.out.print("goto")
+        p.out.spaces(1, 0)
+        let outs = fd.blocks[bl].outs
+        let taken: u64 = if outs.len() == 2 && fd.ops[last].is_fallthru_true() { 1 } else { 0 }
+        p.emit_label(fd, env, outs[taken].block)
+        p.out.print(";")
+        p.out.end()
+    }
+    p.emit_comments(fd, ir.NONE)
+}
+
+// ---- Structure
+
+/// `emitBlockLs`: one block after the other.
+priv fn Printer.emit_list(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let parts = fd.blocks[bl].parts
+    let n = parts.len()
+    if n == 0 { return }
+    if p.is_set(ONLY_BRANCH) || n == 1 { p.emit_block(fd, env, parts[n - 1])?; return }
+    let m = if p.is_set(FLAT) { p.mods } else { p.mods | NO_BRANCH }
+    for i in 0..n - 1 { p.emit_with(fd, env, parts[i], if p.is_set(FLAT) && parts[i + 1] != fd.next_in_flow(parts[i]) { m | NO_FALLTHRU } else { m })? }
+    // The last one may still print its branch.
+    p.emit_block(fd, env, parts[n - 1])?
+}
+
+/// `emitBlockCondition`: two conditions joined by `&&` or `||`.
+priv fn Printer.emit_condition(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let parts = fd.blocks[bl].parts
+    if p.is_set(NO_BRANCH) { p.emit_block(fd, env, parts[0])?; return }
+    if !p.is_set(ONLY_BRANCH | COMMA_SEPARATE) { return }
+    p.out.open('(')
+    p.emit_block(fd, env, parts[0])?
+    p.tag(fd, 'O', fd.last_op(parts[1]))
+    p.out.infix(OPERS[if fd.blocks[bl].extra[0] == ir.opc.BOOL_AND.to_u32() { BOOLEAN_AND } else { BOOLEAN_OR }])
+    p.out.open('(')
+    // What the second block does besides goes inside.
+    p.emit_with(fd, env, parts[1], (p.mods & ~ONLY_BRANCH) | COMMA_SEPARATE)?
+    p.out.close(')')
+    p.out.close(')')
+}
+
+/// `emitBlockIf`.
+priv fn Printer.emit_if(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let b = fd.blocks[bl]
+    // After an `else`: open a brace only if the condition needs lines of its own.
+    let pending = p.is_set(PENDING_BRACE)
+    if pending {
+        p.slow()
+        p.out.set_brace(p.options.brace_ifelse)
+    }
+    let saved = p.mods
+    p.mods = p.mods & ~(NO_BRANCH | ONLY_BRANCH | PENDING_BRACE)
+    let cond = b.parts[0]
+    p.emit_with(fd, env, cond, p.mods | NO_BRANCH)?
+    p.emit_comment_tree(fd, cond)
+    p.emit_told_tree(fd, env, cond, false)?
+    let same_line = pending && p.out.take_brace()
+    if !p.quick_if(fd, env, bl, same_line) {
+        if same_line { p.slow(); p.out.spaces(1, 0) } else { p.line() }
+        p.attempt<ir.Lowlevel>({ q => q.emit_if_line(fd, env, bl)? })?
+    }
+    if !(b.kind is .IfGoto) {
+        p.mods = p.mods | NO_BRANCH
+        p.emit_block(fd, env, b.parts[1])?
+        p.close_brace()
+        if b.kind is .IfElse {
+            p.print_line("else")
+            let other = b.parts[2]
+            if fd.blocks[other].kind is .If | .IfElse | .IfGoto { p.emit_with(fd, env, other, p.mods | PENDING_BRACE)? } else {
+                p.open_brace(p.options.brace_ifelse)
+                p.emit_block(fd, env, other)?
+                p.close_brace()
+            }
+        } else if b.kind is .IfNoExit { p.emit_block(fd, env, b.parts[2])? }
+    }
+    p.mods = saved
+    if pending && !same_line { p.close_brace() }
+}
+
+/// The line that begins with `if`, up to its brace or goto.
+fn Printer.emit_if_line(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let b = fd.blocks[bl]
+    p.goto_from = b.parts[0]
+    p.tag(fd, 'W', fd.last_op(b.parts[0]))
+    p.out.print("if")
+    p.out.spaces(1, 0)
+    p.emit_with(fd, env, b.parts[0], p.mods | ONLY_BRANCH)?
+    if b.kind is .IfGoto {
+        p.out.spaces(1, 0)
+        p.emit_goto(fd, env, b.target, b.target_kind)
+    } else { p.out.open_brace_indent(p.options.brace_ifelse) }
+}
+
+/// The body of a loop, in braces.
+priv fn Printer.emit_body(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    p.emit_with(fd, env, bl, p.mods | NO_BRANCH)?
+    p.close_brace()
+}
+
+priv fn Printer.emit_while_true(mut p: Printer, fd: ir.Fd, last: u32) {
+    p.tag(fd, 'W', last)
+    p.out.print("while")
+    p.out.open('(')
+    p.out.spaces(1, 0)
+    p.out.print("true")
+    p.out.spaces(1, 0)
+    p.out.close(')')
+}
+
+/// `emitBlockWhileDo` and `emitForLoop`.
+priv fn Printer.emit_while(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let b = fd.blocks[bl]
+    let cond = b.parts[0]
+    let saved = p.mods
+    p.mods = p.mods & ~(NO_BRANCH | ONLY_BRANCH)
+    p.emit_any_label(fd, env, bl)
+    if b.extra[1] != ir.NONE {
+        p.emit_comment_tree(fd, cond)
+        p.emit_told_tree(fd, env, cond, true)?
+        if !p.quick_for(fd, env, bl) {
+            p.line()
+            p.attempt<ir.Lowlevel>({ q => q.emit_for_line(fd, env, bl)? })?
+        }
+    } else if b.get_flags() & ir.bf.WHILEDO_OVERFLOW != 0 {
+        // The condition does not fit in a line: test it inside the loop.
+        if !p.quick_text(true, b"while( true )") {
+            p.line()
+            p.slow()
+            p.emit_while_true(fd, fd.last_op(cond))
+        }
+        p.open_brace(p.options.brace_loop)
+        p.emit_with(fd, env, cond, p.mods | NO_BRANCH)?
+        p.emit_comment_tree(fd, cond)
+        p.emit_told_tree(fd, env, cond, false)?
+        p.line()
+        p.slow()
+        p.tag(fd, 'W', fd.last_op(cond))
+        p.out.print("if")
+        p.out.spaces(1, 0)
+        p.emit_with(fd, env, cond, p.mods | ONLY_BRANCH)?
+        p.out.spaces(1, 0)
+        p.goto_from = cond
+        p.emit_goto(fd, env, ir.NONE, ir.bf.BREAK_GOTO)
+    } else {
+        p.emit_comment_tree(fd, cond)
+        p.emit_told_tree(fd, env, cond, true)?
+        if !p.quick_while(fd, env, cond) {
+            p.line()
+            p.attempt<ir.Lowlevel>({ q => q.emit_while_line(fd, env, cond)? })?
+        }
+    }
+    p.emit_body(fd, env, b.parts[1])?
+    p.mods = saved
+}
+
+/// `for (...; ...; ...) {`
+fn Printer.emit_for_line(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let b = fd.blocks[bl]
+    p.tag(fd, 'W', fd.last_op(b.parts[0]))
+    p.out.print("for")
+    p.out.spaces(1, 0)
+    p.out.open('(')
+    let m = p.mods
+    p.mods = p.mods | COMMA_SEPARATE
+    if b.extra[0] != ir.NONE {
+        p.out.begin()
+        p.emit_marked(fd, env, b.extra[0])?
+        p.out.end()
+    }
+    p.out.print(";")
+    p.out.spaces(1, 0)
+    p.emit_block(fd, env, b.parts[0])?
+    p.out.print(";")
+    p.out.spaces(1, 0)
+    p.out.begin()
+    p.emit_marked(fd, env, b.extra[1])?
+    p.out.end()
+    p.mods = m
+    p.out.close(')')
+    p.out.open_brace_indent(p.options.brace_loop)
+}
+/// `while (...) {`
+fn Printer.emit_while_line(mut p: Printer, fd: ir.Fd, env: ir.Env, cond: u32) fails { ir.Lowlevel } {
+    p.tag(fd, 'W', fd.last_op(cond))
+    p.out.print("while")
+    p.out.spaces(1, 0)
+    p.out.open('(')
+    p.emit_with(fd, env, cond, p.mods | COMMA_SEPARATE)?
+    p.out.close(')')
+    p.out.open_brace_indent(p.options.brace_loop)
+}
+
+/// `emitBlockDoWhile`.
+priv fn Printer.emit_do_while(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let body = fd.blocks[bl].parts[0]
+    let saved = p.mods
+    p.mods = p.mods & ~(NO_BRANCH | ONLY_BRANCH)
+    p.emit_any_label(fd, env, bl)
+    p.print_line("do")
+    p.open_brace(p.options.brace_loop)
+    p.emit_body(fd, env, body)?
+    if !p.quick_until(fd, env, body) {
+        p.slow()
+        p.out.spaces(1, 0)
+        p.tag(fd, 'W', fd.last_op(body))
+        p.out.print("while")
+        p.out.spaces(1, 0)
+        p.emit_with(fd, env, body, p.mods | ONLY_BRANCH)?
+        p.out.print(";")
+    }
+    p.mods = saved
+}
+
+/// `emitBlockInfLoop`.
+priv fn Printer.emit_endless(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let saved = p.mods
+    p.mods = p.mods & ~(NO_BRANCH | ONLY_BRANCH)
+    p.emit_any_label(fd, env, bl)
+    p.print_line("do")
+    p.open_brace(p.options.brace_loop)
+    p.emit_block(fd, env, fd.blocks[bl].parts[0])?
+    p.close_brace()
+    if !p.quick_text(false, b" while( true );") {
+        p.slow()
+        p.out.spaces(1, 0)
+        p.emit_while_true(fd, fd.last_op(fd.blocks[bl].parts[0]))
+        p.out.print(";")
+    }
+    p.mods = saved
+}
+
+/// `emitBlockSwitch`.
+priv fn Printer.emit_switch(mut p: Printer, fd: ir.Fd, env: ir.Env, bl: u32) fails { ir.Lowlevel } {
+    let b = fd.blocks[bl]
+    let root = b.parts[0]
+    let saved = p.mods
+    p.mods = p.mods & ~(NO_BRANCH | ONLY_BRANCH)
+    p.emit_with(fd, env, root, p.mods | NO_BRANCH)?
+    if !p.quick_switch(fd, env, root) {
+        p.line()
+        p.slow()
+        p.emit_with(fd, env, root, p.mods | ONLY_BRANCH | COMMA_SEPARATE)?
+        p.out.open_brace(p.options.brace_switch)
+    }
+    let n = b.cases.len()
+    for i in 0..n {
+        let c = b.cases[i]
+        p.emit_case(fd, env, b.extra[0], c)?
+        p.indent()
+        p.goto_from = if c.goto_type != 0 { root } else { c.block }
+        if c.goto_type != 0 { p.emit_goto_line(fd, env, c.block, c.goto_type) } else {
+            p.emit_block(fd, env, c.block)?
+            p.goto_from = c.block
+            if c.is_exit && i != n - 1 { p.emit_goto_line(fd, env, ir.NONE, ir.bf.BREAK_GOTO) }
+        }
+        p.unindent()
+    }
+    p.print_line("}")
+    p.mods = saved
+}
+/// `emitSwitchCase`: all labels of a case.
+priv fn Printer.emit_case(mut p: Printer, fd: ir.Fd, env: ir.Env, jump: u32, c: ir.Case) fails { ir.Lowlevel } {
+    let r = labels_of(fd, jump, c.basic)?
+    if c.is_default {
+        // The original looks its label up as well, and fails if there is none.
+        if r.1 == 0 { fail bad("Could not get jumptable index for block") }
+        if !p.quick_text(true, b"default:") {
+            p.line()
+            p.slow()
+            if p.out.tagging { p.set_tag(fd, 'C', fd.first_op(c.block)); p.out.tag_more.push_i64(label_value(fd, jump, r.0)?.to_i64()) }
+            p.out.print("default")
+            p.out.print(":")
+        }
+        return
+    }
+    let op = fd.jumps[jump].op
+    let ty = type_read(fd, fd.input(op, 0), op)?
+    let how = fd.jumps[jump].display
+    if how == 0 { how = fd.types.at(ty).format() }
+    for i in r.0..r.0 + r.1 {
+        if how == 0 && p.quick_case(fd, ty, label_value(fd, jump, i)?) { continue }
+        p.line()
+        p.slow()
+        p.tag(fd, 'W', ir.NONE)
+        p.out.print("case")
+        p.out.spaces(1, 0)
+        p.at_op = fd.first_op(c.block)
+        p.of_case = .Some(label_value(fd, jump, i)?)
+        p.push_constant(fd, env, label_value(fd, jump, i)?, ty, ir.NONE, fd.first_op(c.block), how)?
+        p.recurse(fd, env)?
+        p.of_case = .None
+        p.out.print(":")
+    }
+}

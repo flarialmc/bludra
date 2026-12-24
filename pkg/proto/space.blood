@@ -1,0 +1,646 @@
+namespace proto
+
+// Address spaces, registers, address ranges and join records.
+// Ported from space.cc, address.cc, partmap.hh and the AddrSpaceManager part of translate.cc.
+
+pub const NONE: u32 = 0xffff_ffff
+/// A space after every other, which Ghidra uses for "past the last address".
+const BEYOND: u32 = 0xffff_fffe
+
+/// Numbered as Ghidra's `spacetype`.
+@derive(Copy, Eq)
+pub enum SpaceKind { Constant, Processor, Stack, Internal, Fspec, Iop, Join, Missing }
+
+pub const BIG_ENDIAN: u32 = 1
+pub const HERITAGED: u32 = 2
+pub const DOES_DEADCODE: u32 = 4
+pub const REVERSE_JUSTIFIED: u32 = 0x10
+pub const FORMAL_STACK: u32 = 0x20
+pub const OVERLAY: u32 = 0x40
+pub const OVERLAY_BASE: u32 = 0x80
+pub const TRUNCATED: u32 = 0x100
+pub const HAS_PHYSICAL: u32 = 0x200
+pub const IS_OTHER: u32 = 0x400
+pub const NEAR_POINTERS: u32 = 0x800
+pub const WRAPS: u32 = 0x1000
+pub const ADDRESSABLE_ALL: u32 = 0x2000
+pub const ADDRESSABLE_NONE: u32 = 0x4000
+
+/// An address: a space by index, and a byte offset. No space means "invalid".
+@derive(Copy, Eq)
+pub struct Addr { pub space: u32 = NONE, pub offset: u64 = 0 }
+
+/// A storage location: Ghidra's VarnodeData.
+@derive(Copy, Eq)
+pub struct Loc { pub space: u32 = NONE, pub offset: u64 = 0, pub size: u32 = 0 }
+
+pub fn Addr.valid(a: Addr) -> bool { a.space != NONE }
+pub fn Loc.addr(l: Loc) -> Addr { Addr { space: l.space, offset: l.offset } }
+pub fn Addr.sized(a: Addr, size: u32) -> Loc { Loc { space: a.space, offset: a.offset, size } }
+
+/// Ghidra's order of addresses: invalid ones first.
+pub fn Addr.before(a: Addr, b: Addr) -> bool {
+    if a.space == b.space { return a.offset < b.offset }
+    a.space == NONE || (b.space != NONE && a.space < b.space)
+}
+
+/// Ghidra's order of locations: a bigger one first where two start together.
+pub fn Loc.before(a: Loc, b: Loc) -> bool {
+    if a.space != b.space { return a.space < b.space }
+    if a.offset != b.offset { return a.offset < b.offset }
+    a.size > b.size
+}
+
+@derive(Eq)
+pub struct Space {
+    pub name: str
+    pub kind: SpaceKind = .Missing
+    pub flags: u32 = 0
+    pub highest: u64 = 0
+    pub addr_size: u32 = 0
+    pub word_size: u32 = 1
+    pub delay: i32 = 0
+    pub deadcode_delay: i32 = 0
+    /// Smallest pointer that can refer to the space, or 0 if it must be a full address.
+    pub min_pointer: u32 = 0
+    /// Constants outside these bounds are not taken for pointers.
+    pub pointer_low: u64 = 0
+    pub pointer_high: u64 = 0
+    /// For a stack-like space: the space it is in, the register that points to it, and that
+    /// register before it was cut down to the size of an address.
+    pub contain: u32 = NONE
+    pub base: Loc
+    pub base_full: Loc
+    pub grows_negative: bool = true
+    /// The letter that stands for the space in printed addresses.
+    pub shortcut: u8 = 0
+}
+
+pub fn Space.big(s: Space) -> bool { s.flags & BIG_ENDIAN != 0 }
+
+@overflow(wrap)
+fn mask_of(size: u32) -> u64 { if size >= 8 { std.u64.MAX } else { (1u64 << (size * 8).to_u64()) - 1 } }
+
+@overflow(wrap)
+priv fn Space.measure(mut s: Space) {
+    let word = s.word_size.to_u64()
+    s.highest = mask_of(s.addr_size) * word + (word - 1)
+    let edge: u64 = if s.addr_size < 3 { 0x100 } else { 0x1000 }
+    s.pointer_low = edge
+    s.pointer_high = s.highest - edge
+}
+
+@overflow(wrap)
+priv fn Space.make(name: str, kind: SpaceKind, big: bool, size: u32, word: u32, extra: u32, delay: i32) -> Space {
+    let flags = (extra & HAS_PHYSICAL) | HERITAGED | DOES_DEADCODE | (if big { BIG_ENDIAN } else { 0u32 })
+    let s = Space {
+        name: name.clone(), kind, flags: flags | (if delay == 0 { ADDRESSABLE_NONE } else { ADDRESSABLE_ALL }), addr_size: size, word_size: word,
+        delay, deadcode_delay: delay, base: Loc {}, base_full: Loc {},
+    }
+    s.measure()
+    s
+}
+
+/// Offsets past the end of a space start again at its beginning.
+@overflow(wrap)
+pub fn Space.wrap(s: Space, off: u64) -> u64 {
+    if off <= s.highest { return off }
+    let size = (s.highest + 1).to_i64()
+    let r = off.to_i64() % size
+    if r < 0 { r += size }
+    r.to_u64()
+}
+
+/// The processor as the prototype code sees it: its address spaces and registers.
+/// Ghidra keeps these in AddrSpaceManager and SleighBase.
+@derive(Eq)
+pub struct Machine {
+    pub spaces: Vec<Space>
+    pub code: u32 = NONE
+    pub data: u32 = NONE
+    pub unique: u32 = NONE
+    /// Where the processor's own temporaries end.
+    pub unique_base: u32 = 0
+    pub join: u32 = NONE
+    pub stack: u32 = NONE
+    pub big: bool = false
+    pub align: u32 = 1
+    /// Every global symbol of the processor description; the location is empty if it is not a register.
+    pub symbols: Map<str, Loc>
+    /// Registers by location, sorted by `Loc.before`.
+    pub registers: Vec<(Loc, str)>
+    /// Do as the decompiler does inside of Ghidra, where Java tells it about the program, and not by itself. What is asked for has to begin
+    /// where a register begins to have its name (`RegisterManager`), and is not named after one that it lies in; only for little-endian
+    /// processors. Where the program has nothing, there is a bad instruction and no error.
+    pub in_ghidra: bool = false
+    pub userops: Vec<str>
+    /// Context variables as name, first bit and last bit.
+    pub context: Vec<(str, u32, u32)>
+    /// Where pointers cannot go, for spaces that are neither all nor none.
+    pub no_pointers: Ranges
+}
+
+pub fn Machine.space_named(m: Machine, name: str) -> u32 {
+    for i in 0..m.spaces.len() { if !(m.spaces[i].kind is .Missing) && m.spaces[i].name == name { return i.to_u32() } }
+    NONE
+}
+
+fn Machine.want_space(m: Machine, name: str) -> u32 fails { Bad } {
+    let s = m.space_named(name)
+    if s == NONE { fail Bad { why: "Unknown address space name: $name" } }
+    s
+}
+
+/// Where a register is.
+pub fn Machine.register(m: Machine, name: str) -> Loc fails { Bad } {
+    let .Some(l) = m.symbols.lookup(name) else { fail Bad { why: "Unknown register name: $name" } }
+    if l.space == NONE { fail Bad { why: "Symbol is not a register: $name" } }
+    l
+}
+
+/// The register that is exactly this location, as a position in `registers`, or `NONE`.
+pub fn Machine.register_at(m: Machine, at: Loc) -> u32 {
+    let lo: u64 = 0
+    let hi = m.registers.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.registers[mid].0.before(at) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.registers.len() && m.registers[lo].0 == at { lo.to_u32() } else { NONE }
+}
+
+fn Machine.kind(m: Machine, space: u32) -> SpaceKind { if space < m.spaces.len() { m.spaces[space].kind } else { .Missing } }
+
+@overflow(wrap)
+fn Machine.plus(m: Machine, a: Addr, by: i64) -> Addr { Addr { space: a.space, offset: m.spaces[a.space].wrap(a.offset + by.to_u64()) } }
+
+/// How far `a` is past the start of the range at `b`, or -1 if it is outside. `Address::overlap` with no skip.
+@overflow(wrap)
+fn Machine.overlap(m: Machine, a: Addr, b: Addr, size: i32) -> i32 {
+    if a.space != b.space || m.kind(a.space) is .Constant { return -1 }
+    let dist = m.spaces[a.space].wrap(a.offset - b.offset)
+    if dist >= size.to_u64() { -1 } else { dist.to_i32() }
+}
+
+/// How many less significant bytes of `[a, a + size)` lie below `[b, b + len)`, or -1 if it is not inside.
+@overflow(wrap)
+fn Machine.justified(m: Machine, a: Addr, size: i32, b: Addr, len: i32, left: bool) -> i32 {
+    if a.space != b.space || b.offset < a.offset { return -1 }
+    let end = a.offset + (size - 1).to_u64()
+    let last = b.offset + (len - 1).to_u64()
+    if last > end { return -1 }
+    if m.spaces[a.space].big() && !left { (end - last).to_i32() } else { (b.offset - a.offset).to_i32() }
+}
+
+/// Is `[a, a + size)` inside `[b, b + len)`?
+@overflow(wrap)
+fn Addr.inside(a: Addr, size: i32, b: Addr, len: i32) -> bool {
+    a.space == b.space && b.offset <= a.offset && b.offset + (len - 1).to_u64() >= a.offset + (size - 1).to_u64()
+}
+
+/// Does `hi` come right after `lo` in significance?
+@overflow(wrap)
+fn Machine.adjoin(m: Machine, hi: Loc, lo: Loc) -> bool {
+    if hi.space != lo.space { return false }
+    let s = m.spaces[hi.space]
+    if s.big() { s.wrap(hi.offset + hi.size.to_u64()) == lo.offset } else { s.wrap(lo.offset + lo.size.to_u64()) == hi.offset }
+}
+
+/// The address after a range, where the last address of a space is followed by the next space.
+fn Machine.after(m: Machine, r: Range) -> Addr {
+    if r.last != m.spaces[r.space].highest { return Addr { space: r.space, offset: r.last + 1 } }
+    for i in r.space + 1..m.spaces.len().to_u32() { if !(m.spaces[i].kind is .Missing) { return Addr { space: i, offset: 0 } } }
+    Addr { space: BEYOND, offset: 0 }
+}
+
+/// A letter for a new space: that of its kind or name, or the next free one.
+priv fn Machine.free_letter(m: Machine, s: Space) -> u8 {
+    let c: u8 = match s.kind {
+        .Constant => '#', .Stack => 's', .Internal => 'u', .Fspec => 'f', .Join => 'j', .Iop => 'i', .Missing => 'x',
+        .Processor => if s.name == "register" { '%' } else { s.name.byte(0) },
+    }
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    for i in 0..27 {
+        let _ = i
+        let taken = false
+        for o in m.spaces { if o.shortcut == c { taken = true } }
+        if !taken { return c }
+        c = if c < 'a' || c >= 'z' { 'a' } else { c + 1 }
+    }
+    'z'
+}
+
+fn Machine.add_space(mut m: Machine, index: u32, move s: Space) fails { Bad } {
+    let name = s.name.clone()
+    while m.spaces.len() <= index { m.spaces.push(Space { name: "", base: Loc {}, base_full: Loc {} }) }
+    if !(m.spaces[index].kind is .Missing) { let old = m.spaces[index].name; fail Bad { why: "Space $name was assigned id duplicating: $old" } }
+    if name == "stack" && s.kind is .Stack {
+        if m.stack != NONE { fail Bad { why: "Space stack was initialized more than once" } }
+        m.stack = index
+    }
+    if m.space_named(name) != NONE { fail Bad { why: "Space $name was initialized more than once" } }
+    s.shortcut = m.free_letter(s)
+    m.spaces[index] = move s
+}
+
+/// Create the space of offsets from a base register.
+fn Machine.add_stack(mut m: Machine, name: str, contain: u32, point: Loc, size: u32, reversed: bool, negative: bool, formal: bool) fails { Bad } {
+    let s = Space.make(name, .Stack, m.big, size, m.spaces[contain].word_size, 0, m.spaces[point.space].delay + 1)
+    s.flags |= WRAPS
+    if formal { s.flags |= FORMAL_STACK }
+    if reversed { s.flags |= REVERSE_JUSTIFIED }
+    s.contain = contain
+    s.grows_negative = negative
+    s.base_full = point
+    s.base = point
+    if size != point.size {
+        if m.spaces[point.space].big() { s.base.offset += (point.size - size).to_u64() }
+        s.base.size = size
+    }
+    m.add_space(m.spaces.len().to_u32(), move s)?
+}
+
+/// Reduce the size of a space, for processors whose pointers are smaller than their registers.
+pub fn Machine.truncate(mut m: Machine, name: str, size: u32) fails { Bad } {
+    let i = m.space_named(name)
+    if i == NONE { fail Bad { why: "Unknown space in <truncate_space> command: $name" } }
+    m.spaces[i].flags |= TRUNCATED
+    m.spaces[i].addr_size = size
+    m.spaces[i].min_pointer = size
+    m.spaces[i].measure()
+}
+
+/// Add the spaces Ghidra's Architecture puts after those of the processor.
+fn Machine.add_internal(mut m: Machine) fails { Bad } {
+    // The original's `fspec` and `iop` addresses are host pointers, always little endian here.
+    let pointers = Space.make("fspec", .Fspec, false, 8, 1, 0, 1)
+    pointers.flags = pointers.flags & ~(HERITAGED | DOES_DEADCODE)
+    m.add_space(m.spaces.len().to_u32(), move pointers)?
+    let ops = Space.make("iop", .Iop, false, 8, 1, 0, 1)
+    ops.flags = ops.flags & ~(HERITAGED | DOES_DEADCODE)
+    m.add_space(m.spaces.len().to_u32(), move ops)?
+    m.join = m.spaces.len().to_u32()
+    let join = Space.make("join", .Join, m.big, 4, 1, 0, 0)
+    join.flags = join.flags & ~HERITAGED
+    m.add_space(m.join, move join)?
+}
+
+fn Machine.no_pointers_in(mut m: Machine, r: Range) {
+    let f = m.spaces[r.space].flags
+    if f & ADDRESSABLE_NONE != 0 { return }
+    m.spaces[r.space].flags = f & ~ADDRESSABLE_ALL
+    m.no_pointers.insert(r)
+    if m.no_pointers.covers(Range { space: r.space, first: 0, last: m.spaces[r.space].highest }) { m.spaces[r.space].flags |= ADDRESSABLE_NONE }
+}
+
+// Reading a compiled processor description. Only what the prototype code needs is kept, so that a
+// description whose instructions `sleigh` cannot decode yet will still do.
+
+priv fn skip(mut p: sleigh.Packed) fails { sleigh.Bad } {
+    let el = p.open()?
+    while p.peek() != 0 { skip(mut p)? }
+    p.close(el)?
+}
+
+/// Spaces, registers, user operations and context variables of a .sla file.
+pub fn Machine.load(file: [u8]) -> Machine fails { Bad } {
+    if file.len() < 4 || file[0] != 's' || file[1] != 'l' || file[2] != 'a' || file[3] != 4 { fail Bad { why: "not a version 4 .sla file" } }
+    let data = std.compress.deflate.inflate_zlib(file[4..], std.compress.deflate.Options { max_out: 1_073_741_824 }) catch {
+        _ => fail Bad { why: "the compressed data is damaged" }
+    }
+    let p = sleigh.Packed { data: move data }
+    let m = Machine { spaces: [], symbols: Map.new(), registers: [], userops: [], context: [], no_pointers: Ranges { list: [] } }
+    m.read(mut p) catch { sleigh.Bad { why } => fail Bad { why }, _ => ? }
+    m
+}
+
+priv fn Machine.read(mut m: Machine, mut p: sleigh.Packed) fails { Bad, sleigh.Bad } {
+    p.expect(33)?
+    loop {
+        match p.next_attr()? {
+            0 => break,
+            35 => m.big = p.read_bool()?,
+            36 => m.align = p.read_int()?.to_u32(),
+            37 => m.unique_base = p.read_uint()?.to_u32(),
+            _ => {}
+        }
+    }
+    skip(mut p)?
+    let constant = Space.make("const", .Constant, false, 8, 1, 0, 0)
+    constant.flags = constant.flags & ~(HERITAGED | DOES_DEADCODE)
+    m.add_space(0, move constant)?
+    p.expect(34)?
+    let code = p.get_str(41)?
+    while p.peek() != 0 { m.read_space(mut p)? }
+    p.close(34)?
+    m.code = m.space_named(code)
+    m.data = m.code
+    if m.code == NONE { fail Bad { why: "Bad 'defaultspace' attribute: $code" } }
+    m.read_symbols(mut p)?
+}
+
+priv fn Machine.read_space(mut m: Machine, mut p: sleigh.Packed) fails { Bad, sleigh.Bad } {
+    let el = p.open()?
+    let index: u32 = 0
+    let size: u32 = 0
+    let word: u32 = 1
+    let delay: i32 = -1
+    let big = false
+    let physical = false
+    let name = ""
+    loop {
+        match p.next_attr()? {
+            0 => break,
+            9 => index = p.read_int()?.to_u32(),
+            12 => name = p.read_str()?,
+            15 => size = p.read_int()?.to_u32(),
+            35 => big = p.read_bool()?,
+            42 => delay = p.read_int()?.to_i32(),
+            43 => word = p.read_int()?.to_u32(),
+            44 => physical = p.read_bool()?,
+            _ => {}
+        }
+    }
+    p.close(el)?
+    let extra = if physical { HAS_PHYSICAL } else { 0u32 }
+    if index == 0 || index > 255 { fail Bad { why: "Expecting index attribute" } }
+    if el == 46 {
+        m.unique = index
+        m.add_space(index, Space.make("unique", .Internal, m.big, 4, 1, HAS_PHYSICAL, 0))?
+        return
+    }
+    if el == 45 {
+        let s = Space.make("OTHER", .Processor, false, 8, 1, 0, 0)
+        s.flags = (s.flags & ~(HERITAGED | DOES_DEADCODE)) | IS_OTHER
+        m.add_space(index, move s)?
+        return
+    }
+    if size == 0 || delay == -1 || name.is_empty() { fail Bad { why: "Expecting size/delay/name attributes" } }
+    m.add_space(index, Space.make(name, .Processor, big, size, word, extra, delay))?
+}
+
+priv fn Machine.read_symbols(mut m: Machine, mut p: sleigh.Packed) fails { Bad, sleigh.Bad } {
+    p.expect(38)?
+    let scopes = p.get_int(45)?
+    let count = p.get_int(46)?
+    for i in 0..scopes { let _ = i; skip(mut p)? }
+    let names: Map<u64, str> = Map.new()
+    for i in 0..count {
+        let _ = i
+        let el = p.open()?
+        // Only the global scope counts; everything else is private to an instruction.
+        if p.get_uint(13)? == 0 {
+            let name = p.get_str(12)?
+            m.symbols.insert(name.clone(), Loc {})
+            names.insert(p.get_uint(3)?, move name)
+        }
+        p.close(el)?
+    }
+    while p.peek() != 0 {
+        let el = p.open()?
+        let name = names.lookup(p.get_uint(3)?) ?? ""
+        if el == 23 && !name.is_empty() {
+            let at = Loc { space: p.get_space(4)?, offset: p.get_uint(6)?, size: p.get_int(15)?.to_u32() }
+            m.registers.push((at, name.clone()))
+            m.symbols.insert(name.clone(), at)
+        }
+        if el == 25 && !name.is_empty() {
+            let at = p.get_int(9)?.to_u64()
+            if at > 65535 { fail Bad { why: "bad user operation index" } }
+            while m.userops.len() <= at { m.userops.push("") }
+            m.userops[at] = name.clone()
+        }
+        if el == 41 {
+            let field = p.open()?
+            if field != 29 { fail Bad { why: "bad context variable" } }
+            m.context.push((name.clone(), p.get_int(14)?.to_u32(), p.get_int(30)?.to_u32()))
+            p.close(field)?
+        }
+        while p.peek() != 0 { skip(mut p)? }
+        p.close(el)?
+    }
+    p.close(38)?
+    // Ghidra visits symbols by name and keeps the first of two that name the same location.
+    m.registers.sort_by { a, b => if a.0.before(b.0) { .Less } else { if b.0.before(a.0) { .Greater } else { a.1.cmp(b.1) } } }
+}
+
+/// Bytes `first` to `last` of a space, inclusive.
+@derive(Copy, Eq)
+pub struct Range { pub space: u32 = NONE, pub first: u64 = 0, pub last: u64 = 0 }
+
+/// Ghidra's RangeList: ranges in order that neither touch at a byte nor overlap.
+@derive(Eq)
+pub struct Ranges { pub list: Vec<Range> }
+
+/// How many ranges start at or before this address.
+priv fn Ranges.upto(r: Ranges, space: u32, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = r.list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = r.list[mid]
+        if x.space < space || (x.space == space && x.first <= at) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Ranges.insert(mut r: Ranges, new: Range) {
+    let from = r.upto(new.space, new.first)
+    if from > 0 && r.list[from - 1].space == new.space && r.list[from - 1].last >= new.first { from -= 1 }
+    let to = r.upto(new.space, new.last)
+    let all = new
+    for i in from..to {
+        if r.list[i].first < all.first { all.first = r.list[i].first }
+        if r.list[i].last > all.last { all.last = r.list[i].last }
+    }
+    let out: Vec<Range> = []
+    for i in 0..from { out.push(r.list[i]) }
+    out.push(all)
+    for i in (if to > from { to } else { from })..r.list.len() { out.push(r.list[i]) }
+    r.list = move out
+}
+
+/// Is the whole range inside one of these?
+pub fn Ranges.covers(r: Ranges, x: Range) -> bool {
+    let i = r.upto(x.space, x.first)
+    i > 0 && r.list[i - 1].space == x.space && r.list[i - 1].last >= x.last
+}
+
+/// Are `size` bytes at `a` inside one of these? True for an invalid address.
+@overflow(wrap)
+pub fn Ranges.has(r: Ranges, a: Addr, size: u64) -> bool {
+    if a.space == NONE { return true }
+    let end = a.offset + size - 1
+    end >= a.offset && r.covers(Range { space: a.space, first: a.offset, last: end })
+}
+
+/// A value for every address, changing at the given points: Ghidra's partmap.
+@derive(Eq)
+pub struct Zones<T> { pub points: Vec<(Addr, T)>, pub start: T }
+
+/// The first change at or after `at`.
+priv fn Zones.find<T>(z: Zones<T>, at: Addr) -> u64 {
+    let lo: u64 = 0
+    let hi = z.points.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if z.points[mid].0.before(at) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Make `at` a point of change, without changing anything yet, and return its position.
+fn Zones.split<T: std.Clone>(mut z: Zones<T>, at: Addr) -> u64 {
+    let i = z.find(at)
+    if i < z.points.len() && z.points[i].0 == at { return i }
+    let old = if i == 0 { z.start.clone() } else { z.points[i - 1].1.clone() }
+    put(mut z.points, i, (at, move old))
+    i
+}
+
+pub fn Zones.at<T>(z: Zones<T>, a: Addr) -> view T {
+    let i = z.find(a)
+    if i < z.points.len() && z.points[i].0 == a { return z.points[i].1 }
+    if i == 0 { z.start } else { z.points[i - 1].1 }
+}
+
+/// Several locations treated as one value: Ghidra's JoinRecord. See `Joins.of` for the pieces.
+@derive(Copy, Eq)
+pub struct Join { pub first: u32, pub count: u32, pub whole: Loc }
+
+/// The join records made so far. Their addresses depend on the order in which they were made, so this
+/// is state that each analysis carries along.
+@derive(Eq)
+pub struct Joins {
+    pub list: Vec<Join>
+    pub pieces: Vec<Loc>
+    /// Records sorted as `JoinRecord::operator<` does.
+    priv order: Vec<u32>
+    pub next: u64 = 0
+}
+
+pub fn Joins.new() -> Joins { Joins { list: [], pieces: [], order: [] } }
+
+/// The pieces of a record, most significant first.
+@inline
+pub fn Joins.of(j: Joins, x: Join) -> [Loc] { j.pieces.view_of()[x.first.to_u64()..x.first.to_u64() + x.count.to_u64()] }
+
+/// Forget the records made after `base` was copied. Keeps the memory.
+pub fn Joins.reset(mut j: Joins, base: Joins) {
+    if j.list.len() == base.list.len() { return }
+    j.list.truncate(base.list.len())
+    j.pieces.truncate(base.pieces.len())
+    j.order.clear()
+    for x in base.order { j.order.push(x) }
+    j.next = base.next
+}
+
+/// Become a copy of `o`, in the memory that is there.
+pub fn Joins.copy_from(mut j: Joins, o: Joins) {
+    j.list.clear(); j.list.append_copy(o.list)
+    j.pieces.clear(); j.pieces.append_copy(o.pieces)
+    j.order.clear(); j.order.append_copy(o.order)
+    j.next = o.next
+}
+
+priv fn Joins.compare(j: Joins, x: Join, pieces: [Loc], size: u32) -> i32 {
+    if x.whole.size != size { return if x.whole.size < size { -1 } else { 1 } }
+    let mine = j.of(x)
+    let i: u64 = 0
+    while i < mine.len() && i < pieces.len() {
+        if mine[i] != pieces[i] { return if mine[i].before(pieces[i]) { -1 } else { 1 } }
+        i += 1
+    }
+    if i < pieces.len() { -1 } else { if i < mine.len() { 1 } else { 0 } }
+}
+
+/// Find or make the record for these pieces and return where it is. `logical` is the size of a single
+/// piece's value, for a small float kept in a big register, and 0 otherwise.
+pub fn Joins.add(mut j: Joins, m: Machine, pieces: [Loc], logical: u32) -> Loc fails { Bad } { j.add_in(m.join, pieces, logical)? }
+/// The same for those who know only the number of the join space.
+@overflow(wrap)
+pub fn Joins.add_in(mut j: Joins, space: u32, pieces: [Loc], logical: u32) -> Loc fails { Bad } {
+    if pieces.len() == 0 { fail Bad { why: "Cannot create a join without pieces" } }
+    if pieces.len() == 1 && logical == 0 { fail Bad { why: "Cannot create a single piece join without a logical size" } }
+    if pieces.len() != 1 && logical != 0 { fail Bad { why: "Cannot specify logical size for multiple piece join" } }
+    let size = logical
+    if logical == 0 { for p in pieces { size += p.size } }
+    if size == 0 { fail Bad { why: "Cannot create a zero size join" } }
+    let lo: u64 = 0
+    let hi = j.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = j.list[j.order[mid]]
+        let c = j.compare(x, pieces, size)
+        if c == 0 { return x.whole }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    let whole = Loc { space, offset: j.next, size }
+    j.next += ((size + 15) & 0xffff_fff0).to_u64()
+    put(mut j.order, lo, j.list.len().to_u32())
+    j.list.push(Join { first: j.pieces.len().to_u32(), count: pieces.len().to_u32(), whole })
+    for p in pieces { j.pieces.push(p) }
+    whole
+}
+
+/// Append a record as it is, when the records of an analysis are read back in the order they were made. Set `next` after.
+pub fn Joins.restore(mut j: Joins, whole: Loc, pieces: [Loc]) {
+    let lo: u64 = 0
+    let hi = j.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if j.compare(j.list[j.order[mid]], pieces, whole.size) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    put(mut j.order, lo, j.list.len().to_u32())
+    j.list.push(Join { first: j.pieces.len().to_u32(), count: pieces.len().to_u32(), whole })
+    for p in pieces { j.pieces.push(p) }
+}
+/// Forget every record, those of the specifications too.
+pub fn Joins.clear(mut j: Joins) { j.list.clear(); j.pieces.clear(); j.order.clear(); j.next = 0 }
+
+/// The record that starts at this offset of the join space.
+pub fn Joins.find(j: Joins, offset: u64) -> Join fails { Bad } {
+    let lo: u64 = 0
+    let hi = j.list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = j.list[mid].whole.offset
+        if at == offset { return j.list[mid] }
+        if at < offset { lo = mid + 1 } else { hi = mid }
+    }
+    fail Bad { why: "Unlinked join address" }
+}
+
+/// Where a float of `size` bytes is, when it is kept in the bigger register `at`.
+fn Joins.small_float(mut j: Joins, m: Machine, at: Loc, size: u32) -> Addr fails { Bad } {
+    if size == at.size { at.addr() } else { j.add(m, [at], size)?.addr() }
+}
+
+/// Merge neighbours in a list that goes from most to least significant. Registers are merged only if
+/// the result has a name. `out` is scratch.
+@overflow(wrap)
+fn Machine.merge(m: Machine, mut seq: Vec<Loc>, mut out: Vec<Loc>) {
+    let i: u64 = 1
+    while i < seq.len() && !m.adjoin(seq[i - 1], seq[i]) { i += 1 }
+    if i >= seq.len() { return }
+    out.clear()
+    out.push(seq[0])
+    let nameless = false
+    for k in 1..seq.len() {
+        let top = out.len() - 1
+        let hi = out[top]
+        let lo = seq[k]
+        if m.adjoin(hi, lo) {
+            if !m.spaces[hi.space].big() { hi.offset = lo.offset }
+            hi.size += lo.size
+            out[top] = hi
+            if !(m.kind(hi.space) is .Stack) { nameless = m.register_at(hi) == NONE }
+        } else {
+            if nameless { break }
+            out.push(lo)
+        }
+    }
+    if nameless { return }
+    seq.truncate(out.len())
+    for k in 0..out.len() { seq[k] = out[k] }
+}

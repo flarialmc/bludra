@@ -1,0 +1,851 @@
+namespace ir
+
+// Changing control flow and keeping data flow right. Ported from funcdata_block.cc, funcdata.cc and funcdata_op.cc.
+// Every function that changes the graph ends with `structure_reset`, which sorts the blocks and renews all labels.
+
+/// Forget the function but keep the memory, for the next one. What is known about the program stays: `spaces`, `lanes`, the
+/// types and joins below the function's own.
+pub fn Fd.reset(mut fd: Fd) {
+    fd.clear_code()
+    fd.forget_pins(true)
+    fd.name = ""
+    fd.addr = Addr {}
+    fd.size = 0
+    fd.flags = 0
+    fd.halves = false
+    fd.unique_next = 0
+    empty_func(mut fd.proto)
+    fd.store.reset()
+    fd.types.reset()
+    fd.small_types = [NONE; 17]
+    fd.overrides.reset()
+    fd.laned.clear()
+    // `lanedivide` turns lanes off for the function it worked on.
+    fd.min_laned = if fd.lanes.len() == 0 { 0xffff_ffff } else { fd.lanes[0].0.to_u32() }
+    fd.comments.clear()
+    fd.texts.clear()
+    fd.text_bytes.clear()
+    fd.syms.reset(fd.base)
+    fd.effects.clear()
+    fd.unknown.clear()
+    fd.looked.clear()
+    fd.asked.clear()
+    fd.hints.clear()
+    fd.argument_hints.clear()
+}
+/// The type in `hints` for an address and a size, or `NONE`.
+pub fn Fd.hint_at(fd: Fd, at: u64, size: u32) -> u32 { let ty = hint_in(fd.hints, at); if ty != NONE && fd.types.at(ty).size == size.to_i32() { ty } else { NONE } }
+/// The type in a list in order, or `NONE`.
+pub fn hint_in(v: [(u64, u32)], key: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid].0 < key { lo = mid + 1 } else { hi = mid } }
+    if lo < v.len() && v[lo].0 == key { v[lo].1 } else { NONE }
+}
+/// Forget the code and everything that an analysis makes of it.
+priv fn Fd.clear_code(mut fd: Fd) {
+    fd.missing = 0
+    fd.forget_pins(false)
+    fd.layout.structured_end = 0
+    fd.layout.owed = false
+    fd.track_reset()
+    fd.ranks.reset()
+    fd.clean_up_index = 0
+    fd.high_level_index = 0
+    fd.cast_phase_index = 0
+    fd.var_count = 0
+    fd.vars.clear()
+    fd.var_more.clear()
+    fd.nzm.clear()
+    fd.consumed.clear()
+    fd.ops.clear()
+    fd.op_more.clear()
+    fd.slots.clear()
+    fd.reads.clear()
+    fd.free_read = NONE
+    fd.cover_pool.clear()
+    fd.cover_waste = 0
+    for c in mut fd.loc { c.reset() }
+    for c in mut fd.pcs { c.reset() }
+    fd.inputs.clear()
+    fd.pc_last.clear()
+    fd.pc_of.clear()
+    fd.seq_hint = NONE
+    fd.by_seq.clear()
+    fd.in_block.clear()
+    fd.in_state.clear()
+    fd.in_code.clear()
+    fd.seq = Ends {}
+    fd.dead = Ends {}
+    fd.alive = Ends {}
+    fd.by_code = [Ends {}, Ends {}, Ends {}, Ends {}]
+    for bl in 0..fd.block_count { if fd.blocks[bl].live { fd.clear_block(bl) } }
+    fd.block_count = 0
+    fd.high_count = 0
+    fd.open = NONE
+    while fd.calls.try_pop() is .Some(q) { q.reset(); fd.spare_calls.push(move q) }
+    while fd.jumps.try_pop() is .Some(j) { j.reset(); fd.spare_jumps.push(move j) }
+    fd.output.reset(false)
+    fd.output_active = false
+    fd.heritage.reset()
+    while fd.merge.pieces.try_pop() is .Some(p) { fd.spare_pieces.push(move p) }
+    while fd.merge.groups.try_pop() is .Some(g) { fd.spare_groups.push(move g) }
+    fd.merge.copy_trims.clear()
+    fd.merge.proto_partial.clear()
+    fd.merge.stack_ops.clear()
+    fd.merge.populated = false
+    fd.clear_unions()
+    fd.tries.reset()
+    fd.flow = fd.new_graph()
+    fd.structure = fd.new_graph()
+}
+/// `Architecture::clearAnalysis`: forget what the analysis found, to do it again. Overrides, the prototype and what the user said
+/// stay, and so do types and the numbers of symbols.
+pub fn Fd.clear_analysis(mut fd: Fd, env: Env) fails { Lowlevel } {
+    // `localmap->clearUnlocked`, which looks at nothing in the function.
+    let s = fd.syms.local_scope()
+    if s != NONE { fd.syms.clear_unlocked(fd.base, mut fd.types, s) catch { symbols.Bad { why } => fail Lowlevel { why } }; fd.refresh_params() }
+    let info = std.mem.take(mut fd.heritage.info)
+    fd.clear_code()
+    // `HeritageInfo::reset`, which leaves the delays.
+    for i in 0..info.len() { info[i].dead_removed = 0; info[i].guards_searched = false; info[i].warned = false; info[i].placeholders = info[i].on && fd.spaces[i].kind == sk.SPACEBASE }
+    fd.heritage.info = move info
+    fd.flags &= ~(ff.HIGHLEVEL_ON | ff.BLOCKS_GENERATED | ff.PROCESSING_STARTED | ff.TYPERECOVERY_START | ff.TYPERECOVERY_ON | ff.DOUBLE_PRECIS_ON | ff.RESTART_PENDING | ff.NORMALIZATION_ON)
+    fd.min_laned = if fd.lanes.len() == 0 { 0xffff_ffff } else { fd.lanes[0].0.to_u32() }
+    fd.unique_next = ANALYSIS
+    fd.reset_local_window(env)
+    fd.proto.clear_unlocked_output(mut fd.types)
+    fd.comments.retain { c => c.kind & (cm.WARNING | cm.WARNING_HEADER) == 0 }
+}
+/// Where the decompiler's own temporaries start: `Translate::ANALYSIS`.
+priv const ANALYSIS: u32 = 0x1000_0000
+/// A function with no code yet, and its two empty graphs. It has the core types, no spaces and no conventions: to load a snapshot
+/// or for a test. Use `Fd.over` for work on a program.
+pub fn Fd.new() -> Fd {
+    let fd = Fd {
+        proto: blank_func(), output: proto.Active.new(false), types: types.Factory.over(plain_types()), storage: proto.Work.empty(proto.Joins.new()),
+        syms: symbols.Table.new(false), base: symbols.Table.new(false), asked: symbols.Asked.default(),
+    }
+    fd.flow = fd.new_graph()
+    fd.structure = fd.new_graph()
+    move fd
+}
+/// For decompiling functions of a program: types are laid over those of the Env. Then `reset` between functions.
+pub fn Fd.over(env: Env) -> Fd {
+    let fd = Fd {
+        proto: blank_func(), output: proto.Active.new(false), types: types.Factory.over(env.types), storage: proto.Work.new(env.arch),
+        syms: symbols.Table.over(env.symbols), base: env.symbols.duplicate(), asked: symbols.Asked.default(), env_id: env.arch.id.clone(),
+    }
+    fd.set_program(env)
+    fd.types.set_max_base(widest_plain(env))
+    fd.flow = fd.new_graph()
+    fd.structure = fd.new_graph()
+    move fd
+}
+/// 16 unknown bytes are an array in the original, which counts as more specific than a number. As the size of a move they are nothing in
+/// particular.
+priv fn widest_plain(env: Env) -> i32 { if env.options.better.wide_moves { 64 } else { env.types.arch().max_base } }
+/// Go on with a function of another program, or of the same one with other names and types: `fd` is as good as `Fd.over(env)`, but
+/// in the memory it has. The names and types of an Env are copied, so its layer is meant to be small: see docs/PASSES.md. An Fd from
+/// a pool that was over another Env needs this too.
+pub fn Fd.move_to(mut fd: Fd, env: Env) {
+    let other = fd.env_id != env.arch.id
+    if other { fd.storage = proto.Work.new(env.arch); fd.env_id = env.arch.id.clone(); fd.set_program(env) } else { fd.storage.joins.copy_from(env.arch.joins) }
+    fd.types.lay_over(env.types, other)
+    fd.types.set_max_base(widest_plain(env))
+    fd.base.copy_from(env.symbols)
+    fd.moves += 1
+    fd.reset()
+}
+/// For an Fd from a pool that works beside `first`, with one `env` for both: empty, and over the same names and types as `first`. Costs a
+/// `move_to` only if `first` has been moved since the last time.
+pub fn Fd.follow(mut fd: Fd, first: Fd, env: Env) {
+    if fd.moves == first.moves && fd.env_id == first.env_id { fd.reset(); return }
+    fd.move_to(env)
+    fd.moves = first.moves
+}
+/// For loading snapshots, which list every type and join themselves.
+fn Fd.set_env(mut fd: Fd, env: Env) {
+    if fd.env_id == env.arch.id && fd.types.first == 0 { return }
+    fd.types = types.Factory.new(env.types.arch().to_owned())
+    fd.types.sizes = env.types.sizes.clone()
+    fd.storage = proto.Work.new(env.arch)
+    fd.env_id = env.arch.id.clone()
+    fd.set_program(env)
+}
+/// Copy what the primitives need from the Env.
+priv fn Fd.set_program(mut fd: Fd, env: Env) {
+    fd.set_spaces(env.spaces())
+    fd.lanes.clear()
+    for l in env.arch.lanes { fd.lanes.push(l) }
+    fd.min_laned = if fd.lanes.len() == 0 { 0xffff_ffff } else { fd.lanes[0].0.to_u32() }
+}
+/// The address spaces of the processor, as this package has them.
+pub fn Env.spaces(env: Env) -> Vec<Space> {
+    let out: Vec<Space> = []
+    for s in env.arch.machine.spaces {
+        if s.kind is .Missing { out.push(Space { name: "" }); continue }
+        let kind = match s.kind { .Constant => sk.CONSTANT, .Processor => sk.PROCESSOR, .Stack => sk.SPACEBASE, .Internal => sk.INTERNAL, .Fspec => sk.FSPEC, .Iop => sk.IOP, .Join => sk.JOIN, .Missing => 0 }
+        let x = Space { name: s.name.clone(), kind, flags: s.flags, highest: s.highest, addr_size: s.addr_size, word_size: s.word_size, delay: s.delay, dead_delay: s.deadcode_delay, contain: s.contain }
+        if s.base.space != NONE { x.bases.push(place_of(s.base)) }
+        out.push(move x)
+    }
+    out
+}
+/// An empty entry for `calls`, `jumps` and the lists of `merge`, with memory that was used before.
+pub fn Fd.spare_call(mut fd: Fd) -> Call { fd.spare_calls.try_pop() ?? Call.new() }
+pub fn Fd.spare_jump(mut fd: Fd) -> Jump { fd.spare_jumps.try_pop() ?? Jump {} }
+pub fn Fd.spare_piece(mut fd: Fd) -> HighPart {
+    let p = fd.spare_pieces.try_pop() ?? HighPart {}
+    p.cover.clear()
+    p.intersect.clear()
+    move p
+}
+pub fn Fd.spare_group(mut fd: Fd) -> HighGroup {
+    let g = fd.spare_groups.try_pop() ?? HighGroup {}
+    g.pieces.clear()
+    move g
+}
+
+/// Set the address spaces, before anything is made in them.
+pub fn Fd.set_spaces(mut fd: Fd, move spaces: Vec<Space>) {
+    fd.spaces = move spaces
+    fd.iop_space = NONE
+    fd.fspec_space = NONE
+    fd.unique_space = NONE
+    for i in 0..fd.spaces.len() {
+        let kind = fd.spaces[i].kind
+        if fd.spaces[i].name.len() == 0 { continue }
+        if kind == sk.IOP { fd.iop_space = i.to_u32() }
+        if kind == sk.FSPEC { fd.fspec_space = i.to_u32() }
+        if kind == sk.INTERNAL { fd.unique_space = i.to_u32() }
+    }
+    while fd.loc.len() < fd.spaces.len() { fd.loc.push(Chunks {}) }
+}
+
+/// Messages Ghidra puts in its comment database.
+pub fn Fd.warning(mut fd: Fd, text: str, at: Addr) { fd.add_warning(text, at, cm.WARNING) }
+pub fn Fd.warning_header(mut fd: Fd, text: str) { fd.add_warning(text, fd.addr, cm.WARNING_HEADER) }
+priv fn Fd.add_warning(mut fd: Fd, text: str, at: Addr, kind: u32) {
+    let _ = fd.add_comment(kind, at, if (fd.flags & ff.JUMPTABLERECOVERY_ON) != 0 { "WARNING (jumptable): $text" } else { "WARNING: $text" })
+}
+/// `addCommentNoDuplicate`: false if this address has the same text already, whatever its kind.
+pub fn Fd.add_comment(mut fd: Fd, kind: u32, at: Addr, text: str) -> bool {
+    let end = fd.comments.len()
+    while end > 0 && at.lt(fd.comments[end - 1].at) { end -= 1 }
+    let i = end
+    let uniq: i32 = 0
+    while i > 0 && fd.comments[i - 1].at == at {
+        i -= 1
+        if fd.comments[i].text == text { return false }
+        if uniq == 0 { uniq = fd.comments[i].uniq + 1 }
+    }
+    let _ = try fd.comments.insert(end, Comment { at, uniq, kind, text: text.clone() })
+    true
+}
+/// An address as `AddrSpace::printRaw` writes it.
+pub fn Fd.show_addr(fd: Fd, a: Addr) -> str {
+    if a.is_invalid() { return "invalid_addr" }
+    let s = fd.spaces[a.space]
+    let width = 2 * s.addr_size
+    if s.addr_size > 4 { width = if (a.offset >> 32) == 0 { 8 } else { if (a.offset >> 48) == 0 { 12 } else { width } } }
+    let digits = hex_of(a.offset / s.word_size.to_u64())
+    let out = "0x"
+    for i in digits.len()..width.to_u64() { let _ = i; out.push("0") }
+    out.push(digits)
+    let cut = a.offset % s.word_size.to_u64()
+    if cut != 0 { out.push("+$cut") }
+    out
+}
+
+/// Sort the blocks, label loops, compute dominators, drop dead jump tables and forget the structured copy.
+pub fn Fd.structure_reset(mut fd: Fd) fails { Lowlevel } { let _ = fd.reset_after(.None)? }
+/// The same after a change that left a gap and nothing else.
+/// Returns whether the gap could be closed.
+priv fn Fd.reset_after(mut fd: Fd, gap: Option<Gap>) -> bool fails { Lowlevel } {
+    fd.flags &= ~ff.BLOCKS_UNREACHABLE
+    let plain = false
+    if gap is .Some(g) { plain = fd.close_gap(g) }
+    let closed = plain
+    if !plain { plain = fd.lay_out() }
+    if plain { if fd.check_graph { fd.check_layout()? } } else {
+        let roots = std.mem.take(mut fd.work.roots)
+        fd.structure_loops(fd.flow, mut roots)?
+        fd.calc_forward_dominator(fd.flow, roots)?
+        if roots.len() > 1 { fd.flags |= ff.BLOCKS_UNREACHABLE }
+        fd.work.roots = move roots
+    }
+    fd.note_block(fd.flow, ch.EDGES)
+    fd.layout.version = if plain { fd.track.edges } else { 0 }
+    let i: u64 = 0
+    while i < fd.jumps.len() {
+        if fd.ops[fd.jumps[i].op].is_dead() {
+            fd.warning_header("Recovered jumptable eliminated as dead code")
+            fd.remove_jump(i)
+        } else { i += 1 }
+    }
+    fd.clear_structure()
+    fd.heritage.max_depth = -1
+    closed
+}
+
+/// Forget a jump table.
+pub fn Fd.remove_jump(mut fd: Fd, i: u64) {
+    let last = fd.jumps.len() - 1
+    for k in i..last { fd.jumps.swap(k, k + 1) }
+    if fd.jumps.try_pop() is .Some(j) { j.reset(); fd.spare_jumps.push(move j) }
+}
+
+// ---- Calls
+
+/// Forget what is known about a call, before its op is destroyed.
+pub fn Fd.delete_call_specs(mut fd: Fd, op: u32) {
+    for i in 0..fd.calls.len() {
+        if fd.calls[i].op != op { continue }
+        let to = std.mem.take(mut fd.work.c)
+        to.clear()
+        for k in 0..fd.calls.len() { to.push(if k == i { NONE } else { (if k > i { k - 1 } else { k }).to_u32() }) }
+        for k in i..fd.calls.len() - 1 { fd.calls.swap(k, k + 1) }
+        if fd.calls.try_pop() is .Some(q) { q.reset(); fd.spare_calls.push(move q) }
+        fd.renumber_calls(to)
+        fd.work.c = move to
+        return
+    }
+}
+/// Order calls by block and position. `Funcdata::sortCallSpecs`. In a block of more than 255 ops the last ones can all have the
+/// same order number, and then the place is up to `std::sort`.
+pub fn Fd.sort_call_specs(mut fd: Fd) {
+    let keys = std.mem.take(mut fd.work.keyed)
+    let to = std.mem.take(mut fd.work.c)
+    keys.clear()
+    to.clear()
+    for i in 0..fd.calls.len() {
+        let o = fd.ops[fd.calls[i].op]
+        keys.push(((fd.blocks[o.block].index.to_u32().to_u64() << 32) | o.order.to_u64(), i.to_u32()))
+        to.push(0)
+    }
+    proto.sort_exact(mut keys, { a, b => a.0 < b.0 })
+    for k in 0..keys.len() { to[keys[k].1] = k.to_u32() }
+    fd.work.keyed = move keys
+    fd.renumber_calls(to)
+    // Follow the permutation with swaps, so that no call is copied.
+    for i in 0..to.len() {
+        while to[i] != i { let t = to[i].to_u64(); fd.calls.swap(i, t); to[i] = to[t]; to[t] = t.to_u32() }
+    }
+    to.clear()
+    fd.work.c = move to
+}
+/// Update the varnodes that name calls by position. `to` maps old positions to new ones, `NONE` for a call that is gone.
+pub fn Fd.renumber_calls(mut fd: Fd, to: Vec<u32>) {
+    if fd.fspec_space == NONE { return }
+    let list = std.mem.take(mut fd.work.b)
+    list.clear()
+    let it = fd.begin_loc_space(fd.fspec_space)
+    while it != NONE { list.push(it); it = fd.next_loc(it) }
+    for vn in list { fd.loc_remove(vn) }
+    for vn in list {
+        let old = fd.vars[vn].passed_on()
+        if old < to.len() { fd.vars[vn].offset = kept(if to[old] == NONE { 0xffff_ffff_ffff_ffff } else { to[old].to_u64() }) }
+        fd.loc_insert(vn)
+    }
+    fd.work.b = move list
+}
+
+// ---- Removing blocks and branches
+
+priv fn Fd.create_replace_varnode(mut fd: Fd, vn: u32, unique: bool) -> u32 fails { Lowlevel } {
+    let size = fd.vars[vn].size
+    let ty = fd.ty(vn)
+    let now = if unique { fd.new_unique_typed(size, ty) } else { fd.new_varnode_typed(size, fd.vars[vn].at(fd), ty)? }
+    if fd.is_high_on() {
+        fd.replace_in_high(vn, now)
+        fd.set_explicit(now)
+    }
+    now
+}
+/// Before `bl` goes: give values it merges that are used further on a MULTIEQUAL in the block after it.
+priv fn Fd.push_multiequals(mut fd: Fd, bl: u32) fails { Lowlevel } {
+    if fd.blocks[bl].outs.len() == 0 { return }
+    if fd.blocks[bl].outs.len() > 1 { fd.warning_header("push_multiequal on block with multiple outputs") }
+    let to = fd.blocks[bl].outs[0].block
+    let slot = fd.blocks[bl].outs[0].reverse.to_u64()
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        let phi = it
+        it = fd.next_in_block(it)
+        if fd.ops[phi].code != opc.MULTIEQUAL { continue }
+        let vn = fd.ops[phi].out
+        if fd.vars[vn].has_no_descend() { continue }
+        let replace = false
+        let unique = false
+        for op in fd.readers(vn) {
+            if fd.ops[op].code == opc.MULTIEQUAL && fd.ops[op].block == to {
+                let dead = true
+                for i in 0..fd.num_input(op) { if i != slot && fd.input(op, i) == vn { dead = false; break } }
+                if dead {
+                    if fd.vars[vn].is_same_place(fd, fd.vars[fd.ops[op].out]) && fd.vars[vn].is_addr_tied() { unique = true }
+                    continue
+                }
+            }
+            replace = true
+            break
+        }
+        if !replace { continue }
+        let now = fd.create_replace_varnode(vn, unique)?
+        let ins = std.mem.take(mut fd.work.merged)
+        ins.clear()
+        for e in fd.blocks[to].ins { ins.push(if e.block == bl { vn } else { now }) }
+        let op = fd.new_op(ins.len(), fd.get_start(to))
+        fd.op_set_opcode(op, opc.MULTIEQUAL)
+        fd.op_set_output(op, now)?
+        now = fd.ops[op].out
+        let done = try fd.op_set_all_input(op, ins)
+        fd.work.merged = move ins
+        done?
+        fd.op_insert_begin(op, to)
+        let r = fd.begin_descend(vn)
+        while r != NONE {
+            let user = fd.reader(r)
+            r = fd.next_descend(r)
+            for i in 0..fd.num_input(user) {
+                if fd.input(user, i) != vn { continue }
+                if i == slot && fd.ops[user].block == to && fd.ops[user].code == opc.MULTIEQUAL { continue }
+                fd.op_set_input(user, now, i)?
+                break
+            }
+        }
+    }
+}
+/// A MULTIEQUAL with one input left is a COPY; with none, its place becomes an input of the function.
+priv fn Fd.op_zero_multi(mut fd: Fd, op: u32) fails { Lowlevel } {
+    let n = fd.num_input(op)
+    if n == 0 {
+        let out = fd.ops[op].out
+        fd.op_insert_input(op, fd.new_varnode(fd.vars[out].size, fd.vars[out].at(fd))?, 0)?
+        let _ = fd.set_input_varnode(fd.input(op, 0))?
+    }
+    if n < 2 { fd.op_set_opcode(op, opc.COPY) }
+}
+fn Fd.branch_remove_internal(mut fd: Fd, bl: u32, slot: u64) fails { Lowlevel } {
+    if fd.blocks[bl].outs.len() == 2 { fd.op_destroy(fd.blocks[bl].ops.last) }
+    let to = fd.blocks[bl].outs[slot].block
+    let i = fd.blocks[to].get_in_index(bl)
+    fd.remove_edge(bl, to)
+    let it = fd.begin_op(to)
+    while it != NONE && fd.ops[it].code == opc.MULTIEQUAL {
+        fd.op_remove_input(it, i.to_u64())
+        fd.op_zero_multi(it)?
+        it = fd.next_in_block(it)
+    }
+}
+/// Remove one exit of a block, and its branch if only one exit is left.
+pub fn Fd.remove_branch(mut fd: Fd, bl: u32, slot: u64) fails { Lowlevel } {
+    fd.branch_remove_internal(bl, slot)?
+    fd.structure_reset()?
+}
+priv fn Fd.descendants_outside(fd: Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != NONE { if !fd.blocks[fd.ops[fd.reader(it)].block].is_dead() { return true }; it = fd.next_descend(it) }
+    false
+}
+fn Fd.block_remove_internal(mut fd: Fd, bl: u32, unreachable: bool) fails { Lowlevel } {
+    let last = fd.blocks[bl].ops.last
+    if last != NONE && fd.ops[last].code == opc.BRANCHIND {
+        let j = fd.find_jump_table(last)
+        if j != NONE { fd.remove_jump(j.to_u64()) }
+    }
+    if !unreachable {
+        fd.push_multiequals(bl)?
+        for i in 0..fd.blocks[bl].outs.len() {
+            let to = fd.blocks[bl].outs[i].block
+            if fd.blocks[to].is_dead() { continue }
+            let slot = fd.blocks[to].get_in_index(bl)
+            let it = fd.begin_op(to)
+            while it != NONE {
+                let op = it
+                it = fd.next_in_block(it)
+                if fd.ops[op].code != opc.MULTIEQUAL { continue }
+                let vn = fd.input(op, slot.to_u64())
+                let def = fd.vars[vn].def
+                let merged = fd.vars[vn].is_written() && fd.ops[def].code == opc.MULTIEQUAL && fd.ops[def].block == bl
+                fd.spread_input(op, slot.to_u64(), if merged { def } else { NONE }, fd.blocks[bl].ins.len())?
+                fd.op_zero_multi(op)?
+            }
+        }
+    }
+    fd.remove_from_flow(bl)
+    let warned = false
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        let op = it
+        let out = fd.ops[op].out
+        if out != NONE {
+            if unreachable && fd.descend_to_undef(out)? && !warned {
+                fd.warning_header("Creating undefined varnodes in (possibly) reachable block")
+                warned = true
+            }
+            if fd.descendants_outside(out) { fail Lowlevel { why: "Deleting op with descendants\n" } }
+        }
+        if fd.ops[op].is_call() { fd.delete_call_specs(op) }
+        it = fd.next_in_block(op)
+        fd.op_destroy(op)
+    }
+    fd.remove_block(fd.flow, bl)
+}
+/// Remove a block that computes nothing, so that flow and MULTIEQUALs pass it by. True if the others are still in the same order.
+pub fn Fd.remove_do_nothing_block(mut fd: Fd, bl: u32) -> bool fails { Lowlevel } {
+    if fd.blocks[bl].outs.len() > 1 { fail Lowlevel { why: "Cannot delete a reachable block unless it has 1 out or less" } }
+    let known = fd.layout.version == fd.track.edges
+    fd.know_layout()
+    let gap = fd.gap_of(bl)
+    fd.block_set_dead(bl)
+    fd.block_remove_internal(bl, false)?
+    // What `know_layout` sorted anew is not in the order that the caller has seen.
+    let closed = fd.reset_after(gap)?
+    closed && known
+}
+/// Remove blocks the entry cannot reach. `check` looks for them; otherwise the flag `structure_reset` leaves is trusted.
+pub fn Fd.remove_unreachable_blocks(mut fd: Fd, warn: bool, check: bool) -> bool fails { Lowlevel } {
+    if !check && !fd.has_unreachable_blocks() { return false }
+    let entry = NONE
+    let found = false
+    for bl in fd.blocks[fd.flow].parts {
+        if fd.blocks[bl].is_entry_point() { if entry == NONE { entry = bl } } else { if fd.blocks[bl].idom == NONE { found = true } }
+    }
+    if check && !found { return false }
+    let list = std.mem.take(mut fd.work.roots)
+    fd.collect_unreachable(entry, mut list)
+    let r = try fd.remove_blocks(list, warn)
+    fd.work.roots = move list
+    r?
+    fd.structure_reset()?
+    true
+}
+priv fn Fd.remove_blocks(mut fd: Fd, list: Vec<u32>, warn: bool) fails { Lowlevel } {
+    for bl in list {
+        fd.block_set_dead(bl)
+        if warn {
+            let a = fd.get_start(bl)
+            let name = fd.spaces[a.space].name.clone()
+            let at = fd.show_addr(a)
+            fd.warning_header("Removing unreachable block ($name,$at)")
+        }
+    }
+    for bl in list { while fd.blocks[bl].outs.len() > 0 { fd.branch_remove_internal(bl, 0)? } }
+    for bl in list { fd.block_remove_internal(bl, true)? }
+}
+/// Turn a conditional branch into an unconditional one whose other exit moves to `to`, a block that ends in a BRANCHIND.
+pub fn Fd.push_branch(mut fd: Fd, bl: u32, slot: u64, to: u32) fails { Lowlevel } {
+    let branch = fd.blocks[bl].ops.last
+    if fd.ops[branch].code != opc.CBRANCH || fd.blocks[bl].outs.len() != 2 { fail Lowlevel { why: "Cannot push non-conditional edge" } }
+    if fd.ops[fd.blocks[to].ops.last].code != opc.BRANCHIND { fail Lowlevel { why: "Can only push branch into indirect jump" } }
+    fd.op_remove_input(branch, 1)
+    fd.op_set_opcode(branch, opc.BRANCH)
+    // Who took that exit goes through `to` as well now, and comes by what is made there.
+    let strange = fd.heritage.strange || fd.blocks[bl].outs[1 - slot].block != to
+    fd.move_out_edge(bl, slot, to)
+    fd.heritage.strange = strange
+    let op = fd.begin_op(to)
+    while op != NONE { let out = fd.ops[op].out; if out != NONE { fd.var_more[out].addl |= va.STRANGE }; op = fd.next_in_block(op) }
+    fd.structure_reset()?
+}
+
+// ---- Joining and splitting blocks
+
+/// A new block after `a` and `b` that takes over their exits to `x` and `y`. The flags tell which of the two edges to each goes.
+pub fn Fd.node_join_create_block(mut fd: Fd, a: u32, b: u32, x: u32, y: u32, x_from_a: bool, y_from_a: bool, addr: Addr) -> u32 fails { Lowlevel } {
+    // Whoever comes to `x` or `y` now came there before.
+    let strange = fd.heritage.strange
+    let bl = fd.new_block_basic(fd.flow)
+    fd.blocks[bl].flags |= bf.JOINED_BLOCK
+    fd.set_basic_block_range(bl, addr, addr)
+    fd.remove_edge(if x_from_a { a } else { b }, x)
+    fd.remove_edge(if y_from_a { a } else { b }, y)
+    let p = if x_from_a { b } else { a }
+    let q = if y_from_a { b } else { a }
+    fd.move_out_edge(p, fd.blocks[p].get_out_index(x).to_u64(), bl)
+    fd.move_out_edge(q, fd.blocks[q].get_out_index(y).to_u64(), bl)
+    fd.add_edge(a, bl)
+    fd.add_edge(b, bl)
+    fd.heritage.strange = strange
+    fd.structure_reset()?
+    bl
+}
+/// Give one of the edges into `bl` its own copy of the block, ops included. The block must have no exits.
+pub fn Fd.node_split(mut fd: Fd, bl: u32, slot: u64) fails { Lowlevel } {
+    if fd.blocks[bl].outs.len() != 0 { fail Lowlevel { why: "Cannot (currently) nodesplit block with out flow" } }
+    if fd.blocks[bl].ins.len() <= 1 { fail Lowlevel { why: "Cannot nodesplit block with only 1 in edge" } }
+    // The original also means to refuse a block entered twice from one place, but marks `bl` where it should mark the source.
+    for i in 0..fd.blocks[bl].ins.len() {
+        if fd.blocks[fd.blocks[bl].ins[i].block].is_mark() || (i > 0 && fd.blocks[bl].ins[i].block == bl) { fail Lowlevel { why: "Cannot nodesplit block with redundant in edges" } }
+    }
+    let from = fd.blocks[bl].ins[slot].block
+    let now = fd.new_block_basic(fd.flow)
+    fd.blocks[now].flags |= bf.DUPLICATE_BLOCK
+    for i in 0..fd.blocks[bl].ranges.len() { fd.blocks[now].ranges.push(fd.blocks[bl].ranges[i]) }
+    // Nothing leaves the new block, and all that is read there is noted.
+    let strange = fd.heritage.strange
+    fd.graph_switch_edge(from, bl, now)
+    fd.heritage.strange = strange
+    let c = fd.borrow_cloner()
+    let r = try c.clone_block(mut fd, bl, now, slot)
+    fd.work.cloner = move c
+    r?
+    fd.structure_reset()?
+}
+priv fn Cloner.clone_block(mut c: Cloner, mut fd: Fd, bl: u32, now: u32, slot: u64) fails { Lowlevel } {
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        let copy = c.clone_one(mut fd, it)?
+        if copy != NONE {
+            fd.op_insert_end(copy, now)
+            let out = fd.ops[copy].out
+            if out != NONE { fd.var_more[out].addl &= ~va.STRANGE }
+        }
+        it = fd.next_in_block(it)
+    }
+    c.patch_inputs(mut fd, slot)?
+}
+/// Copy ops, which must be in order, to just before `follow`. Returns the output of the last.
+pub fn Fd.clone_expression(mut fd: Fd, list: Vec<u32>, follow: u32) -> u32 fails { Lowlevel } {
+    let c = Cloner {}
+    for op in list {
+        let copy = c.clone_one(mut fd, op)?
+        if copy != NONE { fd.op_insert_before(copy, follow) }
+    }
+    if c.pairs.len() == 0 { fail Lowlevel { why: "No expression to clone" } }
+    c.patch_inputs(mut fd, 0)?
+    fd.ops[c.pairs[c.pairs.len() - 1].0].out
+}
+/// Ghidra's CloneBlockOps: copies paired with their originals.
+@derive(Default)
+struct Cloner { pairs: Vec<(u32, u32)> = [], made: Map<u32, u32> = Map.new() }
+
+priv const CLONED_OP: u32 = of.STARTBASIC | of.NOCOLLAPSE | of.STARTMARK | of.NONPRINTING | of.HALT | of.BADINSTRUCTION | of.UNIMPLEMENTED | of.NORETURN | of.MISSING | of.INDIRECT_CREATION | of.INDIRECT_STORE | oa.NO_INDIRECT_COLLAPSE | of.CALCULATED_BOOL | of.PTRFLOW
+priv const CLONED_ADDL: u32 = oa.SPECIAL_PROP | oa.SPECIAL_PRINT | oa.INCIDENTAL_COPY | oa.IS_CPOOL_TRANSFORMED | oa.STOP_TYPE_PROPAGATION | oa.STORE_UNMAPPED
+priv const CLONED_VAR: u32 = vf.EXTERNREF | vf.VOLATIL | vf.INCIDENTAL_COPY | vf.READONLY | vf.PERSIST | vf.ADDRTIED | vf.ADDRFORCE | vf.NOLOCALALIAS | vf.SPACEBASE | vf.INDIRECT_CREATION | vf.RETURN_ADDRESS | vf.PRECISLO | vf.PRECISHI
+
+/// Take it from the scratch memory of `fd`, and give it back there.
+priv fn Fd.borrow_cloner(mut fd: Fd) -> Cloner { let c = std.mem.take(mut fd.work.cloner); c.pairs.clear(); c.made.clear(); move c }
+/// Copy an op and its output, but not its inputs. `NONE` for a plain branch.
+priv fn Cloner.clone_one(mut c: Cloner, mut fd: Fd, op: u32) -> u32 fails { Lowlevel } {
+    if fd.ops[op].is_branch() {
+        if fd.ops[op].code != opc.BRANCH { fail Lowlevel { why: "Cannot duplicate 2-way or n-way branch in nodeplit" } }
+        return NONE
+    }
+    let now = fd.new_op(fd.num_input(op), fd.op_addr(op))
+    fd.op_set_opcode(now, fd.ops[op].code)
+    // The original tests NO_INDIRECT_COLLAPSE in the wrong set of flags, where the bit is FALLTHRU_TRUE. So does this.
+    fd.ops[now].flags |= fd.ops[op].flags & CLONED_OP
+    fd.op_more[now].addl |= fd.op_addl(op) & CLONED_ADDL
+    c.pairs.push((now, op))
+    c.made.insert(op, now)
+    let vn = fd.ops[op].out
+    if vn != NONE {
+        let out = fd.new_varnode_out(fd.vars[vn].size, fd.vars[vn].at(fd), now)?
+        fd.set_flags(out, fd.vars[vn].flags & CLONED_VAR)
+        fd.var_more[out].addl |= fd.addl(vn) & (va.WRITEMASK | va.PTRFLOW | va.STACK_STORE)
+    }
+    now
+}
+/// Give the copies their inputs. A copied MULTIEQUAL becomes a COPY of the input at `slot`, which the original loses.
+priv fn Cloner.patch_inputs(c: Cloner, mut fd: Fd, slot: u64) fails { Lowlevel } {
+    for p in c.pairs {
+        let now = p.0
+        let op = p.1
+        if fd.ops[op].code == opc.MULTIEQUAL {
+            fd.set_num_inputs(now, 1)
+            fd.op_set_opcode(now, opc.COPY)
+            fd.op_set_input(now, fd.input(op, slot), 0)?
+            fd.op_remove_input(op, slot)
+            if fd.num_input(op) == 1 { fd.op_set_opcode(op, opc.COPY) }
+            continue
+        }
+        if fd.ops[op].code == opc.INDIRECT { fail Lowlevel { why: "Can't clone INDIRECTs" } }
+        if fd.ops[op].is_call() { fail Lowlevel { why: "Can't clone CALLs" } }
+        for i in 0..fd.num_input(now) {
+            let vn = fd.input(op, i)
+            let v = fd.vars[vn]
+            let use_vn = vn
+            if !v.is_constant() {
+                if v.is_annotation() { let addr = v.at(fd); use_vn = fd.new_code_ref(addr) }
+                else { if v.is_free() { fail Lowlevel { why: "Can't clone free varnode" } }
+                else { if v.is_written() && c.made.lookup(v.def) is .Some(d) { use_vn = fd.ops[d].out } } }
+            }
+            fd.op_set_input(now, use_vn, i)?
+        }
+    }
+}
+/// Remove an empty block with two entries and two exits, joining each entry to one exit. `swap` joins them crosswise.
+pub fn Fd.remove_from_flow_split(mut fd: Fd, bl: u32, swap: bool) fails { Lowlevel } {
+    if !fd.empty_op(bl) { fail Lowlevel { why: "Can only split the flow for an empty block" } }
+    // Of the ways through the block two are left.
+    let strange = fd.heritage.strange
+    fd.graph_remove_from_flow_split(bl, swap)
+    fd.heritage.strange = strange
+    fd.remove_block(fd.flow, bl)
+    fd.structure_reset()?
+}
+/// Send every edge from `from` to `before` to `after`.
+pub fn Fd.switch_edge(mut fd: Fd, from: u32, before: u32, after: u32) fails { Lowlevel } {
+    fd.graph_switch_edge(from, before, after)
+    fd.structure_reset()?
+}
+/// Merge a block with its only successor, ops included.
+pub fn Fd.splice_block_basic(mut fd: Fd, bl: u32) fails { Lowlevel } {
+    let to = if fd.blocks[bl].outs.len() == 1 { fd.blocks[bl].outs[0].block } else { NONE }
+    if to == NONE || fd.blocks[to].ins.len() != 1 { fail Lowlevel { why: "Cannot splice basic blocks" } }
+    fd.know_layout()
+    let gap = fd.gap_after(bl, to)
+    let last = fd.blocks[bl].ops.last
+    if last != NONE && fd.ops[last].is_branch() { fd.op_destroy(last) }
+    let first = fd.blocks[to].ops.first
+    if first != NONE {
+        if fd.ops[first].code == opc.MULTIEQUAL { fail Lowlevel { why: "Splicing block with MULTIEQUAL" } }
+        fd.put_op_flags(first, fd.ops[first].flags & ~of.STARTBASIC)
+        let it = first
+        while it != NONE { fd.ops[it].block = bl; fd.note_op(it, ch.PLACE); it = fd.next_in_block(it) }
+        let e = fd.blocks[bl].ops
+        if e.last == NONE { e.first = first } else {
+            fd.in_block[e.last].next = first
+            fd.in_block[first].prev = e.last
+            fd.note_op(e.last, ch.BESIDE)
+        }
+        e.last = fd.blocks[to].ops.last
+        fd.blocks[bl].ops = e
+        fd.blocks[to].ops = Ends {}
+        fd.note_block(bl, ch.PLACE)
+        fd.note_block(to, ch.PLACE)
+        fd.set_order(bl)
+    }
+    let ranges = std.mem.take(mut fd.blocks[to].ranges)
+    for r in ranges { insert_range(mut fd.blocks[bl].ranges, r) }
+    fd.blocks[to].ranges = move ranges
+    fd.splice_block(fd.flow, bl)?
+    let _ = fd.reset_after(gap)?
+}
+/// Mark the branch from the op at `from` to the block that ends at `to` as a goto.
+pub fn Fd.force_goto(mut fd: Fd, from: Addr, to: Addr) -> bool fails { Lowlevel } {
+    for k in 0..fd.blocks[fd.flow].parts.len() {
+        let bl = fd.blocks[fd.flow].parts[k]
+        let last = fd.blocks[bl].ops.last
+        if last == NONE || fd.op_addr(last) != from { continue }
+        for j in 0..fd.blocks[bl].outs.len() {
+            let end = fd.blocks[fd.blocks[bl].outs[j].block].ops.last
+            if end == NONE || fd.op_addr(end) != to { continue }
+            fd.set_goto_branch(bl, j)?
+            return true
+        }
+    }
+    false
+}
+
+// ---- INDIRECTs that turn out not to matter
+
+/// Move the effect of INDIRECTs before a COPY that overlaps them past the COPY, rebuilding what it does not overwrite.
+/// `right`: not as in the original, where the bytes in front of the COPY's place are as many as those behind it: `better.corrections`.
+pub fn Fd.op_collapse_indirects_for_copy(mut fd: Fd, copy: u32, right: bool) fails { Lowlevel } {
+    loop {
+        let op = fd.prev_in_block(copy)
+        if op == NONE || fd.ops[op].code != opc.INDIRECT { break }
+        let a = fd.ops[copy].out
+        let b = fd.ops[op].out
+        let kind = fd.characterize_overlap(a, b)
+        if kind == 0 {
+            // Nothing in common: the original takes the INDIRECT to be meaningless.
+            fd.total_replace(b, fd.input(op, 0))?
+            fd.op_destroy(op)
+            continue
+        }
+        if kind == 2 {
+            fd.op_uninsert(op)
+            fd.op_set_input(op, a, 0)?
+            fd.op_remove_input(op, 1)
+            fd.op_set_opcode(op, opc.COPY)
+            fd.op_insert_after(op, copy)
+            continue
+        }
+        let big = fd.is_big_endian(fd.vars[a].space)
+        let a_off = fd.vars[a].off(fd)
+        let b_off = fd.vars[b].off(fd)
+        let a_size = fd.vars[a].size
+        let b_size = fd.vars[b].size
+        let a_end = a_off.wrapping_add(a_size.to_u64())
+        let b_end = b_off.wrapping_add(b_size.to_u64())
+        if fd.contains(a, b) == 0 {
+            fd.op_uninsert(op)
+            fd.op_set_input(op, a, 0)?
+            fd.op_set_input(op, fd.new_constant(4, if big { a_end.wrapping_sub(b_end) } else { b_off.wrapping_sub(a_off) }), 1)?
+            fd.op_set_opcode(op, opc.SUBPIECE)
+            fd.op_insert_after(op, copy)
+            continue
+        }
+        let addr = fd.vars[b].at(fd)
+        let input = fd.input(op, 0)
+        let point = copy
+        let before = if b_off < a_off { (a_off - b_off).to_u32() } else { 0 }
+        let after = if b_end.wrapping_sub(1) > a_end.wrapping_sub(1) { b_end.wrapping_sub(a_end).to_u32() } else { 0 }
+        let overlap = b_size - before - after
+        let slot: u64 = if big { 0 } else { 1 }
+        let front = NONE
+        let back = NONE
+        if before != 0 {
+            // The original gives this piece the size of the one after, even if that is 0.
+            point = fd.piece_after(point, op, input, if right { before } else { after }, addr, if big { b_size - before } else { 0 })?
+            front = fd.ops[point].out
+        }
+        if after != 0 {
+            point = fd.piece_after(point, op, input, after, fd.addr_add(addr, (b_size - after).to_i64()), if big { 0 } else { b_size - after })?
+            back = fd.ops[point].out
+        }
+        let middle = a
+        if overlap != a_size {
+            let off = if (after == 0) == big { a_size - overlap } else { 0 }
+            point = fd.piece_after(point, op, a, overlap, fd.addr_add(addr, before.to_i64()), off)?
+            middle = fd.ops[point].out
+        }
+        if before == 0 { front = middle } else { if after == 0 { back = middle } else {
+            let join = fd.new_op(2, fd.op_addr(op))
+            fd.op_set_opcode(join, opc.PIECE)
+            let out = fd.new_varnode_out(fd.vars[front].size + fd.vars[middle].size, addr, join)?
+            fd.op_set_input(join, front, slot)?
+            fd.op_set_input(join, middle, 1 - slot)?
+            fd.op_insert_after(join, point)
+            point = join
+            front = out
+        } }
+        fd.op_uninsert(op)
+        fd.op_set_opcode(op, opc.PIECE)
+        fd.op_set_input(op, front, slot)?
+        fd.op_set_input(op, back, 1 - slot)?
+        fd.op_insert_after(op, point)
+    }
+}
+/// A SUBPIECE of `vn` after `point`, with the address of `like`.
+priv fn Fd.piece_after(mut fd: Fd, point: u32, like: u32, vn: u32, size: u32, addr: Addr, off: u32) -> u32 fails { Lowlevel } {
+    let op = fd.new_op(2, fd.op_addr(like))
+    fd.op_set_opcode(op, opc.SUBPIECE)
+    let _ = fd.new_varnode_out(size, addr, op)?
+    fd.op_set_input(op, vn, 0)?
+    fd.op_set_input(op, fd.new_constant(4, off.to_u64()), 1)?
+    fd.op_insert_after(op, point)
+    op
+}
+/// Remove the INDIRECTs of `by` whose place it cannot reach. `guarded` tells whether a STORE's guard covers an address, also
+/// if it has none. It is only asked for a STORE through a stack pointer; heritage owns those guards.
+pub fn Fd.op_collapse_indirects_for_alias(mut fd: Fd, by: u32, guarded: Addr -> bool) fails { Lowlevel } {
+    fd.put_op_addl(by, fd.op_more[by].addl & ~oa.STORE_ALIASUPDATE)
+    let ask = fd.ops[by].uses_spacebase_ptr() && fd.ops[by].code == opc.STORE
+    let it = fd.prev_in_block(by)
+    while it != NONE {
+        let op = it
+        it = fd.prev_in_block(it)
+        if fd.ops[op].code != opc.INDIRECT { break }
+        let out = fd.ops[op].out
+        let gone = fd.vars[out].has_no_local_alias() && !fd.ops[op].is_indirect_creation() && !fd.op_no_indirect_collapse(op)
+        if gone || (ask && !guarded(fd.vars[out].at(fd))) {
+            fd.total_replace(out, fd.input(op, 0))?
+            fd.op_destroy(op)
+        }
+    }
+}

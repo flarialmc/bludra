@@ -1,0 +1,174 @@
+namespace heritage
+
+// Which writes a LOAD through an index may read, in lean mode.
+//
+// Nobody knows which places on the stack such a LOAD reaches when they are linked: that takes an analysis of the finished graph. So the original
+// puts a COPY of each place before each of these LOADs, links everything, does the analysis, and looks up from the COPYs which ops have to stay
+// because of a LOAD that does reach them. Then it takes all COPYs away again. A function with 1,300 such LOADs and 640 places got 831,000 of them.
+//
+// Here a LOAD only *looks* at the value of each place when the walk comes by. All that the COPYs leave behind is kept: what they saw, the inputs
+// of the function that they made, and that reads behind them come after all others in the list of readers. For a read that went past one was
+// linked to its COPY first, and moved to the value when that was taken away.
+
+/// From this many guarded LOADs on that is quicker than to make the COPYs. tools/oracle/heritage/lean.sh compares it with 1.
+const PEEK_FROM: u64 = 24
+
+/// `guardLoads`: note whether some LOAD may read the range.
+fn Work.peek(mut w: Work, mut fd: ir.Fd, at: ir.Addr) {
+    let i: u64 = 0
+    let hit = false
+    while i < fd.heritage.load_guards.len() {
+        let g = fd.heritage.load_guards[i]
+        if fd.ops[g.op].is_dead() || fd.ops[g.op].code != ir.opc.LOAD { let _ = try fd.heritage.load_guards.remove_copy(i); continue }
+        i += 1
+        if g.space == at.space && at.offset >= g.min && at.offset <= g.max { hit = true; break }
+    }
+    if !hit { return }
+    w.peeked = true
+    w.readers += 1
+    fd.sure = less_sure(fd.sure, fd.heritage.load_guards.len())
+}
+/// `Fd.sure` when up to so many COPYs are not made. Each has two varnodes in the original, and what comes later has a number so much higher there. From
+/// `65536` on numbers matter, and `sure` allows for 8 of the original's to one of ours: so what is missing counts for an eighth.
+priv fn less_sure(sure: u32, copies: u64) -> u32 {
+    if sure == 0 || sure == ir.NONE { return sure }
+    let less = copies / 4 + 1
+    if less >= sure.to_u64() { 1 } else { sure - less.to_u32() }
+}
+test "numbers count for less where COPYs were not made, but never for nothing" {
+    // 0 and NONE are for tests and for exact mode.
+    assert (less_sure(0, 100), less_sure(ir.NONE, 100)) == (0, ir.NONE)
+    assert (less_sure(8192, 24), less_sure(8192, 40000), less_sure(1, 24)) == (8185, 1, 1)
+}
+/// Whether the range has a COPY of itself onto itself. Then the original goes on to what that copies, and it is done the long way.
+fn Work.has_own_copy(w: Work, fd: ir.Fd) -> bool {
+    for vn in w.writes {
+        let op = fd.vars[vn].def
+        if op != ir.NONE && fd.ops[op].code == ir.opc.COPY && fd.vars[fd.input(op, 0)].is_same_place(fd, fd.vars[vn]) { return true }
+    }
+    false
+}
+/// Put the LOADs in the order of the walk, in `peeks`. False if none of them may read anything.
+fn Work.sort_peeks(mut w: Work, fd: ir.Fd) -> bool {
+    let any = false
+    for p in w.places { if p.peeked { any = true; break } }
+    if !any { return false }
+    w.events.clear()
+    for i in 0..fd.heritage.load_guards.len() {
+        let op = fd.heritage.load_guards[i].op
+        if fd.ops[op].is_dead() || fd.ops[op].code != ir.opc.LOAD { continue }
+        w.events.push(Event { key: w.key_of(fd, op), op, slot: 0, by: i.to_u32() })
+    }
+    w.sort_events(fd)
+    w.peeks.clear()
+    for e in w.events { w.peeks.push(e) }
+    w.events.clear()
+    true
+}
+/// `link_places` for a pass with such LOADs.
+fn Work.link_peeked(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    w.links.clear()
+    w.behind.clear()
+    w.glimpses.clear()
+    let empty: (u64, u64) = (0, 0)
+    for k in 0..w.places.len() {
+        let p = w.places[k]
+        w.events.clear()
+        if w.others.len() > 0 { w.take_others(fd, p.at) }
+        for i in p.first..p.last { let vn = w.linked[i]; w.active.push(vn) }
+        w.meet(mut fd, p.at)
+        if p.group != ir.NONE { w.mix_in(fd, p.group) }
+        if p.peeked { w.mix_peeks(fd, p.at) }
+        let e = w.link_glimpses(p, k)
+        empty.0 += e.0
+        empty.1 += e.1
+    }
+    while w.others.len() > 0 {
+        let v = fd.vars[w.others[0]]
+        w.events.clear()
+        w.take_others(fd, v.at(fd))
+        w.meet(mut fd, v.at(fd))
+        let e = w.link_glimpses(Place { at: v.at(fd), size: v.size }, w.places.len())
+        empty.0 += e.0
+        empty.1 += e.1
+    }
+    w.make_inputs(mut fd)?
+    fd.link_many(mut w.links, empty.0)?
+    if w.behind.len() == 0 { return }
+    // By the COPY that they would have read, place by place.
+    w.keyed.clear()
+    for i in 0..w.behind.len() { let b = w.behind[i]; w.keyed.push(((b.place.to_u64() << 32) | b.past.to_u64(), i.to_u32())) }
+    sort_keyed(mut w.keyed, mut w.other)
+    w.links.clear()
+    for x in w.keyed { w.links.push(w.behind[x.1].link) }
+    fd.link_many(mut w.links, empty.1)?
+    w.behind.clear()
+}
+/// Merge the LOADs that may read a place into `events`.
+priv fn Work.mix_peeks(mut w: Work, fd: ir.Fd, at: ir.Addr) {
+    w.event_room.clear()
+    let k: u64 = 0
+    for e in w.peeks {
+        let g = fd.heritage.load_guards[e.by]
+        if g.space != at.space || at.offset < g.min || at.offset > g.max { continue }
+        while k < w.events.len() && !in_order(fd, e, w.events[k]) { let x = w.events[k]; w.event_room.push(x); k += 1 }
+        w.event_room.push(e)
+    }
+    while k < w.events.len() { let x = w.events[k]; w.event_room.push(x); k += 1 }
+    std.mem.swap(mut w.events, mut w.event_room)
+}
+/// `link_events` with LOADs in between: reads with `by`. Gives how many inputs are empty, of those in `links` and of those in `behind`.
+priv fn Work.link_glimpses(mut w: Work, p: Place, place: u64) -> (u64, u64) {
+    let waiting = w.waits.len()
+    let base = w.bases.len().to_u32()
+    // The first one that needs the input of the function.
+    let need = Event {}
+    let empty: (u64, u64) = (0, 0)
+    w.held.clear()
+    for i in 0..w.events.len() {
+        let e = w.events[i]
+        let now = (e.key >> STEP).to_u32()
+        let top = w.held.len()
+        while top > 0 && now > w.last_step[w.held[top - 1].step] { top -= 1 }
+        w.held.truncate(top)
+        if e.slot == WRITE { w.held.push(Held { vn: e.vn, step: now, by: e.by }); continue }
+        if top > 0 && w.held[top - 1].by == e.op && (e.key & END) == 0 { top -= 1 }
+        let h = if top == 0 { Held {} } else { w.held[top - 1] }
+        if h.vn == ir.NONE && need.op == ir.NONE { need = e }
+        if e.by != ir.NONE {
+            if h.vn != ir.NONE { w.glimpses.push(h.vn) }
+            // In the same block it takes the place of the LOAD before.
+            if top > 0 && h.past != ir.NONE && h.step == now { w.held.truncate(top - 1) }
+            w.held.push(Held { vn: h.vn, step: now, past: e.by })
+            continue
+        }
+        let link = ir.NewLink { op: e.op, slot: e.slot, to: h.vn }
+        if h.past == ir.NONE {
+            if e.vn == ir.NONE { empty.0 += 1 }
+            if h.vn == ir.NONE { w.waits.push(w.links.len().to_u32()) }
+            w.links.push(link)
+        } else {
+            if e.vn == ir.NONE { empty.1 += 1 }
+            w.behind.push(Behind { link, past: h.past, place: place.to_u32(), base: if h.vn == ir.NONE { base } else { ir.NONE } })
+        }
+    }
+    if need.op != ir.NONE { w.bases.push(Base { op: need.op, slot: need.slot, at: p.at, size: p.size, first: waiting.to_u32(), last: w.waits.len().to_u32() }) }
+    empty
+}
+/// `handleNewLoadCopies` for what the LOADs saw: what one of them can reach has to stay.
+fn Work.force_glimpsed(mut w: Work, mut fd: ir.Fd) {
+    w.forces.clear()
+    w.sinks.clear()
+    for i in 0..w.glimpses.len() { let vn = w.glimpses[i]; let at = fd.vars[vn].at(fd); w.look_up(mut fd, vn, at) }
+    let pos: u64 = 0
+    while pos < w.sinks.len() {
+        let op = w.sinks[pos]
+        pos += 1
+        let at = fd.vars[fd.ops[op].out].at(fd)
+        for i in 0..fd.num_input(op) { let vn = fd.input(op, i); w.look_up(mut fd, vn, at) }
+    }
+    w.force_found(mut fd)
+    for op in w.sinks { fd.op_clear_mark(op) }
+    w.sinks.clear()
+    w.glimpses.clear()
+}

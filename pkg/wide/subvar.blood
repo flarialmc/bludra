@@ -1,0 +1,937 @@
+namespace wide
+
+// A small value that travels in a larger varnode: follow it as far as it goes, and give it varnodes of its own size.
+// Ported from SubvariableFlow and its rules in subflow.cc.
+//
+// A trace starts at one varnode with a mask of the bits that count, and goes through the ops that write and read it. Every
+// varnode it reaches has to agree, or nothing happens. Nothing is changed before the whole trace has succeeded.
+
+/// ReplaceVarnode: one varnode's part of the value. Without `vn`, a new constant, or if `def` is set, a new varnode.
+@derive(Copy)
+struct Part {
+    vn: u32 = ir.NONE
+    now: u32 = ir.NONE
+    mask: u64 = 0
+    val: u64 = 0
+    def: u32 = ir.NONE
+}
+/// ReplaceOp: an op on the small value, made beside `op`. Its inputs are `count` entries of `SubFlow.inputs`, room for `room`.
+@derive(Copy)
+struct PartOp {
+    op: u32 = ir.NONE
+    now: u32 = ir.NONE
+    code: u8 = 0
+    params: u32 = 0
+    out: u32 = ir.NONE
+    at: u32 = 0
+    count: u32 = 0
+    room: u32 = 0
+}
+/// PatchRecord: an op that takes the small value from now on.
+@derive(Copy, Eq)
+enum PatchKind { Copy, Compare, Parameter, Extension, IntToFloat }
+@derive(Copy)
+struct Patch { kind: PatchKind = .Copy, op: u32 = ir.NONE, a: u32 = ir.NONE, b: u32 = ir.NONE, slot: i32 = 0 }
+
+@derive(Default)
+struct SubFlow {
+    /// Size of the small value in bytes and in bits.
+    size: u32 = 0
+    bits: i32 = 0
+    /// RETURNs have been looked at.
+    returns: bool = false
+    /// It is known that the value is small, so ask less.
+    aggressive: bool = false
+    /// The value is always sign extended to its varnode.
+    signed: bool = false
+    /// Changes that make the trace worthwhile.
+    pulls: i32 = 0
+    parts: Vec<Part> = []
+    ops: Vec<PartOp> = []
+    inputs: Vec<u32> = []
+    work: Vec<u32> = []
+    patches: Vec<Patch> = []
+    /// Ops whose output becomes the small value, newest first: op and part.
+    pushes: Vec<(u32, u32)> = []
+    list: Vec<u32> = []
+}
+
+/// `x << s` and `x >> s` for a count that may be negative or too large, as x86-64 does for the original.
+@inline(always)
+priv fn left(x: u64, s: i32) -> u64 { x << (s.to_u64() & 63) }
+@inline(always)
+priv fn right(x: u64, s: i32) -> u64 { x >> (s.to_u64() & 63) }
+/// `sa >= sizeof(uintb)*8`, where a negative count is converted to a large number.
+@inline(always)
+priv fn beyond(s: i32) -> bool { s < 0 || s >= 64 }
+
+/// `doesOrSet`: which input of an INT_OR is a constant that sets all of `mask`, or -1.
+@inline
+priv fn or_sets(fd: ir.Traced, op: u32, mask: u64) -> i32 {
+    let i: i32 = if fd.v(fd.arg(op, 1)).is_constant() { 1 } else { 0 }
+    let c = fd.v(fd.arg(op, i.to_u64()))
+    if c.is_constant() && c.has_all(fd.plain(), mask) { i } else { -1 }
+}
+/// `doesAndClear`: which input of an INT_AND is a constant that clears all of `mask`, or -1.
+@inline
+priv fn and_clears(fd: ir.Traced, op: u32, mask: u64) -> i32 {
+    let i: i32 = if fd.v(fd.arg(op, 1)).is_constant() { 1 } else { 0 }
+    let c = fd.v(fd.arg(op, i.to_u64()))
+    if c.is_constant() && c.has_none(fd.plain(), mask) { i } else { -1 }
+}
+
+/// Whether a varnode has a locked type of another size. A part of a structure does not count.
+@inline
+priv fn locked_other(fd: ir.Traced, vn: u32, size: u32) -> bool {
+    if !fd.v(vn).is_type_lock() { return false }
+    let t = fd.now.types.at(fd.ty(vn))
+    t.meta != types.TYPE_PARTIALSTRUCT && t.size != size.to_i32()
+}
+
+/// Ops that `backward` or `backward_signed` knows.
+@inline
+pub fn narrows_back(c: u8, signed: bool) -> bool {
+    match c {
+        ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_NEGATE | ir.opc.INT_XOR | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_ZEXT | ir.opc.INT_SEXT | ir.opc.INT_SRIGHT | ir.opc.CALL | ir.opc.CALLIND => true,
+        ir.opc.INT_ADD | ir.opc.INT_LEFT | ir.opc.INT_RIGHT | ir.opc.INT_MULT | ir.opc.INT_DIV | ir.opc.INT_REM | ir.opc.SUBPIECE | ir.opc.PIECE => !signed,
+        ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_CARRY | ir.opc.INT_SCARRY | ir.opc.INT_SBORROW | ir.opc.BOOL_NEGATE | ir.opc.BOOL_XOR | ir.opc.BOOL_AND | ir.opc.BOOL_OR | ir.opc.FLOAT_EQUAL | ir.opc.FLOAT_NOTEQUAL | ir.opc.FLOAT_LESSEQUAL | ir.opc.FLOAT_NAN => !signed,
+        _ => false,
+    }
+}
+/// The other ops that `forward` or `forward_signed` knows.
+@inline
+priv fn narrows_on(c: u8, signed: bool) -> bool {
+    match c {
+        ir.opc.RETURN | ir.opc.BRANCHIND | ir.opc.SUBPIECE | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => true,
+        ir.opc.FLOAT_INT2FLOAT | ir.opc.CBRANCH => !signed,
+        _ => false,
+    }
+}
+/// False if the trace is sure to fail when it comes to a varnode, because of the op that writes it or one that reads it. Asked
+/// before the varnode is taken in, this ends most hopeless traces at the start. An op that reads it may still be left out if the
+/// trace comes to its output first, which needs an op known backwards, or an output that already has the size of the value. The
+/// first few readers say enough.
+priv fn SubFlow.can_go_on(s: SubFlow, fd: ir.Traced, vn: u32, by: u32) -> bool {
+    if by != ir.NONE && !narrows_back(fd.o(by).code, s.signed) { return false }
+    let it = fd.begin_descend(vn)
+    for i in 0..6 {
+        let _ = i
+        if it == ir.NONE { return true }
+        let o = fd.o(fd.reader(it))
+        if !narrows_back(o.code, s.signed) && !narrows_on(o.code, s.signed) && (o.out == ir.NONE || fd.v(o.out).size != s.size) { return false }
+        it = fd.next_descend(it)
+    }
+    true
+}
+/// `setReplacement`: the part of `vn` that `mask` selects, or `NONE` if that cannot be. `new` tells whether it has to be followed.
+fn SubFlow.reach(mut s: SubFlow, mut fd: ir.Traced, vn: u32, mask: u64, mut new: bool) -> u32 {
+    new = false
+    let v = fd.v(vn)
+    if v.is_mark() {
+        let i = fd.temp(vn)
+        // `lanedivide` leaves its mark on free varnodes, as in the original. That looks for such a one among the parts, does not find it and compares `mask`
+        // with whatever stands behind the list, so the trace ends here. What the varnode has in `temp` is from somebody else.
+        return if i.to_u64() < s.parts.len() && s.parts[i].vn == vn && s.parts[i].mask == mask { i } else { ir.NONE }
+    }
+    if v.is_constant() {
+        if s.signed && num.sext(v.off(fd.plain()) & mask, s.size, v.size) != v.off(fd.plain()) { return ir.NONE }
+        return s.constant_part(fd, mask, vn)
+    }
+    if v.is_free() { return ir.NONE }
+    if v.is_addr_force() && v.size != s.size { return ir.NONE }
+    if s.signed {
+        if v.size != s.size {
+            if !s.aggressive && v.is_input() { return ir.NONE }
+            if v.is_persist() { return ir.NONE }
+        }
+        if locked_other(fd, vn, s.size) { return ir.NONE }
+    } else {
+        // Unless it is a flag, take it that a varnode holds one value only.
+        if s.bits >= 8 {
+            if !s.aggressive && fd.consumed(vn) & ~mask != 0 { return ir.NONE }
+            if locked_other(fd, vn, s.size) { return ir.NONE }
+        }
+        if v.is_input() && (s.bits < 8 || mask & 1 == 0) { return ir.NONE }
+    }
+    let i = s.parts.len().to_u32()
+    // It may be the small value itself.
+    let itself = v.size == s.size && (mask == num.mask(s.size) || (mask == 1 && v.is_written() && fd.o(v.def).is_bool_output()))
+    if !itself && !s.can_go_on(fd, vn, v.def) { return ir.NONE }
+    s.parts.push(Part { vn, mask, now: if itself { vn } else { ir.NONE } })
+    fd.set_mark(vn)
+    fd.set_temp(vn, i)
+    new = !itself
+    i
+}
+/// `addConstant` without its op.
+priv fn SubFlow.constant_part(mut s: SubFlow, fd: ir.Traced, mask: u64, vn: u32) -> u32 {
+    let i = s.parts.len().to_u32()
+    // For an empty mask the original shifts by -1.
+    s.parts.push(Part { vn, mask, val: right(mask & fd.v(vn).off(fd.plain()), num.low_bit(mask)) })
+    i
+}
+priv fn SubFlow.add_constant(mut s: SubFlow, fd: ir.Traced, op: u32, mask: u64, slot: u64, vn: u32) { let c = s.constant_part(fd, mask, vn); s.set_input(op, slot, c) }
+/// `addNewConstant`, always 0 and the first input.
+priv fn SubFlow.add_zero(mut s: SubFlow, op: u32) {
+    let i = s.parts.len().to_u32()
+    s.parts.push(Part {})
+    s.set_input(op, 0, i)
+}
+priv fn SubFlow.set_input(mut s: SubFlow, op: u32, slot: u64, part: u32) {
+    let o = s.ops[op]
+    if slot >= o.room.to_u64() {
+        // More inputs than expected: move them to the end.
+        let at = s.inputs.len().to_u32()
+        for i in 0..slot + 1 { let x = if i < o.count.to_u64() { s.inputs[o.at.to_u64() + i] } else { ir.NONE }; s.inputs.push(x) }
+        o.at = at
+        o.room = (slot + 1).to_u32()
+    }
+    while o.count <= slot.to_u32() { s.inputs[o.at + o.count] = ir.NONE; o.count += 1 }
+    s.inputs[o.at.to_u64() + slot] = part
+    s.ops[op] = o
+}
+priv fn SubFlow.new_op(mut s: SubFlow, code: u8, params: u64, op: u32) -> u32 {
+    let at = s.inputs.len().to_u32()
+    for i in 0..params { let _ = i; s.inputs.push(ir.NONE) }
+    let n = s.ops.len().to_u32()
+    s.ops.push(PartOp { op, code, params: params.to_u32(), at, room: params.to_u32() })
+    n
+}
+/// `createOp`: the op that writes a part, unless it has one.
+priv fn SubFlow.op_for(mut s: SubFlow, fd: ir.Traced, code: u8, params: u64, part: u32) -> u32 {
+    if s.parts[part].def != ir.NONE { return s.parts[part].def }
+    let n = s.new_op(code, params, fd.v(s.parts[part].vn).def)
+    s.parts[part].def = n
+    s.ops[n].out = part
+    n
+}
+/// `createOpDown`: an op that reads a part.
+priv fn SubFlow.op_reading(mut s: SubFlow, code: u8, params: u64, op: u32, part: u32, slot: u64) -> u32 {
+    let n = s.new_op(code, params, op)
+    s.set_input(n, slot, part)
+    n
+}
+/// `createLink` for an input.
+@inline
+priv fn SubFlow.link(mut s: SubFlow, mut fd: ir.Traced, op: u32, mask: u64, slot: u64, vn: u32) -> bool {
+    let new = false
+    let i = s.reach(mut fd, vn, mask, mut new)
+    if i == ir.NONE { return false }
+    s.set_input(op, slot, i)
+    if new { s.work.push(i) }
+    true
+}
+/// `createLink` for the output.
+@inline
+priv fn SubFlow.link_out(mut s: SubFlow, mut fd: ir.Traced, op: u32, mask: u64, vn: u32) -> bool {
+    let new = false
+    let i = s.reach(mut fd, vn, mask, mut new)
+    if i == ir.NONE { return false }
+    s.ops[op].out = i
+    s.parts[i].def = op
+    if new { s.work.push(i) }
+    true
+}
+/// `createCompareBridge`: go on with the other side of a comparison.
+priv fn SubFlow.bridge(mut s: SubFlow, mut fd: ir.Traced, op: u32, part: u32, slot: u64, other: u32) -> bool {
+    let new = false
+    let i = s.reach(mut fd, other, s.parts[part].mask, mut new)
+    if i == ir.NONE { return false }
+    s.patches.push(if slot == 0 { Patch { kind: .Compare, op, a: part, b: i } } else { Patch { kind: .Compare, op, a: i, b: part } })
+    s.pulls += 1
+    if new { s.work.push(i) }
+    true
+}
+/// `addTerminalPatch`: the op becomes a COPY of the part.
+@inline
+priv fn SubFlow.end_copy(mut s: SubFlow, op: u32, part: u32) { s.patches.push(Patch { kind: .Copy, op, a: part }); s.pulls += 1 }
+/// `addTerminalPatchSameOp`: the op stays and reads the part.
+@inline
+priv fn SubFlow.end_same(mut s: SubFlow, op: u32, part: u32, slot: i32) { s.patches.push(Patch { kind: .Parameter, op, a: part, slot }); s.pulls += 1 }
+
+// ---- Ops that end a trace
+
+/// Somebody uses bits of the varnode that are not in the part.
+@inline
+priv fn SubFlow.used_beyond(s: SubFlow, fd: ir.Traced, part: u32) -> bool { fd.consumed(s.parts[part].vn) & ~s.parts[part].mask != 0 }
+
+/// `tryCallPull`.
+priv fn SubFlow.call_reads(mut s: SubFlow, fd: ir.Traced, op: u32, part: u32, slot: i32) -> bool {
+    if slot == 0 || (!s.aggressive && s.used_beyond(fd, part)) { return false }
+    fd.see_symbols()
+    let i = fd.get_call_specs(op)
+    if i == ir.NONE { return false }
+    let c = fd.now.calls[i]
+    if c.input_active || (c.proto.input_locked() && !c.proto.has(proto.DOTDOTDOT)) { return false }
+    s.end_same(op, part, slot)
+    true
+}
+/// `tryReturnPull`.
+priv fn SubFlow.return_reads(mut s: SubFlow, mut fd: ir.Traced, op: u32, part: u32, slot: i32) -> bool {
+    if slot == 0 { return false }
+    fd.see_symbols()
+    if fd.now.proto.output_locked() || (!s.aggressive && s.used_beyond(fd, part)) { return false }
+    if !s.returns {
+        // Every RETURN has to give a value of the same size. New ones come only with new blocks.
+        fd.see_flow()
+        let it = fd.begin_op_code(ir.opc.RETURN)
+        while it != ir.NONE {
+            let r = it
+            it = fd.next_op_code(it)
+            if fd.o(r).get_halt_type() != 0 { continue }
+            let vn = fd.arg(r, slot.to_u64())
+            let new = false
+            let i = s.reach(mut fd, vn, s.parts[part].mask, mut new)
+            if i == ir.NONE { return false }
+            if new { s.work.push(i) } else { if fd.v(vn).is_constant() && r != op { s.end_same(r, i, slot) } }
+        }
+        s.returns = true
+    }
+    s.end_same(op, part, slot)
+    true
+}
+/// `tryCallReturnPush`.
+priv fn SubFlow.call_writes(mut s: SubFlow, fd: ir.Traced, op: u32, part: u32) -> bool {
+    if (!s.aggressive && s.used_beyond(fd, part)) || s.parts[part].mask & 1 == 0 || s.bits < 8 { return false }
+    fd.see_symbols()
+    let i = fd.get_call_specs(op)
+    if i == ir.NONE { return false }
+    if fd.now.calls[i].proto.output_locked() || fd.now.calls[i].output_active { return false }
+    s.pushes.push((op, part))
+    true
+}
+/// `trySwitchPull`.
+priv fn SubFlow.switch_reads(mut s: SubFlow, fd: ir.Traced, op: u32, part: u32) -> bool {
+    if s.parts[part].mask & 1 == 0 || s.used_beyond(fd, part) { return false }
+    s.end_same(op, part, 0)
+    true
+}
+/// `TypeOpFloatInt2Float::preferredZextSize`.
+priv fn zext_size(size: u32) -> u32 { if size < 4 { 4 } else { if size < 8 { 8 } else { size + 1 } } }
+/// `tryInt2FloatPull`.
+priv fn SubFlow.float_reads(mut s: SubFlow, fd: ir.Traced, op: u32, part: u32) -> bool {
+    let p = s.parts[part]
+    let v = fd.v(p.vn)
+    if p.mask & 1 == 0 || fd.nzm(p.vn) & ~p.mask != 0 || v.size == s.size { return false }
+    // An extension that is there already in the right form changes nothing.
+    let same = fd.def_code(p.vn) == ir.opc.INT_ZEXT && v.size == zext_size(s.size) && fd.lone_descend(p.vn) == op
+    s.patches.push(Patch { kind: .IntToFloat, op, a: part })
+    if !same { s.pulls += 1 }
+    true
+}
+
+// ---- Following the value
+
+/// `traceForward`: every op that reads the part.
+priv fn SubFlow.forward(mut s: SubFlow, mut fd: ir.Traced, part: u32) -> bool {
+    let vn = s.parts[part].vn
+    let mask = s.parts[part].mask
+    // Ops that read it, those dealt with, and calls among them.
+    let seen: i32 = 0
+    let done: i32 = 0
+    let calls: i32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let at = it
+        let op = fd.reader(at)
+        it = fd.next_descend(at)
+        let o = fd.o(op)
+        let out = o.out
+        if out != ir.NONE && fd.v(out).is_mark() && !o.is_call() { continue }
+        seen += 1
+        let slot = fd.get_slot(op, vn)
+        let c = o.code
+        match c {
+            ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_NEGATE | ir.opc.INT_XOR => {
+                let n = s.op_reading(c, o.num_input(), op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_OR => {
+                if or_sets(fd, op, mask) != -1 { continue }
+                let n = s.op_reading(c, 2, op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_AND => {
+                if fd.v(fd.arg(op, 1)).is_value(fd.plain(), mask) {
+                    if fd.v(out).size == s.size && mask & 1 != 0 { s.end_copy(op, part); done += 1; continue }
+                    // The value is extended with zeros to something that uses all of it.
+                    if !s.aggressive && fd.consumed(out) & ~mask != 0 { s.extend(op, part, num.low_bit(mask)); done += 1; continue }
+                }
+                if and_clears(fd, op, mask) != -1 { continue }
+                let n = s.op_reading(c, 2, op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_ZEXT | ir.opc.INT_SEXT => {
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_MULT => {
+                if mask & 1 == 0 { return false }
+                // How far the other factor shifts it, in whole bytes. -1, for a factor of 0, gives -8.
+                let sa = num.low_bit(fd.nzm(fd.arg(op, other_slot(slot)))) & ~7
+                if s.bits + sa > 8 * fd.v(vn).size.to_i32() { return false }
+                let n = s.op_reading(c, 2, op, part, slot)
+                if !s.link_out(mut fd, n, left(mask, sa), out) { return false }
+                done += 1
+            }
+            ir.opc.INT_DIV | ir.opc.INT_REM => {
+                if mask & 1 == 0 || s.bits & 7 != 0 || !fd.is_zero_extended(fd.arg(op, 0), s.size) || !fd.is_zero_extended(fd.arg(op, 1), s.size) { return false }
+                let n = s.op_reading(c, 2, op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_ADD => {
+                if mask & 1 == 0 { return false }
+                let n = s.op_reading(c, 2, op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_LEFT => {
+                if slot == 1 {
+                    if mask & 1 == 0 || s.bits < 8 { return false }
+                    s.end_same(op, part, 1)
+                    done += 1
+                    continue
+                }
+                if !fd.v(fd.arg(op, 1)).is_constant() { return false }
+                let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+                if beyond(sa) { return false }
+                let now = left(mask, sa) & num.mask(fd.v(out).size)
+                if now == 0 { continue }
+                if mask != right(now, sa) { return false }
+                if mask & 1 != 0 && sa + s.bits == 8 * fd.v(out).size.to_i32() && fd.consumed(out) & ~now != 0 { s.extend(op, part, sa); done += 1; continue }
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, now, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => {
+                if slot == 1 {
+                    if mask & 1 == 0 || s.bits < 8 { return false }
+                    s.end_same(op, part, 1)
+                    done += 1
+                    continue
+                }
+                if !fd.v(fd.arg(op, 1)).is_constant() { return false }
+                let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+                let now = if beyond(sa) { 0 } else { right(mask, sa) }
+                if now == 0 { if c == ir.opc.INT_RIGHT { continue }; return false }
+                if mask != left(now, sa) { return false }
+                if fd.v(out).size == s.size && now & 1 == 1 && fd.nzm(fd.arg(op, 0)) == mask { s.end_copy(op, part); done += 1; continue }
+                if now & 1 == 1 && sa + s.bits == 8 * fd.v(out).size.to_i32() && fd.consumed(out) & ~now != 0 { s.extend(op, part, 0); done += 1; continue }
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, now, out) { return false }
+                done += 1
+            }
+            ir.opc.SUBPIECE => {
+                let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32().wrapping_mul(8)
+                if beyond(sa) { continue }
+                let size = fd.v(out).size
+                let now = right(mask, sa) & num.mask(size)
+                if now == 0 { continue }
+                if mask != left(now, sa) {
+                    // Only a piece of the value is left.
+                    if s.size.to_i32() > sa / 8 + size.to_i32() && mask & 1 != 0 { s.end_same(op, part, 0); done += 1; continue }
+                    return false
+                }
+                if now & 1 != 0 && size == s.size { s.end_copy(op, part); done += 1; continue }
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, now, out) { return false }
+                done += 1
+            }
+            ir.opc.PIECE => {
+                let now = if vn == fd.arg(op, 0) { left(mask, 8 * fd.v(fd.arg(op, 1)).size.to_i32()) } else { mask }
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, now, out) { return false }
+                done += 1
+            }
+            ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL => {
+                let other = fd.arg(op, other_slot(slot))
+                if !s.compares(fd, vn, mask, other) || !s.bridge(mut fd, op, part, slot, other) { return false }
+                done += 1
+            }
+            ir.opc.INT_NOTEQUAL | ir.opc.INT_EQUAL => {
+                let other = fd.arg(op, other_slot(slot))
+                if s.bits != 1 {
+                    if !s.compares(fd, vn, mask, other) || !s.bridge(mut fd, op, part, slot, other) { return false }
+                } else {
+                    let v = fd.v(other)
+                    if !v.is_constant() || !ir.mask_equals(fd, vn, mask) || (!v.equals(fd.plain(), 0) && !v.equals(fd.plain(), mask)) { return false }
+                    // The comparison is the bit itself, or its opposite.
+                    if (v.equals(fd.plain(), 0)) != (c == ir.opc.INT_EQUAL) { s.end_copy(op, part) } else {
+                        let n = s.op_reading(ir.opc.BOOL_NEGATE, 1, op, part, 0)
+                        let i = s.parts.len().to_u32()
+                        s.parts.push(Part { mask: 1, def: n })
+                        s.ops[n].out = i
+                        s.end_copy(op, i)
+                    }
+                }
+                done += 1
+            }
+            ir.opc.CALL | ir.opc.CALLIND => {
+                calls += 1
+                let k = if calls > 1 { fd.get_repeat_slot(op, vn, slot, at).to_i32() } else { slot.to_i32() }
+                if !s.call_reads(fd, op, part, k) { return false }
+                done += 1
+            }
+            ir.opc.RETURN => { if !s.return_reads(mut fd, op, part, slot.to_i32()) { return false }; done += 1 }
+            ir.opc.BRANCHIND => { if !s.switch_reads(fd, op, part) { return false }; done += 1 }
+            ir.opc.BOOL_NEGATE | ir.opc.BOOL_AND | ir.opc.BOOL_OR | ir.opc.BOOL_XOR => {
+                // Not counted, as in the original: an input that is read here is refused below.
+                if s.bits != 1 || mask != 1 { return false }
+                s.patches.push(Patch { kind: .Parameter, op, a: part, slot: slot.to_i32() })
+            }
+            ir.opc.FLOAT_INT2FLOAT => { if !s.float_reads(fd, op, part) { return false }; done += 1 }
+            ir.opc.CBRANCH => {
+                if s.bits != 1 || slot != 1 || mask != 1 { return false }
+                s.patches.push(Patch { kind: .Parameter, op, a: part, slot: 1 })
+                done += 1
+            }
+            _ => return false,
+        }
+    }
+    // An input must be replaced everywhere.
+    seen == done || !fd.v(vn).is_input()
+}
+/// The other of two inputs. For an op that reads the value in both, the first.
+@inline(always)
+priv fn other_slot(slot: u64) -> u64 { if slot == 0 { 1 } else { 0 } }
+/// `addExtensionPatch`.
+@inline
+priv fn SubFlow.extend(mut s: SubFlow, op: u32, part: u32, by: i32) { s.patches.push(Patch { kind: .Extension, op, a: part, slot: by }) }
+/// Whether a comparison with `other` compares nothing but the value.
+priv fn SubFlow.compares(s: SubFlow, fd: ir.Traced, vn: u32, mask: u64, other: u32) -> bool {
+    if !s.aggressive && fd.nzm(vn) & ~mask != 0 { return false }
+    let v = fd.v(other)
+    if v.is_constant() { v.off(fd.plain()) & ~mask == 0 } else { s.aggressive || fd.nzm(other) & ~mask == 0 }
+}
+
+/// `traceBackward`: the op that writes the part.
+priv fn SubFlow.backward(mut s: SubFlow, mut fd: ir.Traced, part: u32) -> bool {
+    let op = fd.v(s.parts[part].vn).def
+    if op == ir.NONE { return true }
+    let mask = s.parts[part].mask
+    let o = fd.o(op)
+    let c = o.code
+    match c {
+        ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_NEGATE | ir.opc.INT_XOR => {
+            let n = s.op_for(fd, c, o.num_input(), part)
+            for i in 0..o.num_input() { if !s.link(mut fd, n, mask, i, fd.arg(op, i)) { return false } }
+            true
+        }
+        ir.opc.INT_AND | ir.opc.INT_OR => {
+            let sa = if c == ir.opc.INT_AND { and_clears(fd, op, mask) } else { or_sets(fd, op, mask) }
+            if sa != -1 {
+                let n = s.op_for(fd, ir.opc.COPY, 1, part)
+                s.add_constant(fd, n, mask, 0, fd.arg(op, sa.to_u64()))
+                return true
+            }
+            let n = s.op_for(fd, c, 2, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0)) && s.link(mut fd, n, mask, 1, fd.arg(op, 1))
+        }
+        ir.opc.INT_ZEXT | ir.opc.INT_SEXT => {
+            let from = fd.v(fd.arg(op, 0)).size
+            if mask & num.mask(from) != mask {
+                if mask & 1 == 0 || s.size <= from { return false }
+                s.pushes.push((op, part))
+                return true
+            }
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0))
+        }
+        ir.opc.INT_ADD => {
+            if mask & 1 == 0 { return false }
+            let n = s.op_for(fd, if mask == 1 { ir.opc.INT_XOR } else { ir.opc.INT_ADD }, 2, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0)) && s.link(mut fd, n, mask, 1, fd.arg(op, 1))
+        }
+        ir.opc.INT_LEFT => {
+            let by = fd.arg(op, 1)
+            if !fd.v(by).is_constant() { return false }
+            let sa = fd.v(by).off(fd.plain()).to_i32()
+            let now = if beyond(sa) { 0 } else { right(mask, sa) }
+            if now == 0 { let n = s.op_for(fd, ir.opc.COPY, 1, part); s.add_zero(n); return true }
+            if left(now, sa) == mask { let n = s.op_for(fd, ir.opc.COPY, 1, part); return s.link(mut fd, n, now, 0, fd.arg(op, 0)) }
+            if mask & 1 == 0 { return false }
+            let n = s.op_for(fd, ir.opc.INT_LEFT, 2, part)
+            if !s.link(mut fd, n, mask, 0, fd.arg(op, 0)) { return false }
+            s.add_constant(fd, n, num.mask(fd.v(by).size), 1, by)
+            true
+        }
+        ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => {
+            let by = fd.arg(op, 1)
+            if !fd.v(by).is_constant() { return false }
+            let sa = fd.v(by).off(fd.plain()).to_i32()
+            if beyond(sa) { return false }
+            let now = left(mask, sa) & num.mask(fd.v(fd.arg(op, 0)).size)
+            if now == 0 && c == ir.opc.INT_RIGHT { let n = s.op_for(fd, ir.opc.COPY, 1, part); s.add_zero(n); return true }
+            if right(now, sa) != mask { return false }
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.link(mut fd, n, now, 0, fd.arg(op, 0))
+        }
+        ir.opc.INT_MULT => {
+            let sa = num.low_bit(mask)
+            if sa != 0 {
+                if num.low_bit(fd.nzm(fd.arg(op, 1))) < sa { return false }
+                let n = s.op_for(fd, c, 2, part)
+                return s.link(mut fd, n, right(mask, sa), 0, fd.arg(op, 0)) && s.link(mut fd, n, mask, 1, fd.arg(op, 1))
+            }
+            let n = s.op_for(fd, if mask == 1 { ir.opc.INT_AND } else { c }, 2, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0)) && s.link(mut fd, n, mask, 1, fd.arg(op, 1))
+        }
+        ir.opc.INT_DIV | ir.opc.INT_REM => {
+            if mask & 1 == 0 || s.bits & 7 != 0 || !fd.is_zero_extended(fd.arg(op, 0), s.size) || !fd.is_zero_extended(fd.arg(op, 1), s.size) { return false }
+            let n = s.op_for(fd, c, 2, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0)) && s.link(mut fd, n, mask, 1, fd.arg(op, 1))
+        }
+        ir.opc.SUBPIECE => {
+            let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32().wrapping_mul(8)
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.link(mut fd, n, left(mask, sa), 0, fd.arg(op, 0))
+        }
+        ir.opc.PIECE => {
+            let low = fd.v(fd.arg(op, 1)).size
+            if mask & num.mask(low) == mask { let n = s.op_for(fd, ir.opc.COPY, 1, part); return s.link(mut fd, n, mask, 0, fd.arg(op, 1)) }
+            let sa = low.to_i32() * 8
+            let now = right(mask, sa)
+            if left(now, sa) != mask { return false }
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.link(mut fd, n, now, 0, fd.arg(op, 0))
+        }
+        ir.opc.CALL | ir.opc.CALLIND => s.call_writes(fd, op, part),
+        ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_CARRY | ir.opc.INT_SCARRY | ir.opc.INT_SBORROW | ir.opc.BOOL_NEGATE | ir.opc.BOOL_XOR | ir.opc.BOOL_AND | ir.opc.BOOL_OR | ir.opc.FLOAT_EQUAL | ir.opc.FLOAT_NOTEQUAL | ir.opc.FLOAT_LESSEQUAL | ir.opc.FLOAT_NAN => {
+            // The value is above the one bit there is.
+            if mask & 1 == 1 { return false }
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.add_zero(n)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `traceForwardSext`.
+priv fn SubFlow.forward_signed(mut s: SubFlow, mut fd: ir.Traced, part: u32) -> bool {
+    let vn = s.parts[part].vn
+    let mask = s.parts[part].mask
+    let calls: i32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let at = it
+        let op = fd.reader(at)
+        it = fd.next_descend(at)
+        let o = fd.o(op)
+        let out = o.out
+        if out != ir.NONE && fd.v(out).is_mark() && !o.is_call() { continue }
+        let slot = fd.get_slot(op, vn)
+        let c = o.code
+        match c {
+            ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_NEGATE | ir.opc.INT_XOR | ir.opc.INT_OR | ir.opc.INT_AND => {
+                let n = s.op_reading(c, o.num_input(), op, part, slot)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+            }
+            ir.opc.INT_SEXT => {
+                let n = s.op_reading(ir.opc.COPY, 1, op, part, 0)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+            }
+            ir.opc.INT_SRIGHT => {
+                let by = fd.arg(op, 1)
+                if !fd.v(by).is_constant() { return false }
+                let n = s.op_reading(c, 2, op, part, 0)
+                if !s.link_out(mut fd, n, mask, out) { return false }
+                s.add_constant(fd, n, num.mask(fd.v(by).size), 1, by)
+            }
+            ir.opc.SUBPIECE => {
+                let size = fd.v(out).size
+                if !fd.v(fd.arg(op, 1)).equals(fd.plain(), 0) || size > s.size { return false }
+                if size == s.size { s.end_copy(op, part) } else { s.end_same(op, part, 0) }
+            }
+            // Comparisons of sign extended values give the same in both sizes.
+            ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL | ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => {
+                if !s.bridge(mut fd, op, part, slot, fd.arg(op, other_slot(slot))) { return false }
+            }
+            ir.opc.CALL | ir.opc.CALLIND => {
+                calls += 1
+                let k = if calls > 1 { fd.get_repeat_slot(op, vn, slot, at).to_i32() } else { slot.to_i32() }
+                if !s.call_reads(fd, op, part, k) { return false }
+            }
+            ir.opc.RETURN => { if !s.return_reads(mut fd, op, part, slot.to_i32()) { return false } }
+            ir.opc.BRANCHIND => { if !s.switch_reads(fd, op, part) { return false } }
+            _ => return false,
+        }
+    }
+    true
+}
+/// `traceBackwardSext`.
+priv fn SubFlow.backward_signed(mut s: SubFlow, mut fd: ir.Traced, part: u32) -> bool {
+    let op = fd.v(s.parts[part].vn).def
+    if op == ir.NONE { return true }
+    let mask = s.parts[part].mask
+    let o = fd.o(op)
+    let c = o.code
+    match c {
+        ir.opc.COPY | ir.opc.MULTIEQUAL | ir.opc.INT_NEGATE | ir.opc.INT_XOR | ir.opc.INT_AND | ir.opc.INT_OR => {
+            let n = s.op_for(fd, c, o.num_input(), part)
+            for i in 0..o.num_input() { if !s.link(mut fd, n, mask, i, fd.arg(op, i)) { return false } }
+            true
+        }
+        ir.opc.INT_ZEXT => {
+            // An extension with zeros of something smaller still is one with signs.
+            if fd.v(fd.arg(op, 0)).size >= s.size { return false }
+            s.pushes.push((op, part))
+            true
+        }
+        ir.opc.INT_SEXT => {
+            if fd.v(fd.arg(op, 0)).size != s.size { return false }
+            let n = s.op_for(fd, ir.opc.COPY, 1, part)
+            s.link(mut fd, n, mask, 0, fd.arg(op, 0))
+        }
+        ir.opc.INT_SRIGHT => {
+            let by = fd.arg(op, 1)
+            if !fd.v(by).is_constant() { return false }
+            let n = s.op_for(fd, c, 2, part)
+            if !s.link(mut fd, n, mask, 0, fd.arg(op, 0)) { return false }
+            if s.ops[n].count == 1 { s.add_constant(fd, n, num.mask(fd.v(by).size), 1, by) }
+            true
+        }
+        ir.opc.CALL | ir.opc.CALLIND => s.call_writes(fd, op, part),
+        _ => false,
+    }
+}
+
+/// The constructor and `doTrace`: whether the value that `mask` selects in `root` can have varnodes of its own.
+fn SubFlow.trace(mut s: SubFlow, mut fd: ir.Traced, root: u32, mask: u64, aggressive: bool, signed: bool, big: bool) -> bool {
+    if mask == 0 { return false }
+    let bits = num.high_bit(mask) - num.low_bit(mask) + 1
+    if bits > 32 && !big { return false }
+    s.bits = bits
+    s.size = if bits <= 8 { 1 } else { if bits <= 16 { 2 } else { if bits <= 24 { 3 } else { if bits <= 32 { 4 } else { 8 } } } }
+    s.returns = false
+    s.aggressive = aggressive
+    s.signed = signed
+    s.pulls = 0
+    s.parts.clear()
+    s.ops.clear()
+    s.inputs.clear()
+    s.work.clear()
+    s.patches.clear()
+    s.pushes.clear()
+    let new = false
+    let first = s.reach(mut fd, root, mask, mut new)
+    if new { s.work.push(first) }
+    let good = true
+    while good && s.work.len() > 0 {
+        let part = s.work[s.work.len() - 1]
+        s.work.truncate(s.work.len() - 1)
+        good = if signed { s.backward_signed(mut fd, part) && s.forward_signed(mut fd, part) } else { s.backward(mut fd, part) && s.forward(mut fd, part) }
+    }
+    for p in s.parts { if p.vn != ir.NONE { fd.clear_mark(p.vn) } }
+    good && s.pulls > 0
+}
+
+// ---- The change
+
+/// `useSameAddress`: whether the small varnode can be part of the old one's storage.
+priv fn SubFlow.keeps_place(s: SubFlow, fd: ir.Traced, part: Part) -> bool {
+    // unrecorded: the rule applies
+    let v = fd.now.vars[part.vn]
+    if v.is_input() { return true }
+    if v.is_addr_tied() || part.mask & 1 == 0 { return false }
+    if s.bits >= 8 || s.aggressive { return true }
+    // Whether it is the only value in there that is used.
+    fd.consumed(part.vn) | ((1u64 << s.bits.to_u64()) - 1) == part.mask
+}
+/// `getReplaceVarnode`: the small varnode of a part, made when it is first needed. A constant is new every time.
+priv fn SubFlow.made(mut s: SubFlow, mut fd: ir.Traced, env: ir.Env, i: u32) -> u32 fails { ir.Lowlevel } {
+    let p = s.parts[i]
+    if p.now != ir.NONE { return p.now }
+    if p.vn == ir.NONE && p.def == ir.NONE { return fd.new_constant(s.size, p.val) }
+    let now = ir.NONE
+    if p.vn == ir.NONE { now = fd.new_unique(s.size) } else {
+        // unrecorded: the rule applies
+        let v = fd.now.vars[p.vn]
+        if v.is_constant() {
+            now = fd.new_constant(s.size, p.val)
+            copy_symbol_if_valid(mut fd, now, p.vn)
+            return now
+        }
+        if s.keeps_place(fd, p) {
+            let low = num.low_bit(p.mask) / 8
+            if fd.is_big_endian(v.space) { low = v.size.to_i32() - s.size.to_i32() - low }
+            let addr = fd.renormalize(env, fd.addr_add(v.at(fd.plain()), low.to_i64()), s.size)?
+            if v.is_input() {
+                // `replaceInput`: put the old input elsewhere for the moment, because the two overlap.
+                let aside = fd.set_input_varnode(fd.new_unique(v.size))?
+                fd.total_replace(p.vn, aside)?
+                fd.delete_unused(p.vn)?
+                s.parts[i].vn = aside
+            }
+            now = fd.new_varnode(s.size, addr)?
+        } else { now = fd.new_unique(s.size) }
+        if v.is_input() { now = fd.set_input_varnode(now)? }
+    }
+    s.parts[i].now = now
+    now
+}
+/// `doReplacement`.
+fn SubFlow.replace(mut s: SubFlow, mut fd: ir.Traced, env: ir.Env) fails { ir.Lowlevel } {
+    let k = s.pushes.len()
+    while k > 0 {
+        k -= 1
+        let op = s.pushes[k].0
+        let now = s.made(mut fd, env, s.pushes[k].1)?
+        // unrecorded: the rule applies
+        let old = fd.now.ops[op].out
+        fd.op_set_output(op, now)?
+        // The old varnode is read until dead code removal takes it away.
+        let zext = fd.new_op(1, fd.op_addr(op))
+        fd.op_set_opcode(zext, ir.opc.INT_ZEXT)
+        fd.op_set_input(zext, now, 0)?
+        fd.op_set_output(zext, old)?
+        fd.op_insert_after(zext, op)
+    }
+    for n in 0..s.ops.len() {
+        let x = s.ops[n]
+        let now = fd.new_op(x.params.to_u64(), fd.op_addr(x.op))
+        s.ops[n].now = now
+        fd.op_set_opcode(now, x.code)
+        fd.op_set_output(now, s.made(mut fd, env, x.out)?)?
+        fd.op_insert_after(now, x.op)
+    }
+    for n in 0..s.ops.len() {
+        let x = s.ops[n]
+        for i in 0..x.count.to_u64() { let vn = s.made(mut fd, env, s.inputs[x.at.to_u64() + i])?; fd.op_set_input(x.now, vn, i)? }
+    }
+    for n in 0..s.patches.len() {
+        let x = s.patches[n]
+        let op = x.op
+        match x.kind {
+            .Copy => {
+                while fd.num_input(op) > 1 { fd.op_remove_input(op, fd.num_input(op) - 1) }
+                fd.op_set_input(op, s.made(mut fd, env, x.a)?, 0)?
+                fd.op_set_opcode(op, ir.opc.COPY)
+            }
+            .Compare => {
+                fd.op_set_input(op, s.made(mut fd, env, x.a)?, 0)?
+                fd.op_set_input(op, s.made(mut fd, env, x.b)?, 1)?
+            }
+            .Parameter => fd.op_set_input(op, s.made(mut fd, env, x.a)?, x.slot.to_u64())?,
+            .Extension => {
+                let vn = s.made(mut fd, env, x.a)?
+                let size = fd.now.vars[fd.now.ops[op].out].size
+                s.list.clear()
+                if x.slot == 0 {
+                    s.list.push(vn)
+                    fd.op_set_opcode(op, if fd.now.vars[vn].size == size { ir.opc.COPY } else { ir.opc.INT_ZEXT })
+                    fd.op_set_all_input(op, s.list)?
+                    continue
+                }
+                if fd.now.vars[vn].size != size {
+                    let zext = fd.new_op(1, fd.op_addr(op))
+                    fd.op_set_opcode(zext, ir.opc.INT_ZEXT)
+                    let wide = fd.new_unique_out(size, zext)?
+                    fd.op_set_input(zext, vn, 0)?
+                    fd.op_insert_before(zext, op)
+                    vn = wide
+                }
+                s.list.push(vn)
+                s.list.push(fd.new_constant(4, x.slot.to_i64().to_u64()))
+                fd.op_set_all_input(op, s.list)?
+                fd.op_set_opcode(op, ir.opc.INT_LEFT)
+            }
+            .IntToFloat => {
+                let zext = fd.new_op(1, fd.op_addr(op))
+                fd.op_set_opcode(zext, ir.opc.INT_ZEXT)
+                let vn = s.made(mut fd, env, x.a)?
+                fd.op_set_input(zext, vn, 0)?
+                let wide = fd.new_unique_out(zext_size(fd.now.vars[vn].size), zext)?
+                fd.op_insert_before(zext, op)
+                fd.op_set_input(op, wide, 0)?
+            }
+        }
+    }
+}
+
+// ---- The rules
+
+/// Trace, and if that works out, change.
+@inline
+priv fn follow(mut fd: ir.Traced, env: ir.Env, mut s: SubFlow, root: u32, mask: u64, aggressive: bool, signed: bool, big: bool) -> i32 fails { ir.Lowlevel } {
+    if !s.trace(mut fd, root, mask, aggressive, signed, big) { return 0 }
+    s.replace(mut fd, env)?
+    1
+}
+/// `V & c`, where c is what is used of it: a flag, or the low bytes.
+pub fn rule_subvar_and(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let c = fd.v(fd.arg(op, 1))
+    if !c.is_constant() || c.has_none(fd.plain(), 1) { return 0 }
+    let out = fd.o(op).out
+    let used = fd.consumed(out)
+    if !c.equals(fd.plain(), used) { return 0 }
+    let vn = fd.arg(op, 0)
+    if used != 1 {
+        // One of the masks for fewer bytes than there are.
+        let mask = num.mask(fd.v(vn).size) >> 8
+        while mask != 0 && mask != used { mask = mask >> 8 }
+        if mask == 0 { return 0 }
+    }
+    if fd.no_descend(out) { return 0 }
+    follow(mut fd, env, mut w.sub, vn, used, false, false, false)?
+}
+/// A SUBPIECE that takes all that is used of a value.
+pub fn rule_subvar_subpiece(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    let out = fd.o(op).out
+    let size = fd.v(out).size
+    let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+    // The sum is an int, and compared as an unsigned long.
+    let end = size.to_i32().wrapping_add(sa)
+    if end < 0 || end > 8 { return 0 }
+    let mask = left(num.mask(size), sa.wrapping_mul(8))
+    let aggressive = fd.is_ptr_flow(out)
+    if !aggressive && (fd.consumed(vn) & ~mask != 0 || fd.no_descend(out)) { return 0 }
+    // An input register of which only this is used.
+    let big = size >= 8 && fd.v(vn).is_input() && fd.lone_descend(vn) == op
+    follow(mut fd, env, mut w.sub, vn, mask, aggressive, false, big)?
+}
+/// A test of the only bit a value can have.
+pub fn rule_subvar_compzero(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let c = fd.v(fd.arg(op, 1))
+    if !c.is_constant() { return 0 }
+    let vn = fd.arg(op, 0)
+    let mask = ir.mask_lone_bit(fd, vn)
+    if mask == 0 || (!c.equals(fd.plain(), mask) && !c.equals(fd.plain(), 0)) || fd.no_descend(fd.o(op).out) { return 0 }
+    let by = fd.v(vn).def
+    if by != ir.NONE {
+        let o = fd.o(by)
+        if o.num_input() == 0 { return 0 }
+        if o.code == ir.opc.INT_AND || o.code == ir.opc.INT_OR || o.code == ir.opc.INT_RIGHT {
+            // Not if a whole byte of the source is used: that is hardly a flag register.
+            let from = fd.arg(by, 0)
+            if fd.v(from).is_constant() { return 0 }
+            let whole = num.mask(fd.v(from).size) & fd.consumed(from)
+            if (whole & 0xff == 0xff && ir.mask_covers(fd, from, 0xff)) || (whole & 0xff00 == 0xff00 && ir.mask_covers(fd, from, 0xff00)) { return 0 }
+        }
+    }
+    follow(mut fd, env, mut w.sub, vn, mask, false, false, false)?
+}
+/// A shift that brings the only bit of a byte to the bottom.
+pub fn rule_subvar_shift(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    if fd.v(vn).size != 1 || !fd.v(fd.arg(op, 1)).is_constant() { return 0 }
+    let sa = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+    if right(fd.nzm(vn), sa) != 1 || fd.no_descend(fd.o(op).out) { return 0 }
+    follow(mut fd, env, mut w.sub, vn, left(1, sa), false, false, false)?
+}
+pub fn rule_subvar_zext(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let from = fd.arg(op, 0)
+    let mask = num.mask(fd.v(from).size)
+    follow(mut fd, env, mut w.sub, fd.o(op).out, mask, fd.is_ptr_flow(from), false, false)?
+}
+pub fn rule_subvar_sext(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let from = fd.arg(op, 0)
+    let mask = num.mask(fd.v(from).size)
+    follow(mut fd, env, mut w.sub, fd.o(op).out, mask, env.options.aggressive_ext_trim, true, false)?
+}

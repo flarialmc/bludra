@@ -1,0 +1,593 @@
+namespace serve
+
+// The sockets. One thread owns them all and never waits for anything but them; requests go to the lanes of `Hall`, answers come back through
+// `Post`. Every state of a connection has an end in time, so nobody can hold one by doing nothing.
+
+/// Where the server listens. `front` is the door that only the tailnet's proxy may come in by: whoever it says is asking is believed.
+/// Everybody else comes by a door where only tokens count. `path` is the file of a Unix socket, or empty.
+pub struct Door { fd: i32, front: bool, path: str }
+
+/// A request on its way to the lanes, and an answer on its way back. `gen` tells a connection from the one that had its place before.
+struct Job { slot: u32, gen: u32, front: bool, close: bool, head: Way, r: Request }
+struct Late { slot: u32, gen: u32, close: bool, head: Way, d: Dear }
+struct Answer { slot: u32, gen: u32, close: bool, known: bool, bytes: std.bytes.Bytes }
+
+/// What the threads pass to each other.
+pub struct Post { jobs: std.sync.Channel<Job>, searches: Line, thoughts: Line, desk: std.sync.Channel<Late>, scripts: std.sync.Channel<Late>, answers: std.sync.Mutex<Vec<Answer>>, waker: std.sys.Waker }
+
+@derive(Copy, Eq)
+enum State { Free, Reading, Busy, Writing, Closing, Listening }
+
+/// `until` is when the state ends by itself, in milliseconds, and `since` when the last request
+/// began or was answered. A stranger is whoever has not shown yet who they are: `known` says that they have, with an answer to a question that only such people get. `from` is the address
+/// of the other end, 0 if that says nothing, and `headed` that the head of a stranger's request is there. `want` is how many bytes there must be before reading makes sense again.
+struct Conn { fd: i32, gen: u32, front: bool, state: State, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, want: u64, until: u64, since: u64, close: bool, told: bool, known: bool, headed: bool, from: u32, watched: u8, ear: Option<Listener> }
+
+const IDLE: u64 = 120_000
+const ARRIVE: u64 = 15_000
+/// In this time a stranger has to say who they are: the head of a request, with a token, from the moment on that the connection is there or was answered last.
+const SHOW: u64 = 5_000
+/// Of all connections, the part that strangers from one address may have. One more, and the oldest of them goes.
+const ONE_ADDRESS: u64 = 8
+const SEND: u64 = 60_000
+const LINGER: u64 = 2_000
+/// A question ends by itself long before this.
+const THINK: u64 = 180_000
+const READ_AT_ONCE: u64 = 16384
+/// Connections that wait to be taken. With no room for one more the system drops it without a word, and whoever asked tries again after a second. Many more would only stand in line: a stranger opens some 11,000 in a second here, and everybody waits behind them. The system has a limit of its own (somaxconn).
+const BACKLOG: i32 = 2048
+
+const DOORS: u64 = 1 << 40
+const WAKE: u64 = 1 << 41
+const SIGNALS: u64 = 1 << 42
+
+fn again(e: std.sys.IoError) -> bool { match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EINTR, _ => false } }
+
+fn millis() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Listen at an IPv4 address of this machine.
+pub fn Door.open(address: std.sys.Ipv4Addr, port: u16, front: bool) -> Door needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(address, port), std.sys.ListenOptions { backlog: BACKLOG })?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) { let _ = try std.sys.Net.close(move fd); fail e }
+    Door { fd: std.os.into_raw(move fd), front, path: "" }
+}
+
+/// Listen at a file, for the tailnet's proxy. Only its owner and root can open it, and the system says who did. What a server before this
+/// one left there is replaced; a server that is still running is not.
+/// Without `front` it is for everybody on this machine, and only tokens count there as at every other door.
+pub fn Door.open_file(path: str, front: bool) -> Door needs { std.sys.Fs, std.sys.Net, std.sys.Unix, Sys } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path) ?? false {
+        if (try std.sys.Unix.connect(path)) is .Ok(c) { let _ = try std.sys.Net.close(move c); fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+        std.sys.Fs.remove(path)?
+    }
+    // From its first moment on nobody else can open it.
+    let before = Sys.umask(if front { 0o177 } else { 0o111 })
+    let made = try std.sys.Unix.listen(path, BACKLOG)
+    let _ = Sys.umask(before)
+    let fd = match move made { .Ok(x) => move x, .Err(e) => { fail e } }
+    let r = try std.sys.Net.set_nonblocking(fd, true)
+    if r is .Err(e) { let _ = try std.sys.Net.close(move fd); fail e }
+    Door { fd: std.os.into_raw(move fd), front, path: path.clone() }
+}
+
+/// A new connection, and whose process opened it if that counts.
+fn Door.take(d: Door) -> Option<(i32, u32)> needs { std.sys.Net, std.sys.Fs, std.sys.Unix, Sys } {
+    let l = std.os.from_raw(d.fd)
+    if d.path.is_empty() {
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        let .Ok(s) = move got else { return .None }
+        let fd = std.os.into_raw(move s)
+        return .Some((fd, if d.front { opener(fd) } else { NOBODY }))
+    }
+    let got = try std.sys.Unix.accept(l)
+    let _ = std.os.into_raw(move l)
+    let .Ok(s) = move got else { return .None }
+    let who = NOBODY
+    if (try std.sys.Unix.peer(s)) is .Ok(p) { who = p.uid() }
+    if (try std.sys.Net.set_nonblocking(s, true)).is_err() { let _ = try std.sys.Net.close(move s); return .None }
+    .Some((std.os.into_raw(move s), who))
+}
+pub fn Door.port(d: Door) -> u16 needs { std.sys.Net } { let f = std.os.from_raw(d.fd); let p = std.sys.Net.local_port(f) ?? 0; let _ = std.os.into_raw(move f); p }
+
+fn close_raw(fd: i32) needs { std.sys.Net } { let _ = try std.sys.Net.close(move std.os.from_raw(fd)) }
+
+struct Front { conns: Vec<Conn>, free: Vec<u32>, open: u64, poll: std.sys.Poller, stopping: bool, near: Near, told: u64, checked: u64 }
+
+/// Serve until a signal to end comes, then let what is under way finish. `desk` are the words that start the desk. `trusted` are the users whose processes may use the front door.
+pub fn run(h: Hall, doors: [Door], trusted: Vec<u32>, desk: Vec<str>, signals: std.sys.SignalWatcher, reload: std.sync.WaitFlag, move near: Near) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Unix, Sys } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.Token { raw: WAKE })?
+    let post = Post { jobs: std.sync.Channel.new<Job>(4096), searches: Line.new(h.limits.waiting), thoughts: Line.new(h.limits.waiting), desk: std.sync.Channel.new<Late>(1024), scripts: std.sync.Channel.new<Late>(h.limits.waiting), answers: std.sync.Mutex.new<Vec<Answer>>([]), waker: move waker }
+    let f = Front { conns: [], free: [], open: 0, poll: move poll, stopping: false, near: move near, told: 0, checked: 0 }
+    let r: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let lanes: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..h.limits.quick { lanes.push_linear(fork { quick_lane(h, post) }) }
+        for _ in 0..h.limits.slow { lanes.push_linear(fork { dear_lane(h, post, post.searches) }) }
+        for _ in 0..SPARE { lanes.push_linear(fork { spare_lane(h, post, post.searches) }) }
+        for _ in 0..h.limits.long { lanes.push_linear(fork { dear_lane(h, post, post.thoughts) }) }
+        lanes.push_linear(fork { desk_lane(h, post, desk) })
+        if h.limits.scripts > 0 { lanes.push_linear(fork { script_lane(h, post) }) }
+        // After the others have begun, who would inherit it.
+        if h.limits.first { let k = go_first(); if k < 2 { std.sys.Stdio.eprintln(if k == 1 { "gbd: lookups go before the usual work of this machine, by nice -20: its kernel has no real-time priority for services" } else { "gbd: this server may not go before others. Its unit needs LimitRTPRIO=10 and LimitNICE=-20" }) } }
+        r = try f.loop_(h, doors, trusted, post, signals, reload)
+        post.jobs.close()
+        post.searches.close()
+        post.thoughts.close()
+        post.desk.close()
+        post.scripts.close()
+        for t in move lanes { t.join_ok() }
+    }
+    for c in f.conns { if !(c.state is .Free) { close_raw(c.fd) } }
+    for d in doors { close_raw(d.fd); if !d.path.is_empty() { let _ = try std.sys.Fs.remove(d.path) } }
+    let Post { jobs, searches, thoughts, desk: other, scripts, answers, waker: w } = move post
+    jobs.close_drain { move j => { let _ = j } }
+    for l in searches.drop() { h.give_up(l.d) }
+    for l in thoughts.drop() { h.give_up(l.d) }
+    other.close_drain { move l => h.give_up(l.d) }
+    scripts.close_drain { move l => h.give_up(l.d) }
+    let _ = std.sync.Mutex.into_inner(move answers)
+    w.release()
+    let Front { poll: p, .. } = move f
+    let _ = try std.sys.Poll.close(mut p)
+    r?
+}
+
+fn Post.send(p: Post, slot: u32, gen: u32, close: bool, head: Way, r: Reply) { p.send_to(slot, gen, close, head, r.known, r) }
+/// Packed, if that is asked for and worth it. The memory of long answers is the thread's own, and nobody waits for it.
+fn Reply.put(r: Reply, close: bool, head: Way, mut b: std.bytes.Bytes) {
+    let .Some((z, how)) = packed(r.body, head) else { r.write(close, head.head, mut b); return }
+    let c = Reply { status: r.status, kind: r.kind.clone(), body: move z, fields: r.fields.clone(), known: r.known }
+    c.fields.push(("Content-Encoding", how))
+    c.fields.push(("Vary", "Accept-Encoding"))
+    c.write(close, false, mut b)
+}
+fn Reply.wire(r: Reply, close: bool, head: Way) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(r.body.len() + 512)
+    // The one way out for every answer, whoever made it: nothing that acts or hides gets past here.
+    match plain.clean(r.body, r.kind == JSON) { .Some(x) => { let c = r.clone(); c.body = move x; c.put(close, head, mut b) }, .None => r.put(close, head, mut b) }
+    b
+}
+fn Post.send_to(p: Post, slot: u32, gen: u32, close: bool, head: Way, known: bool, r: Reply) {
+    let a = Answer { slot, gen, close, known, bytes: r.wire(close, head) }
+    p.answers.with { mut v => { v.push(a.clone()); } }
+    p.waker.wake()
+}
+
+/// How often a lane without work looks whether the programs changed.
+const LOOK: u64 = 5_000_000_000
+
+fn quick_lane(h: Hall, p: Post) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, Sys } {
+    if h.limits.first { let _ = go_first() }
+    let w = Worker.new(["worker"])
+    w.idle(h)
+    loop {
+        match p.jobs.recv_timeout(LOOK) {
+            .Ok(j) => {
+                let Job { slot, gen, front, close, head, r } = move j
+                let now = std.sys.Clock.wall().ns / 1_000_000_000
+                match h.take(r, front, now, mut w) {
+                    .Done(x) => p.send(slot, gen, close, head, x)
+                    .Search(d) => {
+                        let l = Late { slot, gen, close, head, d: move d }
+                        let sent = match l.d.lane { .Desk => p.desk.try_send(move l), .Script => p.scripts.try_send(move l), _ => { let ok = if l.d.lane == .Long { p.thoughts.put(l) } else { p.searches.put(l) }; if !ok { let x = h.busy(l.d); p.send_to(slot, gen, close, head, true, x) }; continue } }
+                        match move sent {
+                            .Ok(_) => {}
+                            .Err(e) => match move e { .Full { item } | .Closed { item } => { let x = h.busy(item.d); p.send_to(slot, gen, close, head, true, x) } }
+                        }
+                    }
+                }
+            }
+            .Err(e) => if e is .Timeout { w.idle(h) } else { break }
+        }
+    }
+    w.close()
+}
+
+fn one_dear(h: Hall, p: Post, line: Line, l: Late, n: u64, mut w: Worker) needs { std.sys.Process, std.sys.Stdio } {
+    let x = if l.d.lane == .Long { h.think(l.d, mut w) } else { h.search(l.d, mut w) }
+    line.done(n, l.d.login, l.d.who)
+    p.send_to(l.slot, l.gen, l.close, l.head, true, x)
+}
+
+fn dear_lane(h: Hall, p: Post, line: Line) needs { std.sys.Process, std.sys.Stdio } {
+    let w = Worker.new(["worker", "dear"])
+    w.idle(h)
+    loop {
+        match line.bell.recv_timeout(LOOK) {
+            .Ok(_) => { if line.take(false) is .Some(x) { one_dear(h, p, line, x.0, x.1, mut w) } }
+            .Err(e) => if e is .Timeout { w.idle(h) } else { break }
+        }
+    }
+    w.close()
+}
+
+/// For somebody who would wait behind a long question of another person.
+fn spare_lane(h: Hall, p: Post, line: Line) needs { std.sys.Process, std.sys.Stdio } {
+    let w = Worker.new(["worker", "dear"])
+    let last = std.perf.now_ns()
+    loop {
+        let _ = line.end.wait_timeout(if line.is_quiet() { 500_000_000 } else { 100_000_000 })
+        if !line.open.load(.Acquire) { break }
+        if line.take(true) is .Some(x) { one_dear(h, p, line, x.0, x.1, mut w); last = std.perf.now_ns() }
+        else if !(w.child is .None) && std.perf.now_ns() - last > 60_000_000_000 { w.stop() }
+    }
+    w.close()
+}
+
+/// One script after another. Between two of them there is no process at all.
+fn script_lane(h: Hall, p: Post) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, Sys } {
+    let w = Worker.of_cage(h.limits.script_seconds)
+    loop { match p.scripts.recv_timeout(LOOK) { .Ok(l) => { let x = h.script(l.d, mut w); p.send_to(l.slot, l.gen, l.close, l.head, true, x) }, .Err(e) => if !(e is .Timeout) { break } } }
+    w.close()
+}
+
+/// How long after a failure the desk is opened again, when nobody asks for it.
+const AGAIN: u64 = 60_000_000_000
+
+/// The one that writes. `args` are the words that make a process the desk.
+fn desk_lane(h: Hall, p: Post, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, Sys } {
+    let w = Worker.of_desk(args)
+    let seen: u64 = 0
+    let born: u64 = 0
+    // When it last failed.
+    let failed: u64 = 0
+    // When it was last let do what it had left. It waits for a moment without questions, but not for ever.
+    let judged: u64 = 0
+    loop {
+        // A new program has to be greeted, by a new process every one.
+        let g = h.enter()
+        let number = std.sync.Shared.with(g, { x => x.number })
+        leave(move g)
+        if failed != 0 && std.perf.now_ns() - failed > AGAIN { w.stop() }
+        if number != seen || w.child is .None || w.born != born {
+            failed = if w.open_desk(h) { 0 } else { std.perf.now_ns() }
+            seen = number
+            born = w.born
+        }
+        // At the start questions wait for the names.
+        match p.desk.recv_timeout(if h.now_known().1 <= 1 || number == 0 { 20_000_000 } else { 500_000_000 }) {
+            .Ok(l) => { let x = h.search(l.d, mut w); p.send_to(l.slot, l.gen, l.close, l.head, true, x); let _ = h.lay_names(); if std.perf.now_ns() - judged < 10_000_000_000 { continue } }
+            .Err(e) => if !(e is .Timeout) { break }
+        }
+        let _ = h.lay_names()
+        if h.is_left_to_judge() { w.let_judge(h); judged = std.perf.now_ns() }
+    }
+    w.close()
+}
+
+fn Front.watch(mut f: Front, k: u32, reads: bool, writes: bool) needs { std.sys.Poll } {
+    let how = (if reads { 1u8 } else { 0 }) | (if writes { 2u8 } else { 0 })
+    if f.conns[k].watched == how { return }
+    f.conns[k].watched = how
+    let i = std.sys.Interest.empty()
+    if reads { i = i.with(.Readable) }
+    if writes { i = i.with(.Writable) }
+    let c = f.conns[k].fd
+    let token = std.sys.Token { raw: (f.conns[k].gen.to_u64() << 20) | k.to_u64() }
+    let _ = try std.sys.Poll.modify(mut f.poll, c, token, i)
+}
+
+fn Front.drop_conn(mut f: Front, h: Hall, k: u32) needs { std.sys.Net, std.sys.Poll } {
+    if f.conns[k].state is .Free { return }
+    let _ = try std.sys.Poll.deregister(mut f.poll, f.conns[k].fd)
+    close_raw(f.conns[k].fd)
+    let ear = std.mem.take(mut f.conns[k].ear)
+    f.conns[k].state = .Free
+    f.conns[k].gen = (f.conns[k].gen + 1) & 0xffff
+    f.conns[k].rx = std.bytes.Bytes.new()
+    f.conns[k].tx = std.bytes.Bytes.new()
+    f.free.push(k)
+    f.open -= 1
+    h.connections.store(f.open, .Relaxed)
+    // Only now that it is gone: telling the others can end one of them in turn.
+    if move ear is .Some(l) { let gone = h.news.with { mut n => n.left(l.who) }; if gone { f.tell_here(h, l.who, "{\"who\":${quoted_json(l.who)},\"gone\":true}") } }
+}
+
+fn Front.loop_(mut f: Front, h: Hall, doors: [Door], trusted: Vec<u32>, p: Post, signals: std.sys.SignalWatcher, reload: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Signals, std.sys.Unix, Sys, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    for i in 0..doors.len() { std.sys.Poll.register(mut f.poll, doors[i].fd, std.sys.Token { raw: DOORS + i }, std.sys.Interest.of(.Readable))? }
+    if std.sys.Signals.poll_fd(signals) is .Some(s) { std.sys.Poll.register(mut f.poll, s.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = []
+    let end = std.u64.MAX
+    let last = millis()
+    loop {
+        let waited = try std.sys.Poll.wait(mut f.poll, mut events, .Some(250_000_000))
+        if waited is .Err(e) { if !again(e) { fail e.clone() }; events.clear() }
+        for i in 0..events.len() {
+            let e = events[i]
+            let t = e.token.raw
+            if t == WAKE { continue }
+            if t == SIGNALS {
+                while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) {
+                    if s is .Hup { reload.notify_all(); continue }
+                    if !f.stopping { f.stopping = true; end = millis() + 20_000; for d in doors { let _ = try std.sys.Poll.deregister(mut f.poll, d.fd) } }
+                }
+                continue
+            }
+            if t >= DOORS { if !f.stopping { f.greet(h, doors[t - DOORS], trusted, p) }; continue }
+            let k = (t & 0xfffff).to_u32()
+            if k.to_u64() >= f.conns.len() || f.conns[k].gen.to_u64() != t >> 20 || f.conns[k].state is .Free { continue }
+            if e.readable || e.hangup || e.error { f.hear(h, k, p) }
+            if e.writable && f.conns[k].state is .Writing { f.speak(h, k, p) } else if e.writable && f.conns[k].state is .Listening { f.pour(h, k) }
+        }
+        // Answers that are ready.
+        let ready = p.answers.with { mut v => std.mem.take(mut v) }
+        for a in move ready {
+            let Answer { slot, gen, close, known, bytes } = move a
+            if f.conns[slot].gen != gen || !(f.conns[slot].state is .Busy) { continue }
+            if known { f.conns[slot].known = true }
+            f.say(h, slot, move bytes, close || f.stopping, p)
+        }
+        // What was written, for everybody who listens.
+        let newest = h.news.with { mut n => n.last }
+        if newest != f.told { f.told = newest; f.tell_all(h) }
+        let now = millis()
+        if now - last >= 200 || f.stopping {
+            last = now
+            for k in 0..f.conns.len() {
+                let c = f.conns[k].state
+                if c is .Free { continue }
+                if c is .Listening && !f.stopping { if now >= f.conns[k].until { f.stay_alive(h, k.to_u32(), now) }; continue }
+                if now >= f.conns[k].until || (f.stopping && c is .Reading | .Listening) { f.drop_conn(h, k.to_u32()) }
+            }
+        }
+        if f.stopping && (f.open == 0 || now >= end) { return }
+    }
+}
+
+/// Close a connection on which nothing is asked: that of a stranger, the oldest first, and only if there is none that of somebody known who has been silent for the longest. With
+/// `from` only a stranger's from this address. False if there is none.
+/// Whoever has already sent what they have to say is not closed for being silent: when the server is behind with reading, that is its own fault. So a stranger is read once more before.
+fn Front.make_room(mut f: Front, h: Hall, from: u32, p: Post) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, Sys } {
+    for _ in 0..f.conns.len() {
+        let best: Option<u64> = .None
+        for k in 0..f.conns.len() {
+            if !(f.conns[k].state is .Reading | .Closing) || (from != 0 && (f.conns[k].known || f.conns[k].from != from)) { continue }
+            if best is .Some(b) { if (f.conns[k].known && !f.conns[b].known) || (f.conns[k].known == f.conns[b].known && f.conns[b].since <= f.conns[k].since) { continue } }
+            best = .Some(k)
+        }
+        let .Some(k) = best else { return false }
+        if !f.conns[k].known {
+            let open = f.open
+            f.hear(h, k.to_u32(), p)
+            if f.open < open { return true }
+            // A whole question was there. Its answer says soon who that is, and 401 ends the connection.
+            if f.conns[k].state is .Busy { if from != 0 { return true }; continue }
+            if !(f.conns[k].state is .Reading | .Closing) { continue }
+        }
+        f.drop_conn(h, k.to_u32())
+        return true
+    }
+    false
+}
+
+/// Take new connections.
+fn Front.greet(mut f: Front, h: Hall, d: Door, trusted: Vec<u32>, p: Post) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Unix, Sys, std.tasks.Tasks, std.sys.Clock } {
+    for _ in 0..64 {
+        let .Some(x) = d.take() else { return }
+        let fd = x.0
+        // Somebody else at the front door could say that they are anybody.
+        if d.front && !trusted.contains(x.1) { let _ = h.strangers.fetch_add(1, .Relaxed); close_raw(fd); continue }
+        // Nobody keeps others out by holding connections: strangers from one address have a part of them, and with no place left a stranger's makes room. Behind the tailnet's
+        // proxy all come from one place, so there only the second counts.
+        let from = if d.path.is_empty() && !d.front { address_of_peer(fd) } else { 0u32 }
+        if from != 0 {
+            let n: u64 = 0
+            // With a whole question they have done their part, and it is the server's turn. Whoever turns out to be nobody counts again.
+            for c in f.conns { if !(c.state is .Free | .Busy) && !c.known && c.from == from { n += 1 } }
+            if n >= std.num.max(h.limits.connections / ONE_ADDRESS, 1) && !f.make_room(h, from, p) { close_raw(fd); continue }
+        }
+        if f.open >= h.limits.connections && !f.make_room(h, 0, p) { close_raw(fd); continue }
+        let k: u32 = 0
+        if (try f.free.pop()) is .Ok(x) { k = x } else { k = f.conns.len().to_u32(); f.conns.push(Conn { fd: -1, gen: 0, front: false, state: .Free, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, want: 1, until: 0, since: 0, close: false, told: false, known: false, headed: false, from: 0, watched: 1, ear: .None }) }
+        let gen = f.conns[k].gen
+        if (try std.sys.Poll.register(mut f.poll, fd, std.sys.Token { raw: (gen.to_u64() << 20) | k.to_u64() }, std.sys.Interest.of(.Readable))).is_err() { close_raw(fd); f.free.push(k); continue }
+        f.conns[k] = Conn { fd, gen, front: d.front, state: .Reading, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, want: 1, until: millis() + SHOW, since: millis(), close: false, told: false, known: false, headed: false, from, watched: 1, ear: .None }
+        f.open += 1
+        h.connections.store(f.open, .Relaxed)
+    }
+}
+
+/// Something came, or the other end is gone.
+fn Front.hear(mut f: Front, h: Hall, k: u32, p: Post) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, Sys } {
+    // While a question is answered nothing is read: what the other end sends waits where it is.
+    if f.conns[k].state is .Busy | .Writing { return }
+    let s = std.os.from_raw(f.conns[k].fd)
+    let got = if f.conns[k].state is .Closing | .Listening { let sink = std.bytes.Bytes.new(); try std.sys.Net.recv_upto(s, mut sink, READ_AT_ONCE) } else { try std.sys.Net.recv_upto(s, mut f.conns[k].rx, READ_AT_ONCE) }
+    let _ = std.os.into_raw(move s)
+    match got {
+        .Err(e) => if !again(e) { f.drop_conn(h, k) }
+        .Ok(n) => {
+            if n == 0 { f.drop_conn(h, k); return }
+            if f.conns[k].state is .Closing | .Listening { return }
+            // A request has a time to arrive in, from its first byte on.
+            // For a stranger it has begun already, and does not begin anew.
+            if f.conns[k].rx.len() == n && f.conns[k].known { f.conns[k].until = millis() + ARRIVE; f.conns[k].since = millis() }
+            f.think(h, k, p)
+        }
+    }
+}
+
+/// A stranger who has sent a whole head gets the usual time for the rest of the request, once.
+fn Front.head_is_there(mut f: Front, k: u32) {
+    if f.conns[k].known || f.conns[k].headed { return }
+    let d = f.conns[k].rx.view_of()
+    let whole = false
+    for i in 3..std.num.max(std.num.min(d.len(), MOST_HEAD + 4), 3) { if d[i] == '\n' && d[i - 1] == '\r' && d[i - 2] == '\n' { whole = true; break } }
+    if whole { f.conns[k].headed = true; f.conns[k].until = millis() + ARRIVE }
+}
+
+/// Read a request, if a whole one is there, and pass it on.
+fn Front.think(mut f: Front, h: Hall, k: u32, p: Post) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, Sys } {
+    if f.conns[k].rx.len() < f.conns[k].want { return }
+    match read_request(f.conns[k].rx) {
+        .More(n) => { f.conns[k].want = n; f.head_is_there(k) }
+        .Continue(n) => {
+            f.conns[k].want = n
+            f.head_is_there(k)
+            if !f.conns[k].told {
+                f.conns[k].told = true
+                let s = std.os.from_raw(f.conns[k].fd)
+                let _ = try std.sys.Net.send(s, b"HTTP/1.1 100 Continue\r\n\r\n")
+                let _ = std.os.into_raw(move s)
+            }
+        }
+        .Bad(status, why) => {
+            let b = std.bytes.Bytes.new()
+            Reply.wrong(status, why).write(true, false, mut b)
+            h.count(status)
+            f.say(h, k, move b, true, p)
+        }
+        .Whole(r, used) => {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(f.conns[k].rx.view_of()[used..])
+            f.conns[k].rx = move rest
+            f.conns[k].want = 1
+            f.conns[k].told = false
+            f.conns[k].headed = false
+            if r.path == "/v1/news" && !f.stopping { f.listen(h, k, r, p); return }
+            if r.path == "/v1/here" {
+                let w = h.went(r, f.conns[k].front, std.sys.Clock.wall().ns / 1_000_000_000)
+                h.count(w.reply.status)
+                if w.reply.known { f.conns[k].known = true }
+                if !w.told.is_empty() { f.tell_here(h, w.who, w.told) }
+                f.say(h, k, w.reply.wire(r.close, way_of(r)), r.close, p)
+                return
+            }
+            // Only when nothing stands behind it, so that nobody keeps the thread by sending a thousand at once.
+            if f.conns[k].rx.is_empty() && !f.stopping {
+                if h.at_once(r, f.conns[k].front, mut f.near) is .Some(x) {
+                    f.conns[k].known = true
+                    f.say(h, k, x.wire(r.close, way_of(r)), r.close, p)
+                    return
+                }
+            }
+            f.conns[k].state = .Busy
+            f.conns[k].until = millis() + THINK
+            f.watch(k, false, false)
+            let close = r.close
+            let head = way_of(r)
+            let j = Job { slot: k, gen: f.conns[k].gen, front: f.conns[k].front, close, head, r: move r }
+            if p.jobs.try_send(move j) is .Err(_) {
+                let b = std.bytes.Bytes.new()
+                Reply.wrong(503, "too many questions at once. Ask again in a moment").write(true, head.head, mut b)
+                f.say(h, k, move b, true, p)
+            }
+        }
+    }
+}
+
+/// Begin to send an answer.
+fn Front.say(mut f: Front, h: Hall, k: u32, move b: std.bytes.Bytes, close: bool, p: Post) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, Sys } {
+    f.conns[k].tx = move b
+    f.conns[k].sent = 0
+    f.conns[k].close = close
+    f.conns[k].state = .Writing
+    f.conns[k].until = millis() + SEND
+    f.speak(h, k, p)
+}
+
+fn Front.speak(mut f: Front, h: Hall, k: u32, p: Post) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, Sys } {
+    let s = std.os.from_raw(f.conns[k].fd)
+    let broken = false
+    let full = false
+    while f.conns[k].sent < f.conns[k].tx.len() {
+        let sent = try std.sys.Net.send_from(s, f.conns[k].tx, f.conns[k].sent)
+        match sent {
+            .Ok(n) => { f.conns[k].sent += n }
+            .Err(e) => { if e.kind is .WouldBlock { full = true } else if !again(e) { broken = true }; if full || broken { break } }
+        }
+    }
+    if !full && !broken && f.conns[k].close { let _ = try std.sys.Net.shutdown_write(s) }
+    let _ = std.os.into_raw(move s)
+    if broken { f.drop_conn(h, k); return }
+    if full { f.watch(k, false, true); return }
+    f.conns[k].tx = std.bytes.Bytes.new()
+    if f.conns[k].close {
+        // What the other end still sends is read and forgotten for a moment, or it might lose the answer.
+        f.conns[k].state = .Closing
+        f.conns[k].until = millis() + LINGER
+        f.watch(k, true, false)
+        return
+    }
+    f.conns[k].state = .Reading
+    f.conns[k].since = millis()
+    f.conns[k].until = millis() + (if !f.conns[k].known { SHOW } else if f.conns[k].rx.is_empty() { IDLE } else { ARRIVE })
+    f.watch(k, true, false)
+    // The next request may be here already.
+    if !f.conns[k].rx.is_empty() { f.think(h, k, p) }
+}
+
+/// Somebody wants to hear of changes from now on.
+fn Front.listen(mut f: Front, h: Hall, k: u32, r: Request, p: Post) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Sys } {
+    let open: u64 = 0
+    let of: Map<str, u64> = Map.new()
+    for c in f.conns { if c.ear is .Some(l) { open += 1; of.insert(l.login.clone(), (of.lookup(l.login) ?? 0) + 1) } }
+    let got = h.listen(r, f.conns[k].front, std.sys.Clock.wall().ns / 1_000_000_000, open, { who => of.lookup(who) ?? 0 })
+    match move got {
+        .Err(x) => { h.count(x.status); f.say(h, k, x.wire(true, Way {}), true, p) }
+        .Ok(x) => {
+            let (l, b) = move x
+            let who = l.who.clone()
+            let new_ = h.news.with { mut n => { let had = n.has(who); n.came(who); !had } }
+            f.conns[k].known = true
+            f.conns[k].state = .Listening
+            f.conns[k].until = millis() + LIFE
+            f.conns[k].tx = move b
+            f.conns[k].sent = 0
+            f.conns[k].rx = std.bytes.Bytes.new()
+            h.news.with { mut n => n.tell(mut l, mut f.conns[k].tx) }
+            f.conns[k].ear = .Some(move l)
+            h.count(200)
+            f.watch(k, true, false)
+            f.pour(h, k)
+            if new_ { f.tell_here(h, who, json_of([("who", who.clone()), ("program", ""), ("at", "")])) }
+        }
+    }
+}
+
+/// Send what a listener has not got yet, as far as the system takes it.
+fn Front.pour(mut f: Front, h: Hall, k: u32) needs { std.sys.Net, std.sys.Poll } {
+    if !(f.conns[k].state is .Listening) { return }
+    let s = std.os.from_raw(f.conns[k].fd)
+    let broken = false
+    let full = false
+    while f.conns[k].sent < f.conns[k].tx.len() && !broken && !full {
+        let r = try std.sys.Net.send_from(s, f.conns[k].tx, f.conns[k].sent)
+        match r { .Ok(n) => { f.conns[k].sent += n }, .Err(e) => { if e.kind is .WouldBlock { full = true } else if !again(e) { broken = true } } }
+    }
+    let _ = std.os.into_raw(move s)
+    if f.conns[k].sent == f.conns[k].tx.len() { f.conns[k].tx = std.bytes.Bytes.new(); f.conns[k].sent = 0 }
+    // Who does not read is not waited for.
+    if broken || f.conns[k].tx.len() - f.conns[k].sent > BEHIND { f.drop_conn(h, k); return }
+    f.watch(k, true, full)
+}
+
+/// Everybody hears of changes.
+fn Front.tell_all(mut f: Front, h: Hall) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..f.conns.len() {
+        if !(f.conns[k].state is .Listening) { continue }
+        let .Some(l) = std.mem.take(mut f.conns[k].ear) else { continue }
+        h.news.with { mut n => n.tell(mut l, mut f.conns[k].tx) }
+        f.conns[k].ear = .Some(move l)
+        f.pour(h, k.to_u32())
+    }
+}
+/// Everybody else hears where `who` is.
+fn Front.tell_here(mut f: Front, h: Hall, who: str, data: str) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..f.conns.len() {
+        if !(f.conns[k].state is .Listening) || (f.conns[k].ear is .Some(l) && l.who == who) { continue }
+        put_event(mut f.conns[k].tx, 0, "here", data)
+        f.pour(h, k.to_u32())
+    }
+}
+/// A sign of life, and once more whether they may still ask.
+fn Front.stay_alive(mut f: Front, h: Hall, k: u32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000
+    let ok = if f.conns[k].ear is .Some(l) { h.access.with { mut a => a.still(l.login, l.token, wall) } } else { false }
+    if !ok { f.drop_conn(h, k); return }
+    f.conns[k].until = now + LIFE
+    f.conns[k].tx.push_str(": here\n\n")
+    f.pour(h, k)
+}

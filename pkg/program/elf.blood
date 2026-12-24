@@ -1,0 +1,617 @@
+namespace program
+
+// An ELF file as an Image: what is where in memory, as Ghidra's loader lays it out. Everything else asks the Image and does not know the
+// format. The bytes that go with it are the file's after `Image.relocate`, which does what the loader of the system does; a PE file at its
+// own address needs nothing.
+
+/// Where Ghidra puts a program that is made for address 0.
+priv const BASE_64: u64 = 0x100000
+priv const BASE_32: u64 = 0x10000
+/// The part of the PE flags for memory that can be read.
+priv const READABLE: u32 = 0x40000000
+
+/// Ghidra's language and compiler for a machine, or "" for one that has not been tried.
+priv fn language_of(f: elf.File) -> str {
+    if f.machine == elf.AARCH64 && f.wide { return if f.big { "AARCH64:BE:64:v8A:default" } else { "AARCH64:LE:64:v8A:default" } }
+    if f.big { return "" }
+    if f.machine == elf.X86_64 && f.wide { return LINUX.clone() }
+    if f.machine == elf.I386 && !f.wide { return "x86:LE:32:default:gcc" }
+    if f.machine == elf.ARM && !f.wide { return "ARM:LE:32:v8:default" }
+    ""
+}
+
+pub const LINUX: str = "x86:LE:64:default:gcc"
+
+fn Image.parse_elf(d: [u8]) -> Image fails { pe.Bad } {
+    let f = elf.File.parse(d) catch { elf.Bad { why } => { fail pe.Bad { why: why.clone() } } }
+    let language = language_of(f)
+    if language.is_empty() { fail pe.Bad { why: "an ELF file for machine ${f.machine}, which is not supported" } }
+    if f.kind == elf.OBJECT { fail pe.Bad { why: "an object file that is not linked" } }
+    let low = f.lowest()
+    let end: u64 = 0
+    for g in f.segments {
+        if g.kind != elf.LOAD { continue }
+        // Each by itself, so that no sum of them goes over.
+        if g.size > 0xf000_0000 || g.address - low > 0xf000_0000 { end = std.u64.MAX; break }
+        end = std.num.max(end, g.address - low + g.size)
+    }
+    if end == 0 || end > 0xf000_0000 { fail pe.Bad { why: "an ELF file without memory, or with more than 4 GB" } }
+    // Everything adds 32-bit numbers to it.
+    if low > 0xffff_fff0_0000_0000 { fail pe.Bad { why: "the program is at the end of memory" } }
+    let base = if low == 0 && f.kind == elf.SHARED { if f.wide { BASE_64 } else { BASE_32 } } else { low }
+    let m = Image { format: .Elf, language: move language, base, low: 64, sections: [], dirs: [Dir {}; 16] }
+    m.x86 = m.language.starts_with("x86")
+    m.entry = if f.entry == 0 { 0 } else { f.entry.wrapping_sub(low).to_u32() }
+    place_sections(f, d, low, mut m.sections)
+    for s in m.sections { m.end = std.num.max(m.end, s.rva + s.size) }
+    m.is_sound(d)?
+    let bare = f.sections.is_empty()
+    m.elf = .Some(move f)
+    if bare { m.mark_code(d) }
+    m.find_outside(d)
+    move m
+}
+
+/// The address that the file means by `address`, from the start of the program.
+@inline
+pub fn Image.rva_of(m: Image, address: u64) -> u32 { if m.elf is .Some(f) { address.wrapping_sub(f.lowest()).to_u32() } else { address.wrapping_sub(m.base).to_u32() } }
+
+/// Every stretch of memory: the sections, and what of the segments is in no section. Without sections, the segments.
+/// Cut where the memory is that the loader makes constant when it is done.
+priv fn place_sections(f: elf.File, d: [u8], low: u64, mut out: Vec<Section>) {
+    let all: Vec<Section> = []
+    for s in f.sections {
+        // The template for each thread's variables that are 0 takes no memory.
+        if s.flags & elf.S_ALLOC == 0 || s.size == 0 || s.flags & elf.S_TLS != 0 && s.kind == elf.NOBITS { continue }
+        let name = f.name_of(d, s)
+        let flags = READABLE | (if s.flags & elf.S_EXECUTE != 0 { EXECUTE } else { 0 }) | (if s.flags & elf.S_WRITE != 0 && !name.starts_with(".got") { WRITE } else { 0 })
+        let stored = if s.kind == elf.NOBITS || s.at >= d.len() { 0 } else { std.num.min(s.size, d.len() - s.at) }
+        all.push(Section { name: move name, rva: (s.address - low).to_u32(), size: s.size.to_u32(), at: std.num.min(s.at, d.len()), stored: stored.to_u32(), flags })
+    }
+    all.sort_by { a, b => if a.rva != b.rva { a.rva.cmp(b.rva) } else { a.size.cmp(b.size) } }
+    let k: u64 = 0
+    for g in f.segments {
+        if g.kind != elf.LOAD || g.size == 0 { continue }
+        let from = (g.address - low).to_u32()
+        let end = from + g.size.to_u32()
+        let have = if g.at >= d.len() { 0 } else { std.num.min(std.num.min(g.stored, g.size), d.len() - g.at).to_u32() }
+        let flags = READABLE | (if g.flags & elf.EXECUTE != 0 { EXECUTE } else { 0 }) | (if g.flags & elf.WRITE != 0 { WRITE } else { 0 })
+        let at = from
+        loop {
+            while k < all.len() && all[k].rva < at { k += 1 }
+            let next = if k < all.len() && all[k].rva < end { all[k].rva } else { end }
+            if next > at {
+                let skip = at - from
+                // A gap has no code, whatever else the segment has.
+                let gap = if f.sections.is_empty() { flags } else { flags & ~EXECUTE }
+                out.push(Section { name: "segment", rva: at, size: next - at, at: std.num.min(g.at, d.len()) + skip.to_u64(), stored: if have > skip { std.num.min(have - skip, next - at) } else { 0 }, flags: gap })
+            }
+            if next == end { break }
+            out.push(all[k].clone())
+            at = all[k].rva + all[k].size
+            k += 1
+        }
+    }
+    out.sort_by { a, b => a.rva.cmp(b.rva) }
+    for g in f.segments {
+        if g.kind != elf.RELRO || g.size == 0 || g.address < low { continue }
+        let from = (g.address - low).to_u32()
+        let end = from.wrapping_add(g.size.to_u32())
+        let i: u64 = 0
+        while i < out.len() {
+            let s = out[i].clone()
+            i += 1
+            if s.flags & WRITE == 0 || s.rva >= end || s.rva + s.size <= from { continue }
+            // What lies in front, what is constant, what lies behind.
+            let a = std.num.max(s.rva, from)
+            let b = std.num.min(s.rva + s.size, end)
+            let parts: Vec<(u32, u32, u32)> = [(s.rva, a, s.flags), (a, b, s.flags & ~WRITE), (b, s.rva + s.size, s.flags)]
+            let _ = try out.remove(i - 1)
+            i -= 1
+            for (x, y, flags) in parts {
+                if x >= y { continue }
+                let skip = x - s.rva
+                let _ = try out.insert(i, Section { name: s.name.clone(), rva: x, size: y - x, at: s.at + skip.to_u64(), stored: if s.stored > skip { std.num.min(s.stored - skip, y - x) } else { 0 }, flags })
+                i += 1
+            }
+        }
+    }
+}
+
+/// Where the made-up addresses start, and how far apart they are.
+priv const PAGE: u32 = 0x1000
+
+priv fn Image.find_outside(mut m: Image, d: [u8]) {
+    let .Some(f) = m.elf else { return }
+    let t = f.dynamic_symbols(d)
+    let seen: Set<str> = Set.new()
+    let at = (m.end + PAGE - 1) & ~(PAGE - 1)
+    let step = f.step().to_u32()
+    let found: Vec<Outside> = []
+    let room = most_text(d)
+    for i in 1..std.num.min(t.count, 1 << 24) {
+        let s = f.symbol(d, t, i)
+        if s.section != 0 || s.kind == elf.FILE || s.kind == elf.TLS_SYMBOL { continue }
+        let name = elf.text(d, s.name)
+        if name.len() > room { break }
+        room -= name.len()
+        if name.is_empty() || !seen.insert(move name) { continue }
+        let size = if s.kind == elf.OBJECT_SYMBOL && s.size > 0 && s.size < 0x1000000 { (s.size.to_u32() + step - 1) & ~(step - 1) } else { step }
+        // The last addresses that 32 bits have are left alone.
+        if at > 0xf800_0000 { break }
+        found.push(Outside { rva: at, symbol: i.to_u32() })
+        at += size
+    }
+    if found.is_empty() { return }
+    // `sections` ends where the program does; this one is only in `end`.
+    m.end = at
+    m.outside = move found
+}
+
+/// Which of `outside` an address stands for, or `NONE`.
+pub fn Image.outside_at(m: Image, rva: u32) -> u32 { let lo: u64 = 0; let hi = m.outside.len(); while lo < hi { let mid = (lo + hi) / 2; if m.outside[mid].rva < rva { lo = mid + 1 } else { hi = mid } }; if lo < m.outside.len() && m.outside[lo].rva == rva { lo.to_u32() } else { NONE } }
+/// The name of something outside of the program.
+pub fn Image.outside_name(m: Image, d: [u8], i: u64) -> str {
+    let .Some(f) = m.elf else { return "" }
+    let s = f.symbol(d, f.dynamic_symbols(d), m.outside[i].symbol.to_u64())
+    elf.text(d, s.name)
+}
+
+/// Write into the bytes of the file what the loader writes before the program runs, for a program that is at `base`. Once only. Says how
+/// many places could not be filled in, because nothing here knows their kind, or because the file has no bytes there.
+pub fn Image.relocate(m: Image, mut d: [u8]) -> u64 {
+    let .Some(f) = m.elf else { return 0 }
+    let by = m.base.wrapping_sub(f.lowest())
+    let w = f.step()
+    let lost: u64 = 0
+    if by != 0 {
+        let places: Vec<u64> = []
+        f.relative(d, mut places)
+        // Places follow each other, so the segment of the last one is nearly always right.
+        let had: (u64, u64, u64) = (0, 0, 0)
+        for a in places {
+            if a < had.0 || had.1 < w || a - had.0 > had.1 - w { let .Some(p) = f.writable(a) else { lost += 1; continue }; had = (a, p.1, p.0); if p.1 < w { lost += 1; continue } }
+            let at = had.2 + (a - had.0)
+            if at + w > d.len() { lost += 1; continue }
+            let v = f.word(d, at).wrapping_add(by)
+            put(mut d, at, v, w, f.big)
+        }
+    }
+    let list: Vec<elf.Reloc> = []
+    f.relocations(d, mut list)
+    if list.is_empty() { return lost }
+    let k = elf.kinds(f.machine)
+    let t = f.dynamic_symbols(d)
+    // Of several symbols with one name the first has the address.
+    let names: Map<str, u32> = Map.new()
+    for o in m.outside { let s = f.symbol(d, t, o.symbol.to_u64()); names.insert(elf.text(d, s.name), o.rva) }
+    let room = most_text(d)
+    for r in list {
+        let .Some(p) = f.writable(r.address) else { lost += 1; continue }
+        if p.1 < w || p.0 + w > d.len() { lost += 1; continue }
+        let old = f.word(d, p.0)
+        let v = if r.kind == k.relative { (if r.given { r.addend } else { old }).wrapping_add(by) }
+            else if r.kind == k.absolute || r.kind == k.cell || r.kind == k.jump {
+                let s = f.symbol(d, t, r.symbol.to_u64())
+                let to = if r.symbol == 0 || r.symbol.to_u64() >= t.count { 0 } else if s.section != 0 { s.value.wrapping_add(by) } else { let name = if room > 0 { elf.text(d, s.name) } else { "" }; room = room.saturating_sub(name.len()); match names.lookup(name) { .Some(x) => m.base + x.to_u64(), .None => { lost += 1; continue } } }
+                // The cell of a jump holds the way to the linker until it is filled in.
+                to.wrapping_add(if r.given { r.addend } else if r.kind == k.absolute { old } else { 0 })
+            } else { lost += 1; continue }
+        put(mut d, p.0, v, w, f.big)
+    }
+    lost
+}
+@inline
+priv fn put(mut d: [u8], at: u64, v: u64, n: u64, big: bool) { for i in 0..n { d[at + (if big { n - 1 - i } else { i })] = (v >> (8 * i)).to_u8() } }
+
+@inline
+pub fn Image.is_x86(m: Image) -> bool { m.x86 }
+/// Instructions start at multiples of this.
+pub fn Image.unit(m: Image) -> u32 { if m.is_x86() { 1 } else if m.language.starts_with("ARM:") { 2 } else { 4 } }
+
+/// The functions with unwind data, by address. A part that lies elsewhere has a record of its own here, and nothing says whose it is.
+pub fn Image.elf_functions(m: Image, d: [u8], mut fs: Vec<Function>, mut pieces: Vec<Piece>) {
+    let _ = pieces.len()
+    let .Some(f) = m.elf else { return }
+    let frames: Vec<elf.Frame> = []
+    f.frames(d, mut frames)
+    fs.reserve(frames.len())
+    let end: u32 = 0
+    for x in frames {
+        let rva = m.rva_of(x.address)
+        if !m.is_code(rva) || rva < end || x.size > (m.end - rva).to_u64() { continue }
+        // Linkers for x86 write one record for all stubs together.
+        if m.x86 && is_stub_table(m.bytes(d, rva), x.size) { continue }
+        end = rva + x.size.to_u32()
+        fs.push(Function { rva, size: x.size.to_u32() })
+    }
+    // What has no unwind data, but a symbol that says how long it is: hand-written code, and code that a program makes for itself.
+    let more: Vec<Function> = []
+    for t in [f.symbols(), f.dynamic_symbols(d)] {
+        for i in 1..std.num.max(t.count, 1) {
+            let s = f.symbol(d, t, i)
+            if s.section == 0 || s.size == 0 || s.kind != elf.FUNCTION && s.kind != elf.IFUNC { continue }
+            let r = m.rva_of(s.value)
+            if m.is_code(r) && s.size <= (m.end - r).to_u64() { more.push(Function { rva: r, size: s.size.to_u32() }) }
+        }
+    }
+    if more.is_empty() { return }
+    // Several names at one place: the longest one.
+    more.sort_by { a, b => if a.rva != b.rva { a.rva.cmp(b.rva) } else { b.size.cmp(a.size) } }
+    let had = std.mem.take(mut fs)
+    fs.reserve(had.len() + more.len())
+    let k: u64 = 0
+    let last: u32 = 0
+    for x in more {
+        while k < had.len() && had[k].rva <= x.rva { last = std.num.max(last, had[k].rva + had[k].size); fs.push(had[k]); k += 1 }
+        if x.rva < last || k < had.len() && had[k].rva - x.rva < x.size { continue }
+        last = x.rva + x.size
+        fs.push(x)
+    }
+    while k < had.len() { fs.push(had[k]); k += 1 }
+}
+
+/// Other places where the file says that a function starts: symbols, and the functions that run when the program is loaded and unloaded.
+pub fn Image.starts(m: Image, d: [u8], mut out: Vec<u32>) {
+    let .Some(f) = m.elf else { return }
+    m.stubs(d, mut out)
+    for t in [f.symbols(), f.dynamic_symbols(d)] {
+        for i in 1..std.num.max(t.count, 1) {
+            let s = f.symbol(d, t, i)
+            if s.section == 0 || s.kind != elf.FUNCTION && s.kind != elf.IFUNC { continue }
+            let r = m.rva_of(s.value)
+            if m.is_code(r) { out.push(r) }
+        }
+    }
+    for (tag, size) in [(elf.INIT_ARRAY, elf.INIT_ARRAYSZ), (elf.FINI_ARRAY, elf.FINI_ARRAYSZ), (elf.PREINIT_ARRAY, elf.PREINIT_ARRAYSZ)] {
+        let b = f.bytes(d, f.tag(tag), f.tag(size))
+        // The bytes are as they are after `relocate`: addresses with the base.
+        if f.tag(tag) != 0 { for i in 0..b.len() / f.step() { let v = f.word(b, i * f.step()).wrapping_sub(m.base); if v < m.end.to_u64() && m.is_code(v.to_u32()) { out.push(v.to_u32()) } } }
+    }
+    for tag in [elf.INIT, elf.FINI] { if f.tag(tag) != 0 { let r = m.rva_of(f.tag(tag)); if m.is_code(r) { out.push(r) } } }
+}
+
+// ---- Names
+
+/// The cells that the loader fills with the address of something outside, by address, each with which of `outside` it is.
+fn Image.outside_cells(m: Image, d: [u8]) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = []
+    let .Some(f) = m.elf else { return v }
+    if m.outside.is_empty() { return v }
+    let t = f.dynamic_symbols(d)
+    let names: Map<str, u32> = Map.new()
+    for i in 0..m.outside.len() { let s = f.symbol(d, t, m.outside[i].symbol.to_u64()); names.insert(elf.text(d, s.name), i.to_u32()) }
+    let k = elf.kinds(f.machine)
+    let list: Vec<elf.Reloc> = []
+    f.relocations(d, mut list)
+    let room = most_text(d)
+    for r in list {
+        if r.kind != k.absolute && r.kind != k.cell && r.kind != k.jump || r.symbol == 0 || r.symbol.to_u64() >= t.count || r.given && r.addend != 0 { continue }
+        let s = f.symbol(d, t, r.symbol.to_u64())
+        if s.section != 0 { continue }
+        if room == 0 { break }
+        let name = elf.text(d, s.name)
+        room = room.saturating_sub(name.len())
+        if names.lookup(name) is .Some(i) { v.push((m.rva_of(r.address), i)) }
+    }
+    v.sort_by { a, b => a.0.cmp(b.0) }
+    v
+}
+
+/// The stubs through which ARM64 code calls other libraries: `adrp x16; ldr x17,[x16,..]; add x16,x16,..; br x17`, perhaps behind a
+/// landing pad. Each with its first address and the cell that it reads.
+priv fn arm64_stubs(m: Image, d: [u8], mut out: Vec<(u32, u32)>) {
+    let apple = m.is_apple()
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 || s.stored < 16 { continue }
+        let b = d[s.at..s.at + s.stored.to_u64()]
+        let at: u64 = 12
+        while at + 4 <= b.len() {
+            // Nothing else jumps through X17.
+            if u32_at(b, at) == 0xd61f_0220 {
+                let (page, load) = (u32_at(b, at - 12), u32_at(b, at - 8))
+                // The first thing in a table of stubs calls the linker, and looks nearly like one of them.
+                if page & 0x9f00_001f == 0x9000_0010 && load & 0xffc0_03ff == 0xf940_0211 && !(at >= 16 && u32_at(b, at - 16) == 0xa9bf_7bf0) {
+                    let from = s.rva + (at - 12).to_u32()
+                    let cell = stub_cell(m, from, page, load)
+                    let pad = at >= 16 && u32_at(b, at - 16) == 0xd503_245f
+                    out.push((if pad { from - 4 } else { from }, cell))
+                }
+            }
+            if apple { let c = apple_cell(m, b, at - 8, s.rva + (at - 8).to_u32()); if c != NONE { out.push((s.rva + (at - 8).to_u32(), c)) } }
+            at += 4
+        }
+    }
+}
+/// `adrp x16; ldr x16,[x16,..]; br x16`, or `nop; ldr x16,..; br x16`, at `at` in `b`: the cell, or `NONE`.
+priv fn apple_cell(m: Image, b: [u8], at: u64, rva: u32) -> u32 {
+    if u32_at(b, at + 8) != 0xd61f_0200 { return NONE }
+    let (page, load) = (u32_at(b, at), u32_at(b, at + 4))
+    if page & 0x9f00_001f == 0x9000_0010 && load & 0xffc0_03ff == 0xf940_0210 { return stub_cell(m, rva, page, load) }
+    if page == 0xd503_201f && load & 0xff00_001f == 0x5800_0010 { return (rva + 4).wrapping_add((((load << 8).to_i32() >> 13) * 4).to_u32()) }
+    NONE
+}
+/// Whether it is a program of macOS or iOS.
+pub fn Image.is_apple(m: Image) -> bool { if m.elf is .Some(f) { f.apple.on } else { false } }
+
+/// The cell that the stub at `rva` jumps through, or `NONE` if there is no stub.
+fn arm64_stub(m: Image, d: [u8], rva: u32) -> u32 {
+    let b = m.bytes(d, rva)
+    if u32_at(b, 8) == 0xd61f_0200 && m.is_apple() { return apple_cell(m, b, 0, rva) }
+    let k: u64 = if u32_at(b, 0) == 0xd503_245f { 4 } else { 0 }
+    let (page, load) = (u32_at(b, k), u32_at(b, k + 4))
+    if u32_at(b, k + 12) != 0xd61f_0220 || page & 0x9f00_001f != 0x9000_0010 || load & 0xffc0_03ff != 0xf940_0211 { return NONE }
+    stub_cell(m, rva + k.to_u32(), page, load)
+}
+/// 21 bits with a sign, in pages, and 12 bits in steps of 8.
+priv fn stub_cell(m: Image, from: u32, page: u32, load: u32) -> u32 {
+    let n = ((page >> 3) & 0x1f_fffc) | ((page >> 29) & 3)
+    let pages = if n & 0x10_0000 != 0 { n | 0xffe0_0000 } else { n }
+    ((m.base.wrapping_add(from.to_u64()) & ~0xfffu64).wrapping_sub(m.base).to_u32()).wrapping_add(pages << 12).wrapping_add(((load >> 10) & 0xfff) * 8)
+}
+/// The cell that a function of an ELF file jumps through if it does nothing else, or `NONE`.
+pub fn Image.stub_cell(m: Image, d: [u8], rva: u32) -> u32 { if m.x86 { x86_cell(m, d, rva) } else { if m.unit() == 4 { arm64_stub(m, d, rva) } else { NONE } } }
+/// Where a function goes that is nothing but one jump: over a stub, or directly. `NONE` if it is something else. Only for ELF; on x86 only stubs.
+pub fn Image.jump_of(m: Image, d: [u8], rva: u32) -> u32 {
+    if m.format is .Pe { return NONE }
+    let cell = if m.x86 { x86_cell(m, d, rva) } else { arm64_stub(m, d, rva) }
+    if cell != NONE { let v = u64_at(m.bytes(d, cell), 0).wrapping_sub(m.base); return if v < m.end.to_u64() { v.to_u32() } else { NONE } }
+    if m.x86 { return NONE }
+    let b = m.bytes(d, rva)
+    let k: u64 = if u32_at(b, 0) == 0xd503_245f { 4 } else { 0 }
+    let w = u32_at(b, k)
+    if w >> 26 != 5 { return NONE }
+    let far = (w & 0x3ff_ffff) << 2
+    rva.wrapping_add(k.to_u32()).wrapping_add(if far & 0x800_0000 != 0 { far | 0xf000_0000 } else { far })
+}
+
+/// Whether code begins with `push [rip+..]; jmp [rip+..]`, which calls the linker, or is a stub itself that others follow.
+priv fn is_stub_table(b: [u8], size: u64) -> bool {
+    if size <= 16 || b.len() < 16 { return false }
+    if b[0] == 0xff && b[1] == 0x35 && (b[6] == 0xff && b[7] == 0x25 || b[6] == 0xf2 && b[7] == 0xff && b[8] == 0x25) { return true }
+    x86_stub(b) != 0
+}
+/// Where in `b` the distance to the cell stands if it is `jmp [rip+..]`, perhaps behind a landing pad and with a prefix. 0 if it is something else.
+priv fn x86_stub(b: [u8]) -> u64 {
+    if b.len() < 16 { return 0 }
+    let k: u64 = if b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xfa { 4 } else { 0 }
+    if b[k] == 0xf2 { k += 1 }
+    if b[k] == 0xff && b[k + 1] == 0x25 { k + 2 } else { 0 }
+}
+/// The cell that such a stub at `rva` jumps through, or `NONE`.
+fn x86_cell(m: Image, d: [u8], rva: u32) -> u32 { let b = m.bytes(d, rva); let k = x86_stub(b); if k == 0 { NONE } else { rva.wrapping_add(k.to_u32() + 4).wrapping_add(u32_at(b, k)) } }
+/// All of them whose cell the loader fills in, as `arm64_stubs`. `cells` has those, by address.
+priv fn x86_stubs(m: Image, d: [u8], cells: [u32], mut out: Vec<(u32, u32)>) {
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 || s.stored < 16 { continue }
+        let b = d[s.at..s.at + s.stored.to_u64()]
+        let at: u64 = 0
+        while at + 6 <= b.len() {
+            let p = std.bytes.find_byte(b, at, b.len() - 5, 0xff)
+            if p >= b.len() - 5 { break }
+            at = p + 1
+            if b[p + 1] != 0x25 { continue }
+            let cell = s.rva.wrapping_add(p.to_u32() + 6).wrapping_add(u32_at(b, p + 2))
+            let lo: u64 = 0
+            let hi = cells.len()
+            while lo < hi { let mid = (lo + hi) / 2; if cells[mid] < cell { lo = mid + 1 } else { hi = mid } }
+            if lo == cells.len() || cells[lo] != cell { continue }
+            let from = p
+            if from > 0 && b[from - 1] == 0xf2 { from -= 1 }
+            if from >= 4 && b[from - 4] == 0xf3 && b[from - 3] == 0x0f && b[from - 2] == 0x1e && b[from - 1] == 0xfa { from -= 4 }
+            // Others jump through a cell in the middle of a function.
+            if (s.rva + from.to_u32()) & 7 == 0 { out.push((s.rva + from.to_u32(), cell)) }
+        }
+    }
+}
+/// The stubs of any processor.
+fn Image.all_stubs(m: Image, d: [u8], mut out: Vec<(u32, u32)>) {
+    let .Some(f) = m.elf else { return }
+    if m.language.starts_with("AARCH64") { arm64_stubs(m, d, mut out); return }
+    if m.language != LINUX { return }
+    let k = elf.kinds(f.machine)
+    let list: Vec<elf.Reloc> = []
+    f.relocations(d, mut list)
+    let cells: Vec<u32> = []
+    for r in list { if r.kind == k.cell || r.kind == k.jump || r.kind == k.indirect { cells.push(m.rva_of(r.address)) } }
+    cells.sort()
+    x86_stubs(m, d, cells, mut out)
+}
+
+/// Names of cells for something outside, and of the stubs that jump there.
+fn Image.elf_imports(m: Image, d: [u8], mut out: Vec<Name>) {
+    let cells = m.outside_cells(d)
+    if cells.is_empty() { return }
+    let room = most_text(d)
+    for c in cells { let name = m.outside_name(d, c.1.to_u64()); if name.len() > room { return }; room -= name.len(); out.push(Name { rva: c.0, kind: .Import, text: move name }) }
+    let stubs: Vec<(u32, u32)> = []
+    m.all_stubs(d, mut stubs)
+    for s in stubs {
+        let lo: u64 = 0
+        let hi = cells.len()
+        while lo < hi { let mid = (lo + hi) / 2; if cells[mid].0 < s.1 { lo = mid + 1 } else { hi = mid } }
+        if lo < cells.len() && cells[lo].0 == s.1 { let name = m.outside_name(d, cells[lo].1.to_u64()); if name.len() > room { return }; room -= name.len(); out.push(Name { rva: s.0, kind: .Import, text: move name }) }
+    }
+}
+
+/// Names of functions and data that the file has symbols for.
+fn Image.elf_exports(m: Image, d: [u8], mut out: Vec<Name>) {
+    let .Some(f) = m.elf else { return }
+    let full = f.symbols()
+    // The full table has all of the other one.
+    let t = if full.count > 0 { full } else { f.dynamic_symbols(d) }
+    let room = most_text(d)
+    for i in 1..std.num.max(t.count, 1) {
+        let s = f.symbol(d, t, i)
+        if s.section == 0 || s.section >= 0xff00 || s.kind != elf.FUNCTION && s.kind != elf.IFUNC && s.kind != elf.OBJECT_SYMBOL { continue }
+        let r = m.rva_of(s.value)
+        if m.section(r) == NONE { continue }
+        let name = elf.text(d, s.name)
+        if name.len() > room { break }
+        room -= name.len()
+        if !name.is_empty() { out.push(Name { rva: r, kind: .Export, text: move name }) }
+    }
+}
+
+/// Whether a section can hold them. Tables of the linker have addresses in other forms, and lengths and hashes that look like some.
+priv fn holds_pointers(name: str) -> bool {
+    for x in [".rel", ".dyn", ".gnu", ".eh_frame", ".gcc_except", ".note", ".hash", ".interp", ".got", "segment"] { if name.starts_with(x) { return false } }
+    true
+}
+/// Every cell that holds an address of this program, as the place and what is there. After `relocate`.
+fn Image.elf_pointers(m: Image, d: [u8], mut out: Vec<(u32, u32)>) {
+    let .Some(f) = m.elf else { return }
+    let w = f.step()
+    let places: Vec<u64> = []
+    f.relative(d, mut places)
+    let k = elf.kinds(f.machine)
+    let list: Vec<elf.Reloc> = []
+    f.relocations(d, mut list)
+    for r in list { if r.kind == k.relative || r.kind == k.absolute || r.kind == k.cell || r.kind == k.jump { places.push(r.address) } }
+    // A program that is made for one address has no list of them: then a word is one if it leads into the program. Its addresses are far from
+    // 0, so that other numbers hardly ever do.
+    if f.kind == elf.PROGRAM && m.base >= 0x10000 && w == 8 {
+        for s in m.sections {
+            if s.flags & EXECUTE != 0 || s.stored < 8 || !holds_pointers(s.name) { continue }
+            let b = d[s.at..s.at + s.stored.to_u64()]
+            let at = ((8 - (s.rva & 7)) & 7).to_u64()
+            while at + 8 <= b.len() {
+                let v = std.bytes.load_u64_le(b, at).wrapping_sub(m.base)
+                if v < m.end.to_u64() && v >= m.low && m.section(v.to_u32()) != NONE { out.push((s.rva + at.to_u32(), v.to_u32())) }
+                at += 8
+            }
+        }
+        // The cells for other libraries do have a list.
+        for a in places { let v = f.word(f.bytes(d, a, w), 0).wrapping_sub(m.base); if v < m.end.to_u64() && m.outside_at(v.to_u32()) != NONE { out.push((m.rva_of(a), v.to_u32())) } }
+        return
+    }
+    out.reserve(places.len())
+    for a in places {
+        let v = f.word(f.bytes(d, a, w), 0).wrapping_sub(m.base)
+        // Also those of other libraries: one function can have several cells, one to call it through and one with its address.
+        if v < m.end.to_u64() && (m.section(v.to_u32()) != NONE || m.outside_at(v.to_u32()) != NONE) { out.push((m.rva_of(a), v.to_u32())) }
+    }
+}
+/// The stubs are functions too, though nothing in the file says so.
+fn Image.stubs(m: Image, d: [u8], mut out: Vec<u32>) {
+    let v: Vec<(u32, u32)> = []
+    m.all_stubs(d, mut v)
+    for s in v { out.push(s.0) }
+}
+
+/// The file in Ghidra's `Processors` with the instructions of a language.
+pub fn code_file(language: str) -> str {
+    if language.starts_with("AARCH64:LE") { return "AARCH64/data/languages/AARCH64.sla" }
+    if language.starts_with("AARCH64:BE") { return "AARCH64/data/languages/AARCH64BE.sla" }
+    if language.starts_with("ARM:LE") { return "ARM/data/languages/ARM8_le.sla" }
+    if language.starts_with("x86:LE:32") { return "x86/data/languages/x86.sla" }
+    "x86/data/languages/x86-64.sla"
+}
+
+/// The cells that hold an address of something outside, also with an offset: those `pointers` does not have.
+pub fn Image.cells(m: Image, d: [u8]) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let .Some(f) = m.elf else { return v }
+    let t = f.dynamic_symbols(d)
+    let k = elf.kinds(f.machine)
+    let list: Vec<elf.Reloc> = []
+    f.relocations(d, mut list)
+    for r in list { if (r.kind == k.absolute || r.kind == k.cell || r.kind == k.jump) && r.symbol != 0 && r.symbol.to_u64() < t.count && f.symbol(d, t, r.symbol.to_u64()).section == 0 { v.push(m.rva_of(r.address)) } }
+    v
+}
+
+// ---- Code without sections
+
+/// Without sections a segment can hold constants and code together, and only the code may be taken for it. The table of the unwind data says where the
+/// first function is and where the last one ends; the stubs lie beside them, and so does what runs first and last. Without unwind data the code is where
+/// it looks like code. What is outside loses the right to be executed.
+priv fn Image.mark_code(mut m: Image, d: [u8]) {
+    let (lo, hi) = m.code_range(d)
+    if lo >= hi { return }
+    let out: Vec<Section> = []
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { out.push(s.clone()); continue }
+        let end = s.rva + s.size
+        let a = std.num.clamp(lo, s.rva, end)
+        let b = std.num.clamp(hi, a, end)
+        // Another segment for code, away from this one: nothing is known about it.
+        let parts: Vec<(u32, u32, u32)> = if a >= b { [(s.rva, end, s.flags)] } else { [(s.rva, a, s.flags & ~EXECUTE), (a, b, s.flags), (b, end, s.flags & ~EXECUTE)] }
+        for (x, y, flags) in parts {
+            if x >= y { continue }
+            let skip = x - s.rva
+            out.push(Section { name: s.name.clone(), rva: x, size: y - x, at: s.at + skip.to_u64(), stored: if s.stored > skip { std.num.min(s.stored - skip, y - x) } else { 0 }, flags })
+        }
+    }
+    m.sections = move out
+}
+
+/// How far away from the rest a table of stubs may begin.
+priv const BESIDE: u32 = 0x1000
+
+priv fn Image.code_range(m: Image, d: [u8]) -> (u32, u32) {
+    let .Some(f) = m.elf else { return (0, 0) }
+    let lo: u32 = 0
+    let hi: u32 = 0
+    if f.framed(d) is .Some(r) { lo = m.rva_of(r.0); hi = std.num.min(m.rva_of(r.1), m.end) } else { let r = m.looks_like_code(d); lo = r.0; hi = r.1 }
+    let k = m.section(lo)
+    if lo >= hi || k == NONE { return (0, 0) }
+    let s = m.sections[k]
+    for x in [m.entry, if f.tag(elf.INIT) == 0 { lo } else { m.rva_of(f.tag(elf.INIT)) }, if f.tag(elf.FINI) == 0 { lo } else { m.rva_of(f.tag(elf.FINI)) }] {
+        if x >= s.rva && x - s.rva < s.size && x != 0 { lo = std.num.min(lo, x); hi = std.num.max(hi, std.num.min(x + 32, s.rva + s.size)) }
+    }
+    // Stubs behind it, and in front of it.
+    let b = m.bytes(d, s.rva)
+    let step = m.unit()
+    let at = hi
+    while at < hi.saturating_add(BESIDE) && at - s.rva < b.len().to_u32() { if m.stub_at(d, at) != NONE { hi = at + 16 }; at += step }
+    at = lo
+    while at > s.rva && lo - at < BESIDE { at -= std.num.min(step, at - s.rva); if m.stub_at(d, at) != NONE { lo = at } }
+    // What calls the linker stands in front of them.
+    (std.num.max(lo, s.rva + 32) - 32, std.num.min(hi, s.rva + s.size))
+}
+/// The cell of a stub, if it is one that can be: it lies in data.
+priv fn Image.stub_at(m: Image, d: [u8], rva: u32) -> u32 {
+    let c = if m.x86 { x86_cell(m, d, rva) } else { if m.unit() == 4 { arm64_stub(m, d, rva) } else { NONE } }
+    if c == NONE || c & 7 != 0 { return NONE }
+    let k = m.section(c)
+    if k == NONE || m.sections[k].flags & EXECUTE != 0 { NONE } else { c }
+}
+
+/// The longest stretch of an executable segment whose blocks have calls and returns, and nothing that is no instruction. Only for ARM64.
+priv fn Image.looks_like_code(m: Image, d: [u8]) -> (u32, u32) {
+    let best: (u32, u32) = (0, 0)
+    if m.unit() != 4 { return best }
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { continue }
+        let b = m.bytes(d, s.rva)
+        let from = NONE
+        let last: u32 = 0
+        let odd: u32 = 0
+        let at: u64 = 0
+        while at + 4 <= b.len() {
+            let end = std.num.min(at + 4096, b.len() & ~3u64)
+            let good: u32 = 0
+            let bad: u32 = 0
+            let i = at
+            while i + 4 <= end {
+                let w = u32_at(b, i)
+                if w == 0xd65f_03c0 { good += 1 }
+                if w >> 26 == 0x25 { let (_, to) = arm64_way(w, s.rva + i.to_u32()); if to >= s.rva && to - s.rva < s.size { good += 1 } else { bad += 1 } }
+                else { let group = (w >> 25) & 15; if w >> 16 != 0 && (group == 0 || group == 1 || group == 3) { bad += 1 } }
+                i += 4
+            }
+            let here = s.rva + at.to_u32()
+            if good >= 4 && bad <= good / 4 {
+                // Long functions that only calculate have neither calls nor returns, but nothing that is no instruction either.
+                if from == NONE || here - last > 0x1_0000 && odd * 256 > here - last { from = here }
+                odd = 0
+                last = here + (end - at).to_u32()
+                if last - from > best.1 - best.0 { best = (from, last) }
+            }
+            else { odd += bad }
+            at = end
+            if end == b.len() & ~3u64 { break }
+        }
+    }
+    best
+}

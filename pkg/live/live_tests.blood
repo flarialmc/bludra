@@ -1,0 +1,259 @@
+namespace live
+
+/// A function with a register space, a stack-like RAM where dead code may be removed, and three blocks: 0, a loop 1, and 2.
+priv struct Small { fd: ir.Fd, env: ir.Env, a: u32, x: u32, y: u32, bl: [u32; 3] }
+priv fn at(offset: u64) -> ir.Addr { ir.Addr { space: 1, offset } }
+priv fn op(mut fd: ir.Fd, bl: u32, code: u8, size: u32, args: [u32]) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(args.len(), fd.get_start(bl))
+    fd.op_set_opcode(op, code)
+    if size > 0 { let _ = fd.new_unique_out(size, op)? }
+    for i in 0..args.len() { fd.op_set_input(op, args[i], i)? }
+    fd.op_insert_end(op, bl)
+    op
+}
+/// `x = phi(a, y)`, `y = x + 1` in the loop, and a STORE of `x` after it.
+priv fn small() -> Small fails { ir.Lowlevel } {
+    let fd = ir.Fd.new()
+    let dead = ir.sf.HERITAGED | ir.sf.DOES_DEADCODE
+    fd.set_spaces([
+        ir.Space { name: "const", highest: ALL, addr_size: 8 },
+        ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: dead, highest: ALL, addr_size: 8 },
+        ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: dead, highest: 0xffff_ffff, addr_size: 4 },
+        ir.Space { name: "iop", kind: ir.sk.IOP, highest: ALL, addr_size: 8 },
+        ir.Space { name: "fspec", kind: ir.sk.FSPEC, highest: ALL, addr_size: 8 },
+    ])
+    fd.unique_next = 0x1000
+    fd.addr = at(0x100)
+    fd.heritage.pass = 2
+    let bl: [u32; 3] = [0; 3]
+    for i in 0..3u64 { bl[i] = fd.new_block_basic(fd.flow); fd.set_basic_block_range(bl[i], at(0x100 + 16 * i), at(0x10f + 16 * i)) }
+    fd.set_start_block(fd.flow, bl[0])
+    fd.add_edge(bl[0], bl[1])
+    fd.add_edge(bl[1], bl[1])
+    fd.add_edge(bl[1], bl[2])
+    let a = fd.set_input_varnode(fd.new_varnode(4, at(0x5000))?)?
+    let phi = op(mut fd, bl[1], ir.opc.MULTIEQUAL, 4, [a, a])?
+    let x = fd.ops[phi].out
+    let add = op(mut fd, bl[1], ir.opc.INT_ADD, 4, [x, fd.new_constant(4, 1)])?
+    let y = fd.ops[add].out
+    fd.op_set_input(phi, y, 1)?
+    let _ = op(mut fd, bl[2], ir.opc.STORE, 0, [fd.new_constant(8, 1), fd.new_constant(8, 0x9000), x])?
+    fd.structure_reset()?
+    Small { fd: move fd, env: ir.Env.blank(), a, x, y, bl }
+}
+
+test "a loop that nothing uses any more dies, though each part of it reads another" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert s.fd.consumed(s.x) == 0xffff_ffff && s.fd.consumed(s.y) == 0xffff_ffff
+    // More that stays, so that the rest counts as a small change.
+    let last = s.a
+    for i in 0..40u64 { let k = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [last, s.fd.new_constant(4, i + 1)])?; last = s.fd.ops[k].out }
+    let keep = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0x9008), last])?
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert s.fd.ops[keep].num_input() == 3 && s.fd.vars[s.x].is_live()
+    let stores = s.fd.begin_op_code(ir.opc.STORE)
+    s.fd.op_destroy(stores)
+    let before = w.partial
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert w.partial == before + 1
+    assert !s.fd.vars[s.x].is_live() && !s.fd.vars[s.y].is_live() && s.fd.vars[s.a].is_live()
+}
+
+test "bits that only came round a loop go away with their source" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let mask = op(mut s.fd, s.bl[0], ir.opc.INT_AND, 4, [s.a, s.fd.new_constant(4, 0xf0)])?
+    let phi = s.fd.vars[s.x].def
+    let add = s.fd.vars[s.y].def
+    s.fd.op_set_input(phi, s.fd.ops[mask].out, 0)?
+    s.fd.op_set_opcode(add, ir.opc.INT_OR)
+    let _ = non_zero_mask(mut s.fd, s.env, mut w)?
+    assert s.fd.nzm(s.x) == 0xf1 && s.fd.nzm(s.y) == 0xf1
+    let last = s.a
+    for i in 0..40u64 { let k = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [last, s.fd.new_constant(4, i + 1)])?; last = s.fd.ops[k].out }
+    let _ = non_zero_mask(mut s.fd, s.env, mut w)?
+    s.fd.op_set_input(mask, s.fd.new_constant(4, 0x30), 1)?
+    let before = w.partial
+    let _ = non_zero_mask(mut s.fd, s.env, mut w)?
+    assert w.partial == before + 1 && s.fd.nzm(s.x) == 0x31 && s.fd.nzm(s.y) == 0x31
+    // Nothing changed: nothing to do.
+    let idle = w.idle
+    let _ = non_zero_mask(mut s.fd, s.env, mut w)?
+    assert w.idle == idle + 1
+}
+
+test "a varnode that is read but of which no bit matters gives way to 0" {
+    let s = small()?
+    let w = Work.default()
+    let cut = op(mut s.fd, s.bl[2], ir.opc.INT_AND, 4, [s.a, s.fd.new_constant(4, 0xff)])?
+    let v = s.fd.ops[cut].out
+    let sum = op(mut s.fd, s.bl[2], ir.opc.INT_LEFT, 4, [v, s.fd.new_constant(4, 32)])?
+    let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0x9010), s.fd.ops[sum].out])?
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    // The count is taken modulo 64, so a shift by 32 leaves no bit of a 4-byte value.
+    assert !s.fd.vars[v].is_live() && s.fd.vars[s.fd.input(sum, 0)].constant_match(0)
+}
+
+test "a loop that is closed after the first run can keep nothing alive either" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    s.fd.remove_edge(s.bl[1], s.bl[1])
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    let last = s.a
+    for i in 0..60u64 { let k = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [last, s.fd.new_constant(4, i + 1)])?; last = s.fd.ops[k].out }
+    let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0x9008), last])?
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    // A small change, for which the solver finds the cycles of the graph: none.
+    let one = op(mut s.fd, s.bl[2], ir.opc.INT_NEGATE, 4, [s.a])?
+    let before = w.partial
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert w.partial == before + 1 && s.fd.ops[one].is_dead() && s.fd.vars[s.x].is_live()
+    s.fd.add_edge(s.bl[1], s.bl[1])
+    s.fd.op_destroy(s.fd.begin_op_code(ir.opc.STORE))
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert w.partial == before + 2 && !s.fd.vars[s.x].is_live() && !s.fd.vars[s.y].is_live()
+}
+
+test "equal MULTIEQUALs are found when the dead op between them is gone" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let b = s.fd.set_input_varnode(s.fd.new_varnode(4, at(0x5010))?)?
+    s.fd.add_edge(s.bl[0], s.bl[2])
+    let one = op(mut s.fd, s.bl[2], ir.opc.MULTIEQUAL, 4, [s.a, b])?
+    s.fd.op_uninsert(one)
+    s.fd.op_insert_begin(one, s.bl[2])
+    let sum = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [s.a, b])?
+    s.fd.op_uninsert(sum)
+    s.fd.op_insert_after(sum, one)
+    let two = op(mut s.fd, s.bl[2], ir.opc.MULTIEQUAL, 4, [s.a, b])?
+    s.fd.op_uninsert(two)
+    s.fd.op_insert_after(two, sum)
+    for x in [one, two] { let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0x9010), s.fd.ops[x].out])? }
+    let last = s.a
+    for i in 0..60u64 { let k = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [last, s.fd.new_constant(4, i + 1)])?; last = s.fd.ops[k].out }
+    let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0x9018), last])?
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert s.fd.op_is_live(one) && s.fd.op_is_live(two)
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert !s.fd.op_is_live(sum) || s.fd.ops[sum].is_dead()
+    let before = w.partial
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert w.partial == before + 1
+    assert !s.fd.op_is_live(one) || !s.fd.op_is_live(two) || s.fd.ops[one].is_dead() || s.fd.ops[two].is_dead()
+}
+
+/// `block 2` with two ways in, a MULTIEQUAL there for each pair of inputs, and enough ops that a change counts as small. All are stored.
+priv fn phis(mut s: Small, pairs: [(u32, u32)]) -> Vec<u32> fails { ir.Lowlevel } {
+    s.fd.add_edge(s.bl[0], s.bl[2])
+    let out: Vec<u32> = []
+    for p in pairs {
+        let one = op(mut s.fd, s.bl[2], ir.opc.MULTIEQUAL, 4, [p.0, p.1])?
+        s.fd.op_uninsert(one)
+        s.fd.op_insert_begin(one, s.bl[2])
+        out.push(one)
+    }
+    let last = s.a
+    for i in 0..80u64 { let k = op(mut s.fd, s.bl[2], ir.opc.INT_ADD, 4, [last, s.fd.new_constant(4, i + 1)])?; last = s.fd.ops[k].out }
+    for i in 0..out.len() + 1 { let v = if i == out.len() { last } else { s.fd.ops[out[i]].out }; let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0xa000 + 8 * i), v])? }
+    move out
+}
+priv fn left(fd: ir.Fd, list: Vec<u32>) -> u64 { let n: u64 = 0; for op in list { if fd.op_is_live(op) && !fd.ops[op].is_dead() { n += 1 } }; n }
+
+test "MULTIEQUALs become equal when what a COPY takes becomes equal" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let y = op(mut s.fd, s.bl[0], ir.opc.INT_AND, 4, [s.a, s.fd.new_constant(4, 1)])?
+    let x = op(mut s.fd, s.bl[0], ir.opc.INT_AND, 4, [s.a, s.fd.new_constant(4, 2)])?
+    let copy = op(mut s.fd, s.bl[0], ir.opc.COPY, 4, [s.fd.ops[x].out])?
+    let list = phis(mut s, [(s.fd.ops[y].out, s.a), (s.fd.ops[copy].out, s.a)])?
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert left(s.fd, list) == 2
+    s.fd.op_set_input(x, s.fd.new_constant(4, 1), 1)?
+    let before = w.partial
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert w.partial == before + 1 && left(s.fd, list) == 1
+}
+
+test "a MULTIEQUAL that changes is equal to one that reads COPYs of its inputs" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let x = op(mut s.fd, s.bl[0], ir.opc.INT_NEGATE, 4, [s.a])?
+    let y = op(mut s.fd, s.bl[0], ir.opc.INT_2COMP, 4, [s.a])?
+    let cx = op(mut s.fd, s.bl[0], ir.opc.COPY, 4, [s.fd.ops[x].out])?
+    let cy = op(mut s.fd, s.bl[0], ir.opc.COPY, 4, [s.fd.ops[y].out])?
+    let list = phis(mut s, [(s.fd.ops[x].out, s.a), (s.fd.ops[cx].out, s.fd.ops[cy].out)])?
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert left(s.fd, list) == 2
+    s.fd.op_set_input(list[0], s.fd.ops[y].out, 1)?
+    let before = w.partial
+    let _ = multi_cse(mut s.fd, mut w)?
+    assert w.partial == before + 1 && left(s.fd, list) == 1
+}
+
+test "a varnode kept for its address is let go when another op writes it that only copies what was there" {
+    let s = small()?
+    let w = Work.default()
+    w.exact = false
+    // No input can be a parameter.
+    s.fd.proto.flags |= proto.VOID_INPUT_LOCK
+    let add = op(mut s.fd, s.bl[0], ir.opc.INT_ADD, 4, [s.a, s.fd.new_constant(4, 5)])?
+    let kept = s.fd.ops[add].out
+    s.fd.set_addr_force(kept)
+    let _ = phis(mut s, [])?
+    let _ = direct_write(mut s.fd, s.env, mut w, true)?
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert s.fd.vars[kept].is_live() && s.fd.vars[kept].is_addr_force()
+    // An input where no parameter can be: it does not count.
+    let other = s.fd.set_input_varnode(s.fd.new_varnode(4, at(0x7770))?)?
+    let copy = s.fd.new_op(1, s.fd.get_start(s.bl[0]))
+    s.fd.op_set_opcode(copy, ir.opc.COPY)
+    s.fd.op_set_input(copy, other, 0)?
+    s.fd.op_unset_output(add)
+    s.fd.op_set_output(copy, kept)?
+    let now = s.fd.ops[copy].out
+    s.fd.op_insert_end(copy, s.bl[0])
+    assert now == kept
+    // As if much had changed: then the new op is on no list, but the varnode is.
+    w.few[ir.on.CONSUMED] = 1_000_000
+    let full = w.full
+    let _ = direct_write(mut s.fd, s.env, mut w, true)?
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert w.full == full + 1
+    assert !s.fd.vars[now].is_live() || !s.fd.vars[now].is_addr_force()
+}
+
+test "an op stays needed by the last of its INDIRECTs when one before that is gone and all get new numbers" {
+    let s = small()?
+    let w = Work.default()
+    w.checking = true
+    let by = op(mut s.fd, s.bl[0], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0xc000), s.a])?
+    let list: Vec<u32> = []
+    let _ = phis(mut s, [])?
+    for i in 0..3u64 {
+        let ind = op(mut s.fd, s.bl[0], ir.opc.INDIRECT, 4, [s.a, s.fd.new_varnode_iop(by)])?
+        let _ = op(mut s.fd, s.bl[2], ir.opc.STORE, 0, [s.fd.new_constant(8, 1), s.fd.new_constant(8, 0xb000 + 8 * i), s.fd.ops[ind].out])?
+        list.push(ind)
+    }
+    let _ = dead_code(mut s.fd, s.env, mut w)?
+    assert s.fd.ops[by].is_indirect_source()
+    // The one in the middle dies, then the first in a round of its own.
+    for i in [1u64, 0] {
+        let before = w.partial
+        s.fd.op_destroy(s.fd.reader(s.fd.begin_descend(s.fd.ops[list[i]].out)))
+        let _ = dead_code(mut s.fd, s.env, mut w)?
+        assert w.partial == before + 1 && !s.fd.op_is_live(list[i])
+        assert s.fd.close_ranks(.Always)
+        w.follow(s.fd.ranks)
+        by = s.fd.ranks.new_op(by)
+        for x in mut list { x = s.fd.ranks.new_op(x) }
+    }
+    assert s.fd.op_is_live(by) && s.fd.ops[by].is_indirect_source()
+}

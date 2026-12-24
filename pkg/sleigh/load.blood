@@ -1,0 +1,509 @@
+namespace sleigh
+
+// Decodes a compiled .sla file. Ported from slaformat.cc, sleighbase.cc, slghsymbol.cc,
+// slghpattern.cc, slghpatexpress.cc and semantics.cc.
+
+priv const FORMAT_VERSION: u8 = 4
+priv const MAX_DECODED: u64 = 1_073_741_824
+
+/// What only loading needs. `opers` and `ctors` are for each symbol: an operand's definition, a subtable's constructors. `ids` are the
+/// symbols of the constructors' operands, `late` the expressions that name an operand, with its number.
+priv struct Draft { opers: Vec<Operand> = [], ctors: Vec<Vec<u32>> = [], ids: Vec<u32> = [], late: Vec<(u32, u32)> = [], texts: Map<str, u32> = Map.new(), forms: Map<VarTpl, u32> = Map.new() }
+/// The position of a text in `Sla.texts`.
+priv fn Draft.text(mut w: Draft, mut s: Sla, text: str) -> u32 {
+    if w.texts.get_view(text) is .Some(i) { return i.to_owned() }
+    let i = s.texts.len().to_u32()
+    w.texts.insert(text.clone(), i)
+    s.texts.push(text.clone())
+    i
+}
+
+/// Load a version 4 .sla file: a four-byte header and one zlib stream.
+pub fn Sla.load(file: [u8]) -> Sla fails { Bad } {
+    if file.len() < 4 || file[0] != 's' || file[1] != 'l' || file[2] != 'a' { fail Bad { why: "not a .sla file" } }
+    if file[3] != FORMAT_VERSION { fail Bad { why: "unsupported .sla version ${file[3]}" } }
+    let data = std.compress.deflate.inflate_zlib(file[4..], std.compress.deflate.Options { max_out: MAX_DECODED }) catch {
+        _ => fail Bad { why: "the compressed data is damaged" }
+    }
+    let p = Packed { data: move data }
+    let s = Sla {
+        spaces: [], userops: [], symbols: [], exprs: [], words: [], pairs: [], nodes: [], kids: [], ctors: [], oper_forms: [],
+        opers: [], pieces: [], ctx_ops: [], tpls: [], ops: [], vars: [], handles: [], ctx_vars: Map.new(), values: [], entries: [], texts: [], forms: [],
+    }
+    let w = Draft {}
+    let _ = w.text(mut s, "")
+    p.expect(33)?
+    loop {
+        match p.next_attr()? {
+            0 => break,
+            35 => s.big = p.read_bool()?,
+            36 => s.align = p.read_int()?.to_u32(),
+            37 => s.unique_base = p.read_uint()?,
+            39 => s.unique_mask = p.read_uint()?,
+            _ => {}
+        }
+    }
+    p.expect(35)?
+    while p.peek() == 36 { p.expect(36)?; p.close(36)? }
+    p.close(35)?
+    read_spaces(mut p, mut s)?
+    read_symbols(mut p, mut s, mut w)?
+    p.close(33)?
+    link(mut s, w)?
+    move s
+}
+
+/// All ones for a value of `size` bytes.
+fn mask_of(size: u32) -> u64 { if size >= 8 { std.u64.MAX } else { (1u64 << (size * 8).to_u64()) - 1 } }
+
+priv fn read_spaces(mut p: Packed, mut s: Sla) fails { Bad } {
+    s.spaces.push(Space { name: "const", kind: .Constant, size: 8, word: 1, highest: std.u64.MAX })
+    p.expect(34)?
+    let code = p.get_str(41)?
+    while p.peek() != 0 {
+        let el = p.open()?
+        let index = p.get_int(9)?.to_u64()
+        let name = p.get_str(12)?
+        let size: u32 = 4
+        let word: u32 = 1
+        loop {
+            match p.next_attr()? {
+                0 => break,
+                15 => size = p.read_int()?.to_u32(),
+                43 => word = p.read_int()?.to_u32(),
+                _ => {}
+            }
+        }
+        p.close(el)?
+        let kind: SpaceKind = match el { 46 => .Unique, 45 => .Other, 37 => .Memory, _ => fail Bad { why: "unknown kind of address space" } }
+        if kind is .Unique { size = 4 }
+        if kind is .Other { size = 8 }
+        if index == 0 || index > 255 || word == 0 { fail Bad { why: "bad address space" } }
+        while s.spaces.len() <= index { s.spaces.push(Space { name: "", kind: .Other, size: 0, word: 1, highest: 0 }) }
+        let top = mask_of(size)
+        let w = word.to_u64()
+        let highest = top.wrapping_mul(w).wrapping_add(w - 1)
+        if kind is .Unique { s.unique = index.to_u32() }
+        if name == code { s.code = index.to_u32() }
+        s.spaces[index] = Space { name: move name, kind, size, word, highest }
+    }
+    p.close(34)?
+    if s.code == 0 || s.unique == 0 { fail Bad { why: "no code or temporary space" } }
+}
+
+priv fn head_kind(el: u32) -> SymKind {
+    match el {
+        26 => .Userop, 63 => .Epsilon, 40 => .Value, 74 => .ValueMap, 65 => .Name, 24 => .Varnode, 42 => .Context,
+        77 => .VarList, 14 => .Operand, 70 => .Start, 44 => .End, 68 => .Next2, 72 => .Subtable, _ => .Missing,
+    }
+}
+
+priv fn read_symbols(mut p: Packed, mut s: Sla, mut w: Draft) fails { Bad } {
+    p.expect(38)?
+    let scopes = p.get_int(45)?
+    let count = p.get_int(46)?
+    if scopes < 0 || count < 0 || count > 1_000_000 { fail Bad { why: "bad symbol table size" } }
+    for i in 0..scopes.to_u64() { let _ = i; p.expect(22)?; p.close(22)? }
+    for i in 0..count.to_u64() {
+        let _ = i
+        s.symbols.push(Symbol {})
+        w.opers.push(Operand {})
+        w.ctors.push([])
+    }
+    for i in 0..count.to_u64() {
+        let _ = i
+        let el = p.open()?
+        let kind = head_kind(el)
+        let id = p.get_uint(3)?
+        if kind is .Missing || id >= s.symbols.len() || !(s.symbols[id].kind is .Missing) { fail Bad { why: "bad symbol header" } }
+        let name = p.get_str(12)?
+        if kind is .Subtable && name == "instruction" && p.get_uint(13)? == 0 { s.root = id.to_u32() }
+        p.close(el)?
+        s.symbols[id].name = w.text(mut s, name)
+        s.symbols[id].kind = kind
+    }
+    while p.peek() != 0 {
+        let el = p.open()?
+        let id = p.get_uint(3)?
+        if id >= s.symbols.len() { fail Bad { why: "bad symbol id" } }
+        read_symbol(mut p, mut s, mut w, id)?
+        p.close(el)?
+    }
+    p.close(38)?
+}
+
+/// How many values the selecting expression can take.
+priv fn reach(s: Sla, e: u32) -> u64 {
+    let x = s.exprs[e]
+    if x.kind is .Token | .Context { if x.top >= 63 { std.u64.MAX } else { 1u64 << (x.top + 1).to_u64() } } else { if x.kind is .Const { x.value().to_u64().wrapping_add(1) } else { 1 } }
+}
+
+priv fn read_symbol(mut p: Packed, mut s: Sla, mut w: Draft, id: u64) fails { Bad } {
+    match s.symbols[id].kind {
+        .Userop => {
+            let at = p.get_int(9)?.to_u64()
+            if at > 65535 { fail Bad { why: "bad user operation index" } }
+            while s.userops.len() <= at { s.userops.push("") }
+            s.userops[at] = s.texts[s.symbols[id].name].clone()
+        }
+        .Epsilon | .Start | .End | .Next2 => {}
+        .Value => s.symbols[id].expr = read_expr(mut p, mut s, mut w)?,
+        .ValueMap => {
+            let e = read_expr(mut p, mut s, mut w)?
+            let filled = true
+            let first = s.values.len()
+            while p.peek() != 0 {
+                let el = p.open()?
+                let v = p.get_int(2)?
+                if v == 0xbadbeef { filled = false }
+                s.values.push(v)
+                p.close(el)?
+            }
+            let count = s.values.len() - first
+            s.symbols[id].filled = filled && reach(s, e) <= count
+            s.symbols[id].place = first.to_u32()
+            s.symbols[id].count = count.to_u32()
+            s.symbols[id].expr = e
+        }
+        .Name => {
+            let e = read_expr(mut p, mut s, mut w)?
+            let filled = true
+            let first = s.entries.len()
+            while p.peek() != 0 {
+                let el = p.open()?
+                let n = if p.next_attr()? == 12 { p.read_str()? } else { "\t" }
+                if n == "_" || n == "\t" { filled = false; n = "\t" }
+                let id = w.text(mut s, n)
+                s.entries.push(id)
+                p.close(el)?
+            }
+            let count = s.entries.len() - first
+            s.symbols[id].filled = filled && reach(s, e) <= count
+            s.symbols[id].place = first.to_u32()
+            s.symbols[id].count = count.to_u32()
+            s.symbols[id].expr = e
+        }
+        .Varnode => {
+            s.symbols[id].place = p.get_space(4)?
+            s.symbols[id].offset = p.get_uint(6)?
+            s.symbols[id].count = p.get_int(15)?.to_u32()
+        }
+        .Context => {
+            let e = read_expr(mut p, mut s, mut w)?
+            s.symbols[id].expr = e
+            let x = s.exprs[e]
+            if !(x.kind is .Context) || x.first / 32 != x.last / 32 { fail Bad { why: "bad context variable" } }
+            let shift = 31 - x.last.to_u32() % 32
+            let word = x.first.to_u32() / 32
+            if word >= s.ctx_words { s.ctx_words = word + 1 }
+            s.ctx_vars.insert(s.texts[s.symbols[id].name].clone(), CtxVar { word, shift, mask: std.u32.MAX >> (x.first.to_u32() % 32 + shift) })
+        }
+        .VarList => {
+            let e = read_expr(mut p, mut s, mut w)?
+            let filled = true
+            let first = s.entries.len()
+            while p.peek() != 0 {
+                let el = p.open()?
+                if el == 28 { s.entries.push(p.get_uint(3)?.to_u32()) } else { s.entries.push(NONE); filled = false }
+                p.close(el)?
+            }
+            let count = s.entries.len() - first
+            s.symbols[id].filled = filled && reach(s, e) <= count
+            s.symbols[id].place = first.to_u32()
+            s.symbols[id].count = count.to_u32()
+            s.symbols[id].expr = e
+        }
+        .Operand => {
+            let o = Operand {}
+            loop {
+                match p.next_attr()? {
+                    0 => break,
+                    9 => s.symbols[id].place = p.read_int()?.to_u32(),
+                    6 => o.rel = p.read_int()?.to_u32(),
+                    19 => o.base = p.read_int()?.to_u32(),
+                    18 => o.min_len = p.read_int()?.to_u32(),
+                    23 => o.sym = p.read_uint()?.to_u32(),
+                    _ => {}
+                }
+            }
+            let _ = read_expr(mut p, mut s, mut w)?
+            if p.peek() != 0 { o.expr = read_expr(mut p, mut s, mut w)? }
+            w.opers[id] = o
+        }
+        .Subtable => while p.peek() != 0 {
+            match p.peek() {
+                20 => { let c = read_ctor(mut p, mut s, mut w)?; w.ctors[id].push(c) }
+                16 => { let n = read_node(mut p, mut s, mut w, id)?; s.symbols[id].place = n }
+                _ => fail Bad { why: "unexpected element in a table" },
+            }
+        },
+        .Missing => fail Bad { why: "undeclared symbol" },
+    }
+}
+
+/// A number that is stored in two bytes. None in Ghidra's descriptions comes near the limit.
+priv fn small(v: i64) -> u16 fails { Bad } { if v < 0 || v >= 0xffff { fail Bad { why: "a number out of range" } }; v.to_u16() }
+
+priv fn read_expr(mut p: Packed, mut s: Sla, mut w: Draft) -> u32 fails { Bad } {
+    let el = p.open()?
+    let x = Expr { kind: .Const }
+    match el {
+        27 => {
+            x = Expr {
+                kind: .Token, big: p.get_bool(35)?, signed: p.get_bool(31)?, first: small(p.get_int(33)?)?, last: small(p.get_int(32)?)?,
+                shift: small(p.get_int(29)?)?, top: small(p.get_int(30)?.wrapping_sub(p.get_int(14)?))?,
+            }
+            if x.last < x.first { fail Bad { why: "bad token field" } }
+        }
+        29 => {
+            let from = small(p.get_int(14)?)?
+            let to = small(p.get_int(30)?)?
+            if from > to { fail Bad { why: "bad context field" } }
+            // `first` and `last` hold bits here; the bytes read are those containing them.
+            x = Expr { kind: .Context, signed: p.get_bool(31)?, first: from, last: to, shift: small(p.get_int(29)?)?, top: to - from }
+            if small(p.get_int(33)?)? != from / 8 || small(p.get_int(32)?)? != to / 8 { fail Bad { why: "bad context field" } }
+        }
+        58 => x = Expr.constant(p.get_int(2)?),
+        // The constructor may not be decoded yet, so keep table and position until `link`.
+        12 => { x = Expr { kind: .Operand, a: p.get_uint(16)?.to_u32(), b: p.get_uint(17)?.to_u32() }; w.late.push((s.exprs.len().to_u32(), p.get_int(9)?.to_u32())) }
+        61 => x.kind = .Start,
+        59 => x.kind = .End,
+        60 => { x.kind = .Next2; s.wide = true }
+        51 | 50 => {
+            x.kind = if el == 51 { .Mul } else { .Neg }
+            x.a = read_expr(mut p, mut s, mut w)?
+            if el == 51 { x.b = read_expr(mut p, mut s, mut w)? }
+        }
+        52 => { x.kind = .Not; x.a = read_expr(mut p, mut s, mut w)? }
+        _ => {
+            x.kind = match el {
+                54 => .Add, 56 => .Sub, 49 => .Shl, 55 => .Shr, 47 => .And, 53 => .Or, 57 => .Xor, 48 => .Div,
+                _ => fail Bad { why: "unknown expression ${el}" },
+            }
+            x.a = read_expr(mut p, mut s, mut w)?
+            x.b = read_expr(mut p, mut s, mut w)?
+        }
+    }
+    p.close(el)?
+    s.exprs.push(x)
+    (s.exprs.len() - 1).to_u32()
+}
+
+priv fn read_block(mut p: Packed, mut s: Sla) -> Block fails { Bad } {
+    p.expect(7)?
+    let nonzero = p.get_int(10)?
+    let b = Block { off: small(p.get_int(6)?)?, first: s.words.len().to_u32() }
+    while p.peek() != 0 {
+        p.expect(6)?
+        let w = MaskWord { mask: p.get_uint(8)?.to_u32(), val: p.get_uint(2)?.to_u32() }
+        p.close(6)?
+        if nonzero > 0 { s.words.push(w); b.count += 1 }
+    }
+    p.close(7)?
+    if nonzero < 0 { b.count = NEVER }
+    b
+}
+
+priv fn read_pattern(mut p: Packed, mut s: Sla) -> Pair fails { Bad } {
+    let el = p.open()?
+    let out = Pair { ins: Block {}, ctx: Block {}, ctor: 0 }
+    match el {
+        18 => out.ins = read_block(mut p, mut s)?,
+        10 => out.ctx = read_block(mut p, mut s)?,
+        19 => {
+            p.expect(10)?
+            out.ctx = read_block(mut p, mut s)?
+            p.close(10)?
+            p.expect(18)?
+            out.ins = read_block(mut p, mut s)?
+            p.close(18)?
+        }
+        _ => fail Bad { why: "unknown pattern" },
+    }
+    p.close(el)?
+    out
+}
+
+priv fn read_node(mut p: Packed, mut s: Sla, mut w: Draft, table: u64) -> u32 fails { Bad } {
+    p.expect(16)?
+    let bits = small(p.get_int(15)?)?
+    let n = Node { ctx: p.get_bool(21)?, start: small(p.get_int(14)?)?, bits: bits.to_u8() }
+    if bits > 16 { fail Bad { why: "decision too wide" } }
+    let kids: Vec<u32> = []
+    let pairs: Vec<Pair> = []
+    while p.peek() != 0 {
+        if p.peek() == 16 { kids.push(read_node(mut p, mut s, mut w, table)?) }
+        else {
+            p.expect(9)?
+            let id = p.get_int(3)?.to_u64()
+            if id >= w.ctors[table].len() { fail Bad { why: "bad constructor id" } }
+            let pair = read_pattern(mut p, mut s)?
+            pair.ctor = w.ctors[table][id]
+            pairs.push(pair)
+            p.close(9)?
+        }
+    }
+    p.close(16)?
+    if n.bits > 0 && kids.len() != 1u64 << n.bits.to_u64() { fail Bad { why: "incomplete decision" } }
+    n.kids = s.kids.len().to_u32()
+    for k in kids { s.kids.push(k) }
+    n.pairs = s.pairs.len().to_u32()
+    n.pair_count = small(pairs.len().to_i64())?
+    for k in pairs { s.pairs.push(k) }
+    s.nodes.push(n)
+    (s.nodes.len() - 1).to_u32()
+}
+
+priv fn read_ctor(mut p: Packed, mut s: Sla, mut w: Draft) -> u32 fails { Bad } {
+    p.expect(20)?
+    let c = Ctor {
+        min_len: p.get_int(26)?.to_u32(), gap: p.get_int(27)?.to_u32(), opers: w.ids.len().to_u32(),
+        pieces: s.pieces.len().to_u32(), ctx_ops: s.ctx_ops.len().to_u32(),
+    }
+    while p.peek() != 0 {
+        match p.peek() {
+            15 => { p.expect(15)?; w.ids.push(p.get_uint(3)?.to_u32()); p.close(15)?; c.oper_count += 1 }
+            8 => { p.expect(8)?; let text = p.get_str(11)?; s.pieces.push(Piece { oper: NONE, text: w.text(mut s, text) }); p.close(8)?; c.piece_count += 1 }
+            17 => { p.expect(17)?; s.pieces.push(Piece { oper: p.get_int(3)?.to_u32() }); p.close(17)?; c.piece_count += 1 }
+            32 => {
+                p.expect(32)?
+                let op = CtxOp { word: p.get_int(52)?.to_u32(), shift: p.get_int(29)?.to_u32(), mask: p.get_uint(8)?.to_u32(), expr: NONE }
+                op.expr = read_expr(mut p, mut s, mut w)?
+                p.close(32)?
+                s.ctx_ops.push(op)
+                c.ctx_count += 1
+            }
+            21 => {
+                let t = read_tpl(mut p, mut s, mut w)?
+                if c.tpl != NONE { fail Bad { why: "two p-code bodies" } }
+                c.tpl = t
+            }
+            79 => {
+                p.expect(79)?
+                s.ctx_ops.push(CtxOp { sym: p.get_uint(3)?.to_u32(), word: p.get_int(20)?.to_u32(), shift: 0, mask: p.get_uint(8)?.to_u32(), flow: p.get_bool(50)? })
+                p.close(79)?
+                c.ctx_count += 1
+                s.wide = true
+            }
+            _ => fail Bad { why: "unexpected element in a constructor" },
+        }
+    }
+    p.close(20)?
+    if c.piece_count == 1 { c.through = s.pieces[c.pieces].oper }
+    s.ctors.push(c)
+    (s.ctors.len() - 1).to_u32()
+}
+
+priv fn read_term(mut p: Packed, spaces: u64) -> Term fails { Bad } {
+    let el = p.open()?
+    let t = Term {}
+    match el {
+        1 => t.val = p.get_uint(2)?,
+        4 => {
+            t.kind = .Handle
+            t.handle = p.get_int(2)?.to_u32()
+            t.field = match p.get_int(5)? { 0 => .Space, 1 => .Offset, 2 => .Size, 3 => .OffsetPlus, _ => fail Bad { why: "bad handle field" } }
+            if t.field is .OffsetPlus { t.val = p.get_uint(28)? }
+        }
+        80 => t.kind = .Start,
+        81 => t.kind = .Next,
+        82 => t.kind = .Next2,
+        83 => t.kind = .CurSpace,
+        84 => t.kind = .CurSpaceSize,
+        3 => { t.kind = .Space; t.val = p.get_space(4)?.to_u64(); if t.val >= spaces { fail Bad { why: "bad address space index" } } }
+        31 => { t.kind = .Relative; t.val = p.get_uint(2)? }
+        85 | 86 | 87 | 88 => t.kind = .Flow,
+        _ => fail Bad { why: "unknown template constant" },
+    }
+    p.close(el)?
+    t
+}
+
+priv fn read_var(mut p: Packed, mut s: Sla, mut w: Draft) -> u32 fails { Bad } {
+    let n = s.spaces.len()
+    p.expect(2)?
+    let space = read_term(mut p, n)?
+    let offset = read_term(mut p, n)?
+    let size = read_term(mut p, n)?
+    p.close(2)?
+    let v = VarTpl { space, offset, size }
+    let form = s.forms.len().to_u32()
+    if w.forms.get_view(v) is .Some(i) { form = i.to_owned() } else { w.forms.insert(v, form); s.forms.push(v) }
+    s.vars.push(form)
+    (s.vars.len() - 1).to_u32()
+}
+
+priv fn read_tpl(mut p: Packed, mut s: Sla, mut w: Draft) -> u32 fails { Bad } {
+    let n = s.spaces.len()
+    p.expect(21)?
+    let t = Tpl { ops: s.ops.len().to_u32(), op_count: 0, result: NONE, labels: 0 }
+    loop {
+        match p.next_attr()? {
+            0 => break,
+            55 => t.labels = p.read_int()?.to_u32(),
+            42 => { t.delay = p.read_int()?.to_u32(); if t.delay > 0 { s.wide = true } }
+            54 => fail Bad { why: "named p-code sections are not supported yet" },
+            _ => {}
+        }
+    }
+    if p.peek() == 11 { p.expect(11)?; p.close(11)? }
+    else {
+        p.expect(30)?
+        let space = read_term(mut p, n)?
+        let size = read_term(mut p, n)?
+        let ptr_space = read_term(mut p, n)?
+        let ptr_offset = read_term(mut p, n)?
+        let ptr_size = read_term(mut p, n)?
+        let tmp_space = read_term(mut p, n)?
+        let tmp_offset = read_term(mut p, n)?
+        p.close(30)?
+        t.result = s.handles.len().to_u32()
+        s.handles.push(HandleTpl { space, size, ptr_space, ptr_offset, ptr_size, tmp_space, tmp_offset })
+    }
+    while p.peek() != 0 {
+        p.expect(5)?
+        let code = p.get_int(7)?
+        if code < 1 || code > 73 { fail Bad { why: "bad p-code operation" } }
+        if code == 66 { fail Bad { why: "crossbuilds are not supported yet" } }
+        let op = OpTpl { code: code.to_u8(), has_out: false, ins: 0, in_count: 0 }
+        if p.peek() == 11 { p.expect(11)?; p.close(11)? } else { let _ = read_var(mut p, mut s, mut w)?; op.has_out = true }
+        op.ins = s.vars.len().to_u32()
+        while p.peek() != 0 { let _ = read_var(mut p, mut s, mut w)?; op.in_count += 1 }
+        p.close(5)?
+        s.ops.push(op)
+        t.op_count += 1
+    }
+    p.close(21)?
+    s.tpls.push(t)
+    (s.tpls.len() - 1).to_u32()
+}
+
+/// Resolve references that could point forward in the file.
+priv fn link(mut s: Sla, w: Draft) fails { Bad } {
+    if s.root == NONE { fail Bad { why: "no instruction table" } }
+    s.root = s.symbols[s.root].place
+    let known: Map<Operand, u32> = Map.new()
+    for id in w.ids {
+        let o = w.opers[id]
+        if o.sym != NONE {
+            o.kind = s.symbols[o.sym].kind
+            // Only a subtable has one.
+            o.root = if o.kind is .Subtable { s.symbols[o.sym].place } else { NONE }
+            if o.kind is .Next2 { s.wide = true }
+            if o.kind is .Missing | .Userop | .Operand { fail Bad { why: "unsupported kind of operand" } }
+        } else { if o.expr == NONE { fail Bad { why: "operand without a definition" } } }
+        let form = s.oper_forms.len().to_u32()
+        if known.get_view(o) is .Some(i) { form = i.to_owned() } else { known.insert(o, form); s.oper_forms.push(o) }
+        s.opers.push(form)
+    }
+    // Every description has the symbol `inst_next2`; what counts is that something uses it.
+    for v in s.forms { if v.offset.kind is .Next2 { s.wide = true } }
+    for h in s.handles { if h.ptr_offset.kind is .Next2 { s.wide = true } }
+    for (i, number) in w.late {
+        let x = s.exprs[i]
+        x.a = w.ctors[x.a][x.b]
+        x.b = number
+        if x.b >= s.ctors[x.a].oper_count { fail Bad { why: "bad operand reference" } }
+        s.exprs[i] = x
+    }
+}

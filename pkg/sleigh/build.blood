@@ -1,0 +1,332 @@
+namespace sleigh
+
+// Turns a decoded instruction into p-code. Ported from sleigh.cc and semantics.cc.
+
+priv const LOAD: u8 = 2
+priv const STORE: u8 = 3
+priv const INT_ADD: u8 = 19
+/// Template-only operations: insert an operand's p-code, mark a branch target, insert the p-code of the delay slots.
+priv const BUILD: u8 = 60
+priv const LABEL: u8 = 65
+priv const DELAY_SLOT: u8 = 61
+/// Temporary Ghidra reserves for adjusted pointers.
+priv const POINTER_TEMP: u64 = 0x100
+
+/// Reduce an offset into the space, the way Ghidra's signed remainder does.
+@overflow(wrap)
+priv fn Space.wrap(sp: Space, off: u64) -> u64 {
+    if off <= sp.highest { return off }
+    let m = (sp.highest + 1).to_i64()
+    let r = off.to_i64() % m
+    if r < 0 { (r + m).to_u64() } else { r.to_u64() }
+}
+
+@inline
+fn Lifter.kid(l: Lifter, node: u32, i: u32) -> u32 { l.states[node].kids + i }
+
+/// Operand `i` of `node`, for reading.
+@inline
+priv fn Lifter.hand(mut l: Lifter, node: u32, i: u32) -> Hand {
+    let h = l.hands[l.kid(node, i)]
+    // A constructor that exports nothing: the original takes what an earlier instruction left there.
+    if h.fresh { h } else { Hand {} }
+}
+
+/// The number a template constant stands for, and how it follows from the instruction. A space is its index.
+@inline
+priv fn Lifter.number(mut l: Lifter, s: Sla, t: Term, node: u32) -> Num fails { Fault } {
+    // Most are plain numbers.
+    if t.kind is .Real | .Relative | .Space { Num { v: t.val } } else { l.number_of(s, t, node)? }
+}
+
+priv fn Lifter.number_of(mut l: Lifter, s: Sla, t: Term, node: u32) -> Num fails { Fault } {
+    match t.kind {
+        .Real | .Relative | .Space => Num { v: t.val },
+        .Handle => {
+            let h = l.hand(node, t.handle)
+            let moved = h.ptr_space != NONE
+            let base = if moved { h.tmp_offset } else { h.offset }
+            let src = if moved { h.tmp_src } else { h.src }
+            match t.field {
+                .Space => Num { v: (if moved { h.tmp_space } else { h.space }).to_u64() },
+                .Offset => Num { v: base, src },
+                .Size => Num { v: h.size.to_u64() },
+                .OffsetPlus => if h.space != 0 { Num { v: base.wrapping_add(t.val & 0xffff), src: l.scaled(src, 1, t.val & 0xffff) } } else {
+                    let sh = 8 * (t.val >> 16)
+                    if sh >= 64 { fail .Unsupported }
+                    Num { v: base >> sh, src: l.shifted(src, sh) }
+                },
+            }
+        }
+        .Start => Num { v: l.addr, src: l.address(0) },
+        .Next => Num { v: s.after(l.addr, l.len), src: l.address(l.len.to_u64()) },
+        .CurSpace => Num { v: s.code.to_u64() },
+        .CurSpaceSize => Num { v: s.spaces[s.code].size.to_u64() },
+        .Next2 => { l.note.loose = true; Num { v: l.second_end(s)? } }
+        .Flow => fail .Unsupported,
+    }
+}
+
+/// A term whose value shapes the p-code instead of only appearing in it.
+@inline
+priv fn Lifter.term(mut l: Lifter, s: Sla, t: Term, node: u32) -> u64 fails { Fault } {
+    let n = l.number(s, t, node)?
+    if n.src != 0 { l.pin(n.src) }
+    n.v
+}
+
+/// A term that must name a space.
+@inline
+priv fn Lifter.space(mut l: Lifter, s: Sla, t: Term, node: u32) -> u32 fails { Fault } {
+    if t.kind is .Space { return t.val.to_u32() }
+    if t.kind is .CurSpace || (t.kind is .Handle && t.field is .Space) { l.term(s, t, node)?.to_u32() } else { fail .Unsupported }
+}
+
+/// `off` reduced into `space`.
+@inline
+priv fn Lifter.reduce(mut l: Lifter, s: Sla, space: u32, off: Num) -> Num {
+    Num { v: s.spaces[space].wrap(off.v), src: if off.src == 0 { 0 } else { l.reduced(off.src, s.spaces[space].highest) } }
+}
+
+/// The location a plain operand symbol names. Fields Ghidra leaves alone are left alone here too.
+fn Lifter.locate(mut l: Lifter, s: Sla, o: Operand, node: u32) fails { Fault } {
+    let h = l.hands[node]
+    h.fresh = true
+    h.ptr_space = NONE
+    h.space = 0
+    h.size = 0
+    h.src = 0
+    let e = if o.sym == NONE { o.expr } else { s.symbols[o.sym].expr }
+    if o.sym == NONE || o.kind is .Value | .Name | .Context {
+        h.src = l.data(s, e, l.spot(node))?
+        h.offset = l.eval(s, e, l.spot(node))?.to_u64()
+    } else {
+        match o.kind {
+            .Epsilon => h.offset = 0,
+            .ValueMap => {
+                let i = l.decide(s, e, l.spot(node))?.to_u32()
+                h.offset = s.value(s.symbols[o.sym], i).to_u64()
+            }
+            .Varnode | .VarList => {
+                let v = o.sym
+                if o.kind is .VarList { let r = l.register(s, s.symbols[o.sym], l.spot(node))?; v = r.0; h.src = r.1 }
+                h.space = s.symbols[v].place
+                h.offset = s.symbols[v].offset
+                h.size = s.symbols[v].count
+            }
+            .Start | .End => {
+                let len = if o.kind is .Start { 0 } else { l.len.to_u64() }
+                h.space = s.code
+                h.offset = s.after(l.addr, len.to_u32())
+                h.src = l.address(len)
+                h.size = s.spaces[s.code].size
+            }
+            .Next2 => {
+                l.note.loose = true
+                h.space = s.code
+                h.offset = l.second_end(s)?
+                h.size = s.spaces[s.code].size
+            }
+            _ => fail .Unsupported,
+        }
+    }
+    l.hands[node] = h
+}
+
+/// Resolve every operand below `node`, then what its constructor exports.
+fn Lifter.resolve(mut l: Lifter, s: Sla, node: u32) fails { Fault } {
+    let c = s.ctors[l.states[node].ctor]
+    for i in 0..c.oper_count {
+        let o = s.oper(c.opers + i)
+        let kid = l.kid(node, i)
+        if o.kind is .Subtable { l.resolve(s, kid)? } else { l.locate(s, o, kid)? }
+    }
+    if c.tpl == NONE || s.tpls[c.tpl].result == NONE { return }
+    let t = s.handles[s.tpls[c.tpl].result]
+    let h = l.hands[node]
+    if t.ptr_space.kind is .Real {
+        if t.space.kind is .Handle {
+            if !(t.space.field is .Space) { fail .Unsupported }
+            h.space = l.hand(node, t.space.handle).space
+        } else { h.space = l.space(s, t.space, node)? }
+        h.size = l.term(s, t.size, node)?.to_u32()
+        if t.ptr_offset.kind is .Handle {
+            let from = l.hand(node, t.ptr_offset.handle)
+            h = Hand { space: h.space, size: h.size, ..from }
+        } else {
+            h.ptr_space = NONE
+            let n = l.number(s, t.ptr_offset, node)?
+            n = l.reduce(s, h.space, n)
+            h.offset = n.v
+            h.src = n.src
+        }
+    } else {
+        h.space = l.space(s, t.space, node)?
+        h.size = l.term(s, t.size, node)?.to_u32()
+        let n = l.number(s, t.ptr_offset, node)?
+        h.offset = n.v
+        h.src = n.src
+        h.ptr_space = l.space(s, t.ptr_space, node)?
+        if h.ptr_space == 0 {
+            h.ptr_space = NONE
+            let word = s.spaces[h.space].word.to_u64()
+            n = l.reduce(s, h.space, Num { v: h.offset.wrapping_mul(word), src: l.scaled(h.src, word, 0) })
+            h.offset = n.v
+            h.src = n.src
+        } else {
+            h.ptr_size = l.term(s, t.ptr_size, node)?.to_u32()
+            h.tmp_space = l.space(s, t.tmp_space, node)?
+            n = l.number(s, t.tmp_offset, node)?
+            h.tmp_offset = n.v
+            h.tmp_src = n.src
+        }
+    }
+    h.fresh = true
+    l.hands[node] = h
+}
+
+/// Write `vars[at]`.
+priv fn Lifter.place(mut l: Lifter, s: Sla, at: u32, space: u32, off: Num, size: u32) {
+    let n = off
+    if space == 0 { n = Num { v: off.v & mask_of(size), src: if off.src == 0 { 0 } else { l.masked(off.src, mask_of(size)) } } }
+    else { if space == s.unique {
+        if off.src != 0 { l.pin(off.src) }
+        n = Num { v: off.v, src: TEMP }
+    } else { n = l.reduce(s, space, off) } }
+    l.vars[at] = Var { offset: n.v, space, size }
+    l.srcs[at] = n.src
+}
+
+priv fn Lifter.put(mut l: Lifter, s: Sla, at: u32, v: VarTpl, node: u32) fails { Fault } {
+    let space = l.space(s, v.space, node)?
+    let size = l.term(s, v.size, node)?.to_u32()
+    let off = l.number(s, v.offset, node)?
+    l.place(s, at, space, off, size)
+}
+
+/// Write a location that is the same for every instruction.
+@inline
+priv fn Lifter.fixed(mut l: Lifter, at: u32, v: Var) { l.vars[at] = v; l.srcs[at] = 0 }
+
+@inline
+priv fn Lifter.repeat(mut l: Lifter, to: u32, from: u32) { l.vars[to] = l.vars[from]; l.srcs[to] = l.srcs[from] }
+
+@inline
+priv fn Lifter.is_dynamic(mut l: Lifter, v: VarTpl, node: u32) -> bool {
+    v.offset.kind is .Handle && l.hand(node, v.offset.handle).ptr_space != NONE
+}
+
+@inline
+priv fn Lifter.reserve(mut l: Lifter, n: u32) -> u32 {
+    let at = l.vars.len().to_u32()
+    for i in 0..n { let _ = i; l.vars.push(Var {}); l.srcs.push(0) }
+    at
+}
+
+/// Emit a load or store through the pointer behind `v`: write the first two inputs of `op`, the space and the pointer.
+priv fn Lifter.through(mut l: Lifter, s: Sla, v: VarTpl, node: u32, op: Op) {
+    let h = l.hand(node, v.offset.handle)
+    let at = op.first + op.outs.to_u32()
+    l.fixed(at, Var { offset: h.space.to_u64(), space: 0, size: 8 })
+    l.place(s, at + 1, h.ptr_space, Num { v: h.offset, src: h.src }, h.ptr_size)
+    let plus = v.offset.val & 0xffff
+    if v.offset.field is .OffsetPlus && plus != 0 {
+        let sum = l.reserve(3)
+        let size = l.vars[at + 1].size
+        l.repeat(sum + 1, at + 1)
+        l.fixed(sum + 2, Var { offset: plus, space: 0, size })
+        l.fixed(sum, Var { offset: s.unique_base + POINTER_TEMP, space: s.unique, size })
+        l.repeat(at + 1, sum)
+        l.ops.push(Op { first: sum, ins: 2, outs: 1, code: INT_ADD })
+    }
+    l.ops.push(op)
+}
+
+priv fn Lifter.emit(mut l: Lifter, s: Sla, op: OpTpl, node: u32) fails { Fault } {
+    let outs: u32 = if op.has_out { 1 } else { 0 }
+    let first = l.reserve(outs + op.in_count.to_u32())
+    let ins = first + outs
+    for i in 0..op.in_count.to_u32() {
+        let v = s.at_var(op.ins + i)
+        l.put(s, ins + i, v, node)?
+        if l.is_dynamic(v, node) {
+            let load = l.reserve(3)
+            l.repeat(load, ins + i)
+            l.through(s, v, node, Op { first: load, ins: 2, outs: 1, code: LOAD })
+        }
+    }
+    if op.in_count > 0 && s.at_var(op.ins).offset.kind is .Relative {
+        l.vars[ins].offset = l.vars[ins].offset.wrapping_add(l.label_base.to_u64())
+        l.refs.push(LabelRef { at: ins, from: l.ops.len().to_u32() })
+    }
+    let main = Op { first, ins: op.in_count, outs: outs.to_u8(), code: op.code }
+    if !op.has_out { l.ops.push(main); return }
+    let v = s.at_var(op.ins - 1)
+    l.put(s, first, v, node)?
+    l.ops.push(main)
+    if l.is_dynamic(v, node) {
+        let store = l.reserve(3)
+        l.repeat(store + 2, first)
+        l.through(s, v, node, Op { first: store, ins: 3, outs: 0, code: STORE })
+    }
+}
+
+fn Lifter.build(mut l: Lifter, s: Sla, node: u32) fails { Fault } {
+    let c = s.ctors[l.states[node].ctor]
+    if c.tpl == NONE { fail .NoPcode }
+    let t = s.tpls[c.tpl]
+    let old = l.label_base
+    l.label_base = l.label_count
+    l.label_count += t.labels
+    for i in 0..t.op_count {
+        let op = s.ops[t.ops + i]
+        if op.code == BUILD {
+            let k = s.at_var(op.ins).offset.val.to_u32()
+            if s.oper(c.opers + k).kind is .Subtable { l.build(s, l.kid(node, k))? }
+        } else { if op.code == LABEL {
+            let id = s.at_var(op.ins).offset.val + l.label_base.to_u64()
+            while l.labels.len() <= id { l.labels.push(NONE) }
+            l.labels[id] = l.ops.len().to_u32()
+        } else { if op.code == DELAY_SLOT { l.build_slots(s)? } else { l.emit(s, op, node)? } } }
+    }
+    l.label_base = old
+}
+
+/// Address bits mixed into the offsets of temporaries.
+@inline
+fn Sla.temp_bits(s: Sla, addr: u64) -> u64 { (addr & s.unique_mask) << 8 }
+
+/// Translate the instruction last decoded. The result is in `l.ops` and `l.vars`.
+pub fn Lifter.pcode(mut l: Lifter, s: Sla) fails { Fault } {
+    l.translate(s)?
+    let bits = s.temp_bits(l.addr)
+    if bits == 0 { return }
+    for i in 0..l.vars.len() { if l.srcs[i] == TEMP { l.vars[i].offset = l.vars[i].offset | bits } }
+}
+
+/// `pcode` without the address bits of temporaries.
+fn Lifter.translate(mut l: Lifter, s: Sla) fails { Fault } {
+    if s.wide { l.translate_wide(s)? } else { l.translate_once(s)? }
+}
+
+fn Lifter.translate_once(mut l: Lifter, s: Sla) fails { Fault } {
+    l.ops.clear()
+    l.vars.clear()
+    l.srcs.clear()
+    l.labels.clear()
+    l.refs.clear()
+    l.label_base = 0
+    l.label_count = 0
+    l.resolve(s, 0)?
+    if s.wide {
+        l.commit(s, 0, 0)?
+        if l.near.delay > 0 { l.note.loose = true; l.fill_slots(s)? }
+    }
+    l.build(s, 0)?
+    for i in 0..l.refs.len() {
+        let r = l.refs[i]
+        let id = l.vars[r.at].offset & 0xffff_ffff
+        if id >= l.labels.len() || l.labels[id] == NONE { fail .Unsupported }
+        l.vars[r.at].offset = l.labels[id].to_u64().wrapping_sub(r.from.to_u64()) & mask_of(l.vars[r.at].size)
+    }
+}

@@ -1,0 +1,473 @@
+namespace flow
+
+// Where a jump table ends: `ir.Better.tables`. Not Ghidra's.
+//
+// Ghidra takes the size of a table from the range check in front of it. Compilers leave that check out when a switch has no other case that
+// can be reached (`default: unreachable`), or it is too far away. Then a byte gives 256 entries, of which most are something else, and flow runs
+// into the middle of instructions; and a wider number gives no table at all.
+//
+// Every entry of a table leads into the function that has the switch, and a table does not reach into the next thing that the program refers to.
+// `env.facts` knows both. On the 15,985 tables of Bedrock 26.70 that have a range check right in front, the first entry that breaks one of these
+// is always the first one behind the range that was checked: see tools/oracle/shape/ends.py.
+//
+// - Most tables are read straight from the instructions in front of the jump (`plain_tables`): `base = constant; t = base + sext(load(base + i * 4))`. That
+//   needs no copy of the function, and no knowledge of `i`, which can come from code that flow has not found yet.
+// - A table that only Ghidra's way finds is cut at its end.
+// - One that it does not find for want of a range has all entries up to there, if it begins at a place that the program refers to.
+//
+// In the finished function the switch variable is looked for as in Ghidra. Its first value has to read a row of the same table (`end_of_table`), so
+// labels cannot be shifted.
+//
+// A table that no value of the switch variable bounds has the end that `env.facts` gives it. That is a guess, so the C says so: `Jump.open`, `ir.UNPROVEN_TABLE`.
+
+/// The table is read at `at` for the first value, and `size` bytes further for each one after it.
+@derive(Copy)
+struct Rows { at: u64 = 0, size: u64 = 0 }
+
+/// Try a few values: where they read the table that the switch variable is an index of. `None` if each value does not have a row of its own, one behind the other.
+priv fn rows(m: ir.JumpModel, fd: ir.Fd, env: ir.Env, mut w: Work) -> Option<Rows> {
+    if m.range.empty || m.meld.common.is_empty() { return .None }
+    let n = m.range.size()
+    let one: Option<Rows> = .None
+    for i in [0u64, 1, 2, 3, 5, 9] {
+        // Two always, the others as far as there are so many values.
+        if i > 1 && i >= n { break }
+        w.jump.known.clear()
+        w.jump.probe.clear()
+        let v = m.range.left.wrapping_add(i * m.range.step.to_i64().to_u64()) & m.range.mask
+        let r = try emulate_path(fd, env, mut w.tools, mut w.jump.known, m.meld, v, m.range_op, m.range_var, mut w.jump.probe, true)
+        // Behind the end of a short table there may be nothing to read.
+        if i > 1 && r is .Err(_) && w.jump.probe.is_empty() { break }
+        if r is .Err(_) && i <= 1 || w.jump.probe.is_empty() { return .None }
+        let l = w.jump.probe[0]
+        if l.at.space != env.arch.machine.code || l.size <= 0 { return .None }
+        if one is .Some(a) { if l.at.offset.wrapping_sub(a.at) != i * a.size { return .None } } else { one = .Some(Rows { at: l.at.offset, size: l.size.to_i64().to_u64() }) }
+    }
+    one
+}
+/// Choose the switch variable among those that are an index of the table. No range check says which has the fewest values, so it is the one that counts by
+/// ones, not `i * 4`, then the narrowest, then the closest to the jump. The rows that its first values read, or `None`, and then `m` has no variable.
+priv fn index_of(mut m: ir.JumpModel, fd: ir.Fd, env: ir.Env, t: ir.Jump, mut w: Work) -> Option<Rows> {
+    let best: Option<Rows> = .None
+    let at: u64 = 0
+    for i in 0..m.meld.common.len() {
+        let r = reaching_range(fd, t, m, m.meld.common[i])
+        if r.empty { continue }
+        if best is .Some(_) {
+            let had = m.range
+            let better = if r.step != had.step { r.step < had.step } else { fd.vars[m.meld.common[i]].size < fd.vars[m.meld.common[at]].size }
+            if !better { continue }
+        }
+        let had = (m.range, m.range_var, m.range_op)
+        set_range(mut m, r, i, earliest_op(m.meld, i.to_i32()))
+        if rows(m, fd, env, mut w) is .Some(x) { best = .Some(x); at = i } else { m.range = had.0; m.range_var = had.1; m.range_op = had.2 }
+    }
+    if best is .Some(_) { m.normal_index = at.to_i32() }
+    best
+}
+/// How many values fit before the next thing that the program refers to begins.
+fn Rows.room(r: Rows, env: ir.Env) -> u64 {
+    let next = env.facts.next_place(r.at + 1)
+    if next == 0 { std.u64.MAX } else { (next - r.at) / r.size }
+}
+/// A function whose code is known, by its position in `Facts.starts`, or `NONE`.
+fn known_function(fd: ir.Fd, env: ir.Env) -> u32 {
+    if fd.addr.space != env.arch.machine.code { return ir.NONE }
+    let k = env.facts.function_at(fd.addr.offset)
+    if k == ir.NONE || env.facts.facts[k] & ir.fact.INNER != 0 { ir.NONE } else { k }
+}
+/// The one that a jump at `site` stands in: flow goes on into another function where a function ends with a jump to it, unless that is made a call.
+priv fn known_around(fd: ir.Fd, env: ir.Env, site: ir.Addr) -> u32 {
+    let k = known_function(fd, env)
+    if k == ir.NONE || env.facts.has_code(k, site.offset) { return k }
+    let i = env.facts.owner(site.offset)
+    if i == ir.NONE || env.facts.facts[i] & ir.fact.INNER != 0 { ir.NONE } else { i }
+}
+
+/// The last word of `recover_model` on the values in `m`. `found`: Ghidra has a model. If the table has its addresses, this is the second look, in the
+/// finished function, and `before` has the values from the first one, if that had any.
+@inline(never)
+fn end_of_table(mut m: ir.JumpModel, found: bool, mut fd: ir.Fd, env: ir.Env, mut t: ir.Jump, before: Option<num.CircleRange>, mut w: Work) -> bool {
+    if t.addresses.len() > 0 && t.loads.len() == 1 && !t.collect_loads { return fit_plain(mut m, found, mut fd, env, mut t, mut w) }
+    if found {
+        if !(m.kind is .Basic | .Basic2) { return true }
+        if before is .Some(r) {
+            // Another beginning is right if `cut_strays` has left out the first values, for a table that another jump has as well.
+            if (r.left == m.range.left || m.range.covers(r) && t.later) && r.step == m.range.step && r.mask == m.range.mask && r.size() < m.range.size() { m.range = r }
+            return true
+        }
+        // One value is no table, but a jump through a pointer.
+        if m.range.size() < 2 { return true }
+        if rows(m, fd, env, mut w) is .Some(r) { let n = r.room(env); if n < m.range.size() { cut_values(mut m, n); t.open = true } }
+        return true
+    }
+    if known_around(fd, env, t.addr) == ir.NONE { return false }
+    m.reset()
+    m.kind = .Basic
+    let _ = find_basic(mut m, mut fd, env, t, before, mut w)
+    // No range check stands for this table, so none is part of the switch.
+    for i in 0..m.guards.len() { m.guards[i].branch = ir.NONE }
+    let r = index_of(mut m, fd, env, t, mut w) ?? return false
+    if before is .Some(x) { if x.mask != m.range.mask { return false }; m.range = x; return true }
+    // The first value can be another than 0, because of a condition further up.
+    let skipped = m.range.left / m.range.step.to_i64().to_u64()
+    if skipped > env.options.max_jumptable_size.to_u64() { return false }
+    let base = r.at - skipped * r.size
+    if env.facts.next_place(base) != base { return false }
+    let n = std.num.min(r.room(env), env.options.max_jumptable_size.to_u64())
+    if n < 2 || n > m.range.size() { return false }
+    cut_values(mut m, n)
+    t.open = true
+    true
+}
+
+/// The model of a table that `plain_tables` read: which values of the switch variable belong to its rows.
+priv fn fit_plain(mut m: ir.JumpModel, found: bool, mut fd: ir.Fd, env: ir.Env, mut t: ir.Jump, mut w: Work) -> bool {
+    t.open = true
+    if !found || !(m.kind is .Basic) {
+        m.reset()
+        m.kind = .Basic
+        let _ = find_basic(mut m, mut fd, env, t, .None, mut w)
+    }
+    let r = rows(m, fd, env, mut w) ?? index_of(mut m, fd, env, t, mut w) ?? return false
+    let l = t.loads[0]
+    if r.size != l.size.to_i64().to_u64() { return false }
+    // A condition can keep out the first rows. They stay in the switch.
+    let above = r.at.wrapping_sub(l.at.offset)
+    if above % r.size != 0 || above / r.size >= t.addresses.len() { return false }
+    let step = m.range.step.to_i64().to_u64()
+    let left = m.range.left.wrapping_sub(above / r.size * step)
+    let all = num.CircleRange.of(left, left.wrapping_add(t.addresses.len() * step), ((64 - m.range.mask.leading_zeros()) >> 3).to_u32(), m.range.step)
+    // The end is proven if no value can come that reads behind the last row, whatever is kept out in front.
+    t.open = m.range.step != all.step || m.range.mask != all.mask || m.range.right != all.right
+    // A condition is the range check only if it lets through exactly the rows.
+    if !all.same(m.range) { for i in 0..m.guards.len() { m.guards[i].branch = ir.NONE } }
+    m.range = all
+    true
+}
+
+/// Whether some comparison that Ghidra does not see keeps the jump in the rows that `t` has: asked.blood.
+fn Tools.is_proven(mut w: Tools, mut fd: ir.Fd, env: ir.Env, t: ir.Jump) -> bool { t.model.kind is .Basic && t.model.range_var != ir.NONE && t.model.range.left == 0 && t.model.range.step == 1 && w.is_asked(mut fd, env, t.op, t.model.range_var, t.addresses.len() - 1) }
+
+/// Cut a table that was read at the first entry that does not lead into this function. False if there is none that does.
+@inline(never)
+fn cut_strays(mut m: ir.JumpModel, mut t: ir.Jump, fd: ir.Fd, env: ir.Env, collect: bool, mut w: Work) -> bool {
+    if !(m.kind is .Basic | .Basic2) || t.addresses.len() < 2 { return true }
+    let k = known_around(fd, env, t.addr)
+    if k == ir.NONE { return true }
+    // The value from another path is the last address and in no table.
+    let all = t.addresses.len() - (if m.has_extra { 1u64 } else { 0 })
+    let n: u64 = 0
+    while n < all && env.facts.has_code(k, t.addresses[n].offset) { n += 1 }
+    if n == all { return true }
+    let skipped: u64 = 0
+    if n == 0 {
+        // A compiler writes a switch twice, with one table: with a range check in front of a loop, and without one at its end. Then nothing says here that the first
+        // values cannot come, and they read what lies in front of the table.
+        let .Some(x) = same_table(fd, t, all) else { return false }
+        t.later = true
+        skipped = x.0
+        n = x.1
+        m.range.left = m.range.left.wrapping_add(skipped * m.range.step.to_i64().to_u64()) & m.range.mask
+    }
+    cut_values(mut m, n)
+    t.open = true
+    if collect && skipped > 0 {
+        // The loads of the rows that are gone, in front.
+        let gone = w.jump.counts[skipped - 1].to_u64()
+        for i in gone..t.loads.len() { t.loads[i - gone] = t.loads[i] }
+        t.loads.truncate(t.loads.len() - gone)
+        for i in skipped..w.jump.counts.len() { w.jump.counts[i - skipped] = w.jump.counts[i] - gone.to_u32() }
+    }
+    if skipped > 0 { for i in skipped..t.addresses.len() { t.addresses[i - skipped] = t.addresses[i] }; all -= skipped }
+    if m.has_extra { t.addresses[n] = t.addresses[all]; n += 1 }
+    t.addresses.truncate(n)
+    if collect { t.loads.truncate(w.jump.counts[n - 1].to_u64()) }
+    true
+}
+/// Fewer rows than this may be alike by chance.
+priv const ALIKE: u64 = 4
+/// Another jump of this function that goes to just the places that this one does from some row on: how many rows are in front of them, and how many there are.
+priv fn same_table(fd: ir.Fd, t: ir.Jump, all: u64) -> Option<(u64, u64)> {
+    for o in fd.jumps {
+        let n = o.addresses.len()
+        if o.addr == t.addr || o.partial || o.model.has_extra || n < ALIKE || n >= all { continue }
+        for from in 1..all - n + 1 {
+            let i: u64 = 0
+            while i < n && t.addresses[from + i] == o.addresses[i] { i += 1 }
+            if i == n { return .Some((from, n)) }
+        }
+    }
+    .None
+}
+
+// ---- Straight from the instructions
+
+/// An instruction in front of the jump is no further away than this many ops.
+priv const MOST_OPS: u32 = 400
+@inline
+priv fn covers(v: sleigh.Var, x: sleigh.Var) -> bool { v.space == x.space && v.offset <= x.offset && x.offset + x.size.to_u64() <= v.offset + v.size.to_u64() }
+priv fn meets(v: sleigh.Var, x: sleigh.Var) -> bool { v.space == x.space && v.offset < x.offset + x.size.to_u64() && x.offset < v.offset + v.size.to_u64() }
+
+/// The op that `v` comes from, in the same block before `op`. `NONE` if there is none, or one that writes only a part of it, or a call.
+priv fn Flow.maker(f: Flow, op: u32, v: sleigh.Var) -> u32 {
+    let i = op
+    for n in 0..MOST_OPS {
+        let _ = n
+        if f.starts_block(i) { return ir.NONE }
+        i = f.raw.previous(i)
+        if i == ir.NONE { return ir.NONE }
+        let o = f.raw.code.ops[i]
+        if o.code >= num.BRANCH && o.code <= num.RETURN { return ir.NONE }
+        if o.outs == 0 { continue }
+        let t = f.raw.code.vars[o.first]
+        if covers(t, v) && t.offset == v.offset { return i }
+        if meets(t, v) { return ir.NONE }
+    }
+    ir.NONE
+}
+/// The constant in `v` just before `op`, if it is one on every way there.
+priv fn Flow.constant(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32, v: sleigh.Var) -> Option<u64> {
+    if v.space == 0 { return .Some(v.offset) }
+    let i = f.maker(op, v)
+    if i == ir.NONE { return f.held(fd, env, op, v) }
+    let o = f.raw.code.ops[i]
+    if o.code != num.COPY { return .None }
+    let x = f.arg(i, 0)
+    if x.space == 0 { .Some(x.offset) } else { f.constant(fd, env, i, x) }
+}
+/// The same for a register that got its value in another block: every way back has to come to the same constant.
+priv fn Flow.held(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32, v: sleigh.Var) -> Option<u64> {
+    if v.space != env.arch.machine.registers[0].0.space || f.unprocessed.len() > 0 || f.addrs.len() > 0 { return .None }
+    if !f.ends.edged {
+        if (try f.collect_edges(fd)) is .Err(_) { return .None }
+        f.ends.into.clear()
+        for e in f.edges { f.ends.into.push((e.1, e.0)) }
+        f.ends.into.sort_by { a, b => a.0.cmp(b.0) }
+        f.ends.edged = true
+    }
+    let kept = env.arch.models[env.arch.default_model].effect(env.arch.machine, proto.Addr { space: v.space, offset: v.offset }, v.size.to_i32()) == proto.UNAFFECTED
+    f.ends.walk.clear()
+    f.ends.been.clear()
+    let got: Option<u64> = .None
+    let i = op
+    // Whether the op at `i` itself counts.
+    let at_end = false
+    let steps: u32 = 0
+    loop {
+        let found = false
+        loop {
+            if at_end {
+                let o = f.raw.code.ops[i]
+                if (o.code == num.CALL || o.code == num.CALLIND) && !kept || o.code == num.CALLOTHER { return .None }
+                if o.outs != 0 && meets(f.raw.code.vars[o.first], v) {
+                    if o.code != num.COPY || f.raw.code.vars[o.first] != v || f.arg(i, 0).space != 0 { return .None }
+                    let c = f.arg(i, 0).offset
+                    if got is .Some(x) { if x != c { return .None } }
+                    got = .Some(c)
+                    found = true
+                    break
+                }
+            }
+            if f.starts_block(i) { break }
+            i = f.raw.previous(i)
+            at_end = true
+            steps += 1
+            if i == ir.NONE || steps > 4096 { return .None }
+        }
+        if !found {
+            let lo: u64 = 0
+            let hi = f.ends.into.len()
+            while lo < hi { let mid = (lo + hi) / 2; if f.ends.into[mid].0 < i { lo = mid + 1 } else { hi = mid } }
+            if lo == f.ends.into.len() || f.ends.into[lo].0 != i || i == f.raw.first() { return .None }
+            while lo < f.ends.into.len() && f.ends.into[lo].0 == i {
+                let from = f.ends.into[lo].1
+                lo += 1
+                if f.ends.been.contains(from) { continue }
+                f.ends.been.push(from)
+                f.ends.walk.push(from)
+            }
+        }
+        if f.ends.walk.is_empty() { return got }
+        i = f.ends.walk[f.ends.walk.len() - 1]
+        f.ends.walk.truncate(f.ends.walk.len() - 1)
+        at_end = true
+    }
+    .None
+}
+
+/// `target = base + entry`, where the entry has `size` bytes and is read at `table + i * size`. `signed` says how it is widened.
+@derive(Copy)
+struct Plain { table: u64 = 0, size: u32 = 0, base: u64 = 0, signed: bool = false }
+
+/// The address `op` reads, as a constant and one index times `size`: the constant.
+priv fn Flow.indexed(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32, v: sleigh.Var, size: u32) -> Option<u64> {
+    let sum: u64 = 0
+    let scaled = false
+    let at = op
+    let x = v
+    // Each round takes one constant off a sum.
+    for n in 0..4u32 {
+        let _ = n
+        let i = f.maker(at, x)
+        if i == ir.NONE { return .None }
+        let o = f.raw.code.ops[i]
+        if o.code == num.COPY { at = i; x = f.arg(i, 0); continue }
+        if o.code == num.INT_MULT {
+            let c = f.arg(i, 1)
+            if c.space != 0 || c.offset != size.to_u64() { return .None }
+            // An index that comes from a table of bytes itself: its rows are other ones.
+            if f.is_looked_up(fd, env, i, f.arg(i, 0)) { return .None }
+            scaled = true
+            break
+        }
+        if o.code != num.INT_ADD { return .None }
+        let a = f.arg(i, 0)
+        let b = f.arg(i, 1)
+        if f.constant(fd, env, i, b) is .Some(c) { sum = sum.wrapping_add(c); at = i; x = a; continue }
+        let .Some(c) = f.constant(fd, env, i, a) else { return .None }
+        sum = sum.wrapping_add(c)
+        at = i
+        x = b
+    }
+    if scaled { .Some(sum) } else { .None }
+}
+priv fn Flow.is_looked_up(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32, v: sleigh.Var) -> bool {
+    let i = f.maker(op, v)
+    while i != ir.NONE && (f.raw.code.ops[i].code == num.INT_ZEXT || f.raw.code.ops[i].code == num.INT_SEXT || f.raw.code.ops[i].code == num.COPY) { i = f.maker(i, f.arg(i, 0)) }
+    if i == ir.NONE || f.raw.code.ops[i].code != num.LOAD || f.raw.code.vars[f.raw.code.ops[i].first].size > 2 { return false }
+    // `[constant + i]`, and not a member of something.
+    let k = f.maker(i, f.arg(i, 1))
+    if k == ir.NONE { return false }
+    if f.raw.code.ops[k].code != num.INT_ADD { return false }
+    f.constant(fd, env, k, f.arg(k, 0)) is .Some(_) || f.arg(k, 1).space != 0 && f.constant(fd, env, k, f.arg(k, 1)) is .Some(_)
+}
+/// What is loaded, from a table: where it is read and how wide.
+priv fn Flow.entry(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32, v: sleigh.Var) -> Option<Plain> {
+    let i = f.maker(op, v)
+    let signed = false
+    while i != ir.NONE {
+        let o = f.raw.code.ops[i]
+        if o.code == num.LOAD {
+            let size = f.raw.code.vars[o.first].size
+            if size != 4 && size != 8 { return .None }
+            let .Some(table) = f.indexed(fd, env, i, f.arg(i, 1), size) else { return .None }
+            return .Some(Plain { table, size, signed })
+        }
+        if o.code == num.INT_SEXT { signed = true } else { if o.code != num.INT_ZEXT && o.code != num.COPY { return .None } }
+        i = f.maker(i, f.arg(i, 0))
+    }
+    .None
+}
+priv fn Flow.plain(mut f: Flow, fd: ir.Fd, env: ir.Env, op: u32) -> Option<Plain> {
+    let v = f.arg(op, 0)
+    if v.size != 8 { return .None }
+    let i = f.maker(op, v)
+    let at = op
+    while i != ir.NONE && f.raw.code.ops[i].code == num.COPY { at = i; v = f.arg(i, 0); i = f.maker(i, v) }
+    if i == ir.NONE { return .None }
+    if f.raw.code.ops[i].code == num.LOAD { return f.entry(fd, env, at, v) }
+    if f.raw.code.ops[i].code != num.INT_ADD { return .None }
+    let a = f.arg(i, 0)
+    let b = f.arg(i, 1)
+    for turn in 0..2u32 {
+        let _ = turn
+        if f.entry(fd, env, i, a) is .Some(p) {
+            if p.size != 4 { return .None }
+            let .Some(base) = f.constant(fd, env, i, b) else { return .None }
+            return .Some(Plain { base, ..p })
+        }
+        std.mem.swap(mut a, mut b)
+    }
+    .None
+}
+
+/// Whether a jump goes to a pointer that is a member of something: `jmp [obj + 8]`, or a register loaded so, where `obj` is itself loaded from memory. That is a
+/// call through a pointer and the end of the function, and there is no table to look for.
+priv fn Flow.through_pointer(f: Flow, env: ir.Env, op: u32) -> bool {
+    let v = f.arg(op, 0)
+    let at = op
+    // The pointer, then the object.
+    for turn in 0..2u32 {
+        let i = f.maker(at, v)
+        while i != ir.NONE && f.raw.code.ops[i].code == num.COPY { at = i; v = f.arg(i, 0); i = f.maker(i, v) }
+        if i == ir.NONE || f.raw.code.ops[i].code != num.LOAD || f.raw.code.vars[f.raw.code.ops[i].first].size != 8 { return false }
+        if turn == 1 { return true }
+        at = i
+        v = f.arg(i, 1)
+        let k = f.maker(at, v)
+        if k != ir.NONE && f.raw.code.ops[k].code == num.INT_ADD && f.arg(k, 1).space == 0 { at = k; v = f.arg(k, 0) }
+        // An object at a fixed address could as well be a table.
+        if v.space != env.arch.machine.registers[0].0.space { return false }
+    }
+    false
+}
+
+/// Read the tables of the jumps in `f.tables` that are plain into `w.jump.plain`. True if that is all of them. They must not be in `fd.jumps` before
+/// everybody is done: as long as their targets are not followed, nothing can make blocks.
+@inline(never)
+fn Flow.plain_tables(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work) -> bool {
+    w.jump.plain.clear()
+    w.jump.pointers.clear()
+    f.ends.edged = false
+    if known_function(fd, env) == ir.NONE || (fd.flags & ir.ff.JUMPTABLERECOVERY_DONT) != 0 { return false }
+    for i in 0..f.tables.len() {
+        let op = f.tables[i]
+        if f.link_jump(mut fd, op) != ir.NONE { continue }
+        let k = known_around(fd, env, f.op_at(op))
+        if k == ir.NONE { continue }
+        if f.known_table(mut fd, env, op, k, mut w) { continue }
+        let .Some(p) = f.plain(fd, env, op) else { if f.through_pointer(env, op) { w.jump.pointers.push(op) }; continue }
+        // It has to begin where the program says that something begins.
+        if env.facts.next_place(p.table) != p.table { continue }
+        let t = fd.spare_jump()
+        let size = p.size.to_u64()
+        let n = std.num.min(Rows { at: p.table, size }.room(env), env.options.max_jumptable_size.to_u64())
+        for r in 0..n {
+            let b = w.tools.bytes(env, ir.Addr { space: f.raw.space, offset: p.table + r * size }, p.size)
+            if b.len() < size { break }
+            let x = if size == 8 { std.bytes.load_u64_le(b, 0) } else { let e = std.bytes.load_u32_le(b, 0); if p.signed { e.to_i32().to_i64().to_u64() } else { e.to_u64() } }
+            let to = p.base.wrapping_add(x)
+            if !env.facts.has_code(k, to) { break }
+            t.addresses.push(ir.Addr { space: f.raw.space, offset: to })
+        }
+        if t.addresses.len() < 2 { continue }
+        t.op = op
+        t.addr = f.op_at(op)
+        t.recover_count = 1
+        t.loads.push(ir.TableLoad { at: ir.Addr { space: f.raw.space, offset: p.table }, size: size.to_i32(), count: t.addresses.len().to_i32() })
+        w.jump.plain.push(move t)
+    }
+    w.jump.plain.len() == f.tables.len()
+}
+/// ARM64: entries of one, two or four bytes, times four, from any place in the function. The index has read the table, and knows how long it is where nothing asks.
+priv fn Flow.known_table(f: Flow, mut fd: ir.Fd, env: ir.Env, op: u32, k: u32, mut w: Work) -> bool {
+    let i = env.facts.library.switch_at(f.op_at(op).offset)
+    if i == ir.NONE { return false }
+    let s = env.facts.library.switches[i]
+    if s.count < 2 || s.count > env.options.max_jumptable_size { return false }
+    let t = fd.spare_jump()
+    for r in s.first..s.first + s.count {
+        let to = env.facts.base + env.facts.library.goals[r].to_u64()
+        if !env.facts.has_code(k, to) { break }
+        t.addresses.push(ir.Addr { space: f.raw.space, offset: to })
+    }
+    if t.addresses.len() < 2 { return false }
+    t.op = op
+    t.addr = f.op_at(op)
+    t.recover_count = 1
+    t.loads.push(ir.TableLoad { at: ir.Addr { space: f.raw.space, offset: s.table }, size: s.width.to_i32(), count: t.addresses.len().to_i32() })
+    w.jump.plain.push(move t)
+    true
+}
+fn has_plain(w: Work, op: u32) -> bool { for t in w.jump.plain { if t.op == op { return true } }; false }
+/// Hand them over, with their positions in `found`, which has a place for each jump of `f.tables`.
+fn Flow.take_plain(f: Flow, mut fd: ir.Fd, mut w: Work, mut found: Vec<u32>) {
+    let all = std.mem.take(mut w.jump.plain)
+    for t in mut all {
+        for i in 0..f.tables.len() { if f.tables[i] == t.op { found[i] = fd.jumps.len().to_u32() } }
+        fd.jumps.push(std.mem.replace(mut t, ir.Jump {}))
+    }
+    all.clear()
+    w.jump.plain = move all
+}

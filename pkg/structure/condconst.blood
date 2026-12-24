@@ -1,0 +1,360 @@
+namespace structure
+
+// Where a branch is taken only if a value equals a constant, reads the constant instead. Ported from ActionConditionalConst in
+// coreaction.cc.
+
+/// Ghidra's ConstPoint: a varnode that has a known value where flow has come through an edge.
+@derive(Copy)
+priv struct Point {
+    vn: u32
+    /// The constant as a varnode, if there is one already.
+    constant: u32
+    value: u64
+    /// Which value that is, for a build that records.
+    pin: ir.PinMark = ir.PinMark {}
+    /// Where the edge leads, which of the edges into that block it is, and whether that is the only way there.
+    block: u32
+    slot: u64
+    /// The condition; `NONE` once `only` is known.
+    from: u32
+    only: bool
+}
+/// `restrictedByConditional`, worked out when it is asked for.
+@inline
+priv fn Point.settle(mut p: Point, fd: ir.Fd) -> bool {
+    if p.from != ir.NONE { p.only = fd.restricted_by_conditional(p.block, p.from); p.from = ir.NONE }
+    p.only
+}
+/// The tree of dominators, numbered so that a block and all below it are one stretch. For graphs in which `Fd.dominates`, which climbs, takes long.
+@derive(Default)
+struct Tree {
+    /// The version of the flow graph that it is of; 0 is never one.
+    version: u64 = 0
+    /// By block, its number and how many there are from it on.
+    first: Vec<u32> = []
+    many: Vec<u32> = []
+    next: Vec<u32> = []
+    /// The block of each number.
+    blocks: Vec<u32> = []
+}
+/// Smaller graphs do without.
+priv const TREE_FROM: u64 = 100
+priv fn Tree.number(mut t: Tree, fd: ir.Fd) {
+    t.version = fd.flow_version()
+    let n = fd.blocks[fd.flow].parts.len()
+    let most: u32 = 0
+    for bl in fd.blocks[fd.flow].parts { most = std.num.max(most, bl) }
+    while t.blocks.len() < n { t.blocks.push(0) }
+    while t.first.len() <= most { t.first.push(0); t.many.push(0); t.next.push(0) }
+    for bl in fd.blocks[fd.flow].parts { t.many[bl] = 1 }
+    // A block stands behind the one above it.
+    let i = n
+    while i > 0 { i -= 1; let bl = fd.blocks[fd.flow].parts[i]; let up = fd.blocks[bl].idom; if up != ir.NONE { t.many[up] += t.many[bl] } }
+    let free: u32 = 0
+    for bl in fd.blocks[fd.flow].parts {
+        let up = fd.blocks[bl].idom
+        let at = if up == ir.NONE { free } else { t.next[up] }
+        if up == ir.NONE { free += t.many[bl] } else { t.next[up] = at + t.many[bl] }
+        t.first[bl] = at
+        t.blocks[at] = bl
+        t.next[bl] = at + 1
+    }
+}
+/// `Fd.dominates` by way of the numbers.
+@inline
+priv fn ConstWork.over(c: ConstWork, fd: ir.Fd, bl: u32, sub: u32) -> bool {
+    if c.tree.version == 0 { return fd.dominates(bl, sub) }
+    let yes = c.tree.first[sub].wrapping_sub(c.tree.first[bl]) < c.tree.many[bl]
+    if fd.check_graph { assert yes == fd.dominates(bl, sub) }
+    yes
+}
+@derive(Default)
+struct ConstWork {
+    points: Vec<Point> = []
+    tree: Tree = Tree {}
+    /// Inputs of MULTIEQUALs, as op and slot, and what is known of each: 0 meets other flow, 1 does not, 2 meets another edge.
+    edges: Vec<(u32, u32)> = []
+    marks: Vec<u8> = []
+    reachable: Vec<u32> = []
+    vars: Vec<u32> = []
+    blocks: Vec<u32> = []
+}
+
+priv fn ConstWork.clear_marks(mut c: ConstWork, mut fd: ir.Fd) {
+    for op in c.reachable { fd.op_clear_mark(op) }
+    c.reachable.clear()
+}
+/// Mark the copies and merges a value flows to, without going through `edges` if `cut`.
+priv fn ConstWork.collect_reachable(mut c: ConstWork, mut fd: ir.Fd, from: u32, cut: bool) {
+    let vn = from
+    if fd.def_code(vn) == ir.opc.MULTIEQUAL { let op = fd.vars[vn].def; fd.op_set_mark(op); c.reachable.push(op) }
+    let at: u64 = 0
+    loop {
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.ops[op].is_mark() { continue }
+            let code = fd.ops[op].code
+            if code == ir.opc.MULTIEQUAL {
+                let open = false
+                for slot in 0..fd.num_input(op) { if fd.input(op, slot) == vn && !(cut && c.has_edge(op, slot.to_u32())) { open = true; break } }
+                if !open { continue }
+            } else { if code != ir.opc.COPY && code != ir.opc.INDIRECT { continue } }
+            c.reachable.push(op)
+            fd.op_set_mark(op)
+        }
+        if at >= c.reachable.len() { return }
+        vn = fd.ops[c.reachable[at]].out
+        at += 1
+    }
+}
+/// Whether an edge is in the sorted list.
+priv fn ConstWork.has_edge(c: ConstWork, op: u32, slot: u32) -> bool {
+    let lo: u64 = 0
+    let hi = c.edges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = c.edges[mid]
+        if e.0 < op || (e.0 == op && e.1 < slot) { lo = mid + 1 } else { hi = mid }
+    }
+    lo < c.edges.len() && c.edges[lo].0 == op && c.edges[lo].1 == slot
+}
+/// Whether the value of an op flows on into something marked. `flowToAlternatePath`.
+priv fn ConstWork.meets_marked(mut c: ConstWork, mut fd: ir.Fd, op: u32) -> bool {
+    if fd.ops[op].is_mark() { return true }
+    c.vars.clear()
+    c.vars.push(fd.ops[op].out)
+    fd.set_mark(c.vars[0])
+    let at: u64 = 0
+    let found = false
+    while at < c.vars.len() && !found {
+        let it = fd.begin_descend(c.vars[at])
+        at += 1
+        while it != ir.NONE {
+            let next = fd.ops[fd.reader(it)]
+            it = fd.next_descend(it)
+            if next.code == ir.opc.MULTIEQUAL { if next.is_mark() { found = true; break } } else { if next.code != ir.opc.COPY && next.code != ir.opc.INDIRECT { continue } }
+            if fd.vars[next.out].is_mark() { continue }
+            fd.set_mark(next.out)
+            c.vars.push(next.out)
+        }
+    }
+    for vn in c.vars { fd.clear_mark(vn) }
+    found
+}
+/// Put a COPY of a constant at the end of a block, before its branch. `op` gives the address if the block is empty.
+priv fn place_copy(mut fd: ir.Fd, op: u32, bl: u32, constant: u32) -> u32 fails { ir.Lowlevel } {
+    let last = fd.last_op(bl)
+    let addr = fd.op_addr(if last == ir.NONE { op } else { last })
+    let copy = fd.new_op(1, addr)
+    fd.op_set_opcode(copy, ir.opc.COPY)
+    let size = fd.vars[constant].size
+    let out = fd.new_unique_out(size, copy)?
+    fd.op_set_input(copy, constant, 0)?
+    fd.op_insert(copy, bl, if last != ir.NONE && fd.ops[last].is_branch() { last } else { ir.NONE })
+    out
+}
+/// The block an edge into a MULTIEQUAL comes from.
+@inline
+priv fn edge_source(fd: ir.Fd, e: (u32, u32)) -> u32 { fd.blocks[fd.ops[e.0].block].get_in(e.1.to_u64()) }
+/// Replace inputs of MULTIEQUALs with the constant where their value does not come together with the variable again. Returns
+/// the number of changes. `handlePhiNodes`.
+priv fn ConstWork.replace_edges(mut c: ConstWork, mut fd: ir.Fd, vn: u32, constant: u32) -> i32 fails { ir.Lowlevel } {
+    c.edges.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    c.collect_reachable(mut fd, vn, true)
+    let n = c.edges.len()
+    let apart: u64 = 0
+    c.marks.clear()
+    for i in 0..n {
+        let op = c.edges[i].0
+        let alone = !c.meets_marked(mut fd, op)
+        c.marks.push(if alone { 1 } else { 0 })
+        if alone { apart += 1 }
+    }
+    c.clear_marks(mut fd)
+    let together = false
+    if apart > 1 {
+        for i in 0..n {
+            if c.marks[i] == 0 { continue }
+            let out = fd.ops[c.edges[i].0].out
+            c.collect_reachable(mut fd, out, false)
+            for j in 0..n { if j != i && c.marks[j] != 0 && fd.ops[c.edges[j].0].is_mark() { c.marks[i] = 2; c.marks[j] = 2; together = true } }
+            c.clear_marks(mut fd)
+        }
+    }
+    let count: i32 = 0
+    for i in 0..n {
+        if c.marks[i] != 1 { continue }
+        let e = c.edges[i]
+        let bl = edge_source(fd, e)
+        let out = place_copy(mut fd, e.0, bl, constant)?
+        fd.op_set_input(e.0, out, e.1.to_u64())?
+        count += 1
+    }
+    if !together { return count }
+    // One COPY for all that flow together, in the closest block above them.
+    c.blocks.clear()
+    let op = ir.NONE
+    for i in 0..n { if c.marks[i] == 2 { op = c.edges[i].0; c.blocks.push(edge_source(fd, c.edges[i])) } }
+    let root = fd.find_common_block_all(c.blocks)
+    let out = place_copy(mut fd, op, root, constant)?
+    for i in 0..n { if c.marks[i] == 2 { fd.op_set_input(c.edges[i].0, out, c.edges[i].1.to_u64())? } }
+    count + 1
+}
+/// Whether a MULTIEQUAL gets `vn` by another input than `slot` too, through more merges and a last addition.
+/// `testAlternatePath`.
+priv fn has_other_path(fd: ir.Fd, vn: u32, op: u32, slot: u64, depth: u32) -> bool {
+    for i in 0..fd.num_input(op) {
+        if i == slot { continue }
+        let x = fd.input(op, i)
+        if x == vn { return true }
+        if !fd.vars[x].is_written() { continue }
+        let def = fd.vars[x].def
+        let code = fd.ops[def].code
+        if code == ir.opc.INT_ADD || code == ir.opc.PTRSUB || code == ir.opc.PTRADD { if fd.input(def, 0) == vn || fd.input(def, 1) == vn { return true } }
+        else { if code == ir.opc.MULTIEQUAL && depth > 0 && has_other_path(fd, vn, def, 0xffff_ffff, depth - 1) { return true } }
+    }
+    false
+}
+/// If the op's value is constant too when `p` holds, look at its readers as well. `pushConstant`.
+priv fn ConstWork.push_constant(mut c: ConstWork, mut fd: ir.Fd, p: Point, op: u32) fails { ir.Lowlevel } {
+    let o = fd.ops[op]
+    if (o.get_eval_type() & ir.of.SPECIAL) != 0 || ir.is_floating_point_op(o.code) || fd.vars[o.out].size > 8 { return }
+    let slot = fd.get_slot(op, p.vn)
+    let values: [u64; 3] = [0, 0, 0]
+    for i in 0..fd.num_input(op) {
+        if i == slot { values[i] = p.value; continue }
+        let v = fd.vars[fd.input(op, i)]
+        if v.size > 8 || !v.is_constant() { return }
+        values[i] = v.passed_on()
+    }
+    let r = try { expr.execute_simple(fd, op, values)? } catch { e => { fail ir.Lowlevel { why: e.text(o.code) } } }
+    if r is .Some(value) { c.points.push(Point { vn: o.out, constant: ir.NONE, value, pin: fd.pin_result(op, slot, p.pin, value), block: p.block, slot: p.slot, from: p.from, only: p.only }) }
+}
+/// Whether the result of a comparison is read by one branch only, and not where it would be known. Then knowing it helps nobody.
+priv fn ConstWork.only_tested(c: ConstWork, fd: ir.Fd, block: u32, o: ir.Op) -> bool {
+    if o.code < ir.opc.INT_EQUAL || o.code > ir.opc.INT_LESSEQUAL { return false }
+    let next = fd.lone_descend(o.out)
+    next != ir.NONE && fd.ops[next].code == ir.opc.CBRANCH && !c.over(fd, block, fd.ops[next].block)
+}
+/// The inputs of the MULTIEQUAL `op` in block `to` that bring the value of `p` from a block below that of `p`. Hundreds of ways lead to such an op, and few blocks
+/// are below: so these are asked where they go.
+priv fn ConstWork.edges_below(mut c: ConstWork, fd: ir.Fd, p: Point, op: u32, to: u32) {
+    let had = c.edges.len()
+    let at = c.tree.first[p.block]
+    for k in at..at + c.tree.many[p.block] { for e in fd.blocks[c.tree.blocks[k]].outs { if e.block == to && fd.input(op, e.reverse.to_u64()) == p.vn { c.edges.push((op, e.reverse)) } } }
+    // In the order of the inputs.
+    for i in had + 1..c.edges.len() { let j = i; while j > had && c.edges[j - 1].1 > c.edges[j].1 { let x = c.edges[j]; c.edges[j] = c.edges[j - 1]; c.edges[j - 1] = x; j -= 1 } }
+    if fd.check_graph { let n = had; for slot in 0..fd.num_input(op) { if fd.input(op, slot) == p.vn && fd.dominates(p.block, fd.blocks[to].get_in(slot)) { assert n < c.edges.len() && c.edges[n].1 == slot.to_u32(); n += 1 } }; assert n == c.edges.len() }
+}
+/// Replace what the points in the list allow, and empty it. `propagateConstant`.
+priv fn ConstWork.propagate(mut c: ConstWork, mut fd: ir.Fd, merges: bool) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let at: u64 = 0
+    while at < c.points.len() {
+        let p = c.points[at]
+        at += 1
+        c.edges.clear()
+        let v = fd.vars[p.vn]
+        let it = fd.begin_descend(p.vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            while it != ir.NONE && fd.reader(it) == op { it = fd.next_descend(it) }
+            let o = fd.ops[op]
+            if o.code == ir.opc.INDIRECT { continue }
+            if o.code == ir.opc.MULTIEQUAL {
+                if !merges || (v.is_addr_tied() && v.is_same_place(fd, fd.vars[o.out])) { continue }
+                if o.block == p.block {
+                    // For 0 and 1, and where the variable gets here another way too, it is likely meant to stay one variable.
+                    if fd.input(op, p.slot) != p.vn || p.is_big(fd) || fd.vars[o.out].is_addr_tied() || has_other_path(fd, p.vn, op, p.slot, 2) { continue }
+                    c.edges.push((op, p.slot.to_u32()))
+                } else { if p.settle(fd) {
+                    if c.tree.version == 0 || c.tree.many[p.block].to_u64() * 4 > fd.num_input(op) {
+                        for slot in 0..fd.num_input(op) { if fd.input(op, slot) == p.vn && c.over(fd, p.block, fd.blocks[o.block].get_in(slot)) { c.edges.push((op, slot.to_u32())) } }
+                    } else { c.edges_below(fd, p, op, o.block) }
+                } }
+                continue
+            }
+            if o.code == ir.opc.COPY {
+                let next = fd.lone_descend(o.out)
+                if next == ir.NONE || fd.ops[next].is_marker() || fd.ops[next].code == ir.opc.COPY { continue }
+            }
+            if !p.settle(fd) { continue }
+            if !c.over(fd, p.block, o.block) {
+                // Most often the comparison that the branch tests, and only that.
+                if !c.only_tested(fd, p.block, o) { c.push_constant(mut fd, p, op)? }
+                continue
+            }
+            if p.constant == ir.NONE { p.constant = fd.pinned_constant(v.size, p.value, p.pin) }
+            if o.code == ir.opc.RETURN {
+                let addr = fd.op_addr(op)
+                let copy = fd.new_op(1, addr)
+                fd.op_set_opcode(copy, ir.opc.COPY)
+                fd.op_set_input(copy, p.constant, 0)?
+                let out = fd.new_varnode_out(v.size, v.at(fd), copy)?
+                fd.op_set_input(op, out, 1)?
+                fd.op_insert_before(copy, op)
+            } else { let slot = fd.get_slot(op, p.vn); fd.op_set_input(op, p.constant, slot)? }
+            count += 1
+        }
+        if c.edges.len() == 0 { continue }
+        if p.constant == ir.NONE { p.constant = fd.pinned_constant(v.size, p.value, p.pin) }
+        count += c.replace_edges(mut fd, p.vn, p.constant)?
+    }
+    c.points.clear()
+    count
+}
+/// Whether it is neither 0 nor 1.
+@inline
+priv fn Point.is_big(p: Point, fd: ir.Fd) -> bool { fd.pin_below_2(p.pin, p.value); p.value > 1 }
+/// `vn` is `value` behind an exit of `bl`.
+priv fn point_at(fd: ir.Fd, bl: u32, edge: u64, vn: u32, constant: u32, value: u64) -> Point {
+    let to = fd.blocks[bl].get_out(edge)
+    Point { vn, constant, value, pin: if constant == ir.NONE { ir.PinMark {} } else { fd.vars[constant].pin }, block: to, slot: fd.blocks[bl].get_out_rev_index(edge).to_u64(), from: bl, only: false }
+}
+/// If a condition compares a varnode that is used elsewhere to a constant, add a point for the exit where they are equal.
+/// `findConstCompare`.
+priv fn ConstWork.find_compare(mut c: ConstWork, fd: ir.Fd, cond: u32, bl: u32, flip: bool) {
+    if !fd.vars[cond].is_written() { return }
+    let op = fd.vars[cond].def
+    let flipped = flip
+    if fd.ops[op].code == ir.opc.BOOL_NEGATE {
+        flipped = !flipped
+        op = fd.vars[fd.input(op, 0)].def
+        if op == ir.NONE { return }
+    }
+    let code = fd.ops[op].code
+    if code != ir.opc.INT_EQUAL && code != ir.opc.INT_NOTEQUAL { return }
+    let edge: u64 = if (code == ir.opc.INT_EQUAL) != flipped { 1 } else { 0 }
+    let vn = fd.input(op, 0)
+    let k = fd.input(op, 1)
+    if !fd.vars[k].is_constant() {
+        if !fd.vars[vn].is_constant() { return }
+        k = vn
+        vn = fd.input(op, 1)
+    }
+    if fd.lone_descend(vn) != ir.NONE { return }
+    c.points.push(point_at(fd, bl, edge, vn, k, fd.vars[k].passed_on()))
+}
+/// `ActionConditionalConst`.
+pub fn conditional_const(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.find_shapes(fd)?
+    if w.shapes.branches.len() == 0 { return 0 }
+    let stack = stack_space(fd)
+    // Whether a constant belongs in a merge can be told only when the stack has its data flow.
+    let merges = stack == ir.NONE || is_heritaged(fd, stack)
+    let count: i32 = 0
+    w.points.points.clear()
+    if fd.blocks[fd.flow].parts.len() < TREE_FROM { w.points.tree.version = 0 } else { if w.points.tree.version != fd.flow_version() { w.points.tree.number(fd) } }
+    // Constants go in front of a branch, never after it, so the list of branches stays right.
+    for x in w.shapes.branches {
+        let bl = fd.blocks[fd.flow].parts[x.0]
+        let cond = fd.input(x.1, 1)
+        let flip = fd.ops[x.1].is_boolean_flip()
+        if fd.lone_descend(cond) == ir.NONE { for e in 0..2u64 { w.points.points.push(point_at(fd, bl, e, cond, ir.NONE, if (e == 1) != flip { 1 } else { 0 })) } }
+        w.points.find_compare(fd, cond, bl, flip)
+        if w.points.points.len() > 0 { count += w.points.propagate(mut fd, merges)? }
+    }
+    count
+}

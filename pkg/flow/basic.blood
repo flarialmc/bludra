@@ -1,0 +1,748 @@
+namespace flow
+
+// How a jump table is computed: JumpBasic, JumpBasic2, JumpBasicOverride, JumpAssisted, JumpModelTrivial and GuardRecord of
+// jumptable.cc. `t` is the table whose model it is, and is not in `fd.jumps` while these run.
+
+/// "No case label": `JumpValues::NO_LABEL`.
+pub const NO_LABEL: u64 = 0xBAD1ABE1BAD1ABE1
+priv const MAX_ADD_SUB: u32 = 1
+priv const MAX_EXTEND: u32 = 1
+
+// ---- Values that reach the switch: JumpValuesRange and JumpValuesRangeDefault
+
+/// Of all numbers of 64 bits and one more there are 0, as in Ghidra, which then says that the table has no entries.
+fn values_size(m: ir.JumpModel) -> u64 { m.range.size().wrapping_add(if m.has_extra { 1u64 } else { 0 }) }
+fn values_contain(m: ir.JumpModel, v: u64) -> bool { (m.has_extra && v == m.extra_value) || m.range.contains(v) }
+/// A place among the values: the value, and whether it is the extra one.
+@derive(Copy)
+struct Step { v: u64 = 0, extra: bool = false }
+fn first_value(m: ir.JumpModel) -> Option<Step> {
+    if m.range.size() != 0 { return .Some(Step { v: m.range.left }) }
+    if m.has_extra { .Some(Step { v: m.extra_value, extra: true }) } else { .None }
+}
+fn next_value(m: ir.JumpModel, s: Step) -> Option<Step> {
+    if s.extra { return .None }
+    if m.range.next(s.v) is .Some(v) { return .Some(Step { v }) }
+    if m.has_extra { .Some(Step { v: m.extra_value, extra: true }) } else { .None }
+}
+/// Keep only the first `n`: `truncate`.
+fn cut_values(mut m: ir.JumpModel, n: u64) {
+    let size = (64 - m.range.mask.leading_zeros()) >> 3
+    m.range = num.CircleRange.of(m.range.left, m.range.left.wrapping_add(m.range.step.to_i64().to_u64().wrapping_mul(n)) & m.range.mask, size.to_u32(), m.range.step)
+}
+/// `getTableSize`.
+pub fn table_size(m: ir.JumpModel) -> i32 {
+    match m.kind {
+        .None => 0,
+        .Trivial => m.size,
+        .Assisted => m.size.wrapping_add(1),
+        .Basic | .Basic2 => values_size(m).to_i32(),
+        .Override => m.table.len().to_i32(),
+    }
+}
+
+// ---- Guards
+
+/// How two varnodes with their sources hold the same value: 0 not clearly, 1 clearly, 2 if nothing writes in between.
+priv fn guard_match(fd: ir.Fd, g: ir.Guard, vn: u32, base: u32, bits: i32) -> i32 {
+    if g.var == vn { return 1 }
+    let a = ir.NONE
+    let b = ir.NONE
+    if g.bits == bits {
+        if g.base_var == base { return 1 }
+        a = fd.vars[g.base_var].def
+        b = fd.vars[base].def
+    } else {
+        a = fd.vars[g.var].def
+        b = fd.vars[vn].def
+    }
+    if a == ir.NONE || b == ir.NONE { return 0 }
+    if one_off_match(fd, a, b) { return 1 }
+    if fd.ops[a].code != ir.opc.LOAD || fd.ops[b].code != ir.opc.LOAD { return 0 }
+    if !fd.vars[fd.input(a, 0)].has_offset_of(fd, fd.vars[fd.input(b, 0)]) { return 0 }
+    let p = fd.input(a, 1)
+    let q = fd.input(b, 1)
+    if p == q { return 2 }
+    if !fd.vars[p].is_written() || !fd.vars[q].is_written() { return 0 }
+    let x = fd.vars[p].def
+    let y = fd.vars[q].def
+    if fd.ops[x].code != ir.opc.INT_ADD || fd.ops[y].code != ir.opc.INT_ADD { return 0 }
+    let c = fd.vars[fd.input(x, 1)]
+    let d = fd.vars[fd.input(y, 1)]
+    if !c.is_constant() || !d.is_constant() || fd.input(x, 0) != fd.input(y, 0) || !c.has_offset_of(fd, d) { return 0 }
+    2
+}
+/// The same calculation with the same constant.
+priv fn one_off_match(fd: ir.Fd, a: u32, b: u32) -> bool {
+    if fd.ops[a].code != fd.ops[b].code { return false }
+    match fd.ops[a].code {
+        ir.opc.INT_AND | ir.opc.INT_ADD | ir.opc.INT_XOR | ir.opc.INT_OR | ir.opc.INT_LEFT | ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT | ir.opc.INT_MULT | ir.opc.SUBPIECE => {}
+        _ => return false,
+    }
+    if fd.input(a, 0) != fd.input(b, 0) { return false }
+    let c = fd.vars[fd.input(a, 1)]
+    let d = fd.vars[fd.input(b, 1)]
+    c.is_constant() && d.is_constant() && c.has_offset_of(fd, d)
+}
+/// The earliest varnode whose value is the low bits of this one, and how many bits those are. `quasiCopy`.
+@overflow(wrap)
+priv fn quasi_copy(fd: ir.Fd, from: u32) -> (u32, i32) {
+    let vn = from
+    let bits = num.high_bit(fd.nzm(vn)) + 1
+    if bits == 0 { return (vn, 0) }
+    let mask = (2u64 << (bits - 1).to_u64()) - 1
+    let op = fd.vars[vn].def
+    while op != ir.NONE {
+        let slot: u64 = 0
+        let ok = match fd.ops[op].code {
+            ir.opc.COPY => true,
+            ir.opc.INT_AND => { let c = fd.vars[fd.input(op, 1)]; c.is_constant() && c.equals(fd, mask) }
+            ir.opc.INT_OR => { let c = fd.vars[fd.input(op, 1)]; c.is_constant() && (c.off(fd) | mask) == (c.off(fd) ^ mask) }
+            ir.opc.INT_SEXT | ir.opc.INT_ZEXT => fd.vars[fd.input(op, 0)].size.to_i32() * 8 >= bits,
+            ir.opc.PIECE => { slot = 1; fd.vars[fd.input(op, 1)].size.to_i32() * 8 >= bits }
+            ir.opc.SUBPIECE => { let c = fd.vars[fd.input(op, 1)]; c.is_constant() && c.equals(fd, 0) }
+            _ => false,
+        }
+        if !ok { break }
+        vn = fd.input(op, slot)
+        op = fd.vars[vn].def
+    }
+    (vn, bits)
+}
+priv fn new_guard(fd: ir.Fd, branch: u32, read: u32, path: i32, range: num.CircleRange, vn: u32, unrolled: bool) -> ir.Guard {
+    let q = quasi_copy(fd, vn)
+    ir.Guard { branch, read_op: read, var: vn, base_var: q.0, path, bits: q.1, range, unrolled }
+}
+
+/// CBRANCHes on the way to a block, and what they let through. `path` leads from `from` to the switch, or is -1.
+/// `analyzeGuards`.
+priv fn find_guards(mut m: ir.JumpModel, fd: ir.Fd, t: ir.Jump, from: u32, path: i32, mut w: JumpWork) {
+    let nz = !t.partial
+    m.guards.clear()
+    let bl = from
+    let way = path
+    for i in 0..2u64 {
+        let prev = ir.NONE
+        let slot: u32 = 0
+        if way >= 0 && fd.blocks[bl].size_out() == 2 {
+            prev = bl
+            bl = fd.blocks[prev].get_out(way.to_u64())
+            slot = way.to_u32()
+            way = -1
+        } else {
+            way = -1
+            loop {
+                if fd.blocks[bl].size_in() != 1 {
+                    if fd.blocks[bl].size_in() > 1 { find_unrolled(mut m, fd, bl, nz, mut w) }
+                    return
+                }
+                prev = fd.blocks[bl].get_in(0)
+                if fd.blocks[prev].size_out() != 1 { break }
+                bl = prev
+            }
+            slot = fd.blocks[bl].get_in_rev_index(0)
+        }
+        let branch = fd.last_op(prev)
+        if branch == ir.NONE || fd.ops[branch].code != ir.opc.CBRANCH { break }
+        if i != 0 {
+            // It may guard another switch.
+            let last = fd.last_op(fd.blocks[prev].get_out(1 - slot.to_u64()))
+            if last != ir.NONE && fd.ops[last].code == ir.opc.BRANCHIND && last != t.op { break }
+        }
+        let on = (slot == 1) != fd.ops[branch].is_boolean_flip()
+        bl = prev
+        let vn = fd.input(branch, 1)
+        let r = num.CircleRange.from_bool(on)
+        let store = if fd.blocks[prev].get_flip_path() { 1 - slot.to_i32() } else { slot.to_i32() }
+        m.guards.push(new_guard(fd, branch, branch, store, r, vn, false))
+        for j in 0..2u64 {
+            let _ = j
+            if !fd.vars[vn].is_written() { break }
+            let read = fd.vars[vn].def
+            vn = expr.pull_back(fd, mut r, read, nz).vn
+            if vn == ir.NONE || r.empty { break }
+            m.guards.push(new_guard(fd, branch, read, store, r, vn, false))
+        }
+    }
+}
+/// The guard may have been copied into every block before this one. `checkUnrolledGuard` and `checkCommonCbranch`.
+priv fn find_unrolled(mut m: ir.JumpModel, fd: ir.Fd, bl: u32, nz: bool, mut w: JumpWork) {
+    w.vars.clear()
+    let slot = fd.blocks[bl].get_in_rev_index(0)
+    let flip = false
+    for i in 0..fd.blocks[bl].size_in() {
+        let op = fd.last_op(fd.blocks[bl].get_in(i))
+        if op == ir.NONE || fd.ops[op].code != ir.opc.CBRANCH { return }
+        if i == 0 { flip = fd.ops[op].is_boolean_flip() }
+        if fd.ops[op].is_boolean_flip() != flip || fd.blocks[bl].get_in_rev_index(i) != slot { return }
+        w.vars.push(fd.input(op, 1))
+    }
+    let before = fd.blocks[bl].get_in(0)
+    let branch = fd.last_op(before)
+    let r = num.CircleRange.from_bool((slot == 1) != flip)
+    let store = if fd.blocks[before].get_flip_path() { 1 - slot.to_i32() } else { slot.to_i32() }
+    for j in 0..2u64 {
+        let _ = j
+        let same = true
+        for x in w.vars { if x != w.vars[0] { same = false } }
+        // The original always names the CBRANCH as the op that reads: an inner variable hides the outer one.
+        if same { m.guards.push(new_guard(fd, branch, branch, store, r, w.vars[0], true)) } else {
+            let phi = fd.find_multiequal(bl, w.vars)
+            if phi != ir.NONE { m.guards.push(new_guard(fd, branch, branch, store, r, fd.ops[phi].out, true)) }
+        }
+        let vn = w.vars[0]
+        if !fd.vars[vn].is_written() { break }
+        let read = fd.vars[vn].def
+        vn = expr.pull_back(fd, mut r, read, nz).vn
+        if vn == ir.NONE || r.empty { break }
+        if !fd.lift_verify_unroll(mut w.vars, fd.get_slot(read, vn)) { break }
+    }
+}
+
+// ---- The switch variable
+
+/// `getStride`: how many of the lowest bits are 0, as a step of at most 32.
+priv fn stride(fd: ir.Fd, vn: u32) -> i32 { let m = fd.nzm(vn); if (m & 0x3f) == 0 { 32 } else { 1i32 << m.trailing_zeros().to_i32() } }
+/// Values a varnode can have by itself: `getInitialRange`.
+@overflow(wrap)
+priv fn initial_range(fd: ir.Fd, t: ir.Jump, vn: u32) -> num.CircleRange {
+    let v = fd.vars[vn]
+    if v.is_constant() { return num.CircleRange.single(v.off(fd), v.size) }
+    if v.is_written() && fd.ops[v.def].is_bool_output() { return num.CircleRange.of(0, 2, 1, 1) }
+    let step = stride(fd, vn)
+    if !v.is_written() || t.partial {
+        let r = num.CircleRange.of(0, 0, v.size, step)
+        if !v.is_written() { return r }
+        return tighter(fd, vn, r, step)
+    }
+    tighter(fd, vn, num.CircleRange.of(0, fd.nzm(vn) + step.to_i64().to_u64(), v.size, step), step)
+}
+/// An AND or a remainder with a constant may allow less.
+@overflow(wrap)
+priv fn tighter(fd: ir.Fd, vn: u32, r: num.CircleRange, step: i32) -> num.CircleRange {
+    let v = fd.vars[vn]
+    let code = fd.ops[v.def].code
+    if code != ir.opc.INT_AND && code != ir.opc.INT_REM && code != ir.opc.INT_SREM { return r }
+    let c = fd.vars[fd.input(v.def, 1)]
+    if !c.is_constant() { return r }
+    let by = step.to_i64().to_u64()
+    let x = if code == ir.opc.INT_AND { num.CircleRange.of(0, c.off(fd) + by, v.size, step) } else {
+        if code == ir.opc.INT_REM { num.CircleRange.of(0, c.off(fd), v.size, step) } else {
+            let n = c.off(fd)
+            if num.is_negative(n, c.size) { n = num.invert(n, c.size) + 1 }
+            num.CircleRange.of(0 - n + by, n, v.size, step)
+        }
+    }
+    if x.size() < r.size() { x } else { r }
+}
+/// Values of a varnode with which control gets to the switch: `calcRange`.
+fn reaching_range(fd: ir.Fd, t: ir.Jump, m: ir.JumpModel, vn: u32) -> num.CircleRange {
+    let r = initial_range(fd, t, vn)
+    let q = quasi_copy(fd, vn)
+    for g in m.guards {
+        if guard_match(fd, g, vn, q.0, q.1) == 0 { continue }
+        let _ = r.intersect(g.range)
+    }
+    if r.size() > 0x10000 {
+        // Perhaps it is taken to be positive.
+        let p = num.CircleRange.of(0, (r.mask >> 1).wrapping_add(1), fd.vars[vn].size, r.step)
+        let _ = p.intersect(r)
+        if !p.empty { r = p }
+    }
+    r
+}
+/// Every varnode that all paths to the op's input `slot` go through: `findDeterminingVarnodes`.
+priv fn determining(mut m: ir.JumpModel, mut fd: ir.Fd, op: u32, slot: u32, mut w: JumpWork) {
+    let found = false
+    w.path.clear()
+    w.path.push((op, slot))
+    loop {
+        let last = w.path.len() - 1
+        let vn = fd.input(w.path[last].0, w.path[last].1.to_u64())
+        let v = fd.vars[vn]
+        // `isprune` and `ispoint`.
+        let ends = !v.is_written() || fd.ops[v.def].is_call() || fd.ops[v.def].is_marker() || fd.ops[v.def].count == 0
+        if ends {
+            if !v.is_constant() && !v.is_annotation() && !v.is_read_only() {
+                if found { meld(mut m.meld, mut fd, mut w) } else { set_path(mut m.meld, fd, w.path); found = true }
+            }
+            let k = w.path.len() - 1
+            w.path[k].1 += 1
+            while w.path[k].1.to_u64() >= fd.num_input(w.path[k].0) {
+                w.path.truncate(k)
+                if k == 0 { break }
+                k -= 1
+                w.path[k].1 += 1
+            }
+        } else { w.path.push((v.def, 0)) }
+        if w.path.len() <= 1 { break }
+    }
+    if m.meld.ops.is_empty() {
+        m.meld.common.push(fd.input(op, slot.to_u64()))
+        m.meld.ops.push((op, 0))
+    }
+}
+/// The common varnode with the fewest values, closest to the jump: `findSmallestNormal`.
+priv fn smallest(mut m: ir.JumpModel, fd: ir.Fd, t: ir.Jump, before: Option<num.CircleRange>) {
+    let want = before ?? num.CircleRange {}
+    m.normal_index = 0
+    let r = reaching_range(fd, t, m, m.meld.common[0])
+    set_range(mut m, r, 0, m.meld.ops[0].0)
+    let least = r.size()
+    for i in 1..m.meld.common.len() {
+        if r.same(want) { return }
+        r = reaching_range(fd, t, m, m.meld.common[i])
+        let n = r.size()
+        if n > least { continue }
+        if n == least {
+            // `isPreferredRange`: a smaller step, start or varnode.
+            let better = if m.range.step != r.step { r.step < m.range.step } else {
+                if m.range.left != r.left { r.left < m.range.left } else { fd.vars[m.meld.common[i]].size < fd.vars[m.meld.common[m.normal_index.to_u64()]].size }
+            }
+            if !better { continue }
+        }
+        m.normal_index = i.to_i32()
+        least = n
+        let op = earliest_op(m.meld, i.to_i32())
+        set_range(mut m, r, i, op)
+    }
+    if least == 256 && fd.vars[m.meld.common[m.normal_index.to_u64()]].size == 1 && !load_in_path(m.meld, fd, m.normal_index) {
+        // A byte that nothing limits and no table is read with is no switch variable.
+        set_range(mut m, num.CircleRange.full(fd.vars[m.meld.common[0]].size), 0, m.meld.ops[0].0)
+    }
+}
+fn set_range(mut m: ir.JumpModel, r: num.CircleRange, i: u64, op: u32) { m.range = r; m.range_var = m.meld.common[i]; m.range_op = op }
+/// `findNormalized`.
+priv fn normalize(mut m: ir.JumpModel, fd: ir.Fd, env: ir.Env, t: ir.Jump, from: u32, path: i32, before: Option<num.CircleRange>, mut w: Work) {
+    find_guards(mut m, fd, t, from, path, mut w.jump)
+    smallest(mut m, fd, t, before)
+    if values_size(m) <= env.options.max_jumptable_size.to_u64() || m.meld.common.len() != 1 { return }
+    // A jump through one place in memory. It counts only if that cannot change.
+    let vn = m.meld.common[0]
+    let v = fd.vars[vn]
+    if !v.is_read_only() { return }
+    let val = w.tools.word_value(env, v.at(fd), v.size)
+    m.normal_index = 0
+    set_range(mut m, num.CircleRange.single(val, v.size), 0, m.meld.ops[0].0)
+}
+
+// ---- Finding a model
+
+/// The switch as calculated straight from one variable. `JumpBasic::recoverModel`.
+fn find_basic(mut m: ir.JumpModel, mut fd: ir.Fd, env: ir.Env, t: ir.Jump, before: Option<num.CircleRange>, mut w: Work) -> bool {
+    m.has_range = true
+    determining(mut m, mut fd, t.op, 0, mut w.jump)
+    normalize(mut m, fd, env, t, fd.ops[t.op].block, -1, before, mut w)
+    if values_size(m) > env.options.max_jumptable_size.to_u64() { return false }
+    // `markFoldableGuards`.
+    let vn = m.meld.common[m.normal_index.to_u64()]
+    let q = quasi_copy(fd, vn)
+    for i in 0..m.guards.len() { if guard_match(fd, m.guards[i], vn, q.0, q.1) == 0 || m.guards[i].unrolled { m.guards[i].branch = ir.NONE } }
+    true
+}
+/// The same with a default value on another path: `JumpBasic2::recoverModel`. `m.orig_meld` has what `find_basic` found.
+fn find_basic2(mut m: ir.JumpModel, mut fd: ir.Fd, env: ir.Env, t: ir.Jump, before: Option<num.CircleRange>, mut w: Work) -> bool {
+    if m.orig_meld.common.is_empty() { m.second_var = ir.NONE; return false }
+    let join = m.orig_meld.common[m.orig_meld.common.len() - 1]
+    m.second_var = join
+    if !fd.vars[join].is_written() { return false }
+    let phi = fd.vars[join].def
+    if fd.ops[phi].code != ir.opc.MULTIEQUAL || fd.num_input(phi) != 2 { return false }
+    let path: u64 = 0
+    let extra: u64 = 0
+    while path < 2 {
+        let v = fd.vars[fd.input(phi, path)]
+        if v.is_written() && fd.ops[v.def].code == ir.opc.COPY {
+            let c = fd.vars[fd.input(v.def, 0)]
+            if c.is_constant() { extra = c.off(fd); break }
+        }
+        path += 1
+    }
+    if path == 2 { return false }
+    let bl = fd.ops[phi].block
+    let root = fd.blocks[bl].get_in(1 - path)
+    let out = fd.blocks[bl].get_in_rev_index(1 - path)
+    m.has_range = true
+    m.has_extra = true
+    m.extra_value = extra
+    m.extra_var = join
+    m.extra_op = m.orig_meld.ops[m.orig_meld.ops.len() - 1].0
+    determining(mut m, mut fd, phi, 1 - path.to_u32(), mut w.jump)
+    normalize(mut m, fd, env, t, root, out.to_i32(), before, mut w)
+    if values_size(m) > env.options.max_jumptable_size.to_u64() { return false }
+    // Put the ops after the join before the others: `PathMeld::append`.
+    let shift = m.orig_meld.common.len()
+    w.jump.common.clear()
+    for x in m.orig_meld.common { w.jump.common.push(x) }
+    for x in m.meld.common { w.jump.common.push(x) }
+    w.jump.ops.clear()
+    for x in m.orig_meld.ops { w.jump.ops.push(x) }
+    for x in m.meld.ops { w.jump.ops.push((x.0, x.1 + shift.to_i32())) }
+    std.mem.swap(mut m.meld.common, mut w.jump.common)
+    std.mem.swap(mut m.meld.ops, mut w.jump.ops)
+    m.normal_index += shift.to_i32()
+    true
+}
+/// A user operation computes the address: `JumpAssisted::recoverModel`.
+fn find_assisted(mut m: ir.JumpModel, fd: ir.Fd, env: ir.Env, t: ir.Jump, before: i32, mut w: Work) -> bool fails { ir.Lowlevel } {
+    let vn = fd.input(t.op, 0)
+    if !fd.vars[vn].is_written() { return false }
+    let op = fd.vars[vn].def
+    m.op = op
+    if fd.ops[op].code != ir.opc.CALLOTHER || fd.num_input(op) < 3 { return false }
+    let u = assist_op(fd, op)
+    if u >= env.arch.userops.len() || !(env.arch.userops[u].kind is .JumpAssist) { return false }
+    m.switch_var = fd.input(op, 1)
+    for i in 2..fd.num_input(op) { if !fd.vars[fd.input(op, i)].is_constant() { return false } }
+    let script = env.arch.userops[u].scripts[3]
+    m.size = if script == -1 { fd.vars[fd.input(op, 2)].off(fd).to_i32() } else { run_script(fd, env, op, script, "<size_pcode>", fd.vars[fd.input(op, 1)].off(fd), mut w)?.to_i32() }
+    if before != -1 && before.wrapping_sub(1) != m.size { return false }
+    m.size.to_u32() <= env.options.max_jumptable_size
+}
+priv fn assist_op(fd: ir.Fd, op: u32) -> u32 { fd.vars[fd.input(op, 0)].off(fd).to_u32() }
+/// Run a script on the inputs of the user operation, with `first` in place of the switch variable.
+priv fn run_script(fd: ir.Fd, env: ir.Env, op: u32, script: i32, what: str, first: u64, mut w: Work) -> u64 fails { ir.Lowlevel } {
+    let n = fd.num_input(op) - 1
+    let input: Vec<u64> = [first]
+    for i in 1..n { input.push(fd.vars[fd.input(op, i + 1)].off(fd)) }
+    if env.arch.injects[script.to_u64()].ins.len() != n { let u = env.arch.userops[assist_op(fd, op)].name; fail low("$u: $what has wrong number of parameters") }
+    w.tools.evaluate(env, script, input)?
+}
+/// The user has given the addresses: `JumpBasicOverride::recoverModel`. Always succeeds.
+fn find_override(mut m: ir.JumpModel, mut fd: ir.Fd, env: ir.Env, t: ir.Jump, mut w: Work) {
+    m.guards.clear()
+    m.meld.common.clear()
+    m.meld.ops.clear()
+    m.normal = ir.NONE
+    m.switch_var = ir.NONE
+    determining(mut m, mut fd, t.op, 0, mut w.jump)
+    if !m.trivial {
+        let vn = ir.NONE
+        if m.hash != 0 { vn = w.jump.hash.find_varnode(fd, m.normal_at, m.hash) }
+        if vn == ir.NONE && (m.values.is_empty() || m.hash == 0) { vn = likely_normal(m.meld, fd) }
+        if vn != ir.NONE {
+            let i = try_normal(mut m, fd, env, vn, 10, mut w)
+            if i >= 0 { m.normal_index = i; m.normal = vn; return }
+        }
+    }
+    // `setupTrivial`: the addresses themselves are the values.
+    if m.table.is_empty() { for i in 0..m.given.len() { m.table.push(m.given[i]) } }
+    m.values.clear()
+    for i in 0..m.table.len() { m.values.push(m.table[i].offset) }
+    m.normal_index = 0
+    m.normal = m.meld.common[0]
+    m.trivial = true
+}
+/// Look back for a LOAD, then an ADD, then a MULT: `findLikelyNorm`.
+priv fn likely_normal(m: ir.Meld, fd: ir.Fd) -> u32 {
+    let vn = ir.NONE
+    let i: u64 = 0
+    for code in [ir.opc.LOAD, ir.opc.INT_ADD, ir.opc.INT_MULT] {
+        while i < m.ops.len() && fd.ops[m.ops[i].0].code != code { i += 1 }
+        if i < m.ops.len() { vn = op_parent(m, i) } else { if code == ir.opc.LOAD { return ir.NONE } }
+        i += 1
+    }
+    vn
+}
+/// Whether values from `m.start` on give the wanted addresses, with fewer than `patience` misses in a row. The result is the
+/// position of the op that reads the varnode, or -1. `trialNorm`.
+priv fn try_normal(mut m: ir.JumpModel, fd: ir.Fd, env: ir.Env, vn: u32, patience: u32, mut w: Work) -> i32 {
+    // `findStartOp`.
+    let at: i32 = -1
+    for i in 0..m.meld.ops.len() { if at < 0 && fd.get_slot(m.meld.ops[i].0, vn) < fd.num_input(m.meld.ops[i].0) { at = i.to_i32() } }
+    if at < 0 || !m.values.is_empty() { return at }
+    let start = m.meld.ops[at.to_u64()].0
+    let space = fd.op_addr(start).space
+    let val = m.start
+    let total: u64 = 0
+    let miss: u32 = 0
+    let none: Vec<ir.TableLoad> = []
+    w.jump.known.clear()
+    w.jump.seen.clear()
+    while total < m.given.len() {
+        let r = try emulate_path(fd, env, mut w.tools, mut w.jump.known, m.meld, val, start, vn, mut none, false)
+        let a = ir.Addr { space, offset: match r { .Ok(v) => v.wrapping_mul(fd.spaces[space].word_size.to_u64()), .Err(_) => { miss = patience; 0 } } }
+        if m.given.contains(a) {
+            if !w.jump.seen.contains(a) { w.jump.seen.push(a); total += 1 }
+            m.values.push(val)
+            m.table.push(a)
+            if m.values.len() > m.given.len() + 100 { break }
+            miss = 0
+        } else { miss += 1; if miss >= patience { break } }
+        val = val.wrapping_add(1)
+    }
+    if total == m.given.len() { return at }
+    m.values.clear()
+    m.table.clear()
+    -1
+}
+
+// ---- Addresses
+
+/// Low bits of an address that do not count: `funcptr_align`.
+priv fn align_mask(env: ir.Env) -> u64 { let b = env.options.funcptr_align; if b == 0 { std.u64.MAX } else { (std.u64.MAX >> b.to_u64()) << b.to_u64() } }
+
+/// Every address the jump can go to, in `t.addresses`. With `collect`, `t.loads` gets the loads and `w.jump.counts` how many
+/// there were after each address. `buildAddresses`.
+fn build_addresses(m: ir.JumpModel, mut t: ir.Jump, fd: ir.Fd, env: ir.Env, collect: bool, mut w: Work) fails { ir.Lowlevel } {
+    let space = fd.op_addr(t.op).space
+    match m.kind {
+        .Trivial => {
+            t.addresses.clear()
+            let bl = fd.ops[t.op].block
+            for i in 0..fd.blocks[bl].size_out() { t.addresses.push(fd.get_start(fd.blocks[bl].get_out(i))) }
+        }
+        .Override => { t.addresses.clear(); for i in 0..m.table.len() { t.addresses.push(m.table[i]) } }
+        .Assisted => {
+            let u = assist_op(fd, m.op)
+            let to = env.arch.userops[u].scripts[1]
+            if to == -1 { fail low("Final index2addr calculation outside of jumpassist") }
+            t.addresses.clear()
+            for i in 0..m.size { let a = run_script(fd, env, m.op, to, "<addr_pcode>", i.to_u64(), mut w)?; t.addresses.push(ir.Addr { space, offset: a & align_mask(env) }) }
+            let a = run_script(fd, env, m.op, env.arch.userops[u].scripts[2], "<default_pcode>", 0, mut w)?
+            t.addresses.push(ir.Addr { space, offset: a })
+        }
+        .Basic | .Basic2 => {
+            t.addresses.clear()
+            w.jump.known.clear()
+            w.jump.counts.clear()
+            let it = first_value(m)
+            while it is .Some(s) {
+                let a = emulate_path(fd, env, mut w.tools, mut w.jump.known, m.meld, s.v, if s.extra { m.extra_op } else { m.range_op }, if s.extra { m.extra_var } else { m.range_var }, mut t.loads, collect)?
+                t.addresses.push(ir.Addr { space, offset: a.wrapping_mul(fd.spaces[space].word_size.to_u64()) & align_mask(env) })
+                if collect { w.jump.counts.push(t.loads.len().to_u32()) }
+                it = next_value(m, s)
+            }
+        }
+        .None => {}
+    }
+}
+/// Cut the table at the first address that makes no sense. False if none does. `JumpBasic::sanityCheck`.
+fn sane_addresses(mut m: ir.JumpModel, mut t: ir.Jump, env: ir.Env, collect: bool, mut w: Work) -> bool {
+    if !(m.kind is .Basic | .Basic2) || t.addresses.is_empty() { return true }
+    let first = t.addresses[0].offset
+    let n: u64 = 0
+    if first != 0 {
+        n = 1
+        while n < t.addresses.len() {
+            let a = t.addresses[n]
+            if a.offset == 0 { break }
+            let far = if first < a.offset { a.offset - first } else { first - a.offset }
+            if far > 0xffff && !w.tools.has_bytes(env, a, 4) { break }
+            n += 1
+        }
+    }
+    if n == 0 { return false }
+    if n != t.addresses.len() {
+        t.addresses.truncate(n)
+        cut_values(mut m, n)
+        if collect { t.loads.truncate(w.jump.counts[n - 1].to_u64()) }
+    }
+    true
+}
+/// Whether the loader gives these bytes.
+fn Tools.has_bytes(mut w: Tools, env: ir.Env, a: ir.Addr, n: u32) -> bool {
+    if w.bytes(env, a, n).len() > 0 { return true }
+    if !env.memory.padded || env.memory.bytes(a, 1).len() == 0 { return false }
+    if w.record { w.reads.push((a, 1)) }
+    true
+}
+
+// ---- Labels
+
+/// The value the switch variable must have for the normalized one to be `v`: `backup2Switch`. `None` for an EvaluationError.
+priv fn back_up(fd: ir.Fd, env: ir.Env, v: u64, from: u32, to: u32, mut w: Work) -> Option<u64> fails { ir.Lowlevel } {
+    let vn = from
+    let out = v
+    while vn != to {
+        let op = fd.vars[vn].def
+        if op == ir.NONE { fail low("the original crashes: the switch variable is not reached") }
+        let o = fd.ops[op]
+        let slot: u64 = 0
+        while slot < fd.num_input(op) && fd.vars[fd.input(op, slot)].is_constant() { slot += 1 }
+        let kind = o.flags & (ir.of.UNARY | ir.of.BINARY | ir.of.SPECIAL | ir.of.TERNARY)
+        if slot >= fd.num_input(op) { fail low("the original crashes: only constants before the switch variable") }
+        let x = fd.input(op, slot)
+        let r = if kind == ir.of.BINARY {
+            let c = fd.vars[fd.input(op, 1 - slot)]
+            let other = if c.is_constant() { c.off(fd) } else { w.tools.word_value(env, c.at(fd), c.size) }
+            try num.recover2(o.code, slot.to_u32(), fd.vars[vn].size, out, fd.vars[x].size, other)
+        } else {
+            if kind != ir.of.UNARY { fail low("Bad switch normalization op") }
+            try num.recover1(o.code, fd.vars[vn].size, out, fd.vars[x].size)
+        }
+        match r { .Ok(y) => out = y, .Err(e) => { if e.is_evaluation() { return .None }; fail low(e.text(o.code)) } }
+        vn = x
+    }
+    .Some(out)
+}
+/// Whether only the model reads a varnode, apart from `trail`: `flowsOnlyToModel`.
+priv fn only_to_model(fd: ir.Fd, vn: u32, trail: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let op = fd.reader(it); if op != trail && !fd.ops[op].is_mark() { return false }; it = fd.next_descend(it) }
+    true
+}
+priv fn mark_model(m: ir.JumpModel, mut fd: ir.Fd, on: bool) {
+    mark_paths(m.meld, mut fd, on, m.normal_index)
+    for g in m.guards { if g.branch != ir.NONE { if on { fd.op_set_mark(g.read_op) } else { fd.op_clear_mark(g.read_op) } } }
+}
+/// Go back from the normalized variable over one ADD and one extension: `findUnnormalized`.
+fn find_unnormalized(mut m: ir.JumpModel, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    match m.kind { .Basic | .Override | .Basic2 => {}, _ => return }
+    if m.kind is .Basic2 {
+        m.normal = m.meld.common[m.normal_index.to_u64()]
+        if !normal_dominates(m, fd) {
+            m.switch_var = m.second_var
+            let phi = fd.vars[m.second_var].def
+            if fd.input(phi, 0) != m.normal && fd.input(phi, 1) != m.normal { fail low("Backward normalization not implemented") }
+            m.normal = m.switch_var
+            return
+        }
+    }
+    let i = m.normal_index.to_u64()
+    m.normal = m.meld.common[i]
+    i += 1
+    m.switch_var = m.normal
+    mark_model(m, mut fd, true)
+    let sums: u32 = 0
+    let extensions: u32 = 0
+    let op = ir.NONE
+    while i < m.meld.common.len() {
+        if !only_to_model(fd, m.switch_var, op) { break }
+        let vn = m.meld.common[i]
+        if !fd.vars[m.switch_var].is_written() { break }
+        op = fd.vars[m.switch_var].def
+        let slot = fd.get_slot(op, vn)
+        if slot == fd.num_input(op) { break }
+        match fd.ops[op].code {
+            ir.opc.INT_ADD | ir.opc.INT_SUB => { sums += 1; if sums <= MAX_ADD_SUB && fd.vars[fd.input(op, 1 - slot)].is_constant() { m.switch_var = vn } }
+            ir.opc.INT_ZEXT | ir.opc.INT_SEXT => { extensions += 1; if extensions <= MAX_EXTEND { m.switch_var = vn } }
+            _ => {}
+        }
+        if m.switch_var != vn { break }
+        i += 1
+    }
+    mark_model(m, mut fd, false)
+}
+/// `checkNormalDominance`.
+priv fn normal_dominates(m: ir.JumpModel, fd: ir.Fd) -> bool {
+    if fd.vars[m.normal].is_input() { return true }
+    let def = fd.ops[fd.vars[m.normal].def].block
+    let bl = fd.ops[m.meld.ops[0].0].block
+    while bl != ir.NONE { if bl == def { return true }; bl = fd.blocks[bl].idom }
+    false
+}
+/// A label for each address in `t`. `from` is a copy of the model whose values count. `buildLabels`.
+fn build_labels(m: ir.JumpModel, from: ir.JumpModel, mut t: ir.Jump, mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    match m.kind {
+        .None => {}
+        .Trivial => for i in 0..t.addresses.len() { t.labels.push(t.addresses[i].offset) },
+        .Assisted => {
+            if from.size != m.size { fail low("JumpAssisted table size changed during recovery") }
+            let script = env.arch.userops[assist_op(fd, m.op)].scripts[0]
+            for i in 0..m.size { t.labels.push(if script == -1 { i.to_u64() } else { run_script(fd, env, m.op, script, "<case_pcode>", i.to_u64(), mut w)? }) }
+            t.labels.push(NO_LABEL)
+        }
+        .Override => {
+            for i in 0..m.values.len() {
+                t.labels.push(back_up(fd, env, m.values[i], m.normal, m.switch_var, mut w)? ?? NO_LABEL)
+                if t.labels.len() >= t.addresses.len() { break }
+            }
+            missing_labels(mut t, mut fd)
+        }
+        .Basic | .Basic2 => {
+            let it = first_value(from)
+            while it is .Some(s) {
+                let label = NO_LABEL
+                let trouble: u32 = 0
+                if !s.extra {
+                    if !values_contain(m, s.v) { trouble = 1 }
+                    let r = back_up(fd, env, s.v, m.normal, m.switch_var, mut w)?
+                    if r is .Some(v) { label = v } else { trouble = 2 }
+                }
+                // A table that was cut short can have fewer addresses than there are values.
+                if trouble != 0 {
+                    if t.labels.len() >= t.addresses.len() { fail low("the original reads past the end of its table") }
+                    fd.warning(if trouble == 1 { "This code block may not be properly labeled as switch case" } else { "Calculation of case label failed" }, t.addresses[t.labels.len()])
+                }
+                t.labels.push(label)
+                if t.labels.len() >= t.addresses.len() { break }
+                it = next_value(from, s)
+            }
+            missing_labels(mut t, mut fd)
+        }
+    }
+}
+priv fn missing_labels(mut t: ir.Jump, mut fd: ir.Fd) {
+    while t.labels.len() < t.addresses.len() { fd.warning("Bad switch case", t.addresses[t.labels.len()]); t.labels.push(NO_LABEL) }
+}
+
+// ---- Folding the calculation into the jump
+
+/// Make the jump read the switch variable itself. `foldInNormalization` of the models; `NONE` if there is none.
+fn fold_normal(m: ir.JumpModel, mut fd: ir.Fd, op: u32) -> u32 fails { ir.Lowlevel } {
+    match m.kind {
+        .Basic | .Basic2 | .Override => { fd.op_set_input(op, m.switch_var, 0)?; m.switch_var }
+        .Assisted => {
+            let out = fd.ops[m.op].out
+            let it = fd.begin_descend(out)
+            while it != ir.NONE { let x = fd.reader(it); it = fd.next_descend(it); fd.op_set_input(x, m.switch_var, 0)? }
+            fd.op_destroy(m.op)
+            m.switch_var
+        }
+        _ => ir.NONE,
+    }
+}
+/// Take guards into the switch: `foldInGuards`. True if something changed.
+fn fold_guards(mut m: ir.JumpModel, mut t: ir.Jump, mut fd: ir.Fd) -> bool fails { ir.Lowlevel } {
+    match m.kind {
+        .Assisted => { let old = t.default_block; t.default_block = t.last_block; return old != t.default_block }
+        .Basic | .Basic2 => {}
+        _ => return false,
+    }
+    let change = false
+    for i in 0..m.guards.len() {
+        let branch = m.guards[i].branch
+        if branch == ir.NONE { continue }
+        if fd.ops[branch].is_dead() { m.guards[i].branch = ir.NONE; continue }
+        if m.kind is .Basic2 {
+            // The last block of the table is the one value of the other path.
+            t.default_block = t.last_block
+            m.guards[i].branch = ir.NONE
+            change = true
+        } else { if fold_one_guard(mut m, i, mut t, mut fd)? { change = true } }
+    }
+    change
+}
+/// `JumpBasic::foldInOneGuard`.
+priv fn fold_one_guard(mut m: ir.JumpModel, i: u64, mut t: ir.Jump, mut fd: ir.Fd) -> bool fails { ir.Lowlevel } {
+    let branch = m.guards[i].branch
+    let bl = fd.ops[branch].block
+    if fd.blocks[bl].size_out() != 2 { return false }
+    let path = m.guards[i].path
+    if fd.blocks[bl].get_flip_path() { path = 1 - path }
+    let to = fd.ops[t.op].block
+    if fd.blocks[bl].get_out(path.to_u64()) != to { return false }
+    let away = fd.blocks[bl].get_out((1 - path).to_u64())
+    let pos: u64 = 0
+    while pos < fd.blocks[to].size_out() && fd.blocks[to].get_out(pos) != away { pos += 1 }
+    if t.default_folded && t.default_block.to_i64() != pos.to_i64() { return false }
+    if !fd.no_intervening_statement(to) { return false }
+    if pos == fd.blocks[to].size_out() {
+        // `addBlockToSwitch`.
+        t.addresses.push(fd.get_start(away))
+        t.last_block = fd.blocks[to].size_out().to_i32()
+        t.block2addr.push((t.last_block, t.addresses.len().to_i32() - 1))
+        t.labels.push(NO_LABEL)
+        t.default_block = t.last_block
+        fd.push_branch(bl, (1 - path).to_u64(), to)?
+    } else {
+        let v: u64 = if (path == 0) != fd.ops[branch].is_boolean_flip() { 0 } else { 1 }
+        let c = fd.new_constant(fd.vars[fd.input(branch, 0)].size, v)
+        fd.op_set_input(branch, c, 1)?
+        t.default_block = pos.to_i32()
+    }
+    t.default_folded = true
+    m.guards[i].branch = ir.NONE
+    true
+}

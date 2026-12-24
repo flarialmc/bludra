@@ -1,0 +1,285 @@
+namespace program
+
+// "This function never returns", said by somebody: IDA's analysis, a library match, a PDB. If that is wrong, everything behind each call of it is gone from the
+// C. So the code is asked first. ends.blood proves it for many; here are the others.
+//
+// All claims are looked at together, because one can rest on another: `__report_rangecheckfailure` calls `__report_securityfailure` and has a `ret` behind
+// that call. So all of them are believed at first. Then each whose return can be reached without a call of one that still stands goes, until none does.
+
+pub enum Verdict {
+    /// Every way through it ends in a trap or in something that never returns.
+    Proven
+    /// The code does not say: a way leads to where nobody can follow, at this address, or on in a function that catches.
+    Open(u32)
+    /// There is a return at this address, and a way to it. The claim is wrong.
+    Returns(u32)
+    /// The code behind the call at this address takes what it has given back. The claim is wrong.
+    Used(u32)
+    /// Most callers have code behind the call that is only reached by coming back, such as this one. A compiler leaves such code out where it is told that
+    /// nobody comes back. So the claim counts for nothing, though it may be true. Or one caller has such code that was declared as well, wrongly.
+    Expected(u32)
+    /// No function begins there.
+    Nowhere
+}
+
+/// What the code says of the claims that the functions at `claims` never return, in the same order. `facts` are those of `ends`. `declared`, in order, are those that stand in the
+/// source, as a PDB has them: nobody has concluded one of these from another, so the code behind a call in one of them says nothing against the other. `stand` are those that have been
+/// judged already and are believed, for whoever asks about a part. Unproven ones are among them, so a function that ends in one of these comes back as `Proven`, where the whole says `Open`: from a
+/// partial answer only take which claims are contradicted.
+pub fn judge_claims(db: Db, sla: sleigh.Sla, facts: [u8], claims: [u32], declared: [u32], stand: [u32]) -> Vec<Verdict> {
+    let known: Vec<u8> = []
+    for x in facts { known.push(x) }
+    // What the code alone says, whoever claims what: `Used` rests on this, and so on no other claim and on no order (`may_follow`).
+    let code: Vec<u8> = known.clone()
+    for x in stand { let i = db.at(x); if i != NONE { known[i] |= DEAD } }
+    let cells = dead_cells(db)
+    // Of one that catches nothing is said here anyway.
+    let none: Vec<(u32, u32)> = []
+    let w = Walk { reader: Reader.new(sla), stack: [], seen: Set.new(), raise: raise_cells(db), quits: quit_cells(db) }
+    let out: Vec<Verdict> = []
+    let left: Vec<u64> = []
+    for k in 0..claims.len() {
+        let i = db.at(claims[k])
+        if i == NONE || db.function(i.to_u64()).rva != claims[k] { out.push(.Nowhere); continue }
+        if facts[i] & DEAD != 0 { out.push(.Proven); continue }
+        out.push(.Open(claims[k]))
+        if facts[i] & RESUMED == 0 && w.way_out(sla, db, code, cells, none, i.to_u64(), true).0 == NEVER { known[i] |= DEAD; out[k] = .Proven; continue }
+        if w.is_used(sla, db, i.to_u64()) is .Some(at) { out[k] = .Used(at); continue }
+        left.push(k)
+    }
+    // What can be proven without believing any of them.
+    let sure: Vec<u8> = []
+    for x in known { sure.push(x) }
+    let grown = true
+    while grown {
+        grown = false
+        for k in left {
+            let i = db.at(claims[k])
+            if sure[i] & (DEAD | RESUMED) == 0 && w.way_out(sla, db, sure, cells, none, i.to_u64(), true).0 == NEVER { sure[i] |= DEAD; out[k] = .Proven; grown = true }
+        }
+    }
+    for k in left { known[db.at(claims[k])] |= DEAD }
+    let again = true
+    while again {
+        again = false
+        let stay: Vec<u64> = []
+        for k in left {
+            let i = db.at(claims[k])
+            if out[k] is .Proven { stay.push(k); continue }
+            // Itself it may call: whoever only comes back from there does not come back.
+            let r = w.way_out(sla, db, known, cells, none, i.to_u64(), true)
+            if r.0 == RETURNS { out[k] = .Returns(r.1); known[i] &= ~DEAD; again = true; continue }
+            // One that catches goes on somewhere that `way_out` does not see, and what ends in another claim is no more than that one.
+            out[k] = .Open(if r.0 == NEVER { claims[k] } else { r.1 })
+            stay.push(k)
+        }
+        left = move stay
+        if again { continue }
+        // One that goes because of its callers takes those with it that only end in it: whoever made the claims has drawn conclusions from the first wrong one.
+        stay = []
+        for k in left {
+            let i = db.at(claims[k])
+            if out[k] is .Open(_) { if w.is_expected(sla, db, known, i.to_u64(), declared) is .Some(at) { out[k] = .Expected(at); known[i] &= ~DEAD; again = true; continue } }
+            stay.push(k)
+        }
+        left = move stay
+    }
+    // Which of the two reasons is given, and which address, does not depend on what fell first: a return that can be reached by now is the better one.
+    for k in 0..claims.len() {
+        let was = out[k] is .Returns(_)
+        if !was && !(out[k] is .Expected(_)) { continue }
+        let i = db.at(claims[k]).to_u64()
+        let r = w.way_out(sla, db, known, cells, none, i, true)
+        if r.0 == RETURNS { out[k] = .Returns(r.1) } else if !was { if w.is_expected(sla, db, known, i, declared) is .Some(at) { out[k] = .Expected(at) } }
+    }
+    move out
+}
+
+/// What a claim may do when others change: stop counting, count again, or both, for one of which nobody knows how it stood.
+pub const MAY_FALL: u8 = 1
+pub const MAY_RISE: u8 = 2
+/// On which claims `judge_claims` can say something else, once those about the functions at `changed` have come (`MAY_RISE`), gone (`MAY_FALL`) or changed: `(function, position in
+/// changed)`, without these themselves. `claims` are all, with what each may do: one that stood can fall, one that was contradicted can rise, and one whose result is used (`Used`)
+/// does neither, for that rests on code alone (`code` above). `declared` are those that a source has. All in order. **Whoever changes what a verdict above rests on has to change this too**:
+/// tools/oracle/know/shaken.sh counts what it misses.
+///
+/// The verdict on a function rests on whether these come back: what it calls or jumps to (`way_out`), and what is called right behind a call of it (`is_expected`). All else is code.
+/// If fewer of them end, no claim that was wrong gets right, and the other way round: so a fall leads to falls alone, and to another reason for one that was wrong already. And who
+/// is declared matters to whoever it calls that is declared too: `is_expected` counts such a caller only once its claim has fallen. One of `changed` may be declared since, or no more,
+/// and that can lead to either; behind it a fall leads to a fall here too.
+pub fn may_follow(db: Db, claims: [(u32, u8)], declared: [u32], changed: [(u32, u8)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if changed.is_empty() { return out }
+    // From, to, and whether it can lead to either if the first is one of `changed`.
+    let edges: Vec<(u32, u32, bool)> = []
+    for (x, _) in claims {
+        let r = db.refs_to(x, x + 1)
+        for k in r.0..r.1 {
+            let (from, kind) = db.reference(k)
+            if kind != CALL && kind != JUMP { continue }
+            let i = db.at(from)
+            if i != NONE {
+                let caller = db.function(i.to_u64()).rva
+                if caller != x && place_of(claims, caller) != NONE { edges.push((x, caller, false)); if has_rva(declared, x) && has_rva(declared, caller) { edges.push((caller, x, true)) } }
+            }
+            if kind != CALL || !db.image.is_x86() { continue }
+            let at = from + 5
+            let b = db.image.bytes(db.exe, at)
+            while b.len() > 2 && b[0] == 0x90 { at += 1; b = b[1..] }
+            if b.len() < 5 || b[0] != 0xe8 { continue }
+            let n = db.at(at.wrapping_add(5).wrapping_add(u32_at(b, 1)))
+            if n != NONE { let next = db.function(n.to_u64()).rva; if next != x && place_of(claims, next) != NONE { edges.push((next, x, false)) } }
+        }
+    }
+    edges.sort_unstable()
+    edges.dedup()
+    // What was found of each claim so far.
+    let found: Vec<u8> = [0 for _ in 0..claims.len()]
+    let own: Vec<bool> = [false for _ in 0..claims.len()]
+    let told: Vec<bool> = [false for _ in 0..claims.len()]
+    let list: Vec<(u32, u8, u32)> = []
+    for k in 0..changed.len() {
+        let (x, how) = changed[k]
+        let (i, c) = (db.at(x), place_of(claims, x))
+        if c != NONE { own[c] = true }
+        if i != NONE && db.facts(i.to_u64()) & DEAD == 0 { list.push((x, how, k.to_u32())) }
+    }
+    let roots = list.len()
+    let done: u64 = 0
+    while done < list.len() {
+        let first = done < roots
+        let (x, how, why) = list[done]
+        done += 1
+        let lo: u64 = 0
+        let hi = edges.len()
+        while lo < hi { let mid = (lo + hi) / 2; if edges[mid].0 < x { lo = mid + 1 } else { hi = mid } }
+        while lo < edges.len() && edges[lo].0 == x {
+            let (_, y, either) = edges[lo]
+            lo += 1
+            let c = place_of(claims, y)
+            let i = db.at(y)
+            if c == NONE || i == NONE || db.facts(i.to_u64()) & DEAD != 0 { continue }
+            // One that has changed itself stood otherwise, or not at all.
+            let may = if own[c] { MAY_FALL | MAY_RISE } else { claims[c].1 }
+            if may == 0 { continue }
+            let comes = if either && first { MAY_FALL | MAY_RISE } else { how }
+            let new = comes & may
+            // One that is wrong before and after can be so for another reason.
+            if (new != 0 || may & MAY_RISE != 0 && comes != 0) && !told[c] && !own[c] { told[c] = true; out.push((y, why)) }
+            new = new & ~found[c]
+            if new == 0 { continue }
+            found[c] |= new
+            list.push((y, new, why))
+        }
+    }
+    out
+}
+/// Where a function is in a list by function, or `NONE`.
+priv fn place_of(v: [(u32, u8)], x: u32) -> u32 { let lo: u64 = 0; let hi = v.len(); while lo < hi { let mid = (lo + hi) / 2; if v[mid].0 < x { lo = mid + 1 } else { hi = mid } }; if lo < v.len() && v[lo].0 == x { lo.to_u32() } else { NONE } }
+
+/// How many instructions behind a call are looked at.
+priv const BEHIND: u32 = 12
+/// Whether somebody takes what a function gives back: behind a call of it, in code that nobody jumps to, RAX or XMM0 is read before it is written. The address
+/// of such a call.
+priv fn Walk.is_used(mut w: Walk, sla: sleigh.Sla, db: Db, i: u64) -> Option<u32> {
+    if !db.image.is_x86() { return .None }
+    let rva = db.function(i).rva
+    let r = db.refs_to(rva, rva + 1)
+    for k in r.0..r.1 {
+        let x = db.reference(k)
+        if x.1 != CALL { continue }
+        let b = db.image.bytes(db.exe, x.0)
+        if b.len() < 5 || b[0] != 0xe8 { continue }
+        let at = x.0 + 5
+        let caller = db.at(x.0)
+        let n: u32 = 0
+        while n < BEHIND && db.at(at) == caller && caller != NONE {
+            let d = db.image.bytes(db.exe, at)
+            if d.len() < 2 || d[0] == 0xcc || !w.reader.step(sla, db.image, d, 0, at) || w.reader.len == 0 { break }
+            let (reads, writes) = w.takes_result(sla)
+            // `xor eax, eax` reads nothing.
+            let clears = (d[0] == 0x31 || d[0] == 0x33) && d[1] == 0xc0
+            if reads && !clears { if !w.is_goal(sla, db, caller.to_u64(), x.0 + 5, at) { return .Some(x.0) }; break }
+            if writes || clears || w.reader.ends || w.reader.indirect_call { break }
+            let calls = false
+            for q in w.reader.found { if q.kind == CALL || q.kind == JUMP { calls = true } }
+            if calls { break }
+            at += w.reader.len
+            n += 1
+        }
+    }
+    .None
+}
+/// Whether a sorted list has it.
+priv fn has_rva(v: [u32], x: u32) -> bool { let lo: u64 = 0; let hi = v.len(); while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }; lo < v.len() && v[lo] == x }
+/// So many calls are looked at.
+priv const CALLS: u32 = 32
+/// Whether more than half of the calls have code behind them that nobody jumps to. The address of the first of them. Of one that is declared, calls from others that are count apart:
+/// not at all as long as the caller's own claim stands, and once that has fallen, one with such code is enough. `facts` only lose claims, so this can only become true.
+priv fn Walk.is_expected(mut w: Walk, sla: sleigh.Sla, db: Db, facts: Vec<u8>, i: u64, declared: [u32]) -> Option<u32> {
+    if !db.image.is_x86() { return .None }
+    let rva = db.function(i).rva
+    let own = has_rva(declared, rva)
+    let r = db.refs_to(rva, rva + 1)
+    let first: u32 = 0
+    let some: u32 = 0
+    let all: u32 = 0
+    for k in r.0..r.1 {
+        let x = db.reference(k)
+        if x.1 != CALL { continue }
+        let caller = db.at(x.0)
+        let peer = own && caller != NONE && has_rva(declared, db.function(caller.to_u64()).rva)
+        if if peer { facts[caller] & DEAD != 0 } else { all == CALLS } { if own { continue }; break }
+        if !peer { all += 1 }
+        let at = x.0 + 5
+        if caller == NONE { continue }
+        let b = db.image.bytes(db.exe, at)
+        while b.len() > 2 && b[0] == 0x90 { at += 1; b = b[1..] }
+        if b.len() < 2 || b[0] == 0xcc || b[0] == 0x0f && b[1] == 0x0b || db.at(at) != caller { continue }
+        // The next call that never comes back, such as a row of `_Xlength_error`.
+        if b[0] == 0xe8 && b.len() >= 5 { let f = db.at(at.wrapping_add(5).wrapping_add(u32_at(b, 1))); if f != NONE && facts[f] & DEAD != 0 { continue } }
+        if w.is_goal(sla, db, caller.to_u64(), x.0 + 5, at) { continue }
+        if peer { return .Some(x.0) }
+        some += 1
+        if first == 0 { first = x.0 }
+    }
+    if some * 2 > all { .Some(first) } else { .None }
+}
+/// Whether the instruction that was read last reads RAX or XMM0, and whether it writes one of them.
+priv fn Walk.takes_result(w: Walk, sla: sleigh.Sla) -> (bool, bool) {
+    let p = w.reader.pcode()
+    let reads = false
+    let writes = false
+    for o in p.ops {
+        for k in 0..o.outs.to_u32() + o.ins.to_u32() {
+            let v = p.vars[o.first + k]
+            if v.space == sla.unique || v.space == sla.code || v.space == 0 { continue }
+            match sla.register_name(v) ?? "" { "RAX" | "EAX" | "AX" | "AL" | "XMM0" | "XMM0_Qa" | "XMM0_Da" => if k < o.outs.to_u32() { writes = true } else if !writes { reads = true }, _ => {} }
+        }
+    }
+    (reads, writes)
+}
+/// Whether an instruction of function `i` jumps to an address from `from` up to `to`, as far as reading it from its start shows.
+priv fn Walk.is_goal(mut w: Walk, sla: sleigh.Sla, db: Db, i: u64, from: u32, to: u32) -> bool {
+    let f = db.function(i)
+    let at = f.rva
+    while at - f.rva < f.size {
+        let d = db.image.bytes(db.exe, at)
+        // One byte at the end of the section is no jump.
+        if d.len() < 2 { return d.is_empty() }
+        if d[0] == 0xcc { at += 1; continue }
+        if !w.reader.step(sla, db.image, d, 0, at) || w.reader.len == 0 { return true }
+        for x in w.reader.found { if x.kind == JUMP && x.to >= from && x.to <= to { return true } }
+        // UD2, UD1 and UD0 go nowhere, though the description of the processor has a jump there.
+        if w.reader.indirect_jump && !(db.image.is_x86() && d[0] == 0x0f && (d[1] == 0x0b || d[1] == 0xb9 || d[1] == 0xff)) {
+            // Through a table that the index knows: then it is known where to.
+            let had = w.goals.len()
+            let known = w.push_table(db, at)
+            let hit = false
+            while w.goals.len() > had { let g = w.goals[w.goals.len() - 1]; w.goals.truncate(w.goals.len() - 1); if g >= from && g <= to { hit = true } }
+            if !known || hit { return true }
+        }
+        at += w.reader.len
+    }
+    false
+}

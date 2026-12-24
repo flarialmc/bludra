@@ -1,0 +1,235 @@
+namespace structure
+
+// Removes a block where two paths meet only to be parted again by a condition already decided before them. Ported from
+// ConditionalExecution and ActionConditionalExe in condexe.cc. RuleOrPredicate is in predicate.blood.
+//
+//    if (a) { X }  if (a) { Y }    becomes    if (a) { X Y }
+
+/// Ghidra's ConditionalExecution. Edge numbers are 0 or 1.
+@derive(Default)
+struct Execution {
+    /// The block to remove, whose condition is the one of an earlier block.
+    block: u32 = ir.NONE
+    /// The way in from which flow goes to exit 0. Ghidra's `camethruposta_slot`, `posta_outslot` being always 0.
+    entry: u64 = 0
+    /// For the op being replaced: the value to read instead in each block, by block index, and the values computed in front of
+    /// either way in.
+    replacement: Vec<(i32, u32)> = []
+    pulled: [u32; 2] = [ir.NONE, ir.NONE]
+}
+
+// ---- Whether the block can go
+
+priv fn is_passed_through(fd: ir.Fd, bl: u32) -> bool { fd.blocks[bl].size_out() == 1 && fd.blocks[bl].size_in() == 1 }
+/// The condition from which both ways into a block come, and the block by which way in 0 leaves it. `findInitPre`.
+fn first_condition(fd: ir.Fd, bl: u32) -> (u32, u32) {
+    let last = bl
+    let from = fd.blocks[bl].get_in(0)
+    while is_passed_through(fd, from) { last = from; from = fd.blocks[from].get_in(0) }
+    if fd.blocks[from].size_out() != 2 { return (ir.NONE, ir.NONE) }
+    let other = fd.blocks[bl].get_in(1)
+    while is_passed_through(fd, other) { other = fd.blocks[other].get_in(0) }
+    if other != from || from == bl { (ir.NONE, ir.NONE) } else { (from, last) }
+}
+/// Check the shape around the block and that both conditions are the same. `verify` without the ops.
+priv fn Execution.find(mut x: Execution, fd: ir.Fd, bl: u32) -> bool {
+    if fd.blocks[bl].size_in() != 2 || fd.blocks[bl].size_out() != 2 { return false }
+    let branch = fd.last_op(bl)
+    if branch == ir.NONE || fd.ops[branch].code != ir.opc.CBRANCH { return false }
+    let (from, last) = first_condition(fd, bl)
+    if from == ir.NONE { return false }
+    let first = fd.last_op(from)
+    if first == ir.NONE || fd.ops[first].code != ir.opc.CBRANCH { return false }
+    let .Some(flip) = expr.same_condition(fd, branch, first) else { return false }
+    // Whether way in 0 is the one taken when the condition of `bl` is true.
+    let by_true = (fd.blocks[from].get_true_out() == last) != flip
+    x.block = bl
+    x.entry = if by_true { 1 } else { 0 }
+    true
+}
+/// Whether a MULTIEQUAL can go although `op` reads its value. `testMultiRead`.
+priv fn can_replace_merge(fd: ir.Fd, bl: u32, vn: u32, op: u32) -> bool {
+    let o = fd.ops[op]
+    if o.block == bl { return o.code == ir.opc.COPY || o.code == ir.opc.SUBPIECE }
+    o.code != ir.opc.RETURN || (fd.num_input(op) >= 2 && fd.input(op, 1) == vn)
+}
+/// Whether another op can go although something outside reads its value. `testOpRead`.
+priv fn can_move(fd: ir.Fd, bl: u32, op: u32) -> bool {
+    let code = fd.ops[op].code
+    let sum = code == ir.opc.INT_ADD || code == ir.opc.PTRSUB
+    if !sum && code != ir.opc.COPY && code != ir.opc.SUBPIECE { return false }
+    if sum && !fd.vars[fd.input(op, 1)].is_constant() { return false }
+    let v = fd.vars[fd.input(op, 0)]
+    if v.is_written() { fd.ops[v.def].block != bl || fd.ops[v.def].code == ir.opc.MULTIEQUAL } else { !v.is_free() }
+}
+/// `testRemovability`.
+priv fn is_removable(fd: ir.Fd, bl: u32, op: u32) -> bool {
+    let o = fd.ops[op]
+    if o.code == ir.opc.MULTIEQUAL {
+        let it = fd.begin_descend(o.out)
+        while it != ir.NONE { if !can_replace_merge(fd, bl, o.out, fd.reader(it)) { return false }; it = fd.next_descend(it) }
+        return true
+    }
+    if o.is_flow_break() || o.is_call() || o.code == ir.opc.LOAD || o.code == ir.opc.STORE || o.code == ir.opc.INDIRECT { return false }
+    let v = fd.vars[o.out]
+    if v.is_addr_tied() { return false }
+    let it = fd.begin_descend(o.out)
+    if it == ir.NONE { return is_heritaged(fd, v.space) }
+    while it != ir.NONE {
+        if fd.ops[fd.reader(it)].block != bl { return can_move(fd, bl, op) }
+        it = fd.next_descend(it)
+    }
+    true
+}
+priv fn Execution.trial(mut x: Execution, fd: ir.Fd, bl: u32) -> bool {
+    if !x.find(fd, bl) { return false }
+    let op = fd.prev_in_block(fd.last_op(bl))
+    while op != ir.NONE { if !is_removable(fd, bl, op) { return false }; op = fd.prev_in_block(op) }
+    true
+}
+
+// ---- Removing it
+
+/// Which way in leads to the block at the other end of an exit.
+@inline
+priv fn Execution.entry_of(x: Execution, exit: u32) -> u64 { if exit == 0 { x.entry } else { 1 - x.entry } }
+/// The op computed again before the block, for one way in. `pullbackOp`.
+priv fn Execution.pull_back(mut x: Execution, mut fd: ir.Fd, op: u32, entry: u64) -> u32 fails { ir.Lowlevel } {
+    if x.pulled[entry] != ir.NONE { return x.pulled[entry] }
+    let input = fd.input(op, 0)
+    let to = fd.blocks[x.block].idom
+    if fd.vars[input].is_written() && fd.ops[fd.vars[input].def].block == x.block {
+        to = fd.blocks[x.block].get_in(entry)
+        input = fd.input(fd.vars[input].def, entry)
+    }
+    let n = fd.num_input(op)
+    let addr = fd.op_addr(op)
+    let now = fd.new_op(n, addr)
+    let out = fd.vars[fd.ops[op].out]
+    let vn = fd.new_varnode_out(out.size, out.at(fd), now)?
+    let code = fd.ops[op].code
+    fd.op_set_opcode(now, code)
+    fd.op_set_input(now, input, 0)?
+    for i in 1..n { let k = fd.input(op, i); fd.op_set_input(now, k, i)? }
+    fd.op_insert_end(now, to)
+    x.pulled[entry] = vn
+    vn
+}
+/// The value of an op in the block when flow came by one way in. `resolveIblockRead`.
+priv fn Execution.value_from(mut x: Execution, mut fd: ir.Fd, op: u32, entry: u64) -> u32 fails { ir.Lowlevel } {
+    let at = op
+    if fd.ops[at].code == ir.opc.COPY {
+        let vn = fd.input(at, 0)
+        if !fd.vars[vn].is_written() { return vn }
+        at = fd.vars[vn].def
+        if fd.ops[at].code != ir.opc.MULTIEQUAL || fd.ops[at].block != x.block { return vn }
+    }
+    let code = fd.ops[at].code
+    if code == ir.opc.MULTIEQUAL { return fd.input(at, entry) }
+    if code == ir.opc.SUBPIECE || code == ir.opc.INT_ADD || code == ir.opc.PTRSUB { return x.pull_back(mut fd, at, entry)? }
+    fail ir.Lowlevel { why: "Conditional execution: Illegal op in iblock" }
+}
+/// The value for a block right below. `resolveRead`.
+priv fn Execution.value_below(mut x: Execution, mut fd: ir.Fd, op: u32, bl: u32) -> u32 fails { ir.Lowlevel } {
+    let n = fd.blocks[bl].size_in()
+    if n == 1 { return x.value_from(mut fd, op, x.entry_of(fd.blocks[bl].get_in_rev_index(0)))? }
+    // Both ways lead here: a new MULTIEQUAL whose inputs still read the old value. They are replaced when their turn comes.
+    let addr = fd.get_start(bl)
+    let now = fd.new_op(n, addr)
+    let old = fd.ops[op].out
+    let size = fd.vars[old].size
+    let vn = fd.new_unique_out(size, now)?
+    fd.op_set_opcode(now, ir.opc.MULTIEQUAL)
+    for i in 0..n { fd.op_set_input(now, old, i)? }
+    fd.op_insert_begin(now, bl)
+    vn
+}
+priv fn Execution.known(x: Execution, index: i32) -> u32 {
+    for r in x.replacement { if r.0 == index { return r.1 } }
+    ir.NONE
+}
+/// The value for everything below a block. `getReplacementRead`.
+priv fn Execution.value_in(mut x: Execution, mut fd: ir.Fd, op: u32, bl: u32) -> u32 fails { ir.Lowlevel } {
+    let index = fd.blocks[bl].index
+    let vn = x.known(index)
+    if vn != ir.NONE { return vn }
+    let at = bl
+    while fd.blocks[at].idom != x.block {
+        at = fd.blocks[at].idom
+        if at == ir.NONE { fail ir.Lowlevel { why: "Conditional execution: Could not find dominator" } }
+    }
+    let top = fd.blocks[at].index
+    vn = x.known(top)
+    if vn == ir.NONE {
+        vn = x.value_below(mut fd, op, at)?
+        x.replacement.push((top, vn))
+    }
+    if top != index { x.replacement.push((index, vn)) }
+    vn
+}
+/// Give every reader of an op's value another. `doReplacement`.
+priv fn Execution.replace(mut x: Execution, mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    x.replacement.clear()
+    x.pulled = [ir.NONE, ir.NONE]
+    let vn = fd.ops[op].out
+    loop {
+        let it = fd.begin_descend(vn)
+        if it == ir.NONE { return }
+        let reader = fd.reader(it)
+        let slot = fd.get_slot(reader, vn)
+        let bl = fd.ops[reader].block
+        if bl == x.block { fd.op_unset_input(reader, slot); continue }
+        let code = fd.ops[reader].code
+        let now = ir.NONE
+        if code == ir.opc.MULTIEQUAL {
+            let from = fd.blocks[bl].get_in(slot)
+            now = if from != x.block { x.value_in(mut fd, op, from)? } else { x.value_from(mut fd, op, x.entry_of(fd.blocks[bl].get_in_rev_index(slot)))? }
+        } else {
+            if code == ir.opc.RETURN && slot > 0 {
+                // A RETURN reads a COPY that keeps the place of the value.
+                let addr = fd.op_addr(reader)
+                let copy = fd.new_op(1, addr)
+                fd.op_set_opcode(copy, ir.opc.COPY)
+                let v = fd.vars[vn]
+                let out = fd.new_varnode_out(v.size, v.at(fd), copy)?
+                fd.op_set_input(reader, out, slot)?
+                fd.op_insert_before(copy, reader)
+                reader = copy
+                slot = 0
+            }
+            now = x.value_in(mut fd, op, bl)?
+        }
+        fd.op_set_input(reader, now, slot)?
+    }
+}
+priv fn Execution.execute(mut x: Execution, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let it = fd.last_op(x.block)
+    while it != ir.NONE {
+        let op = it
+        it = fd.prev_in_block(op)
+        if !fd.ops[op].is_branch() { x.replace(mut fd, op)? }
+        fd.op_destroy(op)
+    }
+    fd.remove_from_flow_split(x.block, x.entry != 0)?
+}
+/// `ActionConditionalExe`.
+pub fn conditional_exe(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.has_unreachable_blocks() { return 0 }
+    w.find_shapes(fd)?
+    // Until something changes, only the places with the right shape need a look.
+    let first: u64 = NOWHERE
+    for at in w.shapes.meets { if w.execution.trial(fd, fd.blocks[fd.flow].parts[at]) { first = at.to_u64(); break } }
+    if first == NOWHERE { return 0 }
+    let count: i32 = 0
+    loop {
+        let before = count
+        let i = if count == 0 { first } else { 0 }
+        while i < fd.blocks[fd.flow].parts.len() {
+            if w.execution.trial(fd, fd.blocks[fd.flow].parts[i]) { w.execution.execute(mut fd)?; count += 1 }
+            i += 1
+        }
+        if count == before { return count }
+    }
+}
+/// A position no block has.
+const NOWHERE: u64 = 0xffff_ffff_ffff

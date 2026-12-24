@@ -1,0 +1,115 @@
+namespace pdb
+
+// How a function gives back a small class: in RAX, or at an address that the caller hands over behind `this`. Records have a bit for it (`Signature.flags`), which
+// Microsoft's compiler sets when it is so. clang sets it for every member function that returns a class or an enum, does not look behind `const`, and leaves
+// it out for classes with private members or a base. So what the class looks like decides, and the bit only where the PDB does not have the class. The rules are those
+// of Microsoft's x64 convention, checked with `tools/oracle/pdb/returns.sh`: a member function that has `this` never returns a class in RAX; any other function
+// does so with a class of 1, 2, 4 or 8 bytes that is as plain as C++14 calls an aggregate and that can be copied as bytes.
+
+/// Does a function with signature `s`, whose result is type `of`, return it through memory whatever its size?
+fn Types.through_memory(t: Types, p: Pdb, d: [u8], s: Signature, of: u32, member: bool) -> bool fails { Bad } {
+    let k = of
+    while k != NONE && t.dts[k].kind == .Typedef { k = t.dts[k].of }
+    if k == NONE || t.dts[k].kind != .Struct && t.dts[k].kind != .Union { return false }
+    if member { return true }
+    let n = t.length(k)
+    // Any other size goes through memory anyway, and the conventions know that.
+    if n != 1 && n != 2 && n != 4 && n != 8 || t.dts[k].record == NONE { return s.flags & 1 != 0 }
+    if look_of(p, d, t.dts[k].record, 0)?.in_register is .Some(x) { !x } else { s.flags & 1 != 0 }
+}
+
+/// What matters of a class for this. `in_register` is nothing when the PDB does not say what is in the class.
+@derive(Copy)
+priv struct Look { in_register: Option<bool> = .None, copies: bool = true }
+
+priv const PROP_MAKES: u32 = 2
+priv const PROP_OPERATORS: u32 = 4
+priv const PROP_ASSIGNS: u32 = 0x20
+priv const ACCESS_PUBLIC: u32 = 3
+priv const MADE_BY_COMPILER: u32 = 0x100
+
+priv fn look_of(p: Pdb, d: [u8], number: u32, deep: u32) -> Look fails { Bad } {
+    let k = p.full(number)
+    if is_simple(k) || deep > DEEPEST { return Look {} }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, k, mut buf)?
+    match u16_at(r, 0)? {
+        LF_ARRAY => { let a = read_array(r)?; return look_of(p, d, a.of, deep + 1)? }
+        LF_MODIFIER => { let m = read_modifier(r)?; return look_of(p, d, m.of, deep + 1)? }
+        _ => {}
+    }
+    if !is_tag(u16_at(r, 0)?) || is_enum(u16_at(r, 0)?) { return Look {} }
+    let g = read_tag(r)?
+    if g.is_forward() || g.fields == 0 { return Look {} }
+    // Without this bit no constructor, destructor or assignment does anything of its own, though the list may have one with `= default`.
+    let makes = g.property & (PROP_MAKES | PROP_ASSIGNS) != 0
+    let q = split_name(std.text.from_utf8_lossy(g.name.of(r)))
+    let name = q[q.len() - 1].clone()
+    let end = name.find("<") ?? name.len()
+    if end > 0 && end < name.len() { let c: [u8] = name; name = std.text.from_utf8_lossy(c[0..end]) }
+    // Closures: Microsoft's compiler returns them through memory, clang those without captures in RAX. Only clang marks
+    // such a class as one with constructors and with nothing else.
+    let out = Look { in_register: .Some(!name.starts_with("<lambda") || g.property & (PROP_MAKES | PROP_OPERATORS | PROP_ASSIGNS) == PROP_MAKES) }
+    let list = g.fields
+    let more: u32 = 0
+    let part = std.bytes.Bytes.new()
+    while list != 0 {
+        let f = p.types.record(p.msf, d, list, mut part)?
+        if u16_at(f, 0)? != LF_FIELDLIST { return bad("a type's list of members is something else")? }
+        let c = Take {}
+        list = 0
+        while next_member(f, mut c)? is .Some(m) {
+            match m.kind {
+                LF_INDEX => { list = m.ty; more += 1; if more > 100_000 { return bad("a list of members has no end")? } }
+                LF_VFUNCTAB | LF_VBCLASS | LF_IVBCLASS => out = Look { in_register: .Some(false), copies: false }
+                LF_BCLASS | LF_BINTERFACE => { out.in_register = .Some(false); if makes && !look_of(p, d, m.ty, deep + 1)?.copies { out.copies = false } }
+                LF_MEMBER => {
+                    if m.attributes & 3 != ACCESS_PUBLIC { out.in_register = .Some(false) }
+                    if makes && !look_of(p, d, m.ty, deep + 1)?.copies { out = Look { in_register: .Some(false), copies: false } }
+                }
+                LF_ONEMETHOD | LF_METHOD => {
+                    if !makes || m.kind == LF_ONEMETHOD && m.attributes & MADE_BY_COMPILER != 0 { continue }
+                    let n = std.text.from_utf8_lossy(m.name.of(f))
+                    if n.starts_with("~") { out = Look { in_register: .Some(false), copies: false } }
+                    if n == "operator=" { out.in_register = .Some(false) }
+                    if n == name || n.starts_with("$name<") {
+                        out.in_register = .Some(false)
+                        if copies_itself(p, d, m, k)? { out.copies = false }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Is one of these constructors the one that copies or moves an object of class `class`?
+priv fn copies_itself(p: Pdb, d: [u8], m: Member, class: u32) -> bool fails { Bad } {
+    if m.kind == LF_ONEMETHOD { return takes_itself(p, d, m.ty, class)? }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, m.ty, mut buf)?
+    if u16_at(r, 0)? != LF_METHODLIST { return bad("a list of overloaded methods is something else")? }
+    let c = Take {}
+    while next_overload(r, mut c)? is .Some(x) { if x.attributes & MADE_BY_COMPILER == 0 && takes_itself(p, d, x.ty, class)? { return true } }
+    false
+}
+priv fn takes_itself(p: Pdb, d: [u8], method: u32, class: u32) -> bool fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, method, mut buf)?
+    if u16_at(r, 0)? != LF_MFUNCTION { return false }
+    let s = read_signature(r)?
+    if s.arguments == 0 { return false }
+    let l = p.types.record(p.msf, d, s.arguments, mut buf)?
+    if u16_at(l, 0)? != LF_ARGLIST || list_count(l)? == 0 { return false }
+    let a = p.full(list_item(l, 0)?)
+    if is_simple(a) { return false }
+    let x = p.types.record(p.msf, d, a, mut buf)?
+    if u16_at(x, 0)? != LF_POINTER { return false }
+    let to = read_pointer(x)?
+    // A reference, `&` or `&&`.
+    if to.mode() != 1 && to.mode() != 4 || is_simple(to.to) { return false }
+    if p.full(to.to) == class { return true }
+    let y = p.types.record(p.msf, d, to.to, mut buf)?
+    u16_at(y, 0)? == LF_MODIFIER && p.full(read_modifier(y)?.of) == class
+}

@@ -1,0 +1,385 @@
+namespace expr
+
+// Do two values agree? Comparing expressions a few operations deep, and collecting the terms of a sum.
+// Ported from expression.cc.
+//
+// Rules ask these questions, so every read goes through the getters that `ir` records (`fd.v`, `fd.o`). Each costs a test, so a
+// record is read once and kept. `fd.o` covers the inputs, which are then read with `fd.input`.
+
+// ---- Equal values
+
+/// What `functional_equality_level` finds.
+@derive(Copy)
+pub struct Match {
+    /// -1 if the two differ or nothing is known, 0 if they are equal, and otherwise how many pairs `a[i]`, `b[i]` have to be
+    /// equal for the two to be.
+    pub level: i32 = -1
+    pub a: [u32; 2] = [ir.NONE, ir.NONE]
+    pub b: [u32; 2] = [ir.NONE, ir.NONE]
+}
+
+/// `functionalEqualityLevel0`: 0 if two varnodes must hold the same value, -1 if not, 1 if that depends on the ops writing them.
+@inline(always)
+priv fn level0<R: ir.Reader>(fd: R, a: u32, b: u32) -> i32 { if a == b { 0 } else { apart(fd.plain(), fd.v(a), fd.v(b)) } }
+/// The same for two varnodes that are not one.
+@inline(always)
+priv fn apart(fd: view ir.Fd, v: ir.Var, w: ir.Var) -> i32 {
+    if v.size != w.size { return -1 }
+    if v.is_constant() { return if w.is_constant() && v.is_same_place(fd, w) { 0 } else { -1 } }
+    if v.is_free() || w.is_free() { -1 } else { 1 }
+}
+
+/// Whether two varnodes hold the same value, looking through at most one operation each. Mostly the operations differ, so that
+/// much is inlined.
+@inline
+pub fn functional_equality_level<R: ir.Reader>(fd: R, a: u32, b: u32) -> Match {
+    if a == b { return Match { level: 0 } }
+    let v = fd.v(a)
+    let w = fd.v(b)
+    let first = apart(fd.plain(), v, w)
+    if first != 1 { return Match { level: first } }
+    if v.def == ir.NONE || w.def == ir.NONE || fd.o(v.def).code != fd.o(w.def).code { return Match {} }
+    same_code_level(fd, v.def, w.def)
+}
+/// The same for the outputs of two ops with one opcode.
+fn same_code_level<R: ir.Reader>(fd: R, x: u32, y: u32) -> Match {
+    let bare = fd.plain()
+    let o = fd.o(x)
+    let p = fd.o(y)
+    if o.count != p.count || o.is_marker() || p.is_call() { return Match {} }
+    // Two loads are taken to give the same value if they belong to the same instruction.
+    if o.code == ir.opc.LOAD && bare.op_addr(x) != bare.op_addr(y) { return Match {} }
+    if o.count >= 3 {
+        if o.code != ir.opc.PTRADD || !fd.v(fd.arg(x, 2)).has_offset_of(fd.plain(), fd.v(fd.arg(y, 2))) { return Match {} }
+    }
+    let a0 = fd.arg(x, 0)
+    let b0 = fd.arg(y, 0)
+    let one = level0(fd, a0, b0)
+    if o.count == 1 { return Match { level: one, a: [a0, ir.NONE], b: [b0, ir.NONE] } }
+    let a1 = fd.arg(x, 1)
+    let b1 = fd.arg(y, 1)
+    let two = level0(fd, a1, b1)
+    if one == 0 {
+        if two != 1 { return Match { level: two } }
+        return Match { level: 1, a: [a1, a1], b: [b1, b1] }
+    }
+    if two == 0 { return Match { level: one, a: [a0, a1], b: [b0, b1] } }
+    let straight = Match { level: if one == 1 && two == 1 { 2 } else { -1 }, a: [a0, a1], b: [b0, b1] }
+    if !o.is_commutative() { return straight }
+    let cross = level0(fd, a0, b1)
+    if cross < 0 { return straight }
+    let back = level0(fd, a1, b0)
+    if back < 0 { return straight }
+    if cross == 0 { return if back == 0 { Match { level: 0 } } else { Match { level: 1, a: [a1, a1], b: [b0, b1] } } }
+    if back == 0 { return Match { level: 1, a: [a0, a1], b: [b1, b1] } }
+    if straight.level == 2 { straight } else { Match { level: 2, a: [a0, a1], b: [b1, b0] } }
+}
+
+/// `functionalEquality`: true only if two varnodes provably hold the same value.
+@inline
+pub fn functional_equality<R: ir.Reader>(fd: R, a: u32, b: u32) -> bool { functional_equality_level(fd, a, b).level == 0 }
+
+/// `functionalDifference`: true if two varnodes look different within `depth` operations. A guess, not a proof.
+pub fn functional_difference(fd: ir.Fd, a: u32, b: u32, depth: i32) -> bool {
+    if a == b { return false }
+    let v = fd.v(a)
+    let w = fd.v(b)
+    if !v.is_written() || !w.is_written() {
+        if v.is_constant() && w.is_constant() { return !v.is_same_place(fd, w) }
+        return !(v.is_input() && w.is_input()) && !v.is_free() && !w.is_free()
+    }
+    let n = fd.num_input(v.def)
+    if fd.o(v.def).code != fd.o(w.def).code || n != fd.num_input(w.def) || depth == 0 { return true }
+    for i in 0..n { if functional_difference(fd, fd.arg(v.def, i), fd.arg(w.def, i), depth - 1) { return true } }
+    false
+}
+
+/// `rootPointer`: follow a pointer back through added constants, PTRSUB and COPY. Gives where it starts and the sum.
+@inline
+pub fn root_pointer<R: ir.Reader>(fd: R, vn: u32) -> (u32, u64) { let r = root_unasked(fd, vn); fd.plain().pin_offsets(vn, r.0); r }
+/// The same without asking for the constants: `fd.plain().pin_offsets` has to follow if the sum matters.
+priv fn root_unasked<R: ir.Reader>(fd: R, vn: u32) -> (u32, u64) {
+    let at = vn
+    let off: u64 = 0
+    while fd.v(at).is_written() {
+        let op = fd.v(at).def
+        let c = fd.o(op).code
+        if c == ir.opc.PTRSUB || (c == ir.opc.INT_ADD && fd.v(fd.arg(op, 1)).is_constant()) {
+            off = off.wrapping_add(fd.v(fd.arg(op, 1)).passed_on())
+        } else { if c != ir.opc.COPY { break } }
+        at = fd.arg(op, 0)
+    }
+    (at, off)
+}
+/// `pointerEquality`: whether two pointers have the same start and offset.
+pub fn pointer_equality<R: ir.Reader>(fd: R, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = root_unasked(fd, a)
+    let y = root_unasked(fd, b)
+    if x.0 != y.0 { return false }
+    // Only now the constants on both ways matter.
+    fd.plain().pin_offsets(a, x.0)
+    fd.plain().pin_offsets(b, y.0)
+    x.1 == y.1
+}
+
+// ---- Boolean values
+
+/// How two boolean values relate, `BooleanMatch`.
+@derive(Copy, Eq)
+pub enum Correlation { Same, Complementary, Uncorrelated }
+
+fn Correlation.flip(c: Correlation) -> Correlation {
+    match c { .Same => .Complementary, .Complementary => .Same, .Uncorrelated => .Uncorrelated }
+}
+
+/// `BooleanMatch::varnodeSame`. Sizes of constants are not compared.
+@inline
+priv fn same_value<R: ir.Reader>(fd: R, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let v = fd.v(a)
+    let w = fd.v(b)
+    v.is_constant() && w.is_constant() && v.has_offset_of(fd.plain(), w)
+}
+/// `sameOpComplement`: two comparisons such as `x < 9` and `8 < x`.
+priv fn complement<R: ir.Reader>(fd: R, x: u32, y: u32, c: u8) -> bool {
+    if c != ir.opc.INT_SLESS && c != ir.opc.INT_LESS { return false }
+    let slot: u64 = if fd.v(fd.arg(x, 1)).is_constant() { 1 } else { 0 }
+    let v = fd.v(fd.arg(x, slot))
+    let w = fd.v(fd.arg(y, 1 - slot))
+    if !v.is_constant() || !w.is_constant() || !same_value(fd, fd.arg(x, 1 - slot), fd.arg(y, slot)) { return false }
+    let low = if slot != 0 { w.off(fd.plain()) } else { v.off(fd.plain()) }
+    let high = if slot != 0 { v.off(fd.plain()) } else { w.off(fd.plain()) }
+    if low.wrapping_add(1) != high { return false }
+    if c == ir.opc.INT_LESS { return high != 0 }
+    !num.is_negative(high, v.size) || num.is_negative(low, v.size)
+}
+/// `BooleanMatch::evaluate`: relate two boolean varnodes, going through at most `depth` AND, OR and XOR operations.
+pub fn boolean_match<R: ir.Reader>(fd: R, a: u32, b: u32, depth: i32) -> Correlation {
+    let bare = fd.plain()
+    if a == b { return .Same }
+    let x = fd.v(a).def
+    if x != ir.NONE && fd.o(x).code == ir.opc.BOOL_NEGATE { return boolean_match(fd, fd.arg(x, 0), b, depth).flip() }
+    let y = fd.v(b).def
+    if y == ir.NONE { return .Uncorrelated }
+    let p = fd.o(y)
+    if p.code == ir.opc.BOOL_NEGATE { return boolean_match(fd, a, fd.arg(y, 0), depth).flip() }
+    if x == ir.NONE { return .Uncorrelated }
+    let o = bare.ops[x]  // unrecorded: fd.o(x) above has recorded it
+    if !o.is_bool_output() || !p.is_bool_output() { return .Uncorrelated }
+    if depth != 0 && is_bool_pair(o.code) { return if is_bool_pair(p.code) { match_pairs(fd, x, y, o.code, p.code, depth - 1) } else { .Uncorrelated } }
+    if o.code == p.code {
+        for i in 0..o.num_input() {
+            if !same_value(fd, fd.arg(x, i), fd.arg(y, i)) { return if complement(fd, x, y, o.code) { .Complementary } else { .Uncorrelated } }
+        }
+        return .Same
+    }
+    let f = bare.opposite(p.code)
+    if o.code != f.0 { return .Uncorrelated }
+    let slot: u64 = if f.1 { 1 } else { 0 }
+    if same_value(fd, fd.arg(x, 0), fd.arg(y, slot)) && same_value(fd, fd.arg(x, 1), fd.arg(y, 1 - slot)) { .Complementary } else { .Uncorrelated }
+}
+@inline
+priv fn is_bool_pair(c: u8) -> bool { c == ir.opc.BOOL_AND || c == ir.opc.BOOL_OR || c == ir.opc.BOOL_XOR }
+/// Two operations out of AND, OR and XOR.
+priv fn match_pairs<R: ir.Reader>(fd: R, x: u32, y: u32, c: u8, d: u8, depth: i32) -> Correlation {
+    let equal = c == d
+    if !equal && (c == ir.opc.BOOL_XOR || d == ir.opc.BOOL_XOR) { return .Uncorrelated }
+    // Try the other pairing only if the first inputs have nothing in common.
+    let one = boolean_match(fd, fd.arg(x, 0), fd.arg(y, 0), depth)
+    let other: u64 = 1
+    if one == .Uncorrelated {
+        one = boolean_match(fd, fd.arg(x, 0), fd.arg(y, 1), depth)
+        if one == .Uncorrelated { return .Uncorrelated }
+        other = 0
+    }
+    let two = boolean_match(fd, fd.arg(x, 1), fd.arg(y, other), depth)
+    if two == .Uncorrelated { return .Uncorrelated }
+    let both = one == .Complementary && two == .Complementary
+    if !equal { return if both { .Complementary } else { .Uncorrelated } }
+    if one == .Same && two == .Same { return .Same }
+    if c != ir.opc.BOOL_XOR { return .Uncorrelated }
+    if both { .Same } else { .Complementary }
+}
+
+/// `BooleanExpressionMatch::verifyCondition`: whether two CBRANCHes test the same condition, and then whether one is taken
+/// exactly when the other is not (`getFlip`).
+pub fn same_condition<R: ir.Reader>(fd: R, x: u32, y: u32) -> Option<bool> {
+    let r = boolean_match(fd, fd.arg(x, 1), fd.arg(y, 1), 1)
+    if r == .Uncorrelated { return .None }
+    .Some((r == .Complementary) != (fd.o(x).is_boolean_flip() != fd.o(y).is_boolean_flip()))
+}
+
+// ---- Sums
+
+/// Ghidra's AdditiveEdge: a term of a sum, and what orders it.
+@derive(Copy)
+pub struct Term {
+    /// The INT_ADD that reads the term, and in which slot.
+    pub op: u32 = ir.NONE
+    pub slot: u32 = 0
+    pub vn: u32 = ir.NONE
+    /// INT_MULT by a constant that applies to the whole sub-sum the term is in, or `NONE`.
+    pub mult: u32 = ir.NONE
+    priv rank: u32 = 0
+    priv offset: u64 = 0
+}
+/// Ghidra's TermOrder. Keep one and use it again: it only allocates to grow.
+@derive(Default)
+pub struct TermOrder {
+    pub terms: Vec<Term> = []
+    priv stack: Vec<(u32, u32)> = []
+}
+
+/// Collect the terms of the sum that `root`, an INT_ADD, ends. They come in Ghidra's order, not sorted yet.
+pub fn TermOrder.collect<R: ir.Reader>(mut t: TermOrder, fd: R, root: u32) {
+    t.terms.clear()
+    t.stack.clear()
+    let op = root
+    let mult = ir.NONE
+    loop {
+        for i in 0..fd.o(op).num_input() {
+            let vn = fd.arg(op, i)
+            let v = fd.v(vn)
+            if v.is_written() && fd.lone_descend(vn) != ir.NONE {
+                let code = fd.o(v.def).code
+                if code == ir.opc.INT_ADD { t.stack.push((v.def, mult)); continue }
+                if code == ir.opc.INT_MULT && fd.v(fd.arg(v.def, 1)).is_constant() {
+                    let sum = fd.v(fd.arg(v.def, 0)).def
+                    if sum != ir.NONE && fd.o(sum).code == ir.opc.INT_ADD && fd.lone_descend(fd.arg(v.def, 0)) != ir.NONE {
+                        t.stack.push((sum, v.def))
+                        continue
+                    }
+                }
+            }
+            t.terms.push(Term { op, slot: i.to_u32(), vn, mult })
+        }
+        let .Some(next) = t.stack.try_pop() else { return }
+        op = next.0
+        mult = next.1
+    }
+}
+/// `sortTerms`: by `Varnode::termOrder`, which puts constants last and looks through a multiplication by a constant.
+/// Equal terms end up where the original's sort leaves them.
+pub fn TermOrder.sort<R: ir.Reader>(mut t: TermOrder, fd: R) {
+    for x in mut t.terms {
+        let v = fd.v(x.vn)
+        if v.is_constant() { x.rank = ir.NONE; x.offset = 0; continue }
+        if v.is_written() && fd.o(v.def).code == ir.opc.INT_MULT && fd.v(fd.arg(v.def, 1)).is_constant() { v = fd.v(fd.arg(v.def, 0)) }
+        x.rank = v.space
+        x.offset = v.off(fd.plain())
+    }
+    proto.sort_exact(mut t.terms, { a, b => if a.rank != b.rank { a.rank < b.rank } else { a.offset < b.offset } })
+}
+
+/// Ghidra's AddExpression: a sum cut down to a constant and at most two terms with factors.
+@derive(Copy)
+pub struct AddExpression {
+    pub constval: u64 = 0
+    pub count: u32 = 0
+    pub vn: [u32; 2] = [ir.NONE, ir.NONE]
+    pub coeff: [u64; 2] = [0, 0]
+}
+/// `gather`: add the expression at `root`, times `coeff`, going into at most `depth` sums of two unknowns.
+pub fn AddExpression.gather<R: ir.Reader>(mut e: AddExpression, fd: R, root: u32, coeff: u64, depth: i32) {
+    let vn = root
+    let c = coeff
+    let left = depth
+    loop {
+        let v = fd.v(vn)
+        if v.is_constant() {
+            e.constval = e.constval.wrapping_add(c.wrapping_mul(v.off(fd.plain()))) & num.mask(v.size)
+            return
+        }
+        if v.is_written() {
+            let code = fd.o(v.def).code
+            if code == ir.opc.INT_ADD || code == ir.opc.INT_MULT {
+                let other = fd.arg(v.def, 1)
+                let w = fd.v(other)
+                if code == ir.opc.INT_ADD {
+                    if !w.is_constant() { left -= 1 }
+                    if left >= 0 {
+                        e.gather(fd, fd.arg(v.def, 0), c, left)
+                        vn = other
+                        continue
+                    }
+                } else { if w.is_constant() {
+                    c = c.wrapping_mul(w.off(fd.plain())) & num.mask(v.size)
+                    vn = fd.arg(v.def, 0)
+                    continue
+                } }
+            }
+        }
+        if e.count < 2 {
+            e.vn[e.count] = vn
+            e.coeff[e.count] = c
+            e.count += 1
+        }
+        return
+    }
+}
+// These are in line so that the caller's own record is filled. Returned from a function it would be copied right after its fields were
+// written one by one, and the processor waits for that, 10 to 20 cycles for each copy.
+
+/// `gatherTwoTermsSubtract`: the expression `a - b`.
+@inline(always)
+pub fn AddExpression.of_difference<R: ir.Reader>(fd: R, a: u32, b: u32) -> AddExpression {
+    two_roots(fd, a, b, num.mask(fd.v(b).size))
+}
+/// `gatherTwoTermsAdd`: the expression `a + b`.
+@inline(always)
+pub fn AddExpression.of_sum<R: ir.Reader>(fd: R, a: u32, b: u32) -> AddExpression { two_roots(fd, a, b, 1) }
+/// `gatherTwoTermsRoot`.
+@inline(always)
+pub fn AddExpression.of_root<R: ir.Reader>(fd: R, root: u32) -> AddExpression {
+    let e = AddExpression {}
+    e.gather(fd, root, 1, 1)
+    e
+}
+@inline(always)
+priv fn two_roots<R: ir.Reader>(fd: R, a: u32, b: u32, factor: u64) -> AddExpression {
+    let e = AddExpression {}
+    let depth = if fd.v(a).is_constant() || fd.v(b).is_constant() { 1 } else { 0 }
+    e.gather(fd, a, 1, depth)
+    e.gather(fd, b, factor, depth)
+    e
+}
+/// `isEquivalent`: true only if both provably have the same value. Never true without a term.
+pub fn AddExpression.is_equivalent<R: ir.Reader>(e: AddExpression, fd: R, o: AddExpression) -> bool {
+    if e.constval != o.constval || e.count != o.count || e.count == 0 { return false }
+    if e.count == 1 { return same_term(fd, e, 0, o, 0) }
+    (same_term(fd, e, 0, o, 0) && same_term(fd, e, 1, o, 1)) || (same_term(fd, e, 0, o, 1) && same_term(fd, e, 1, o, 0))
+}
+priv fn same_term<R: ir.Reader>(fd: R, e: AddExpression, i: u64, o: AddExpression, j: u64) -> bool {
+    e.coeff[i] == o.coeff[j] && functional_equality(fd, e.vn[i], o.vn[j])
+}
+
+// ---- Following a value forward
+
+/// `TraverseNode` flags: what a path from a value to a call has gone through.
+pub const PATH_ACTION_ALT: u32 = 1
+pub const PATH_INDIRECT: u32 = 2
+pub const PATH_INDIRECT_ALT: u32 = 4
+pub const PATH_LSB_TRUNCATED: u32 = 8
+pub const PATH_CONCAT_HIGH: u32 = 0x10
+
+/// Whether `is_alternate_path_valid` has to count the readers of a value to answer. In lean mode some of the original's are missing
+/// before dead code is removed.
+@inline
+pub fn is_counting_readers(path: u32) -> bool { path & (PATH_INDIRECT | PATH_INDIRECT_ALT | PATH_ACTION_ALT) == 0 }
+/// `TraverseNode::isAlternatePathValid`: whether the other path, ending in `vn`, looks more like passing a parameter than the
+/// main one does.
+pub fn is_alternate_path_valid(fd: ir.Fd, vn: u32, path: u32) -> bool {
+    let via = path & (PATH_INDIRECT | PATH_INDIRECT_ALT)
+    if via == PATH_INDIRECT { return true }
+    if via == PATH_INDIRECT_ALT { return false }
+    if path & PATH_ACTION_ALT != 0 { return true }
+    let at = vn
+    loop {
+        if fd.lone_descend(at) == ir.NONE { return false }
+        let op = fd.v(at).def
+        if op == ir.NONE { return true }
+        if !fd.op_is_incidental_copy(op) || fd.o(op).code != ir.opc.COPY { return !fd.o(op).is_marker() }
+        at = fd.arg(op, 0)
+    }
+}

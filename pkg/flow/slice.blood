@@ -1,0 +1,664 @@
+namespace flow
+
+// Looking for a jump table in a slice of the function in place of a whole copy. What the jump reads, and the conditions of the branches
+// just before it, decide the table. The original simplifies a copy of everything that flow has reached, which was three quarters of
+// `start`. Here the copy has only the blocks from which the jump can be reached, and of these the ops with a byte that it needs, found by
+// going backward over raw p-code. The same passes run on it.
+//
+// - A condition further away than `NEAR` branches from the jump, or from where values that it needs come together, is not looked at. Its branch stays, with a constant.
+// - Where flow leaves the slice there is a halt.
+// - Calls stay, because they change registers. What they are told does not.
+// - If the jump needs something from the stack, frame.blood finds out which registers point where, and stack slots are followed like
+//   registers. A register that points into the frame where the slice starts gets its value there. If a pointer is not certain, there is
+//   no slice.
+//
+// `trusted` says which results count. Everything else is done again with the whole copy, and so is all of it with `Work.compare`.
+
+/// Bytes are looked at eight at a time: a cell. No more than this many, or there is no slice.
+priv const MOST_CELLS: u64 = 128
+/// Words of a set of bytes.
+priv const WORDS: u64 = 16
+priv const SLOTS: u64 = 512
+/// How many branches back a condition counts in any case: as far as jumptable.cc looks for guards.
+priv const NEAR: i32 = 2
+/// Registers that no processor has start here.
+priv const NOWHERE: u64 = 0x1000_0000
+/// A condition that is not looked at. Constant conditions are only removed in the group `unreachable`, which does not run here.
+priv const UNKNOWN: sleigh.Var = sleigh.Var { offset: 1, space: 0, size: 1 }
+/// A temporary that no instruction has.
+priv const ESCAPE: u64 = 0x0fff_ff00
+/// Values of `SliceWork.reason`.
+priv const TOO_MANY: u32 = 1
+priv const STACK: u32 = 2
+priv const ODD: u32 = 3
+priv const FRAME: u32 = 4
+/// The space of stack slots, by their distance from where the stack pointer was at the start.
+priv const SLOTS_SPACE: u32 = 0xffff_fff0
+
+@derive(Copy)
+struct Bytes8 { space: u32 = ir.NONE, slot: u32 = 0, unit: u64 = 0 }
+/// A stretch of the list of ops between two block starts. `near`: how many branches from there on to the jump still count. `asked`: its
+/// condition counts. `open`: nothing before it does.
+@derive(Copy)
+struct Piece { first: u32 = ir.NONE, last: u32 = ir.NONE, near: i32 = -1, reached: bool = false, waiting: bool = false, seen: bool = false, asked: bool = false, open: bool = false }
+
+@derive(Default)
+pub struct SliceWork {
+    cells: Vec<Bytes8> = []
+    /// Places in `cells` that are in use.
+    used: Vec<u32> = []
+    blocks: Vec<Piece> = []
+    /// Block of an op that starts or ends one.
+    at: Vec<u32> = []
+    ins: Vec<u32> = []
+    in_list: Vec<u32> = []
+    outs: Vec<u32> = []
+    out_list: Vec<u32> = []
+    /// Bytes that are needed where a block starts, `WORDS` for each block.
+    live_in: Vec<u64> = []
+    keep: Vec<bool> = []
+    todo: Vec<u32> = []
+    frame: FrameWork = FrameWork {}
+    /// Varnodes in memory that something writes.
+    writes: Vec<sleigh.Var> = []
+    /// Some register gets an address of the program, and something is stored through the same register, perhaps elsewhere.
+    suspect: bool = false
+    /// Pointers into the frame are known. The slice reads the stack; it has a call.
+    framed: bool = false
+    stack: bool = false
+    calls: bool = false
+    /// Whether an address escapes is not certain. `hopeful`: take it that none does that is in doubt.
+    unsure: bool = false
+    hopeful: bool = false
+    /// The lowest slot it needs.
+    lowest: i64 = 0
+    /// The op that goes to each block where the slice starts.
+    jumps: Vec<u32> = []
+    /// How often there was a slice, none could be made, its result did not count, and with `Work.compare` how often it was another.
+    pub made: u64 = 0
+    pub refused: u64 = 0
+    /// Why there was none the last time: 1 too many bytes, 2 the stack, 3 something about the function, 4 a pointer into the frame.
+    pub reason: u32 = 0
+    pub again: u64 = 0
+    pub wrong: u64 = 0
+    /// Where, and what.
+    pub first: Vec<(u64, str)> = []
+    /// Ops kept of all, and blocks reached of all, summed up.
+    pub sizes: [u64; 4] = [0; 4]
+}
+
+/// The slot of eight bytes. With `add` a new one if there is none; `NONE` if there is none or no room.
+@inline
+priv fn SliceWork.cell(mut w: SliceWork, space: u32, unit: u64, add: bool) -> u32 {
+    let i = (unit ^ (unit >> 9) ^ space.to_u64().wrapping_mul(0x9d)) & (SLOTS - 1)
+    loop {
+        let c = w.cells[i]
+        if c.space == ir.NONE { break }
+        if c.unit == unit && c.space == space { return c.slot }
+        i = (i + 1) & (SLOTS - 1)
+    }
+    if !add || w.used.len() >= MOST_CELLS { return ir.NONE }
+    let slot = w.used.len().to_u32()
+    w.cells[i] = Bytes8 { space, slot, unit }
+    w.used.push(i.to_u32())
+    slot
+}
+/// Bits of `size` bytes from `from` in a cell.
+@inline
+priv fn bits(from: u64, size: u64) -> u64 { (if size >= 8 { 0xffu64 } else { (1u64 << size) - 1 }) << from & 0xff }
+/// The varnode is needed from here back. False if there is no room for it.
+priv fn SliceWork.need(mut w: SliceWork, mut live: [u64; 16], v: sleigh.Var) -> bool {
+    if v.space == 0 || (v.size & ir.CODE_REF) != 0 { return true }
+    let left = v.size.to_u64()
+    let at = v.offset
+    while left > 0 {
+        let from = at & 7
+        let n = if left < 8 - from { left } else { 8 - from }
+        let s = w.cell(v.space, at >> 3, true)
+        if s == ir.NONE { return false }
+        live[s >> 3] = live[s >> 3] | (bits(from, n) << ((s & 7) * 8).to_u64())
+        at = at.wrapping_add(n)
+        left -= n
+    }
+    true
+}
+/// An op writes the varnode: whether some of it is needed. It is not needed further back.
+@inline
+priv fn SliceWork.kill(mut w: SliceWork, mut live: [u64; 16], v: sleigh.Var) -> bool {
+    let left = v.size.to_u64()
+    let at = v.offset
+    let hit = false
+    while left > 0 {
+        let from = at & 7
+        let n = if left < 8 - from { left } else { 8 - from }
+        let s = w.cell(v.space, at >> 3, false)
+        if s != ir.NONE {
+            let m = bits(from, n) << ((s & 7) * 8).to_u64()
+            if (live[s >> 3] & m) != 0 { hit = true; live[s >> 3] = live[s >> 3] & ~m }
+        }
+        at = at.wrapping_add(n)
+        left -= n
+    }
+    hit
+}
+
+/// Blocks as stretches of the list, and `f.edges` by block.
+priv fn Flow.cut(f: Flow, fd: ir.Fd, mut w: SliceWork) -> bool {
+    w.blocks.clear()
+    w.writes.clear()
+    w.at.clear()
+    w.at.reserve(f.raw.at.len())
+    for i in 0..f.raw.at.len() { let _ = i; w.at.push(ir.NONE) }
+    let op = f.raw.first()
+    let last = ir.NONE
+    let fixed: u64 = 0
+    let stored: u64 = 0
+    let sum = (sleigh.Var { offset: 0, space: ir.NONE, size: 0 }, sleigh.Var { offset: 0, space: ir.NONE, size: 0 })
+    while op != ir.NONE {
+        if f.starts_block(op) {
+            if last != ir.NONE { let b = w.blocks.len() - 1; w.blocks[b].last = last; w.at[last] = b.to_u32() }
+            w.at[op] = w.blocks.len().to_u32()
+            w.blocks.push(Piece { first: op, last: op })
+        }
+        let o = f.raw.code.ops[op]
+        if o.outs != 0 {
+            let v = f.raw.code.vars[o.first]
+            if v.space == f.raw.space { w.writes.push(v) }
+            // A register gets an address of the program, or a temporary the sum of a register and a constant.
+            if o.code == num.COPY && f.raw.code.vars[o.first + 1].space == 0 && f.raw.code.vars[o.first + 1].offset >= f.raw.at[op] >> 1 { fixed = fixed | register_bit(v) }
+            if o.code == num.INT_ADD { sum = (v, f.raw.code.vars[o.first + 1]) }
+        } else {
+            if o.code == num.STORE {
+                let p = f.arg(op, 1)
+                if p.space == 0 { w.writes.push(sleigh.Var { offset: p.offset, space: f.raw.space, size: f.arg(op, 2).size }) }
+                stored = stored | register_bit(if p == sum.0 { sum.1 } else { p })
+            }
+        }
+        last = op
+        op = f.raw.next(op)
+    }
+    if w.blocks.is_empty() { return false }
+    let b = w.blocks.len() - 1
+    w.blocks[b].last = last
+    w.at[last] = b.to_u32()
+    w.suspect = (fixed & stored) != 0
+    if w.writes_constant(fd) { return false }
+    group(f.edges, w.at, w.blocks.len(), false, mut w.outs, mut w.out_list)
+    group(f.edges, w.at, w.blocks.len(), true, mut w.ins, mut w.in_list)
+    true
+}
+@inline
+priv fn register_bit(v: sleigh.Var) -> u64 { if v.space == ir.NONE || v.size != 8 { 0 } else { 1u64 << ((v.offset >> 3) & 63) } }
+/// Passes warn of a write to memory that is read-only, and the copy's warnings are in the C.
+priv fn SliceWork.writes_constant(w: SliceWork, fd: ir.Fd) -> bool {
+    for v in w.writes { if (fd.query_properties(ir.Addr { space: v.space, offset: v.offset }, v.size, ir.Addr {}).flags & ir.vf.READONLY) != 0 { return true } }
+    false
+}
+/// Sort edges by their source, or with `back` by their target.
+priv fn group(edges: Vec<(u32, u32)>, at: Vec<u32>, blocks: u64, back: bool, mut starts: Vec<u32>, mut list: Vec<u32>) {
+    starts.clear()
+    list.clear()
+    for i in 0..blocks + 1 { let _ = i; starts.push(0) }
+    for e in edges { starts[at[if back { e.1 } else { e.0 }]] += 1; list.push(0) }
+    let sum: u32 = 0
+    for i in 0..blocks + 1 { sum += starts[i]; starts[i] = sum }
+    // From the back, so that `starts` ends up at the first of each, and edges stay in order.
+    let i = edges.len()
+    while i > 0 {
+        i -= 1
+        let e = edges[i]
+        let k = at[if back { e.1 } else { e.0 }]
+        starts[k] -= 1
+        list[starts[k]] = at[if back { e.0 } else { e.1 }]
+    }
+}
+
+/// Mark in `w.keep` what the jumps in `f.tables` need, and in `w.blocks` the blocks. False if there is no slice.
+priv fn Flow.mark_slice(f: Flow, fd: ir.Fd, env: ir.Env, mut w: SliceWork) -> bool {
+    let n = w.blocks.len()
+    if w.cells.len() == 0 { w.cells = Vec.filled(SLOTS, Bytes8 {}) }
+    for i in w.used { w.cells[i] = Bytes8 {} }
+    w.used.clear()
+    w.live_in.clear()
+    w.live_in.reserve(n * WORDS)
+    for i in 0..n * WORDS { let _ = i; w.live_in.push(0) }
+    w.keep.clear()
+    w.keep.reserve(f.raw.at.len())
+    for i in 0..f.raw.at.len() { let _ = i; w.keep.push(false) }
+    w.todo.clear()
+    w.stack = false
+    w.unsure = false
+    w.calls = false
+    w.lowest = std.i64.MAX
+    w.reason = TOO_MANY
+    for op in f.tables {
+        let b = w.at[op]
+        if b == ir.NONE || w.blocks[b].last != op { return false }
+        if w.blocks[b].reached { continue }
+        w.blocks[b].reached = true
+        w.blocks[b].waiting = true
+        w.blocks[b].near = NEAR
+        w.todo.push(b)
+    }
+    while w.todo.try_pop() is .Some(b) {
+        w.blocks[b].waiting = false
+        let live: [u64; 16] = [0; 16]
+        for i in w.outs[b]..w.outs[b + 1] { let from = w.out_list[i].to_u64() * WORDS; for x in 0..WORDS { live[x] = live[x] | w.live_in[from + x] } }
+        let near = w.blocks[b].near
+        if f.code(w.blocks[b].last) == num.CBRANCH && !w.blocks[b].asked && (near >= 0 || f.asks_same(mut w, b, live)) { w.blocks[b].asked = true }
+        if !f.walk_back(mut w, b, mut live) { return false }
+        let first = !w.blocks[b].seen
+        w.blocks[b].seen = true
+        let any: u64 = 0
+        let changed = first
+        for x in 0..WORDS {
+            any = any | live[x]
+            let i = b.to_u64() * WORDS + x
+            if (live[x] & ~w.live_in[i]) != 0 { w.live_in[i] = w.live_in[i] | live[x]; changed = true }
+        }
+        // Nothing before this block matters.
+        w.blocks[b].open = near <= 0 && (any == 0 || w.framed && w.only_pointers(b, live))
+        if w.blocks[b].open { continue }
+        for i in w.ins[b]..w.ins[b + 1] {
+            let p = w.in_list[i]
+            // Where needed values come together the count starts again: if one of them is a constant, the original looks for guards from
+            // there (JumpBasic2), not from the jump.
+            let left = if any != 0 && w.ins[b + 1] - w.ins[b] > 1 { NEAR } else { near }
+            let far = if left < 0 { -1 } else { left - (if f.code(w.blocks[p].last) == num.CBRANCH { 1 } else { 0 }) }
+            let more = !w.blocks[p].reached || w.blocks[p].near < far
+            if more { w.blocks[p].near = if w.blocks[p].reached && w.blocks[p].near > far { w.blocks[p].near } else { far } }
+            w.blocks[p].reached = true
+            if (more || changed) && !w.blocks[p].waiting { w.blocks[p].waiting = true; w.todo.push(p) }
+        }
+    }
+    if w.framed {
+        w.reason = FRAME
+        if !w.stack || !w.calls { w.reason = 0; return true }
+        // What a call may do to the slots depends on whether an address at or below them escapes. If that is in doubt, `recover_tables`
+        // asks twice: once it does, once it does not.
+        if w.frame.doubt is .Some(d) && d < w.lowest + 8 { if w.frame.by == ir.NONE { return false }; w.unsure = true; if d == std.i64.MIN { w.frame.doubt = .Some(w.lowest) } }
+        w.reason = 0
+        return true
+    }
+    // Somebody reads the stack pointer, so something may come from the stack.
+    let stack = env.arch.machine.stack
+    let base = if stack != ir.NONE && fd.spaces[stack].bases.len() > 0 { fd.spaces[stack].bases[0] } else { ir.Place {} }
+    w.reason = if base.size == 0 || w.cell(base.space, base.offset >> 3, false) == ir.NONE { 0 } else { STACK }
+    w.reason == 0
+}
+/// Go through a block from its end and mark what `live` needs, which has what is needed where it starts afterwards.
+priv fn Flow.walk_back(f: Flow, mut w: SliceWork, b: u32, mut live: [u64; 16]) -> bool {
+    let op = w.blocks[b].last
+    let first = w.blocks[b].first
+    loop {
+        let o = f.raw.code.ops[op]
+        match o.code {
+            num.BRANCHIND => { w.keep[op] = true; if f.tables.contains(op) { if !w.need(mut live, f.arg(op, 0)) { return false } } }
+            num.CBRANCH => { w.keep[op] = true; if w.blocks[b].asked { if !w.need(mut live, f.arg(op, 1)) { return false } } }
+            num.CALL | num.CALLIND => { w.keep[op] = true; w.calls = true }
+            num.STORE => if w.framed {
+                match w.frame.points[op] {
+                    .Plain | .Fixed(_) => {}
+                    // It could be any slot.
+                    .Odd => { w.reason = 5; return false }
+                    .Frame(c) => {
+                        let v = f.arg(op, 2)
+                        if w.kill(mut live, sleigh.Var { offset: c.to_u64(), space: SLOTS_SPACE, size: v.size }) {
+                            w.keep[op] = true
+                            if !w.need(mut live, f.arg(op, 1)) || !w.need(mut live, v) { return false }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if o.outs != 0 && w.kill(mut live, f.raw.code.vars[o.first]) {
+                    w.keep[op] = true
+                    for i in o.first + 1..o.first + 1 + o.ins.to_u32() { if !w.need(mut live, f.raw.code.vars[i]) { return false } }
+                    if o.code == num.LOAD && w.framed {
+                        match w.frame.points[op] {
+                            .Plain | .Fixed(_) => {}
+                            .Odd => { w.reason = FRAME; return false }
+                            .Frame(c) => {
+                                w.stack = true
+                                if c < w.lowest { w.lowest = c }
+                                if !w.need(mut live, sleigh.Var { offset: c.to_u64(), space: SLOTS_SPACE, size: f.raw.code.vars[o.first].size }) { return false }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if op == first { return true }
+        op = f.raw.previous(op)
+    }
+}
+/// Whether all that is needed at the start of a block are registers that point into the frame, and it is known where.
+priv fn SliceWork.only_pointers(w: SliceWork, b: u32, live: [u64; 16]) -> bool {
+    if w.frame.size != 8 { return false }
+    for i in w.used {
+        let c = w.cells[i]
+        if (live[c.slot >> 3] >> ((c.slot & 7) * 8).to_u64()) & 0xff == 0 { continue }
+        if c.space != w.frame.space { return false }
+        let known = false
+        for k in 0..w.frame.names.len() { if w.frame.names[k] == c.unit << 3 && w.frame.at[b].held[k] is .Frame(_) { known = true } }
+        if !known { return false }
+    }
+    true
+}
+/// Whether the condition at the end of a block is about bytes that are needed behind it. Passes can turn `x == 5` into the value of x.
+/// Only looks at the block itself, and has no memory for what is in no cell yet.
+priv fn Flow.asks_same(f: Flow, mut w: SliceWork, b: u32, live: [u64; 16]) -> bool {
+    let cond: [u64; 16] = [0; 16]
+    let op = w.blocks[b].last
+    if !w.need(mut cond, f.arg(op, 1)) { return true }
+    let first = w.blocks[b].first
+    while op != first {
+        op = f.raw.previous(op)
+        let o = f.raw.code.ops[op]
+        if o.outs == 0 || !w.kill(mut cond, f.raw.code.vars[o.first]) { continue }
+        for i in o.first + 1..o.first + 1 + o.ins.to_u32() { if !w.need(mut cond, f.raw.code.vars[i]) { return true } }
+    }
+    for x in 0..WORDS { if (cond[x] & live[x]) != 0 { return true } }
+    false
+}
+
+/// Fill `part` and `to` with a slice for the jumps in `f.tables`, as `build_partial` does with everything. `w.jump.to` gets the new
+/// numbers of ops. False, with nothing done, if there is none.
+fn Flow.build_slice(mut f: Flow, mut fd: ir.Fd, mut part: Flow, mut to: ir.Fd, env: ir.Env, mut w: Work) -> bool fails { ir.Lowlevel } {
+    w.slice.reason = ODD
+    if (f.flags & POSSIBLE_UNREACHABLE) != 0 || f.unprocessed.len() > 0 || f.addrs.len() > 0 || f.ends.on { return false }
+    for j in fd.jumps { if j.op != ir.NONE && (j.partial || j.model.kind is .Override) { return false } }
+    f.crossed = false
+    if (try f.collect_edges(fd)) is .Err(_) { return false }
+    if f.crossed { return false }
+    let s = std.mem.replace(mut w.slice, SliceWork {})
+    s.framed = false
+    s.reason = ODD
+    let ok = f.cut(fd, mut s)
+    let walked = ok && s.suspect
+    if walked {
+        ok = f.walk_frame(fd, env, mut s)
+        s.writes.clear()
+        for x in s.frame.stores { s.writes.push(sleigh.Var { offset: x.0, space: f.raw.space, size: x.1 }) }
+        ok = ok && !s.writes_constant(fd)
+    }
+    if ok { ok = f.mark_slice(fd, env, mut s) }
+    if !ok && s.reason == STACK {
+        s.framed = walked || f.walk_frame(fd, env, mut s)
+        for b in mut s.blocks { b = Piece { first: b.first, last: b.last } }
+        if !s.framed { s.reason = 20 + s.frame.why }
+        ok = s.framed && f.mark_slice(fd, env, mut s)
+    }
+    if w.compare && ok { s.count(f) }
+    if ok { f.copy_slice(mut s, fd, mut part, mut to, env, mut w.jump.to) }
+    w.slice = move s
+    if !ok { return false }
+    to.take_raw(mut part.raw, false, mut w.raw)?
+    for e in part.edges { to.add_edge(to.ops[e.0].block, to.ops[e.1].block) }
+    set_front(mut to)
+    to.flags |= ir.ff.BLOCKS_GENERATED
+    true
+}
+priv fn SliceWork.count(mut s: SliceWork, f: Flow) {
+    for x in s.keep { if x { s.sizes[0] += 1 } }
+    for x in f.raw.flags { if (x & ir.RAW_GONE) == 0 { s.sizes[1] += 1 } }
+    for b in s.blocks { if b.reached { s.sizes[2] += 1 } }
+    s.sizes[3] += s.blocks.len()
+}
+priv fn Flow.walk_frame(f: Flow, fd: ir.Fd, env: ir.Env, mut s: SliceWork) -> bool {
+    let stack = env.arch.machine.stack
+    if stack == ir.NONE || fd.spaces[stack].bases.is_empty() || f.raw.space != env.arch.machine.code { return false }
+    let frame = std.mem.replace(mut s.frame, FrameWork {})
+    let ok = frame.run(f, fd, env, s, fd.spaces[stack].bases[0])
+    s.frame = move frame
+    ok
+}
+/// A register that nothing has written. One for all, because each call makes an INDIRECT for each register.
+@inline
+priv fn nowhere(space: u32, size: u32) -> sleigh.Var { sleigh.Var { offset: NOWHERE, space, size } }
+priv fn Flow.copy_slice(f: Flow, mut s: SliceWork, fd: ir.Fd, mut part: Flow, mut to: ir.Fd, env: ir.Env, mut numbers: Vec<u32>) {
+    part.start(to, 0, f.max)
+    numbers.clear()
+    for i in 0..f.raw.at.len() { let _ = i; numbers.push(ir.NONE) }
+    // Any register will do for the space.
+    let space = env.arch.machine.registers[0].0.space
+    // The function starts with a branch to each block that nothing is needed before, one after another.
+    s.todo.clear()
+    s.jumps.clear()
+    for b in 0..s.blocks.len() { if s.blocks[b].reached && (s.blocks[b].open || b == 0) { s.todo.push(b.to_u32()) } }
+    let here = ir.Addr { space: f.raw.space, offset: fd.addr.offset }
+    let base = sleigh.Var { offset: if s.framed { s.frame.names[0] } else { 0 }, space: s.frame.space, size: s.frame.size }
+    let count = s.todo.len()
+    if s.unsure && !s.hopeful && s.frame.doubt is .Some(e) {
+        // The lowest address that escapes does so here.
+        let x = sleigh.Var { offset: ESCAPE, space: env.arch.machine.unique, size: base.size }
+        part.made_op(num.INT_ADD, here, [x, base, sleigh.Var { offset: e.to_u64(), space: 0, size: base.size }], 1)
+        part.made_op(num.STORE, here, [f.arg(s.frame.by, 0), nowhere(space, base.size), x], 0)
+    }
+    let code = sleigh.Var { offset: fd.addr.offset, space: f.raw.space, size: ir.CODE_REF | 1 }
+    for i in 0..count {
+        if i + 1 < count { part.made_op(num.CBRANCH, here, [code, UNKNOWN], 0) } else { part.made_op(num.BRANCH, here, [code], 0) }
+        let op = part.raw.at.len().to_u32() - 1
+        if i > 0 { part.raw.flags[op] |= ir.of.STARTBASIC }
+        // To the next of these; `s.jumps` has which op goes to the target.
+        if i + 1 < count { part.edges.push((op, op + 1)) }
+        s.jumps.push(op)
+    }
+    part.raw.flags[0] |= ir.of.STARTBASIC | ir.of.STARTMARK
+    // Registers that point into the frame get their value in a block of their own.
+    for i in 0..count {
+        let b = s.todo[i]
+        if b == 0 || !s.framed { continue }
+        let head = part.raw.at.len().to_u32()
+        for k in s.used {
+            let c = s.cells[k]
+            if (s.live_in[b.to_u64() * WORDS + (c.slot >> 3).to_u64()] >> ((c.slot & 7) * 8).to_u64()) & 0xff == 0 { continue }
+            for r in 1..s.frame.names.len() + 1 {
+                // The stack pointer last, because the others start from it.
+                let j = r % s.frame.names.len()
+                if s.frame.names[j] != c.unit << 3 || j == 0 { continue }
+                if s.frame.at[b].held[j] is .Frame(d) { part.made_op(num.INT_ADD, here, [sleigh.Var { offset: s.frame.names[j], ..base }, base, sleigh.Var { offset: d.to_u64(), space: 0, size: base.size }], 1) }
+            }
+        }
+        if s.frame.at[b].held[0] is .Frame(d) { part.made_op(num.INT_ADD, here, [base, base, sleigh.Var { offset: d.to_u64(), space: 0, size: base.size }], 1) }
+        if part.raw.at.len() == head { continue }
+        part.raw.flags[head] |= ir.of.STARTBASIC
+        part.edges.push((s.jumps[i], head))
+        s.jumps[i] = part.raw.at.len().to_u32() - 1
+    }
+    for b in 0..s.blocks.len() {
+        if !s.blocks[b].reached { continue }
+        let head = part.raw.at.len().to_u32()
+        let op = s.blocks[b].first
+        let last = s.blocks[b].last
+        loop {
+            if s.keep[op] {
+                let o = f.raw.code.ops[op]
+                let now = part.raw.at.len().to_u32()
+                numbers[op] = now
+                let first = part.raw.code.vars.len().to_u32()
+                if o.outs != 0 { part.raw.code.vars.push(f.raw.code.vars[o.first]) }
+                for i in 0..o.ins.to_u32() {
+                    let v = f.arg(op, i)
+                    let away = match o.code { num.CBRANCH => i == 1 && !s.blocks[b].asked, num.BRANCHIND => !f.tables.contains(op), num.CALLIND => true, _ => false }
+                    if away && v.space != fd.fspec() { v = if o.code == num.CBRANCH { UNKNOWN } else { nowhere(space, v.size) } }
+                    part.raw.code.vars.push(v)
+                }
+                part.push_op(sleigh.Op { first, ..o }, f.raw.at[op], f.raw.flags[op] & (ir.of.STARTMARK | ir.of.BOOLEAN_FLIP))
+            }
+            if op == last { break }
+            op = f.raw.next(op)
+        }
+        if part.raw.at.len() == head {
+            // Nothing is left: a jump to what follows.
+            let first = part.raw.code.vars.len().to_u32()
+            part.raw.code.vars.push(sleigh.Var { offset: f.raw.at[last], space: f.raw.space, size: ir.CODE_REF | 1 })
+            part.push_op(sleigh.Op { first, ins: 1, outs: 0, code: num.BRANCH }, f.raw.at[last], 0)
+        }
+        part.raw.flags[head] |= ir.of.STARTBASIC
+        // From here on: the first op of the block, and its last, among the new ones.
+        s.blocks[b].first = head
+        s.blocks[b].last = part.raw.at.len().to_u32() - 1
+    }
+    let copied = part.raw.code.vars.len().to_u32()
+    if copied > 0 { part.raw.copied.push((0, copied)) }
+    for i in 0..count { part.edges.push((s.jumps[i], s.blocks[s.todo[i]].first)) }
+    for b in 0..s.blocks.len() {
+        if !s.blocks[b].reached { continue }
+        let from = s.blocks[b].last
+        for i in s.outs[b]..s.outs[b + 1] {
+            let t = s.out_list[i]
+            let head = s.blocks[t].first
+            // It leaves the slice, or goes back to a block that starts it.
+            if !s.blocks[t].reached || s.blocks[t].open {
+                head = part.halt(ir.Addr { space: f.raw.space, offset: f.raw.at[s.blocks[t].first] }, 0)
+                part.raw.flags[head] |= ir.of.STARTBASIC | ir.of.STARTMARK
+            }
+            part.edges.push((from, head))
+        }
+    }
+    // By address, because the blocks may not be in that order.
+    part.raw.link()
+    for i in 0..fd.calls.len() {
+        let x = numbers[fd.calls[i].op]
+        if x == ir.NONE { continue }
+        let c = to.spare_call()
+        c.op = x
+        copy_call(mut c, fd.calls[i], f.code(fd.calls[i].op) == num.CALL)
+        let at = to.calls.len().to_u32()
+        to.calls.push(move c)
+        if to.space_kind(part.arg(x, 0).space) == ir.sk.FSPEC { part.name_call(to, x, at); let _ = try part.raw.orphans.pop() }
+    }
+    for i in 0..fd.jumps.len() {
+        let old = fd.jumps[i].op
+        if old == ir.NONE || numbers[old] == ir.NONE { continue }
+        let j = to.spare_jump()
+        j.copy_partly(fd.jumps[i])
+        j.op = numbers[old]
+        j.addr = f.op_at(old)
+        to.jumps.push(move j)
+    }
+}
+/// An op of our own.
+priv fn Flow.made_op(mut f: Flow, code: u8, at: ir.Addr, vars: [sleigh.Var], outs: u8) {
+    let first = f.raw.code.vars.len().to_u32()
+    for v in vars { f.raw.code.vars.push(v) }
+    f.push_op(sleigh.Op { first, ins: (vars.len() - outs.to_u64()).to_u16(), outs, code }, at.offset, 0)
+}
+priv fn Flow.push_op(mut f: Flow, o: sleigh.Op, at: u64, flags: u32) {
+    let op = f.raw.at.len().to_u32()
+    f.raw.code.ops.push(o)
+    f.raw.at.push(at)
+    f.raw.flags.push(flags)
+    let k = ir.raw_list(o.code)
+    if k != 4 { f.raw.lists[k].push(op) }
+}
+
+/// Take back the name and symbols of a partial function and start a new one.
+fn renew(mut part: ir.Fd, mut fd: ir.Fd, env: ir.Env, name: str, mine: u32) -> u32 fails { ir.Lowlevel } {
+    fd.syms.leave_copy(fd.base, mine) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+    part.reset()
+    begin_partial(mut part, mut fd, env, name)?
+}
+/// `ask_slice`, twice if it is not certain what calls do to the stack, and then only the same answers count. The result is for
+/// `leave_copy`; `part` is new again if there is no answer, or with `Work.compare`.
+fn Flow.ask<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut part: ir.Fd, name: str, copy: u32) -> u32 fails { ir.Lowlevel } {
+    let mine = copy
+    let ok = f.ask_slice(mut fd, env, mut w, mut s, mut part)?
+    if ok && w.slice.unsure {
+        let first = std.mem.take(mut w.answers)
+        mine = renew(mut part, mut fd, env, name, mine)?
+        w.slice.hopeful = true
+        let r = try f.ask_slice(mut fd, env, mut w, mut s, mut part)
+        w.slice.hopeful = false
+        ok = match r { .Ok(yes) => yes && w.answers.len() == first.len(), .Err(_) => false }
+        if ok { for i in 0..first.len() { let a = w.answers[i]; if a.op != first[i].op || !first[i].same(a.table, a.end, a.why) { ok = false } } }
+        if !ok { w.slice.again += 1; w.answers.clear() }
+    }
+    if ok && !w.compare { return mine }
+    renew(mut part, mut fd, env, name, mine)?
+}
+/// What a slice says of one jump, for `Flow.stage`.
+struct Answer { op: u32 = ir.NONE, end: Outcome = .Normal, why: str = "", table: ir.Jump = ir.Jump {} }
+
+/// Look for all tables in `f.tables` in a slice. True if every answer counts; they are in `w.answers` then. `part` is a new partial
+/// function, and used up after this.
+fn Flow.ask_slice<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S, mut part: ir.Fd) -> bool fails { ir.Lowlevel } {
+    w.answers.clear()
+    if (fd.flags & ir.ff.JUMPTABLERECOVERY_DONT) != 0 { return false }
+    fd.lend_program(mut part)
+    // Whoever has something to say says it here, and then the answer does not count.
+    let notes = std.mem.take(mut part.comments)
+    part.flags |= ir.ff.JUMPTABLERECOVERY_ON
+    let copy = w.flows.try_pop() ?? Flow.new()
+    let r = try f.build_slice(mut fd, mut copy, mut part, env, mut w)
+    w.flows.push(move copy)
+    let ok = match r { .Ok(yes) => yes, .Err(_) => false }
+    if !ok { w.slice.refused += 1; if w.compare { w.slice.first.push((fd.addr.offset, "refused ${w.slice.reason}")) } } else {
+        w.slice.made += 1
+        if s.simplify(mut part, env) is .Some(_) { ok = false }
+        for i in 0..f.tables.len() {
+            if !ok { break }
+            let op = f.tables[i]
+            let old = find_jump(fd, f.op_at(op))
+            // Found before, or not to be looked for.
+            if old != ir.NONE && fd.jumps[old].addresses.len() > 0 || !(f.fails_early(env, op) is .Success) { continue }
+            let x = w.jump.to[op]
+            if x == ir.NONE || !part.op_is_live(x) || part.ops[x].code != ir.opc.BRANCHIND || part.ops[x].is_dead() || part.is_from_return_address(env, part.input(x, 0)) { ok = false; break }
+            let a = Answer { op }
+            a.table.collect_loads = (f.flags & RECORD_JUMPLOADS) != 0
+            a.table.op = x
+            a.table.addr = part.op_addr(x)
+            a.end = recover_addresses(mut a.table, mut part, env, mut w) catch { ir.Lowlevel { why } => { a.why = why.clone(); .Normal } }
+            let whole = !(a.end is .Success) || is_genuine(part, a.table.model.range_var, w.flows[w.flows.len() - 1])
+            a.table.model.detach()
+            ok = whole && trusted(a.table, a.end, a.why, part.comments.len())
+            if !ok && w.compare { let n = if part.comments.len() > 0 { part.comments[0].text.clone() } else { "" }; w.slice.first.push((part.op_addr(x).offset, "not trusted: success ${a.end is .Success} ${a.table.addresses.len()} ${a.why} $n")) }
+            w.answers.push(move a)
+        }
+        if !ok { w.slice.again += 1 }
+    }
+    part.comments = move notes
+    fd.lend_program(mut part)
+    if !ok { w.answers.clear() }
+    ok
+}
+/// For reports.
+fn describe(t: ir.Jump) -> str {
+    let s = ""
+    for i in 0..t.addresses.len() { if i < 7 { s.push(" ${t.addresses[i].offset & 0xffff}") } }
+    let m = t.model
+    "${m.kind is .Basic2} [${m.range.left}, ${m.range.right} step ${m.range.step} mask ${m.range.mask} extra ${m.has_extra} ${m.extra_value} loads ${t.loads.len()}:$s"
+}
+/// Whether the whole copy gives the same as the slice did.
+fn Answer.same(a: Answer, t: ir.Jump, end: Outcome, why: str) -> bool {
+    if a.end != end || a.why != why { return false }
+    if !(end is .Success) { return true }
+    if a.table.addresses != t.addresses || a.table.partial != t.partial || a.table.loads.len() != t.loads.len() { return false }
+    for i in 0..t.loads.len() { let x = t.loads[i]; let y = a.table.loads[i]; if x.at != y.at || x.size != y.size || x.count != y.count { return false } }
+    let m = a.table.model
+    let n = t.model
+    m.kind == n.kind && m.range.same(n.range) && m.has_extra == n.has_extra && m.extra_value == n.extra_value
+}
+/// Whether an instruction makes the varnode that the range of a table is about, if it is less than 4 bytes. With fewer readers than in the
+/// whole function a value can be cut down to the bytes that are used; then the original's range is of another varnode, or it sees a constant.
+fn is_genuine(part: ir.Fd, vn: u32, f: Flow) -> bool {
+    if vn == ir.NONE { return false }
+    let v = part.vars[vn]
+    if v.size >= 4 { return true }
+    let written = v.is_written()
+    let at = if written { part.op_addr(v.def).offset } else { 0 }
+    for op in 0..f.raw.at.len().to_u32() {
+        let o = f.raw.code.ops[op]
+        if written && (f.raw.at[op] != at || o.outs == 0) { continue }
+        for i in o.first..o.first + (if written { 1 } else { o.outs.to_u32() + o.ins.to_u32() }) { let x = f.raw.code.vars[i]; if x.space == v.space && x.offset == v.off(part) && x.size == v.size { return true } }
+    }
+    false
+}
+/// Whether the result of a slice counts: a table with several places that nothing had to be said about, or none because nothing limits
+/// what the jump reads. `why` is the error if there was one, `notes` how many warnings there are more than before.
+fn trusted(t: ir.Jump, end: Outcome, why: str, notes: u64) -> bool {
+    if notes != 0 { return false }
+    if end is .Success { return t.addresses.len() > 0 && !t.partial && t.model.kind is .Basic | .Basic2 }
+    end is .Normal && why.starts_with("Could not recover jumptable at ")
+}

@@ -1,0 +1,309 @@
+namespace merge
+
+// COPYs between variables: several from one source made into one, and those that need not be printed. Ported from merge.cc.
+
+/// Collect the COPYs into `h` from other variables, by source and then in the order of blocks. With `temps`, only those into
+/// temporaries. `findAllIntoCopies`.
+priv fn Work.copies_into(mut w: Work, fd: ir.Fd, h: u32, temps: bool) {
+    w.more.clear()
+    for vn in fd.highs[h].vars {
+        let v = fd.vars[vn]
+        if !v.is_written() || fd.ops[v.def].code != ir.opc.COPY || fd.high(fd.input(v.def, 0)) == h { continue }
+        if temps && fd.space_kind(v.space) != ir.sk.INTERNAL { continue }
+        w.more.push(v.def)
+    }
+    if w.more.len() < 2 { return }
+    // `compareCopyByInVarnode`. No two are equal.
+    w.more.sort_unstable_by { a, b => {
+        let x = fd.input(a, 0)
+        let y = fd.input(b, 0)
+        if x != y { x.cmp(y) } else if fd.ops[a].block != fd.ops[b].block { fd.op_block_index(a).cmp(fd.op_block_index(b)) } else { fd.ops[a].order.cmp(fd.ops[b].order) }
+    } }
+}
+/// Position after the last COPY in `more` with the same source as the one at `from`.
+priv fn Work.end_of_source(w: Work, fd: ir.Fd, from: u64) -> u64 {
+    let vn = fd.input(w.more[from], 0)
+    let i = from + 1
+    while i < w.more.len() && fd.input(w.more[i], 0) == vn { i += 1 }
+    i
+}
+
+// ---- One COPY instead of several
+
+/// Replace COPYs that cutting made by fewer. `processCopyTrims`.
+fn Work.combine_trims(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if fd.merge.copy_trims.len() == 0 { return }
+    // COPYs come and go here, so the lists have to be made again.
+    w.quick.removed = true
+    w.list.clear()
+    for i in 0..fd.merge.copy_trims.len() {
+        let h = fd.high(fd.ops[fd.merge.copy_trims[i]].out)
+        w.count_copy(mut fd, h)
+    }
+    fd.merge.copy_trims.clear()
+    for i in 0..w.list.len() {
+        let h = w.list[i]
+        if (fd.highs[h].highflags & ir.hf.COPY_IN2) != 0 {
+            w.copies_into(fd, h, true)
+            let from: u64 = 0
+            // The list has every COPY up front: a source is looked up again, but the groups stay as they were.
+            while from < w.more.len() && w.more.len() >= 2 {
+                let to = w.end_of_source(fd, from)
+                if to - from > 1 { w.build_dominant(mut fd, h, from, to)? }
+                from = to
+            }
+        }
+        fd.highs[h].highflags &= ~(ir.hf.COPY_IN1 | ir.hf.COPY_IN2)
+    }
+}
+/// Remember that there is one more COPY into `h`: `setCopyIn1` and `setCopyIn2`.
+priv fn Work.count_copy(mut w: Work, mut fd: ir.Fd, h: u32) {
+    if (fd.highs[h].highflags & ir.hf.COPY_IN1) == 0 { w.list.push(h); fd.highs[h].highflags |= ir.hf.COPY_IN1 } else { fd.highs[h].highflags |= ir.hf.COPY_IN2 }
+}
+/// Replace the COPYs of `more` between two positions, all of one source, by one that comes before all of them, as far as the
+/// longer life of its value does no harm. `buildDominantCopy`.
+priv fn Work.build_dominant(mut w: Work, mut fd: ir.Fd, h: u32, from: u64, to: u64) fails { ir.Lowlevel } {
+    let bl = fd.ops[w.more[from]].block
+    for i in from + 1..to { bl = fd.find_common_block(bl, fd.ops[w.more[i]].block) }
+    let copy = w.more[from]
+    let root = fd.input(copy, 0)
+    let vn = fd.ops[copy].out
+    let fresh = bl != fd.ops[copy].block
+    if fresh {
+        let old = copy
+        copy = fd.new_op(1, fd.get_stop(bl))
+        fd.op_set_opcode(copy, ir.opc.COPY)
+        let ty = fd.ty(root)
+        if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+            let field: i32 = if expr.get_union_choice(fd, ty, old, 0) is .Some(c) { c.field } else { -1 }
+            expr.force_union_choice(mut fd, ty, field, copy, 0)
+            expr.force_union_choice(mut fd, ty, field, copy, -1)
+            if fd.types.at(ty).meta == types.TYPE_PARTIALUNION { ty = fd.read_type(root, old) }
+        }
+        vn = fd.new_unique_typed(fd.vars[root].size, ty)
+        fd.op_set_output(copy, vn)?
+        fd.op_set_input(copy, root, 0)?
+        fd.op_insert_end(copy, bl)
+    }
+    // The variable without its COPYs of the source.
+    w.dense_begin(fd)
+    for i in 0..fd.highs[h].vars.len() {
+        let x = fd.highs[h].vars[i]
+        let def = fd.vars[x].def
+        if def != NONE && fd.ops[def].code == ir.opc.COPY && fd.copy_shadow(fd.input(def, 0), root) { continue }
+        member_cover(mut fd, x)
+        w.dense_add(fd, fd.cover(x))
+    }
+    let whole = std.mem.take(mut w.whole)
+    whole.clear()
+    w.dense_end(mut whole)
+    w.whole = move whole
+    let count = to - from
+    for i in from..to {
+        let op = w.more[i]
+        if op == copy { continue }
+        let out = fd.ops[op].out
+        fd.cover_begin(vn)
+        let it = fd.begin_descend(out)
+        while it != NONE { let reader = fd.reader(it); it = fd.next_descend(it); fd.cover_add_read(reader, out) }
+        w.part.clear()
+        fd.cover_end(mut w.part)
+        if fd.cover_intersect(w.whole, w.part) > 1 { count -= 1; fd.op_set_mark(op) }
+    }
+    if count <= 1 {
+        // Nothing is gained by replacing one COPY with another.
+        for i in from..to { fd.op_set_mark(w.more[i]) }
+        count = 0
+        if fresh { fd.op_destroy(copy) }
+    }
+    for i in from..to {
+        let op = w.more[i]
+        if fd.ops[op].is_mark() { fd.op_clear_mark(op); continue }
+        let out = fd.ops[op].out
+        if out == vn { continue }
+        fd.high_remove(fd.high(out), out)
+        fd.total_replace(out, vn)?
+        fd.op_destroy(op)
+    }
+    if count > 0 && fresh { w.join(mut fd, h, fd.high(vn), false, true)? }
+}
+
+// ---- What is not printed
+
+/// Mark COPYs, PIECEs and SUBPIECEs that move a value within one variable, and COPYs that repeat an earlier one.
+/// `markInternalCopies`.
+fn Work.mark_internal(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    w.list.clear()
+    if w.ready { let real = std.mem.take(mut w.quick.real); for op in real { w.mark_moved(mut fd, op) }; w.quick.real = move real } else { let op = fd.begin_op_alive(); while op != NONE { w.mark_moved(mut fd, op); op = fd.next_in_state(op) } }
+    for i in 0..w.list.len() {
+        let h = w.list[i]
+        if (fd.highs[h].highflags & ir.hf.COPY_IN2) != 0 {
+            w.copies_into(fd, h, false)
+            let from: u64 = 0
+            while from < w.more.len() && w.more.len() >= 2 {
+                let to = w.end_of_source(fd, from)
+                w.mark_redundant(mut fd, h, from, to)
+                from = to
+            }
+        }
+        fd.highs[h].highflags &= ~(ir.hf.COPY_IN1 | ir.hf.COPY_IN2)
+    }
+}
+/// What `mark_internal` does for one op.
+priv fn Work.mark_moved(mut w: Work, mut fd: ir.Fd, op: u32) {
+    let o = fd.ops[op]
+    if o.code == ir.opc.COPY {
+        let h = fd.high(o.out)
+        if h == fd.high(fd.input(op, 0)) { fd.op_mark_non_printing(op) } else {
+            w.count_copy(mut fd, h)
+            if fd.vars[o.out].has_no_descend() && !(w.with_handlers && fd.vars[o.out].is_addr_tied()) && w.is_shadowed(mut fd, o.out) { fd.op_mark_non_printing(op) }
+        }
+    } else if o.code == ir.opc.PIECE && builds_itself(fd, op) {
+        fd.op_mark_non_printing(op)
+        make_explicit(mut fd, fd.input(op, 0))
+        make_explicit(mut fd, fd.input(op, 1))
+    } else if o.code == ir.opc.SUBPIECE && takes_own_piece(fd, op) {
+        fd.op_mark_non_printing(op)
+        make_explicit(mut fd, fd.input(op, 0))
+    }
+}
+priv fn make_explicit(mut fd: ir.Fd, vn: u32) { if fd.vars[vn].is_implied() { fd.clear_implied(vn); fd.set_explicit(vn) } }
+/// Offset of a varnode in the variable it is a piece of, and that variable, or `None`.
+priv fn place_in_group(fd: ir.Fd, vn: u32) -> Option<(u32, i32)> {
+    let p = fd.highs[fd.high(vn)].piece
+    if p == NONE { .None } else { .Some((fd.merge.pieces[p].group, fd.merge.pieces[p].offset)) }
+}
+/// A PIECE whose inputs lie in its output's variable just where it puts them.
+priv fn builds_itself(fd: ir.Fd, op: u32) -> bool {
+    let out = fd.ops[op].out
+    let hi = fd.input(op, 0)
+    let lo = fd.input(op, 1)
+    let .Some(x) = place_in_group(fd, out) else { return false }
+    let .Some(a) = place_in_group(fd, hi) else { return false }
+    let .Some(b) = place_in_group(fd, lo) else { return false }
+    if x.0 != a.0 || x.0 != b.0 { return false }
+    if fd.is_big_endian(fd.vars[out].space) { a.1 == x.1 && b.1 == x.1 + fd.vars[hi].size.to_i32() } else { b.1 == x.1 && a.1 == x.1 + fd.vars[lo].size.to_i32() }
+}
+/// A SUBPIECE whose output lies in its input's variable just where it is taken from.
+priv fn takes_own_piece(fd: ir.Fd, op: u32) -> bool {
+    let out = fd.ops[op].out
+    let whole = fd.input(op, 0)
+    let .Some(x) = place_in_group(fd, out) else { return false }
+    let .Some(a) = place_in_group(fd, whole) else { return false }
+    if x.0 != a.0 { return false }
+    let skip = fd.vars[fd.input(op, 1)].off(fd).to_u32().to_i32()
+    let at = if fd.is_big_endian(fd.vars[out].space) { fd.vars[whole].size.to_i32().wrapping_sub(fd.vars[out].size.to_i32()).wrapping_sub(skip) } else { skip }
+    a.1.wrapping_add(at) == x.1
+}
+/// Whether another member of its variable is alive at the same time as `vn`. `shadowedVarnode`.
+priv fn Work.is_shadowed(mut w: Work, mut fd: ir.Fd, vn: u32) -> bool {
+    let h = fd.high(vn)
+    let n = if (fd.highs[h].highflags & ir.hf.COVERDIRTY) == 0 && !(w.ready && w.quick.lacks_cover(h)) { w.index_of(fd, h) } else { NONE }
+    if n != NONE {
+        for p in fd.cover(vn) {
+            let e = w.index.first(n, p.block)
+            while e != NONE { let x = w.index.list[e]; if x.vn != vn && fd.high(x.vn) == h && meets(fd, x.vn, p) { return true }; e = x.next }
+        }
+        return false
+    }
+    for i in 0..fd.highs[h].vars.len() {
+        let other = fd.highs[h].vars[i]
+        if other == vn { continue }
+        member_cover(mut fd, vn)
+        member_cover(mut fd, other)
+        if fd.cover_intersect(fd.cover(vn), fd.cover(other)) == 2 { return true }
+    }
+    false
+}
+/// Mark COPYs of one source after which nothing else was put in the variable since an earlier one. `markRedundantCopies`.
+priv fn Work.mark_redundant(mut w: Work, mut fd: ir.Fd, h: u32, from: u64, to: u64) {
+    let i = to
+    while i > from + 1 {
+        i -= 1
+        let sub = w.more[i]
+        if fd.ops[sub].is_dead() { continue }
+        let j = i
+        while j > from {
+            j -= 1
+            if !fd.ops[w.more[j]].is_dead() && w.is_repeated(mut fd, h, w.more[j], sub) { fd.op_mark_non_printing(sub); break }
+        }
+    }
+}
+/// Whether the variable keeps the value of COPY `first` until COPY `second` puts it there again. `checkCopyPair`.
+priv fn Work.is_repeated(mut w: Work, mut fd: ir.Fd, h: u32, first: u32, second: u32) -> bool {
+    if !fd.dominates(fd.ops[first].block, fd.ops[second].block) { return false }
+    let vn = fd.input(first, 0)
+    fd.cover_begin(fd.ops[first].out)
+    fd.cover_add_read(second, vn)
+    w.part.clear()
+    fd.cover_end(mut w.part)
+    for x in fd.highs[h].vars {
+        let def = fd.vars[x].def
+        if def == NONE || (fd.ops[def].code == ir.opc.COPY && fd.input(def, 0) == vn) { continue }
+        if fd.cover_contain(w.part, def, 1) { return false }
+    }
+    true
+}
+
+// ---- Copies of copies
+
+/// The value at the end of a chain of COPYs. Two varnodes are shadows of one another if it is the same.
+priv fn root_of(fd: ir.Fd, vn: u32) -> u32 {
+    let x = vn
+    while fd.vars[x].def != NONE && fd.ops[fd.vars[x].def].code == ir.opc.COPY { x = fd.input(fd.vars[x].def, 0) }
+    x
+}
+@inline
+priv fn Work.note_copy(mut w: Work, fd: ir.Fd, op: u32) { let o = fd.ops[op]; if o.code == ir.opc.COPY && fd.high(fd.input(op, 0)) != fd.high(o.out) { w.reads.push((fd.high(o.out), o.out)) } }
+/// Mark the variables that `hide_shadows` can do anything for. False if there is none.
+fn Work.find_shadowed(mut w: Work, mut fd: ir.Fd) -> bool {
+    w.reads.clear()
+    if w.ready { for op in w.quick.real { w.note_copy(fd, op) } } else { let op = fd.begin_op_alive(); while op != NONE { w.note_copy(fd, op); op = fd.next_in_state(op) } }
+    if w.reads.len() < 2 { return false }
+    w.reads.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let any = false
+    w.shadowed.clear()
+    let i: u64 = 0
+    while i < w.reads.len() {
+        let h = w.reads[i].0
+        w.more.clear()
+        while i < w.reads.len() && w.reads[i].0 == h { w.more.push(w.reads[i].1); i += 1 }
+        if w.more.len() < 2 { continue }
+        for k in 0..w.more.len() { w.more[k] = root_of(fd, w.more[k]) }
+        w.more.sort_unstable()
+        for k in 1..w.more.len() { if w.more[k] == w.more[k - 1] { fd.high_set_mark(h); w.shadowed.push((h, NONE)); any = true; break } }
+    }
+    any
+}
+/// Let copies of the same value into `h` follow from one another. True if one was changed. `hideShadows`.
+/// The original compares every pair of copies; only those with the same value at the end can matter.
+fn Work.hide_shadows(mut w: Work, mut fd: ir.Fd, h: u32) -> bool fails { ir.Lowlevel } {
+    w.reads.clear()
+    w.more.clear()
+    for vn in fd.highs[h].vars { let def = fd.vars[vn].def; if def != NONE && fd.ops[def].code == ir.opc.COPY && fd.high(fd.input(def, 0)) != h { w.reads.push((root_of(fd, vn), w.reads.len().to_u32())); w.more.push(vn) } }
+    let n = w.reads.len()
+    if n < 2 { w.more.clear(); return false }
+    // Copies by value, and in the order of the variable within that. Copies of different values do not affect each other.
+    w.reads.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let res = false
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && w.reads[to].0 == w.reads[from].0 { to += 1 }
+        for i in from..to - 1 {
+            let a = w.more[w.reads[i].1]
+            if a == NONE { continue }
+            for j in i + 1..to {
+                let b = w.more[w.reads[j].1]
+                if b == NONE { continue }
+                member_cover(mut fd, b)
+                if fd.cover_contain_varnode_def(fd.cover(b), a) == 1 { fd.op_set_input(fd.vars[a].def, b, 0)?; res = true; break }
+                member_cover(mut fd, a)
+                if fd.cover_contain_varnode_def(fd.cover(a), b) == 1 { fd.op_set_input(fd.vars[b].def, a, 0)?; w.more[w.reads[j].1] = NONE; res = true }
+            }
+        }
+        from = to
+    }
+    w.more.clear()
+    res
+}

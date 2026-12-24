@@ -1,0 +1,734 @@
+namespace wide
+
+// How compilers calculate with a value in two halves, one form after the other. Each function here gets a pair, an op that
+// reads one half, and looks whether both together are a known form of one operation on the whole; if so, it is made and the
+// result is true. Ported from the *Form classes in double.cc.
+
+/// `SplitVarnode::applyRuleIn`: try every form that an op reading one of the halves can be part of.
+fn apply_forms(mut fd: ir.Traced, env: ir.Env, mut w: Work, p: Pair) -> bool fails { ir.Lowlevel } {
+    let both = p.has_both()
+    if p.hi != ir.NONE {
+        let it = fd.begin_descend(p.hi)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let c = fd.o(op).code
+            let done = match c {
+                ir.opc.INT_ADD => both && (add_form(mut fd, mut w, p, op)? || sub_form(mut fd, mut w, p, op)?),
+                ir.opc.INT_AND => both && equal3_form(mut fd, p, op)?,
+                ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => both && (equal1_form(mut fd, p, op)? || equal2_form(mut fd, p, op)?),
+                ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL | ir.opc.INT_SLESS | ir.opc.INT_SLESSEQUAL => less_const_form(mut fd, p, op)?,
+                ir.opc.INT_RIGHT | ir.opc.INT_SRIGHT => both && shift_right_form(mut fd, mut w, p, op)?,
+                ir.opc.INT_MULT => both && mult_form(mut fd, mut w, p, op)?,
+                ir.opc.MULTIEQUAL => both && phi_form(mut fd, mut w, p, op)?,
+                ir.opc.INDIRECT => both && indirect_form(mut fd, env, mut w, p, op)?,
+                ir.opc.COPY => both && fd.v(fd.o(op).out).is_addr_force() && copy_form(mut fd, p, op)?,
+                _ => false,
+            }
+            if done { return true }
+        }
+    }
+    if p.lo == ir.NONE { return false }
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(op).code
+        let done = match c {
+            ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR => both && logical_form(mut fd, mut w, p, op)?,
+            ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_LESS | ir.opc.INT_LESSEQUAL => less_form(mut fd, p, op)?,
+            ir.opc.INT_LEFT => both && shift_left_form(mut fd, mut w, p, op)?,
+            _ => false,
+        }
+        if done { return true }
+    }
+    false
+}
+
+/// The input that is not `vn`.
+@inline
+priv fn other_input(fd: ir.Traced, op: u32, vn: u32) -> u32 { fd.arg(op, other_slot(fd.get_slot(op, vn))) }
+/// The op that writes a varnode, if it has this opcode.
+@inline
+priv fn written_by(fd: ir.Traced, vn: u32, code: u8) -> u32 { if vn != ir.NONE && fd.def_code(vn) == code { fd.v(vn).def } else { ir.NONE } }
+
+// ---- Making the operation on the whole
+
+/// `prepareBinaryOp` and `createBinaryOp`. False if the values are not there where the result is needed.
+priv fn make_binary(mut fd: ir.Traced, mut w: Work, result: Pair, first: Pair, second: Pair, code: u8) -> bool fails { ir.Lowlevel } {
+    let out = result
+    let a = first
+    let b = second
+    let at = out.needed_at(fd)?
+    if at == ir.NONE || !a.feasible(fd, at)? || !b.feasible(fd, at)? { return false }
+    out.make_output(mut fd)
+    a.make(mut fd)?
+    b.make(mut fd)?
+    finish(mut fd, mut w, out, a.whole, b.whole, at, code)?
+    true
+}
+/// `prepareShiftOp` and `createShiftOp`.
+priv fn make_shift(mut fd: ir.Traced, mut w: Work, result: Pair, first: Pair, by: u32, code: u8) -> bool fails { ir.Lowlevel } {
+    let out = result
+    let a = first
+    let at = out.needed_at(fd)?
+    if at == ir.NONE || !a.feasible(fd, at)? { return false }
+    out.make_output(mut fd)
+    a.make(mut fd)?
+    // unrecorded: the rule applies
+    let c = fd.now.vars[by]
+    finish(mut fd, mut w, out, a.whole, if c.is_constant() { fd.same_constant(c) } else { by }, at, code)?
+    true
+}
+priv fn finish(mut fd: ir.Traced, mut w: Work, out: Pair, a: u32, b: u32, at: u32, code: u8) fails { ir.Lowlevel } {
+    let op = at
+    // unrecorded: the rule applies
+    let new = fd.now.ops[at].code != ir.opc.PIECE
+    if new { op = fd.new_op(2, fd.op_addr(at)) }
+    fd.op_set_opcode(op, code)
+    if new { fd.op_set_output(op, out.whole)? }
+    fd.op_set_input(op, a, 0)?
+    fd.op_set_input(op, b, 1)?
+    if new {
+        fd.op_insert_before(op, at)
+        out.take_halves(mut fd, mut w.a)?
+    }
+}
+/// `replaceBoolOp`: `op` compares the wholes from now on.
+priv fn change_compare(mut fd: ir.Traced, op: u32, mut a: Pair, mut b: Pair, code: u8) fails { ir.Lowlevel } {
+    a.make(mut fd)?
+    b.make(mut fd)?
+    fd.op_set_opcode(op, code)
+    fd.op_set_input(op, a.whole, 0)?
+    fd.op_set_input(op, b.whole, 1)?
+}
+/// `createBoolOp`: a new comparison for a CBRANCH.
+priv fn new_compare(mut fd: ir.Traced, branch: u32, mut a: Pair, mut b: Pair, code: u8) fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let by = fd.now.vars[fd.input(branch, 1)].def
+    let addr = fd.op_addr(if by != ir.NONE { by } else { branch })
+    a.make(mut fd)?
+    b.make(mut fd)?
+    let op = fd.new_op(2, addr)
+    fd.op_set_opcode(op, code)
+    let out = fd.new_unique_out(1, op)?
+    fd.op_set_input(op, a.whole, 0)?
+    fd.op_set_input(op, b.whole, 1)?
+    fd.op_insert_before(op, branch)
+    fd.op_set_input(branch, out, 1)?
+}
+
+// ---- Sums
+
+/// What a form found out: the other operand and the halves of the result.
+@derive(Copy)
+priv struct Found { lo: u32 = ir.NONE, hi: u32 = ir.NONE, res_lo: u32 = ir.NONE, res_hi: u32 = ir.NONE }
+
+/// `AddForm::checkForCarry`: whether `op` extends the carry of a sum with `lo`. Gives the other term, or `NONE` and its value.
+priv fn carry_of(fd: ir.Traced, op: u32, lo: u32) -> Option<(u32, u64)> {
+    if fd.o(op).code != ir.opc.INT_ZEXT { return .None }
+    let carry = fd.v(fd.arg(op, 0)).def
+    if carry == ir.NONE { return .None }
+    let c = fd.o(carry).code
+    let mask = num.mask(fd.v(lo).size)
+    if c == ir.opc.INT_CARRY {
+        let other = if fd.arg(carry, 0) == lo { fd.arg(carry, 1) } else { if fd.arg(carry, 1) == lo { fd.arg(carry, 0) } else { return .None } }
+        return if fd.v(other).is_constant() { .None } else { .Some((other, 0)) }
+    }
+    if c == ir.opc.INT_LESS {
+        let a = fd.arg(carry, 0)
+        let b = fd.arg(carry, 1)
+        // `~c < lo`.
+        if fd.v(a).is_constant() { return if b == lo { .Some((ir.NONE, ~fd.v(a).off(fd.plain()) & mask)) } else { .None } }
+        // `lo + x < lo`, or `< x`.
+        let sum = written_by(fd, a, ir.opc.INT_ADD)
+        if sum == ir.NONE { return .None }
+        let other = if fd.arg(sum, 0) == lo { fd.arg(sum, 1) } else { if fd.arg(sum, 1) == lo { fd.arg(sum, 0) } else { return .None } }
+        if fd.v(other).is_constant() {
+            let val = fd.v(other).off(fd.plain())
+            return if b == lo || fd.v(b).is_value(fd.plain(), val) { .Some((ir.NONE, val)) } else { .None }
+        }
+        return if b == other || b == lo { .Some((other, 0)) } else { .None }
+    }
+    // `lo != 0` is the carry of adding -1.
+    if c == ir.opc.INT_NOTEQUAL && fd.arg(carry, 0) == lo && fd.v(fd.arg(carry, 1)).is_value(fd.plain(), 0) { return .Some((ir.NONE, mask)) }
+    .None
+}
+/// AddForm: `hi + hi2 + zext(carry(lo, lo2))` and `lo + lo2`.
+priv fn add_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let f = find_add(fd, p.hi, p.lo, op)
+    if f.res_lo == ir.NONE { return false }
+    let other = pair_of(fd, p.size, f.lo, f.hi)
+    if other.too_big() { return false }
+    make_binary(mut fd, mut w, pair_of(fd, p.size, f.res_lo, f.res_hi), p, other, ir.opc.INT_ADD)?
+}
+priv fn find_add(fd: ir.Traced, hi: u32, lo: u32, op: u32) -> Found {
+    let mid = fd.o(op).out
+    let rest = other_input(fd, op, hi)
+    for i in 0..3u32 {
+        let x = rest
+        let y = ir.NONE
+        let res = mid
+        if i == 0 {
+            // Another sum follows.
+            let add = fd.lone_descend(mid)
+            if add == ir.NONE || fd.o(add).code != ir.opc.INT_ADD { continue }
+            res = fd.o(add).out
+            y = other_input(fd, add, mid)
+        }
+        if i == 1 {
+            // This is the last of two sums.
+            let add = written_by(fd, rest, ir.opc.INT_ADD)
+            if add == ir.NONE { continue }
+            x = fd.arg(add, 0)
+            y = fd.arg(add, 1)
+        }
+        // With one sum only, the upper half added is 0.
+        for j in 0..(if i == 2 { 1u32 } else { 2u32 }) {
+            let zext = fd.v(if j == 0 { x } else { y }).def
+            if zext == ir.NONE { continue }
+            let .Some((lo2, val)) = carry_of(fd, zext, lo) else { continue }
+            let it = fd.begin_descend(lo)
+            while it != ir.NONE {
+                let add = fd.reader(it)
+                it = fd.next_descend(it)
+                if fd.o(add).code != ir.opc.INT_ADD { continue }
+                let term = other_input(fd, add, lo)
+                if lo2 == ir.NONE { if !fd.v(term).is_value(fd.plain(), val) { continue } } else { if term != lo2 { continue } }
+                return Found { lo: term, hi: if j == 0 { y } else { x }, res_lo: fd.o(add).out, res_hi: res }
+            }
+        }
+    }
+    Found {}
+}
+/// SubForm: `hi + -hi2 + -zext(lo < lo2)` and `lo + -lo2`.
+priv fn sub_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let f = find_sub(fd, p.hi, p.lo, op)
+    if f.res_lo == ir.NONE { return false }
+    let other = pair_of(fd, p.size, f.lo, f.hi)
+    if other.too_big() { return false }
+    make_binary(mut fd, mut w, pair_of(fd, p.size, f.res_lo, f.res_hi), p, other, ir.opc.INT_SUB)?
+}
+/// The input of `V * -1`, or `NONE`.
+priv fn negated(fd: ir.Traced, vn: u32) -> u32 { let op = fd.v(vn).def; if op != ir.NONE && fd.verify_mult_neg_one(op) { fd.arg(op, 0) } else { ir.NONE } }
+priv fn find_sub(fd: ir.Traced, hi: u32, lo: u32, op: u32) -> Found {
+    let mid = fd.o(op).out
+    let rest = other_input(fd, op, hi)
+    for i in 0..2u32 {
+        let x = rest
+        let y = ir.NONE
+        let res = mid
+        if i == 0 {
+            let add = fd.lone_descend(mid)
+            if add == ir.NONE || fd.o(add).code != ir.opc.INT_ADD { continue }
+            res = fd.o(add).out
+            y = other_input(fd, add, mid)
+        } else {
+            let add = written_by(fd, rest, ir.opc.INT_ADD)
+            if add == ir.NONE { continue }
+            x = fd.arg(add, 0)
+            y = fd.arg(add, 1)
+        }
+        x = negated(fd, x)
+        if x == ir.NONE { continue }
+        y = negated(fd, y)
+        if y == ir.NONE { continue }
+        for j in 0..2u32 {
+            let zext = written_by(fd, if j == 0 { x } else { y }, ir.opc.INT_ZEXT)
+            if zext == ir.NONE { continue }
+            let less = written_by(fd, fd.arg(zext, 0), ir.opc.INT_LESS)
+            if less == ir.NONE || fd.arg(less, 0) != lo { continue }
+            let lo2 = fd.arg(less, 1)
+            let it = fd.begin_descend(lo)
+            while it != ir.NONE {
+                let add = fd.reader(it)
+                it = fd.next_descend(it)
+                if fd.o(add).code != ir.opc.INT_ADD || negated(fd, other_input(fd, add, lo)) != lo2 { continue }
+                return Found { lo: lo2, hi: if j == 0 { y } else { x }, res_lo: fd.o(add).out, res_hi: res }
+            }
+        }
+    }
+    Found {}
+}
+
+// ---- Bits
+
+/// LogicalForm: the same AND, OR or XOR on both halves. `op` is that on the lower.
+priv fn logical_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let lo2 = other_input(fd, op, p.lo)
+    let high = find_high(fd, p, op, lo2)
+    if high == ir.NONE { return false }
+    let hi2 = other_input(fd, high, p.hi)
+    if lo2 == p.lo || lo2 == p.hi || hi2 == p.hi || hi2 == p.lo || lo2 == hi2 { return false }
+    let out = pair_of(fd, p.size, fd.o(op).out, fd.o(high).out)
+    let other = pair_of(fd, p.size, lo2, hi2)
+    if other.too_big() { return false }
+    make_binary(mut fd, mut w, out, p, other, fd.o(op).code)?
+}
+/// `findHiMatch`: the op on the upper half.
+priv fn find_high(fd: ir.Traced, p: Pair, op: u32, lo2: u32) -> u32 {
+    let code = fd.o(op).code
+    let constant = fd.v(lo2).is_constant()
+    // The original looks for a known result with the pieces of the operand, not of the result.
+    let known = high_joined(fd, p.lo)
+    if known != ir.NONE {
+        let maybe = written_by(fd, known, code)
+        if maybe != ir.NONE {
+            let slot: u64 = if fd.arg(maybe, 0) == p.hi { 1 } else { 0 }
+            if (slot == 1 || fd.arg(maybe, 1) == p.hi) && fd.v(fd.arg(maybe, slot)).is_constant() == constant { return maybe }
+        }
+    }
+    if !constant {
+        let .Some(q) = pair_from_low(fd, lo2) else { return ir.NONE }
+        let it = fd.begin_descend(q.hi)
+        while it != ir.NONE {
+            let maybe = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.o(maybe).code == code && (fd.arg(maybe, 0) == p.hi || fd.arg(maybe, 1) == p.hi) { return maybe }
+        }
+        return ir.NONE
+    }
+    // With a constant there may be only one.
+    let last = ir.NONE
+    let it = fd.begin_descend(p.hi)
+    while it != ir.NONE {
+        let maybe = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(maybe).code != code || !fd.v(fd.arg(maybe, 1)).is_constant() { continue }
+        if last != ir.NONE { return ir.NONE }
+        last = maybe
+    }
+    last
+}
+
+/// What ShiftForm found: the halves of the result, how far, and the opcode for the whole.
+@derive(Copy)
+priv struct Shift { res_lo: u32 = ir.NONE, res_hi: u32 = ir.NONE, by: u32 = ir.NONE, code: u8 = 0 }
+
+/// ShiftForm to the left: `lo << c`, and `hi << c | lo >> (size - c)`.
+priv fn shift_left_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let s = find_shift(fd, p.hi, p.lo, ir.opc.INT_LEFT, fd.o(op).out, true)
+    if s.by == ir.NONE { return false }
+    make_shift(mut fd, mut w, pair_of(fd, p.size, s.res_lo, s.res_hi), p, s.by, s.code)?
+}
+/// ShiftForm to the right: `hi >> c`, and `lo >> c | hi << (size - c)`.
+priv fn shift_right_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let s = find_shift(fd, p.lo, p.hi, ir.opc.INT_RIGHT, fd.o(op).out, false)
+    if s.by == ir.NONE { return false }
+    make_shift(mut fd, mut w, pair_of(fd, p.size, s.res_lo, s.res_hi), p, s.by, s.code)?
+}
+/// `verifyLeft` and `verifyRight`, which are mirror images. `near` is the half that is shifted and gets bits of the other,
+/// `far`; `result` is what the shift of `far` alone gives, and `dir` shifts `near`.
+priv fn find_shift(fd: ir.Traced, near: u32, far: u32, dir: u8, result: u32, to_left: bool) -> Shift {
+    let it = fd.begin_descend(near)
+    while it != ir.NONE {
+        let shift = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(shift).code != dir { continue }
+        let jt = fd.begin_descend(fd.o(shift).out)
+        while jt != ir.NONE {
+            let or = fd.reader(jt)
+            jt = fd.next_descend(jt)
+            let out = fd.o(or).out
+            if out == ir.NONE { continue }
+            let s = match_shift(fd, near, far, dir, result, out, to_left)
+            if s.by != ir.NONE { return s }
+        }
+    }
+    Shift {}
+}
+/// `mapLeft` or `mapRight`, then `verifyShiftAmount`.
+priv fn match_shift(fd: ir.Traced, near: u32, far: u32, dir: u8, result: u32, out: u32, to_left: bool) -> Shift {
+    let alone = fd.v(result).def
+    let or = fd.v(out).def
+    if alone == ir.NONE || or == ir.NONE { return Shift {} }
+    let code = fd.o(alone).code
+    if code != dir && !(code == ir.opc.INT_SRIGHT && !to_left) { return Shift {} }
+    let c = fd.o(or).code
+    if c != ir.opc.INT_OR && c != ir.opc.INT_XOR && c != ir.opc.INT_ADD { return Shift {} }
+    let x = fd.arg(or, 0)
+    let y = fd.arg(or, 1)
+    if !fd.v(x).is_written() || !fd.v(y).is_written() { return Shift {} }
+    // The lower bits are named first by the original, and swapped if the shift of `near` is not where it expects it.
+    let back = if to_left { ir.opc.INT_RIGHT } else { ir.opc.INT_LEFT }
+    let main = if to_left { y } else { x }
+    let rest = if to_left { x } else { y }
+    if fd.def_code(main) != dir { let t = main; main = rest; rest = t }
+    let shift = written_by(fd, main, dir)
+    let cross = written_by(fd, rest, back)
+    if shift == ir.NONE || cross == ir.NONE || fd.arg(alone, 0) != far || fd.arg(shift, 0) != near || fd.arg(cross, 0) != far { return Shift {} }
+    let by = fd.v(fd.arg(alone, 1))
+    let same = fd.v(fd.arg(shift, 1))
+    let other = fd.v(fd.arg(cross, 1))
+    let bits = 8 * fd.v(if to_left { far } else { near }).size.to_u64()
+    if !by.is_constant() || !same.is_constant() || !other.is_constant() || !by.has_offset_of(fd.plain(), same) || by.off(fd.plain()) >= bits || other.off(fd.plain()) != bits - by.off(fd.plain()) { return Shift {} }
+    // The amount is read from the shift of the lower half.
+    if to_left { Shift { res_lo: result, res_hi: out, by: fd.arg(alone, 1), code } } else { Shift { res_lo: out, res_hi: result, by: fd.arg(shift, 1), code } }
+}
+
+// ---- Products
+
+/// MultForm: `lo * lo2` in full, and `hi * lo2 + hi2 * lo` added to its upper half. For a small constant, `hi2` is 0.
+priv fn mult_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let f = find_mult(fd, p.hi, p.lo, op)
+    if f.res_lo == ir.NONE { return false }
+    let other = pair_of(fd, p.size, f.lo, f.hi)
+    if other.too_big() { return false }
+    make_binary(mut fd, mut w, pair_of(fd, p.size, f.res_lo, f.res_hi), p, other, ir.opc.INT_MULT)?
+}
+priv fn find_mult(fd: ir.Traced, hi: u32, lo: u32, op: u32) -> Found {
+    let it = fd.begin_descend(fd.o(op).out)
+    while it != ir.NONE {
+        let add = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(add).code != ir.opc.INT_ADD { continue }
+        let sum = fd.o(add).out
+        let jt = fd.begin_descend(sum)
+        while jt != ir.NONE {
+            let next = fd.reader(jt)
+            jt = fd.next_descend(jt)
+            if fd.o(next).code != ir.opc.INT_ADD { continue }
+            // The original keeps this op where it had the first sum, and so goes on with it below.
+            sum = fd.o(next).out
+            let f = match_mult(fd, hi, lo, sum)
+            if f.res_lo != ir.NONE { return f }
+        }
+        let f = match_mult(fd, hi, lo, sum)
+        if f.res_lo != ir.NONE { return f }
+        f = match_mult_small(fd, hi, lo, sum)
+        if f.res_lo != ir.NONE { return f }
+    }
+    Found {}
+}
+/// `mapFromIn`.
+priv fn match_mult(fd: ir.Traced, hi: u32, lo: u32, res: u32) -> Found {
+    let add = written_by(fd, res, ir.opc.INT_ADD)
+    if add == ir.NONE { return Found {} }
+    let x = fd.arg(add, 0)
+    let y = fd.arg(add, 1)
+    if !fd.v(x).is_written() || !fd.v(y).is_written() { return Found {} }
+    // Three terms.
+    let z = ir.NONE
+    let inner = written_by(fd, x, ir.opc.INT_ADD)
+    if inner != ir.NONE { x = fd.arg(inner, 0); z = fd.arg(inner, 1) } else {
+        inner = written_by(fd, y, ir.opc.INT_ADD)
+        if inner == ir.NONE { return Found {} }
+        y = fd.arg(inner, 0)
+        z = fd.arg(inner, 1)
+    }
+    if !fd.v(x).is_written() || !fd.v(y).is_written() || !fd.v(z).is_written() { return Found {} }
+    // One is the upper half of the product of the lower halves.
+    let m = y
+    let n = z
+    let top = written_by(fd, x, ir.opc.SUBPIECE)
+    if top == ir.NONE {
+        m = x
+        top = written_by(fd, y, ir.opc.SUBPIECE)
+        if top == ir.NONE { n = y; top = written_by(fd, z, ir.opc.SUBPIECE) }
+    }
+    let a = written_by(fd, m, ir.opc.INT_MULT)
+    let b = written_by(fd, n, ir.opc.INT_MULT)
+    if top == ir.NONE || a == ir.NONE || b == ir.NONE { return Found {} }
+    // `findLoFromIn`: the one with `lo`, then the one with `hi`.
+    if fd.arg(a, 0) != lo && fd.arg(a, 1) != lo { let t = a; a = b; b = t }
+    let hi2 = if fd.arg(a, 0) == lo { fd.arg(a, 1) } else { if fd.arg(a, 1) == lo { fd.arg(a, 0) } else { return Found {} } }
+    let lo2 = if fd.arg(b, 0) == hi { fd.arg(b, 1) } else { if fd.arg(b, 1) == hi { fd.arg(b, 0) } else { return Found {} } }
+    finish_mult(fd, lo, lo2, hi2, top, res)
+}
+/// `mapFromInSmallConst`.
+priv fn match_mult_small(fd: ir.Traced, hi: u32, lo: u32, res: u32) -> Found {
+    let add = written_by(fd, res, ir.opc.INT_ADD)
+    if add == ir.NONE { return Found {} }
+    let x = fd.arg(add, 0)
+    let y = fd.arg(add, 1)
+    if !fd.v(x).is_written() || !fd.v(y).is_written() { return Found {} }
+    if fd.def_code(x) != ir.opc.INT_MULT { let t = x; x = y; y = t }
+    let a = written_by(fd, x, ir.opc.INT_MULT)
+    let top = written_by(fd, y, ir.opc.SUBPIECE)
+    if a == ir.NONE || top == ir.NONE { return Found {} }
+    let lo2 = if fd.arg(a, 0) == hi { fd.arg(a, 1) } else { if fd.arg(a, 1) == hi { fd.arg(a, 0) } else { return Found {} } }
+    if !fd.v(lo2).is_constant() { return Found {} }
+    finish_mult(fd, lo, lo2, ir.NONE, top, res)
+}
+/// `verifyLo` and `findResLo`: `top` is the upper half of `zext(lo) * zext(lo2)`, and somewhere there is the lower half.
+priv fn finish_mult(fd: ir.Traced, lo: u32, lo2: u32, hi2: u32, top: u32, res: u32) -> Found {
+    let full = fd.arg(top, 0)
+    let mult = written_by(fd, full, ir.opc.INT_MULT)
+    let size = fd.v(lo).size
+    if mult == ir.NONE || fd.v(fd.arg(top, 1)).off(fd.plain()) != size.to_u64() { return Found {} }
+    let x = fd.arg(mult, 0)
+    let y = fd.arg(mult, 1)
+    // The original does not try the second order if `x` extends `lo`.
+    if !(if extends(fd, x, lo) { extends(fd, y, lo2) } else { extends(fd, x, lo2) && extends(fd, y, lo) }) { return Found {} }
+    let it = fd.begin_descend(full)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.SUBPIECE || !fd.v(fd.arg(op, 1)).equals(fd.plain(), 0) || fd.v(fd.o(op).out).size != size { continue }
+        return Found { lo: lo2, hi: hi2, res_lo: fd.o(op).out, res_hi: res }
+    }
+    // Or it was multiplied again.
+    it = fd.begin_descend(lo)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.INT_MULT || !(is_same(fd, fd.arg(op, 0), lo2) || is_same(fd, fd.arg(op, 1), lo2)) { continue }
+        return Found { lo: lo2, hi: hi2, res_lo: fd.o(op).out, res_hi: res }
+    }
+    Found {}
+}
+/// The same varnode, or a constant of the same value.
+@inline
+priv fn is_same(fd: ir.Traced, a: u32, b: u32) -> bool { let v = fd.v(b); if v.is_constant() { fd.v(a).is_value(fd.plain(), v.off(fd.plain())) } else { a == b } }
+/// `zextOf`: whether `big` is `small` with zeros above.
+priv fn extends(fd: ir.Traced, big: u32, small: u32) -> bool {
+    let s = fd.v(small)
+    if s.is_constant() { return fd.v(big).is_value(fd.plain(), s.off(fd.plain())) }
+    let op = fd.v(big).def
+    if op == ir.NONE { return false }
+    if fd.o(op).code == ir.opc.INT_ZEXT { return fd.arg(op, 0) == small }
+    if fd.o(op).code != ir.opc.INT_AND || !fd.v(fd.arg(op, 1)).is_value(fd.plain(), num.mask(s.size)) { return false }
+    fd.def_code(small) == ir.opc.SUBPIECE && fd.arg(s.def, 0) == fd.arg(op, 0)
+}
+
+// ---- Equality
+
+/// `getTrueFalse`: where a CBRANCH goes if its condition holds, and if not. `flip` exchanges them.
+priv fn exits(fd: ir.Traced, branch: u32, flip: bool) -> (u32, u32) {
+    let bl = fd.o(branch).block
+    let yes = fd.b(bl).get_true_out()
+    let no = fd.b(bl).get_false_out()
+    if fd.o(branch).is_boolean_flip() != flip { (no, yes) } else { (yes, no) }
+}
+/// `otherwiseEmpty`: the block with this branch does nothing but compute its condition.
+priv fn only_branches(fd: ir.Traced, branch: u32) -> bool {
+    let bl = fd.o(branch).block
+    if fd.b(bl).size_in() != 1 { return false }
+    let by = fd.v(fd.arg(branch, 1)).def
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        if op != by && op != branch { return false }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Equal1Form: two branches, one for each half. `op` compares the upper halves.
+priv fn equal1_form(mut fd: ir.Traced, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let hi2 = other_input(fd, op, p.hi)
+    let not_hi = fd.o(op).code == ir.opc.INT_NOTEQUAL
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let low = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(low).code
+        if c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL { continue }
+        let not_lo = c == ir.opc.INT_NOTEQUAL
+        let other = pair_of(fd, p.size, other_input(fd, low, p.lo), hi2)
+        if other.too_big() { continue }
+        let jt = fd.begin_descend(fd.o(op).out)
+        while jt != ir.NONE {
+            let a = fd.reader(jt)
+            jt = fd.next_descend(jt)
+            if fd.o(a).code != ir.opc.CBRANCH { continue }
+            let kt = fd.begin_descend(fd.o(low).out)
+            while kt != ir.NONE {
+                let b = fd.reader(kt)
+                kt = fd.next_descend(kt)
+                if fd.o(b).code != ir.opc.CBRANCH { continue }
+                let (hi_yes, hi_no) = exits(fd, a, not_hi)
+                let (lo_yes, lo_no) = exits(fd, b, not_lo)
+                if hi_no != lo_no { continue }
+                // The first branch gets the comparison, the other always goes on.
+                let high_first = hi_yes == fd.o(b).block && only_branches(fd, b)
+                if !high_first && !(lo_yes == fd.o(a).block && only_branches(fd, a)) { continue }
+                let first = if high_first { a } else { b }
+                let x = p
+                let y = other
+                if !x.feasible(fd, first)? || !y.feasible(fd, first)? { continue }
+                new_compare(mut fd, first, mut x, mut y, if (if high_first { not_hi } else { not_lo }) { ir.opc.INT_NOTEQUAL } else { ir.opc.INT_EQUAL })?
+                fd.op_set_input(if high_first { b } else { a }, fd.new_constant(1, if (if high_first { not_lo } else { not_hi }) { 0 } else { 1 }), 1)?
+                return true
+            }
+        }
+    }
+    false
+}
+/// Equal2Form: `hi == hi2 && lo == lo2`, or `hi != hi2 || lo != lo2`.
+priv fn equal2_form(mut fd: ir.Traced, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let code = fd.o(op).code
+    let out = fd.o(op).out
+    let hi2 = other_input(fd, op, p.hi)
+    let want = if code == ir.opc.INT_EQUAL { ir.opc.BOOL_AND } else { ir.opc.BOOL_OR }
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let both = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(both).code != want { continue }
+        let low = written_by(fd, other_input(fd, both, out), code)
+        if low == ir.NONE { continue }
+        let lo2 = if fd.arg(low, 0) == p.lo { fd.arg(low, 1) } else { if fd.arg(low, 1) == p.lo { fd.arg(low, 0) } else { continue } }
+        if fd.v(hi2).is_constant() != fd.v(lo2).is_constant() { continue }
+        let x = p
+        let y = pair_of(fd, p.size, lo2, hi2)
+        // The size in the shift is that of `lo`, not of the constant; they are the same.
+        if !x.feasible(fd, both)? || !y.feasible(fd, both)? || y.too_big() { continue }
+        change_compare(mut fd, both, mut x, mut y, code)?
+        return true
+    }
+    false
+}
+/// Equal3Form: `hi & lo == -1`.
+priv fn equal3_form(mut fd: ir.Traced, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    if other_input(fd, op, p.hi) != p.lo || p.size > 8 { return false }
+    let compare = fd.lone_descend(fd.o(op).out)
+    if compare == ir.NONE { return false }
+    let c = fd.o(compare).code
+    if (c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL) || !fd.v(fd.arg(compare, 1)).is_value(fd.plain(), num.mask(fd.v(p.lo).size)) { return false }
+    let x = p
+    if !x.feasible(fd, compare)? { return false }
+    let y = pair_constant(p.size, num.mask(p.size))
+    change_compare(mut fd, compare, mut x, mut y, c)?
+    true
+}
+/// LessConstForm: a comparison of the upper half alone with a constant that decides a branch.
+priv fn less_const_form(mut fd: ir.Traced, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let slot = fd.get_slot(op, p.hi)
+    let c = fd.v(fd.arg(op, other_slot(slot)))
+    if !c.is_constant() || p.size > 8 { return false }
+    let branch = fd.lone_descend(fd.o(op).out)
+    if branch == ir.NONE || fd.o(branch).code != ir.opc.CBRANCH { return false }
+    let code = fd.o(op).code
+    let low = p.size.wrapping_sub(fd.v(p.hi).size)
+    let val = left(c.off(fd.plain()), low.to_i32() * 8)
+    // The lower half is all ones where that makes no difference.
+    if (code == ir.opc.INT_SLESSEQUAL || code == ir.opc.INT_LESSEQUAL) != (slot == 1) { val |= num.mask(low) }
+    let x = p
+    let y = pair_constant(p.size, val)
+    if !x.feasible(fd, op)? { return false }
+    if slot == 0 { change_compare(mut fd, op, mut x, mut y, code)? } else { change_compare(mut fd, op, mut y, mut x, code)? }
+    true
+}
+
+// ---- Values that come together
+
+/// PhiForm: two MULTIEQUALs in one block.
+priv fn phi_form(mut fd: ir.Traced, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let slot = fd.get_slot(op, p.hi)
+    if fd.no_descend(fd.o(op).out) { return false }
+    let bl = fd.o(op).block
+    let low = ir.NONE
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE && low == ir.NONE {
+        let x = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(x).code == ir.opc.MULTIEQUAL && fd.o(x).block == bl && fd.arg(x, slot) == p.lo { low = x }
+    }
+    if low == ir.NONE { return false }
+    let n = fd.o(op).num_input()
+    let out = pair_of(fd, p.size, fd.o(low).out, fd.o(op).out)
+    let at = out.first_write(fd)
+    if at == ir.NONE { return false }
+    if fd.o(at).code != ir.opc.MULTIEQUAL { fail ir.Lowlevel { why: "Trying to create phi-node double precision op with phi-node pieces" } }
+    let list = std.mem.take(mut w.inputs)
+    list.clear()
+    let good = true
+    for i in 0..n {
+        let hi = fd.arg(op, i)
+        let lo = fd.arg(low, i)
+        let q = pair_of(fd, fd.v(lo).size + fd.v(hi).size, lo, hi)
+        if !q.feasible_in(fd, fd.b(bl).get_in(i))? { good = false; break }
+        list.push(q)
+    }
+    if good {
+        out.make_output(mut fd)
+        for i in 0..n { list[i].make(mut fd)? }
+        let now = fd.new_op(n, fd.op_addr(at))
+        fd.op_set_opcode(now, ir.opc.MULTIEQUAL)
+        fd.op_set_output(now, out.whole)?
+        for i in 0..n { fd.op_set_input(now, list[i].whole, i)? }
+        fd.op_insert_before(now, at)
+        out.take_halves(mut fd, mut w.a)?
+    }
+    w.inputs = move list
+    good
+}
+/// IndirectForm: two INDIRECTs of one op.
+priv fn indirect_form(mut fd: ir.Traced, env: ir.Env, mut w: Work, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    let by = fd.v(fd.arg(op, 1))
+    if fd.space_kind(by.space) != ir.sk.IOP { return false }
+    let effect = by.off(fd.plain()).to_u32()
+    let res_hi = fd.o(op).out
+    if fd.o(effect).is_dead() || fd.space_kind(fd.v(res_hi).space) == ir.sk.INTERNAL { return false }
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let low = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(low).code != ir.opc.INDIRECT || !fd.v(fd.arg(low, 1)).is_same_place(fd.plain(), by) { continue }
+        let res_lo = fd.o(low).out
+        if fd.space_kind(fd.v(res_lo).space) == ir.sk.INTERNAL { return false }
+        if (fd.v(res_lo).is_addr_tied() || fd.v(res_hi).is_addr_tied()) && contiguous(fd, res_lo, res_hi) is .None { return false }
+        let x = p
+        if !x.feasible(fd, effect)? { return false }
+        let out = pair_of(fd, p.size, res_lo, res_hi)
+        out.make_joined(mut fd, env)?
+        x.make(mut fd)?
+        let now = fd.new_op(2, fd.op_addr(effect))
+        fd.op_set_opcode(now, ir.opc.INDIRECT)
+        fd.op_set_output(now, out.whole)?
+        fd.op_set_input(now, x.whole, 0)?
+        fd.op_set_input(now, fd.new_varnode_iop(effect), 1)?
+        fd.op_insert_before(now, effect)
+        out.take_halves(mut fd, mut w.a)?
+        return true
+    }
+    false
+}
+/// CopyForceForm: both halves copied to a fixed place side by side.
+priv fn copy_form(mut fd: ir.Traced, p: Pair, op: u32) -> bool fails { ir.Lowlevel } {
+    if p.whole == ir.NONE || !fd.no_descend(fd.o(op).out) { return false }
+    let to_return = fd.o(op).is_return_copy()
+    let it = fd.begin_descend(p.lo)
+    while it != ir.NONE {
+        let low = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(low).code != ir.opc.COPY || fd.o(low).block != fd.o(op).block { continue }
+        let res = fd.o(low).out
+        if !fd.v(res).is_addr_force() || !fd.no_descend(res) { continue }
+        let .Some(addr) = contiguous(fd, res, fd.o(op).out) else { continue }
+        let moved = to_return && !fd.v(p.whole).is_at(fd.plain(), addr)
+        if to_return {
+            if fd.lone_descend(p.hi) == ir.NONE || fd.lone_descend(p.lo) == ir.NONE { continue }
+            // From another place only if COPYs in one block lead here.
+            if moved {
+                let a = written_by(fd, p.lo, ir.opc.COPY)
+                let b = written_by(fd, p.hi, ir.opc.COPY)
+                if a == ir.NONE || b == ir.NONE || fd.o(a).block != fd.o(b).block { continue }
+            }
+        }
+        // `replaceCopyForce`.
+        let from = p.whole
+        if moved {
+            // unrecorded: the rule applies
+            let a = fd.now.vars[p.hi].def
+            let b = fd.now.vars[p.lo].def
+            let later = if fd.now.ops[a].order < fd.now.ops[b].order { b } else { a }
+            let copy = fd.new_op(1, fd.op_addr(later))
+            fd.op_set_opcode(copy, ir.opc.COPY)
+            let out = fd.new_varnode_out(p.size, addr, copy)?
+            fd.op_set_input(copy, from, 0)?
+            fd.op_insert_before(copy, later)
+            from = out
+        }
+        let now = fd.new_op(1, fd.op_addr(op))
+        fd.op_set_opcode(now, ir.opc.COPY)
+        let out = fd.new_varnode_out(p.size, addr, now)?
+        fd.set_addr_force(out)
+        if to_return { fd.mark_return_copy(now) }
+        fd.op_set_input(now, from, 0)?
+        fd.op_insert_before(now, op)
+        fd.op_destroy(op)
+        fd.op_destroy(low)
+        return true
+    }
+    false
+}

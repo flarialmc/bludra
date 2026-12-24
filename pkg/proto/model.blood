@@ -1,0 +1,267 @@
+namespace proto
+
+// Calling conventions. Ported from EffectRecord, ProtoModel, ProtoModelMerged and ScoreProtoModel in fspec.cc.
+
+/// What a call does to a location. Values as in Ghidra's EffectRecord.
+pub const UNAFFECTED: u8 = 1
+pub const KILLED: u8 = 2
+pub const RETURN_ADDRESS: u8 = 3
+pub const UNKNOWN_EFFECT: u8 = 4
+
+@derive(Copy, Eq)
+pub struct Effect { pub at: Loc, pub kind: u8 }
+
+pub const EXTRAPOP_UNKNOWN: i32 = 0x8000
+
+@derive(Eq)
+pub struct Model {
+    pub name: str
+    /// Bytes that a call removes from the stack, or `EXTRAPOP_UNKNOWN`.
+    pub extrapop: i32 = 0
+    pub input: ParamList
+    pub output: ParamList
+    /// The model this is a copy of under another name.
+    pub alias_of: u32 = NONE
+    /// Sorted by address. Call `index_effects` after a change.
+    pub effects: Vec<Effect>
+    finders: Vec<Finder>
+    /// Registers that may hold leftovers.
+    pub trash: Vec<Loc>
+    /// Registers that hold constants of the compiler.
+    pub internal: Vec<Loc>
+    /// P-code to run at the start of the function, and after a call to it: positions in `Arch.injects`.
+    pub upon_entry: i32 = -1
+    pub upon_return: i32 = -1
+    pub locals: Ranges
+    pub params: Ranges
+    pub grows_negative: bool = true
+    pub has_this: bool = false
+    pub constructor: bool = false
+    /// Print the name in declarations.
+    pub printed: bool = true
+    /// The models this one stands for until one is chosen; Ghidra's ProtoModelMerged.
+    pub parts: Vec<u32>
+    pub merged: bool = false
+    /// Made for a name that no specification defines.
+    pub unknown: bool = false
+}
+
+fn effect_before(a: Loc, b: Loc) -> bool { a.addr().before(b.addr()) }
+
+/// Sort as `std::sort` does: the order of effects on the same address shows in lookups.
+fn sort_effects(mut v: Vec<Effect>) { sort_exact(mut v, { a, b => effect_before(a.at, b.at) }) }
+fn sort_locs(mut v: Vec<Loc>) { sort_exact(mut v, { a, b => a.before(b) }) }
+
+/// How many of the first `n` effects are at or before the address.
+priv fn upto(v: Vec<Effect>, n: u64, a: Addr) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; if a.before(v[mid].at.addr()) { hi = mid } else { lo = mid + 1 } }
+    lo
+}
+
+/// The effect on a location, given a sorted list.
+@overflow(wrap)
+pub fn lookup_effect(m: Machine, v: Vec<Effect>, a: Addr, size: i32) -> u8 {
+    if m.kind(a.space) is .Internal { return UNAFFECTED }
+    let i = upto(v, v.len(), a)
+    if i == 0 { return UNKNOWN_EFFECT }
+    let e = v[i - 1]
+    // Size 0 stands for the whole space.
+    if e.at.size == 0 && e.at.space == a.space { return UNAFFECTED }
+    let where_ = m.overlap(a, e.at.addr(), e.at.size.to_i32())
+    if where_ >= 0 && where_ + size <= e.at.size.to_i32() { e.kind } else { UNKNOWN_EFFECT }
+}
+
+/// The position of a record among the first `n`, or -1 if nothing overlaps it, or -2 if something else does.
+fn find_effect(m: Machine, v: Vec<Effect>, n: u64, at: Loc) -> i32 {
+    if n == 0 { return -1 }
+    let i = upto(v, n, at.addr())
+    if i == 0 { return if m.overlap(v[0].at.addr(), at.addr(), at.size.to_i32()) < 0 { -1 } else { -2 } }
+    let e = v[i - 1]
+    if e.at == at { return (i - 1).to_i32() }
+    if m.overlap(at.addr(), e.at.addr(), e.at.size.to_i32()) < 0 { -1 } else { -2 }
+}
+
+/// Prepare for `effect`: for each space and offset, how many effects are at or before it.
+fn Model.index_effects(mut p: Model, spaces: u64) {
+    p.finders = []
+    let k: u64 = 0
+    for s in 0..spaces {
+        let from = k
+        while k < p.effects.len() && p.effects[k].at.space == s { k += 1 }
+        let f = Finder { from: from.to_u32(), to: k.to_u32(), at: [], last: k.to_u32() }
+        if k > from && p.effects[k - 1].at.offset < TABLE {
+            let i = from
+            for off in 0..p.effects[k - 1].at.offset + 1 {
+                while i < k && p.effects[i].at.offset <= off { i += 1 }
+                f.at.push((i - from).to_u16())
+            }
+        }
+        p.finders.push(move f)
+    }
+}
+
+/// What a call does to a location.
+@overflow(wrap)
+pub fn Model.effect(p: Model, m: Machine, a: Addr, size: i32) -> u8 {
+    if a.space >= p.finders.len() || a.space == m.unique { return lookup_effect(m, p.effects, a, size) }
+    let i = p.finders[a.space].find(a.offset)
+    if i == NONE { return lookup_effect(m, p.effects, a, size) }
+    if i == p.finders[a.space].from { return UNKNOWN_EFFECT }
+    let e = p.effects[i - 1]
+    if e.at.size == 0 { return UNAFFECTED }
+    // The record is at or before the location, so the distance cannot wrap around.
+    let dist = a.offset - e.at.offset
+    if dist < e.at.size.to_u64() && dist.to_i32() + size <= e.at.size.to_i32() { e.kind } else { UNKNOWN_EFFECT }
+}
+
+fn Model.empty() -> Model {
+    Model {
+        name: "", input: ParamList.new(.Standard), output: ParamList.new(.StandardOut), effects: [], finders: [], trash: [], internal: [],
+        locals: Ranges { list: [] }, params: Ranges { list: [] }, parts: [],
+    }
+}
+
+/// The same convention under another name.
+fn Model.alias(p: Model, id: u32, name: str) -> Model {
+    let c = p.clone()
+    c.name = name.clone()
+    c.printed = true
+    c.input.copied = true
+    c.output.copied = true
+    c.has_this = p.has_this || name == "__thiscall"
+    c.alias_of = id
+    c
+}
+
+priv const FAR: u64 = 0x7fff_ffff
+priv fn capped(x: u64) -> u64 { if x > FAR { FAR } else { x } }
+
+fn Model.default_locals(mut p: Model, m: Machine) fails { Bad } {
+    if m.stack == NONE { fail Bad { why: "the original crashes: <prototype> before <stackpointer>" } }
+    let top = m.spaces[m.stack].highest
+    p.locals.insert(if p.grows_negative { Range { space: m.stack, first: top - capped(top >> 1), last: top } } else { Range { space: m.stack, first: 0, last: capped(top >> 1) } })
+}
+
+fn Model.default_params(mut p: Model, m: Machine) fails { Bad } {
+    if m.stack == NONE { fail Bad { why: "the original crashes: <prototype> before <stackpointer>" } }
+    let top = m.spaces[m.stack].highest
+    p.params.insert(if p.grows_negative { Range { space: m.stack, first: 0, last: capped(top >> 2) } } else { Range { space: m.stack, first: top - capped(top >> 2), last: top } })
+}
+
+/// Storage for a whole prototype, put into `res`: the return value, then the parameters. A pointer to a big
+/// return value is added where the convention wants one. With `lenient`, a return value that cannot be
+/// placed becomes void. `res` is not to be used if this fails.
+pub fn Model.assign(p: Model, m: Machine, mut t: types.Factory, mut w: Work, x: Pieces, lenient: bool, mut res: Vec<Place>) fails { Bad, Unassigned } {
+    res.clear()
+    p.output.assign_output(m, mut t, mut w, x, mut res) catch {
+        Unassigned { ty, why } => { if !lenient { fail Unassigned { ty, why } }; res.clear(); res.push(Place { at: Addr {}, ty: t.void() }) }
+        _ => ?
+    }
+    p.input.assign_inputs(m, mut t, mut w, x, mut res)?
+    if !p.has_this || res.len() < 2 { return }
+    let i: u64 = 1
+    if res[1].flags & HIDDEN_RETURN != 0 && res.len() > 2 {
+        if p.input.this_first {
+            let a = res[1]
+            let b = res[2]
+            res[1] = Place { at: a.at, ty: b.ty, flags: b.flags }
+            res[2] = Place { at: b.at, ty: a.ty, flags: a.flags }
+        } else { i = 2 }
+    }
+    res[i].flags |= IS_THIS
+}
+
+// Choosing between models.
+
+/// How badly the active trials fit a model: 0 is perfect. Ghidra's ScoreProtoModel.
+@overflow(wrap)
+pub fn Model.score(p: Model, m: Machine, mut w: Work, a: Active) -> i32 {
+    w.scores.clear()
+    let score: i32 = 0
+    for t in a.trials {
+        if !t.has(ACTIVE) { continue }
+        if p.input.slot_of(m, t.at, t.size) is .Some(s) { w.scores.push(s) } else { score += 20 }
+    }
+    sort_exact(mut w.scores, { x, y => x.0 < y.0 })
+    let next: i32 = 0
+    for (slot, size) in w.scores {
+        if slot > next {
+            while next < slot { score += match next { 0 => 16, 1 => 10, 2 => 7, 3 => 5, _ => 3 }; next += 1 }
+            next += size
+        } else {
+            if next > slot { score += 20; if slot + size > next { next = slot + size } } else { next = slot + size }
+        }
+    }
+    score
+}
+
+/// Add a model to those that this one stands for.
+fn Model.fold(mut p: Model, o: Model) fails { Bad } {
+    if !(o.input.kind is .Standard | .Register) { fail Bad { why: "Can only resolve between standard prototype models" } }
+    if p.parts.is_empty() {
+        p.input = ParamList.new(.Merged)
+        p.input.fold(o.input)?
+        p.output = o.output.duplicate()
+        p.output.kind = .StandardOut
+        p.extrapop = o.extrapop
+        p.effects = o.effects.clone()
+        p.upon_entry = o.upon_entry
+        p.upon_return = o.upon_return
+        p.trash = o.trash.clone()
+        p.locals = o.locals.clone()
+        p.params = o.params.clone()
+        return
+    }
+    p.input.fold(o.input)?
+    if p.extrapop != o.extrapop { p.extrapop = EXTRAPOP_UNKNOWN }
+    if p.upon_entry != o.upon_entry || p.upon_return != o.upon_return { fail Bad { why: "Cannot merge prototype models with different inject ids" } }
+    p.common_effects(o.effects)
+    p.trash = common(p.trash, o.trash)
+    p.internal = common(p.internal, o.internal)
+    for r in o.locals.list { p.locals.insert(r) }
+    for r in o.params.list { p.params.insert(r) }
+}
+
+priv fn Model.common_effects(mut p: Model, v: Vec<Effect>) {
+    let out: Vec<Effect> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < p.effects.len() && k < v.len() {
+        let a = p.effects[i]
+        let b = v[k]
+        let less = effect_before(a.at, b.at)
+        let more = effect_before(b.at, a.at)
+        if a == b { out.push(a) }
+        if !more { i += 1 }
+        if !less { k += 1 }
+    }
+    p.effects = move out
+}
+
+priv fn common(a: Vec<Loc>, b: Vec<Loc>) -> Vec<Loc> {
+    let out: Vec<Loc> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if a[i] == b[k] { out.push(a[i]) }
+        let less = a[i].before(b[k])
+        if !b[k].before(a[i]) { i += 1 }
+        if !less { k += 1 }
+    }
+    out
+}
+
+/// The model that fits the active trials best, for a model that stands for several.
+pub fn Arch.select(a: Arch, mut w: Work, model: u32, x: Active) -> u32 fails { Bad } {
+    let best: i32 = 500
+    let at = NONE
+    for i in a.models[model].parts {
+        let s = a.models[i].score(a.machine, mut w, x)
+        if s < best { best = s; at = i }
+        if best == 0 { break }
+    }
+    if at == NONE { fail Bad { why: "No model matches : missing default" } }
+    at
+}

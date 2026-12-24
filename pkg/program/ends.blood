@@ -1,0 +1,610 @@
+namespace program
+
+// Facts about whole functions that take all of the program to find: who never returns, what is only a part of another function, the
+// stack probe. One byte for each function, in the order of the index. Improvement 2 of docs/QUALITY.md; docs/status/correct.md says how
+// sure each is.
+//
+// A function never returns if no path through it reaches a return, where a path stops at a trap and at a call or jump to a function or
+// an import that never returns. It is the least set for which that holds: what is only true if one believes it already does not count.
+// What is not understood counts as a way back: a jump through a table, code outside of the function, bytes that are no instruction.
+
+/// No path reaches a return.
+pub const DEAD: u8 = 1
+/// It only touches the stack below the pointer: `__chkstk`.
+pub const PROBE: u8 = 2
+/// Part of another function: at its first byte a frame is there already.
+pub const INNER: u8 = 4
+/// A handler can go on in the middle of it: it catches something.
+pub const RESUMED: u8 = 8
+/// It is called, or its address is taken. Only noted for functions without unwind data.
+pub const CALLED: u8 = 16
+/// ARM64: a piece of others that clang made a function of, `OUTLINED_FUNCTION_3`: see `is_outlined`. 32 is taken: `ir.fact.LEAF`.
+pub const OUTLINED: u8 = 64
+
+/// Names of imports that never return, in any library that has them.
+priv const DEAD_NAMES: [str; 27] = [
+    "ExitProcess", "ExitThread", "FreeLibraryAndExitThread", "FatalExit", "FatalAppExitA", "FatalAppExitW", "RaiseFailFastException", "RtlExitUserProcess", "RtlExitUserThread",
+    "abort", "exit", "_exit", "_Exit", "quick_exit", "terminate", "_CxxThrowException", "_invalid_parameter_noinfo_noreturn", "_invoke_watson",
+    "_purecall", "_endthread", "_endthreadex", "longjmp", "__longjmp_internal", "__std_terminate", "_abort", "RpcRaiseException",
+    "?_ReportUnobservedException@details@Concurrency@@YAXXZ",
+]
+/// What `assert` calls. MinGW declares that they never return; Microsoft does not, and there whoever is asked and says "ignore" comes back. So the name is not enough:
+/// see `is_final`.
+priv const ASSERTS: [str; 2] = ["_assert", "_wassert"]
+/// Functions `void std::NAME(...)` of Microsoft's C++ library, all that its source declares [[noreturn]] and the library exports (github.com/microsoft/STL,
+/// stl/inc and stl/src), and two of no namespace. Not every name that begins with `_X` or `_Throw_`: only what is declared so.
+priv const DEAD_STD: [str; 13] = [
+    "_Throw_C_error", "_Throw_Cpp_error", "_Throw_future_error", "_Rethrow_future_exception", "_XGetLastError", "_Xbad_alloc", "_Xbad_function_call", "_Xinvalid_argument", "_Xlength_error",
+    "_Xout_of_range", "_Xoverflow_error", "_Xregex_error", "_Xruntime_error",
+]
+priv const DEAD_GLOBAL: [str; 2] = ["terminate", "__ExceptionPtrRethrow"]
+/// Whether a mangled name is that of the function `void NAME(...)` in `scope`, whatever it takes: `?NAME@std@@YAX...`.
+priv fn is_void_function(n: [u8], name: str, scope: str) -> bool {
+    let a: [u8] = name
+    let b: [u8] = scope
+    n.len() > 1 + a.len() + b.len() && n[0] == '?' && std.bytes.eq(n[1..1 + a.len()], a) && std.bytes.eq(n[1 + a.len()..1 + a.len() + b.len()], b)
+}
+/// `K.dll!ExitProcess` without the library.
+priv fn is_dead_name(name: [u8]) -> bool {
+    let at = std.bytes.find_byte(name, 0, name.len(), '!')
+    let n = if at < name.len() { name[at + 1..] } else { name }
+    for d in DEAD_NAMES { let x: [u8] = d; if x == n { return true } }
+    for d in DEAD_STD { if is_void_function(n, d, "@std@@YAX") { return true } }
+    for d in DEAD_GLOBAL { if is_void_function(n, d, "@@YAX") { return true } }
+    false
+}
+/// Cells of RaiseException, which comes back unless its second argument says EXCEPTION_NONCONTINUABLE: `_CxxThrowException` of a runtime that is part of
+/// the program ends in such a call, and has no name.
+fn raise_cells(db: Db) -> Vec<u32> { cells_of(db, "RaiseException") }
+/// How a program ends itself: `TerminateProcess(GetCurrentProcess(), ...)`. With any other process it comes back.
+struct Quits { ends: Vec<u32> = [], own: Vec<u32> = [] }
+fn quit_cells(db: Db) -> Quits { let e = cells_of(db, "TerminateProcess"); if e.is_empty() { Quits {} } else { Quits { ends: move e, own: cells_of(db, "GetCurrentProcess") } } }
+/// Cells of the import with this name, in order.
+priv fn cells_of(db: Db, wanted: str) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if db.image.format is .Elf { return v }
+    for i in 0..db.names() {
+        let n = db.name(i)
+        let at = std.bytes.find_byte(n.2, 0, n.2.len(), '!')
+        let name = if at < n.2.len() { n.2[at + 1..] } else { n.2 }
+        if !(n.1 is .Export) && std.bytes.eq(name, wanted) && db.image.section(n.0) != NONE && !db.image.is_code(n.0) { v.push(n.0) }
+    }
+    v.sort()
+    v.dedup()
+    move v
+}
+/// Whether the compiler was told that nobody comes back from the import in this cell: then, and only then, it lets a function end right behind a call of it, or
+/// behind one NOP. One such place in the program is enough.
+priv fn is_final(db: Db, cell: u32) -> bool {
+    if !db.image.is_x86() { return false }
+    let (t, n) = table_of(db)
+    let r = db.refs_to(cell, cell + 1)
+    for k in r.0..r.1 {
+        let x = db.reference(k)
+        if x.1 == CALL && ends_behind(db, t, n, x.0) { return true }
+        // Through a stub.
+        if x.1 == JUMP && cell_behind(db, x.0) == cell {
+            let q = db.refs_to(x.0, x.0 + 1)
+            for j in q.0..q.1 { let y = db.reference(j); if y.1 == CALL && ends_behind(db, t, n, y.0) { return true } }
+        }
+    }
+    false
+}
+/// Whether the function ends behind the call at an address. Its unwind data says where, and that what stands there does not go on with it.
+priv fn ends_behind(db: Db, t: [u8], n: u64, at: u32) -> bool {
+    let i = db.at(at)
+    if i == NONE || db.function(i.to_u64()).kind != FUNCTION { return false }
+    let f = db.function(i.to_u64())
+    let b = db.image.bytes(db.exe, at)
+    if b.len() < 6 { return false }
+    let next = at + (if b[0] == 0xe8 { 5 } else if b[0] == 0xff && b[1] == 0x15 { 6 } else { return false })
+    let end = f.rva + f.size
+    if next != end && !(next + 1 == end && b[(next - at).to_u64()] == 0x90) { return false }
+    let u = unwind_at(db, t, n, end)
+    if u == NONE { return true }
+    let v = db.image.u32(db.exe, u)
+    // Chained, or a frame that is there already.
+    v & (CHAINED << 3) == 0 && !((v >> 8) & 255 == 0 && (v >> 16) & 255 != 0)
+}
+/// Cells of the import table that hold the address of a function that never returns, in order.
+pub fn dead_cells(db: Db) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..db.names() { let n = db.name(i); if !(n.1 is .Export) && is_dead_name(n.2) && db.image.section(n.0) != NONE && !db.image.is_code(n.0) { v.push(n.0) } }
+    for name in ASSERTS { for x in cells_of(db, name) { if is_final(db, x) { v.push(x) } } }
+    v.sort()
+    v.dedup()
+    move v
+}
+
+/// The addresses of the stubs of Control Flow Guard, from the load configuration: cells that hold the address of a stub, and the stubs,
+/// for those that only jump to the address in RAX, and for those that only return. 0 is none.
+@derive(Copy)
+pub struct Guards { pub dispatch: [u32; 4] = [0, 0, 0, 0], pub check: [u32; 4] = [0, 0, 0, 0] }
+priv const LOAD_CONFIG: u64 = 10
+pub fn guards(m: Image, d: [u8]) -> Guards {
+    let g = Guards {}
+    let t = m.bytes(d, m.dirs[LOAD_CONFIG].rva)
+    if m.dirs[LOAD_CONFIG].rva == 0 { return g }
+    let size = u32_at(t, 0).to_u64()
+    let nd: u64 = 0
+    let nc: u64 = 0
+    // Checks and dispatch, then the same with a hash of the function's type.
+    for at in [0x70u64, 0x78, 0x118, 0x120] {
+        if at + 8 > size { continue }
+        let cell = u64_at(t, at).wrapping_sub(m.base)
+        if cell >= m.end.to_u64() { continue }
+        let stub = u64_at(m.bytes(d, cell.to_u32()), 0).wrapping_sub(m.base)
+        if stub >= m.end.to_u64() || !m.is_code(stub.to_u32()) { continue }
+        let b = m.bytes(d, stub.to_u32())
+        if b.len() < 3 { continue }
+        // The one with a hash jumps through the cell of the ordinary one, as long as the system puts no other there: `jmp [cell]`.
+        let through = b.len() >= 6 && b[0] == 0xff && b[1] == 0x25 && g.dispatch[0] != 0 && (stub.to_u32() + 6).wrapping_add(u32_at(b, 2)) == g.dispatch[0]
+        if (b[0] == 0xff && b[1] == 0xe0 || through) && nd < 4 { g.dispatch[nd] = cell.to_u32(); g.dispatch[nd + 1] = stub.to_u32(); nd += 2 }
+        // RET, or RET 0.
+        if (b[0] == 0xc3 || b[0] == 0xc2 && b[1] == 0 && b[2] == 0) && nc < 4 { g.check[nc] = cell.to_u32(); g.check[nc + 1] = stub.to_u32(); nc += 2 }
+    }
+    g
+}
+
+/// The facts of every function of the index, in its order.
+pub fn ends(db: Db, sla: sleigh.Sla) -> Vec<u8> needs { std.tasks.Tasks } { let c = Crew.new(sla, db.image, db.exe); c.ends(db, sla) }
+pub fn Crew.ends(mut c: Crew, db: Db, sla: sleigh.Sla) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = db.functions()
+    let facts: Vec<u8> = Vec.filled(n, 0u8)
+    mark_parts(db, mut facts)
+    mark_resumed(db, mut facts)
+    std.tasks.par_for_chunks_mut(mut facts, 4096) { part, mut some => for k in 0..some.len() {
+        let i = 4096 * part + k
+        let f = db.function(i)
+        if f.kind == LEAF && is_taken(db, f.rva) { some[k] |= CALLED }
+        if db.image.unit() == 4 && f.size <= 256 && is_outlined(db.image.bytes(db.exe, f.rva), f.size.to_u64() / 4) { some[k] |= OUTLINED }
+    } }
+    let cells = dead_cells(db)
+    // Who may never return: whoever uses such an import, and what a trap stands behind when it is called.
+    let next: Vec<u32> = []
+    // Stubs by where they lead: what is true of that function is true of them.
+    let stubs: Vec<(u32, u32)> = []
+    // Where functions that catch go on, by function: with that they can be judged as well.
+    let pads: Vec<(u32, u32)> = []
+    if db.image.format is .Elf { mark_elf(db, mut facts, mut next, mut stubs, mut pads) }
+    for x in cells { users(db, x, mut next) }
+    let raise = raise_cells(db)
+    for x in raise { users(db, x, mut next) }
+    let quits = quit_cells(db)
+    for x in quits.ends {
+        users(db, x, mut next)
+        // Through a stub too, as MinGW has one for each import.
+        let r = db.refs_to(x, x + 1)
+        for k in r.0..r.1 { let j = db.reference(k); if j.1 == JUMP && cell_behind(db, j.0) == x { users(db, j.0, mut next) } }
+    }
+    let small: Vec<u32> = []
+    let stretches: Vec<u64> = []
+    for i in 0..(n + 4095) / 4096 { stretches.push(4096 * i) }
+    let found = std.tasks.par_map_dynamic(stretches, 1) { from =>
+        let next: Vec<u32> = []
+        let small: Vec<u32> = []
+        for i in from..std.num.min(from + 4096, n) {
+            let rva = db.function(i).rva
+            let r = db.refs_to(rva, rva + 1)
+            if r.0 == r.1 { continue }
+            if expected_dead(db, r) { next.push(i.to_u32()) }
+            if db.function(i).size <= 0x80 && has_probe_bytes(db, i) { small.push(i.to_u32()) }
+        }
+        (move next, move small)
+    }
+    for x in found { next.append_copy(x.0); small.append_copy(x.1) }
+    let one: Vec<sleigh.Lifter> = [c.another(sla)]
+    let r = Reader.with(mut one, sla)
+    for i in small { if is_probe(mut r, sla, db, i.to_u64()) { facts[i] |= PROBE } }
+    while next.len() > 0 {
+        next.sort()
+        next.dedup()
+        let todo: Vec<u32> = []
+        for i in next { if facts[i] & DEAD == 0 && (facts[i] & RESUMED == 0 || has_pads(pads, i)) { todo.push(i) } }
+        let runs: Vec<(u64, u64)> = []
+        let k: u64 = 0
+        while k < todo.len() { let e = std.num.min(k + 2048, todo.len()); runs.push((k, e)); k = e }
+        // All of one round see the same facts, so the result does not depend on the threads.
+        let turns = std.sync.Atomic.new(0u64)
+        let seats: Vec<Seat<Vec<u32>>> = c.sit()
+        std.tasks.par_for_chunks_mut(mut seats, 1) { _, mut seat =>
+            let w = Walk { reader: Reader.with(mut seat[0].hand, sla), stack: [], seen: Set.new(), raise: raise.clone(), quits: Quits { ends: quits.ends.clone(), own: quits.own.clone() } }
+            loop {
+                let s = turns.fetch_add(1, .Relaxed)
+                if s >= runs.len() { break }
+                let out: Vec<u32> = []
+                for k in runs[s].0..runs[s].1 { if !w.returns(sla, db, facts, cells, pads, todo[k].to_u64()) { out.push(todo[k]) } }
+                seat[0].out.push((s, move out))
+            }
+            let Walk { reader, .. } = move w
+            reader.leave(mut seat[0].hand)
+        }
+        let found = c.rise(move seats, runs.len())
+        next.clear()
+        for v in found { for i in v { facts[i] |= DEAD } }
+        for v in found { for i in v { users(db, db.function(i.to_u64()).rva, mut next) } }
+        if stubs.len() > 0 { for v in found { for i in v {
+            let rva = db.function(i.to_u64()).rva
+            let lo: u64 = 0
+            let hi = stubs.len()
+            while lo < hi { let mid = (lo + hi) / 2; if stubs[mid].0 < rva { lo = mid + 1 } else { hi = mid } }
+            while lo < stubs.len() && stubs[lo].0 == rva { let k = stubs[lo].1; if facts[k] & DEAD == 0 { facts[k] |= DEAD; users(db, db.function(k.to_u64()).rva, mut next) }; lo += 1 }
+        } } }
+    }
+    move facts
+}
+
+/// BRK, HLT and UDF of ARM64.
+priv fn is_trap(b: [u8]) -> bool { let w = u32_at(b, 0); w & 0xffe0_001f == 0xd420_0000 || w & 0xffe0_001f == 0xd440_0000 || w >> 16 == 0 }
+
+/// Names of the C and C++ libraries of Linux and Android for what never returns.
+priv const DEAD_SYMBOLS: [str; 27] = [
+    "abort", "exit", "_exit", "_Exit", "quick_exit", "pthread_exit", "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk", "__stack_chk_fail", "__chk_fail", "__assert_fail", "__assert2", "__assert",
+    "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length", "__cxa_pure_virtual", "__cxa_call_unexpected", "_Unwind_Resume", "_ZSt9terminatev",
+    "__android_log_assert", "__libc_fatal", "__fortify_chk_fail",
+]
+/// Besides these: functions of the standard library that only throw, as `std::__throw_length_error(char const*)` and
+/// `std::__ndk1::__throw_bad_alloc()`.
+priv fn is_dead_symbol(name: [u8]) -> bool {
+    for d in DEAD_SYMBOLS { let x: [u8] = d; if x == name { return true } }
+    let t = std.text.from_utf8_lossy(name)
+    t.starts_with("_ZSt") && t.contains("__throw_") || t.starts_with("_ZNSt") && t.contains("__throw_")
+}
+
+/// Stubs and functions with such a name, while functions are looked for.
+fn Image.dead_ones(m: Image, d: [u8], mut out: Set<u32>) {
+    let v: Vec<Name> = []
+    m.elf_imports(d, mut v)
+    m.elf_exports(d, mut v)
+    for n in v { if m.is_code(n.rva) && is_dead_symbol(n.text) { let _ = out.insert(n.rva) } }
+}
+/// What an ELF file says itself: functions with such a name and stubs that jump to one never return, and a function that catches goes on somewhere.
+priv fn mark_elf(db: Db, mut facts: Vec<u8>, mut next: Vec<u32>, mut stubs: Vec<(u32, u32)>, mut pads: Vec<(u32, u32)>) {
+    for i in 0..db.names() {
+        let n = db.name(i)
+        if !db.image.is_code(n.0) || !is_dead_symbol(n.2) { continue }
+        let f = db.at(n.0)
+        if f == NONE || db.function(f.to_u64()).rva != n.0 { continue }
+        facts[f] |= DEAD
+        users(db, n.0, mut next)
+    }
+    // Stubs. One that leads out of the program goes to something that never returns if a call of it is the last instruction of a function:
+    // nobody but the compiler knows about it, and it knew.
+    let places: Vec<u32> = []
+    db.image.stubs(db.exe, mut places)
+    for at in places {
+        let k = db.at(at)
+        if k == NONE || db.function(k.to_u64()).rva != at { continue }
+        let to = db.image.jump_of(db.exe, at)
+        if to == NONE { continue }
+        if db.image.section(to) != NONE {
+            stubs.push((to, k))
+            // A library that has `std::terminate` itself calls it through a stub all the same.
+            let g = db.at(to)
+            if g != NONE && facts[g] & DEAD != 0 && db.function(g.to_u64()).rva == to && facts[k] & DEAD == 0 { facts[k] |= DEAD; users(db, at, mut next) }
+            continue
+        }
+        let r = db.refs_to(at, at + 1)
+        for j in r.0..r.1 {
+            let x = db.reference(j)
+            let f = db.at(x.0)
+            if x.1 != CALL || f == NONE || facts[k] & DEAD != 0 { continue }
+            let g = db.function(f.to_u64())
+            if g.kind == FUNCTION && g.rva + g.size == x.0 + (if db.image.is_x86() { 5 } else { 4 }) { facts[k] |= DEAD; users(db, at, mut next) }
+        }
+    }
+    stubs.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let .Some(e) = db.image.elf else { return }
+    let frames: Vec<elf.Frame> = []
+    e.frames(db.exe, mut frames)
+    for x in frames {
+        if x.lsda == 0 { continue }
+        let .Some(h) = e.handlers(db.exe, x.lsda, x.address) else { continue }
+        if !e.catches(db.exe, h) { continue }
+        let f = db.at(db.image.rva_of(x.address))
+        if f == NONE { continue }
+        facts[f] |= RESUMED
+        for s in h.sites { if s.pad != 0 { pads.push((f, db.image.rva_of(h.start.wrapping_add(s.pad)))) } }
+    }
+    pads.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    pads.dedup()
+}
+/// Where the ones of a function begin in what is sorted by function, or the end.
+priv fn first_pad(pads: Vec<(u32, u32)>, f: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = pads.len()
+    while lo < hi { let mid = (lo + hi) / 2; if pads[mid].0 < f { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+priv fn has_pads(pads: Vec<(u32, u32)>, f: u32) -> bool { let k = first_pad(pads, f); k < pads.len() && pads[k].0 == f }
+
+/// Functions with a call or jump to an address or through a cell.
+priv fn users(db: Db, rva: u32, mut out: Vec<u32>) {
+    let r = db.refs_to(rva, rva + 1)
+    for k in r.0..r.1 {
+        let x = db.reference(k)
+        if x.1 != CALL && x.1 != JUMP { continue }
+        let f = db.at(x.0)
+        if f != NONE { out.push(f) }
+    }
+}
+/// Whether somebody calls it or has its address.
+priv fn is_taken(db: Db, rva: u32) -> bool {
+    let r = db.refs_to(rva, rva + 1)
+    for k in r.0..r.1 { let x = db.reference(k).1; if x == CALL || x == ADDRESS || x == POINTER { return true } }
+    false
+}
+/// Whether a trap, or the end of the function, stands behind one of the first calls of a function.
+priv fn expected_dead(db: Db, r: (u64, u64)) -> bool {
+    let calls: u64 = 0
+    for k in r.0..r.1 {
+        let x = db.reference(k)
+        if x.1 != CALL { continue }
+        let b = db.image.bytes(db.exe, x.0)
+        if !db.image.is_x86() {
+            // A call of ARM64 has 4 bytes.
+            if b.len() >= 8 && is_trap(b[4..]) { return true }
+            let f = db.at(x.0)
+            if f != NONE { let g = db.function(f.to_u64()); if g.rva + g.size == x.0 + 4 { return true } }
+            calls += 1
+            if calls == LOOK { return false }
+            continue
+        }
+        if b.len() < 6 || b[0] != 0xe8 { continue }
+        if b[5] == 0xcc { return true }
+        let f = db.at(x.0)
+        if f != NONE { let g = db.function(f.to_u64()); if g.rva + g.size == x.0 + 5 { return true } }
+        calls += 1
+        if calls == LOOK { return false }
+    }
+    false
+}
+priv const LOOK: u64 = 8
+
+/// The unwind data of the entry of the exception table that starts at an address, as its address, or `NONE`.
+priv fn unwind_at(db: Db, t: [u8], n: u64, rva: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; if u32_at(t, 12 * mid) < rva { lo = mid + 1 } else { hi = mid } }
+    if lo == n || u32_at(t, 12 * lo) != rva { return NONE }
+    let u = u32_at(t, 12 * lo + 8)
+    if u & 1 != 0 { db.image.u32(db.exe, (u & ~1u32).wrapping_add(8)) } else { u }
+}
+priv fn table_of(db: Db) -> ([u8], u64) from { db } {
+    let t = db.image.bytes(db.exe, db.image.dirs[EXCEPTIONS].rva)
+    (t, std.num.min(t.len(), db.image.dirs[EXCEPTIONS].size.to_u64()) / 12)
+}
+/// A function whose unwind data has registers saved or a frame made, but no first instructions that do it, starts in the middle of one.
+priv fn mark_parts(db: Db, mut facts: Vec<u8>) {
+    let (t, n) = table_of(db)
+    for i in 0..db.functions() {
+        let f = db.function(i)
+        if f.kind != FUNCTION { continue }
+        let u = unwind_at(db, t, n, f.rva)
+        if u == NONE { continue }
+        let v = db.image.u32(db.exe, u)
+        if (v >> 8) & 255 == 0 && (v >> 16) & 255 != 0 { facts[i] |= INNER }
+    }
+}
+/// A function that catches: with a handler of its own, or with a table of `__except`.
+priv fn mark_resumed(db: Db, mut facts: Vec<u8>) {
+    let (t, n) = table_of(db)
+    for i in 0..db.functions() {
+        let f = db.function(i)
+        if f.kind == CATCH && f.of != NONE { facts[f.of] |= RESUMED }
+        if f.kind == LEAF { continue }
+        let at = unwind_at(db, t, n, f.rva)
+        if at == NONE { continue }
+        let u = unwind(db.image, db.exe, at)
+        if u.0 & CHAINED != 0 || u.0 & 1 == 0 { continue }
+        // Records of 16 bytes: from, to, filter, and where it goes on. All of them inside this function: only then it is such a table.
+        let count = db.image.u32(db.exe, u.1 + 4)
+        if count == 0 || count > 0x1000 { continue }
+        let all = true
+        let goes_on = false
+        for k in 0..count {
+            let e = u.1 + 8 + 16 * k
+            let from = db.image.u32(db.exe, e)
+            let to = db.image.u32(db.exe, e + 4)
+            let target = db.image.u32(db.exe, e + 12)
+            if from < f.rva || to < from || to > f.rva + f.size { all = false; break }
+            if target != 0 { goes_on = true }
+        }
+        if all && goes_on { facts[i] |= RESUMED }
+    }
+}
+
+struct Walk {
+    reader: Reader
+    stack: Vec<u32>
+    seen: Set<u32>
+    /// Cells of RaiseException.
+    raise: Vec<u32>
+    quits: Quits = Quits {}
+    /// Calls of these that do not come back if nobody jumps in between: behind the instruction that sets EDX to 1, or behind what gives the process itself, and the call.
+    /// And where jumps go.
+    fixed: Vec<(u32, u32)> = []
+    goals: Vec<u32> = []
+}
+/// Whether the instruction that was read last writes to RDX, or to the register that `which` stands for.
+priv fn Walk.writes_rdx(w: Walk, sla: sleigh.Sla) -> bool { w.writes(sla, "DX") }
+priv fn Walk.writes(w: Walk, sla: sleigh.Sla, which: str) -> bool {
+    let p = w.reader.pcode()
+    let x: [u8] = which
+    for o in p.ops {
+        if o.outs == 0 { continue }
+        let v = p.vars[o.first]
+        if v.space == sla.unique || v.space == sla.code { continue }
+        // RDX, EDX, DX, DL, DH.
+        let name = sla.register_name(v) ?? ""
+        let n: [u8] = name
+        if n.len() == 3 && (n[0] == 'R' || n[0] == 'E') && std.bytes.eq(n[1..], x) || std.bytes.eq(n, x) || n.len() == 2 && n[0] == x[0] && (n[1] == 'L' || n[1] == 'H') { return true }
+    }
+    false
+}
+/// The cell that `jmp [cell]` at an address goes through, or `NONE`.
+priv fn cell_behind(db: Db, at: u32) -> u32 {
+    if !db.image.is_x86() || !db.image.is_code(at) { return NONE }
+    let b = db.image.bytes(db.exe, at)
+    if b.len() >= 6 && b[0] == 0xff && b[1] == 0x25 { (at + 6).wrapping_add(u32_at(b, 2)) } else { NONE }
+}
+/// Whether a call or jump to `to` goes to one of these imports, straight or through a stub.
+priv fn goes_to(db: Db, v: Vec<u32>, to: u32) -> bool {
+    if v.is_empty() { return false }
+    let c = if db.image.is_code(to) { cell_behind(db, to) } else { to }
+    let k = lower(v, c)
+    k < v.len() && v[k] == c
+}
+
+/// What `Walk.way_out` finds: no way out, a return instruction, or something that cannot be followed.
+const NEVER: u8 = 0
+const RETURNS: u8 = 1
+const OPEN_END: u8 = 2
+
+/// Whether some path through a function may reach a return.
+priv fn Walk.returns(mut w: Walk, sla: sleigh.Sla, db: Db, facts: Vec<u8>, cells: Vec<u32>, pads: Vec<(u32, u32)>, i: u64) -> bool { w.way_out(sla, db, facts, cells, pads, i, false).0 != NEVER }
+/// Where the ways through a function lead, and the address where that is seen. `all`: a return counts more than what cannot be followed, so all ways are
+/// looked at, also those through tables. Otherwise the first way out is the answer.
+fn Walk.way_out(mut w: Walk, sla: sleigh.Sla, db: Db, facts: Vec<u8>, cells: Vec<u32>, pads: Vec<(u32, u32)>, i: u64, all: bool) -> (u8, u32) {
+    let open: (u8, u32) = (NEVER, 0)
+    let f = db.function(i)
+    w.stack.clear()
+    w.seen.clear()
+    w.fixed.clear()
+    w.goals.clear()
+    w.stack.push(f.rva)
+    let p = first_pad(pads, i.to_u32())
+    while p < pads.len() && pads[p].0 == i.to_u32() { w.stack.push(pads[p].1); p += 1 }
+    // The end is known to the byte, and the compiler lets nothing run over it: a call in front of it does not come back, whoever it calls.
+    let exact = db.image.format is .Elf && f.kind == FUNCTION
+    while w.stack.len() > 0 {
+        let at = w.stack[w.stack.len() - 1]
+        w.stack.truncate(w.stack.len() - 1)
+        // Behind the instruction from which on EDX is 1, or 0.
+        let one: u32 = 0
+        // Behind the call that has put the process itself into RAX, as long as it is there; and from where on RCX has it, or -1, which says the same. Or 0.
+        let given: u32 = 0
+        let own: u32 = 0
+        loop {
+            // Off the end, or into the code of another one.
+            if (at < f.rva || at - f.rva >= f.size) && db.at(at) != i.to_u32() { if !all { return (OPEN_END, at) }; open = (OPEN_END, at); break }
+            if !w.seen.insert(at) { break }
+            let b = db.image.bytes(db.exe, at)
+            // RET as the last byte of the section.
+            if b.len() == 1 && b[0] == 0xc3 && db.image.is_x86() { return (RETURNS, at) }
+            if b.len() < 2 { if !all { return (OPEN_END, at) }; open = (OPEN_END, at); break }
+            if !db.image.is_x86() { if is_trap(b) { break } }
+            // INT 0x29 ends the process, UD2 and HLT stop it.
+            else if b[0] == 0xcd && b[1] == 0x29 || b[0] == 0x0f && b[1] == 0x0b || b[0] == 0xf4 { break }
+            if b[0] == 0xcc && db.image.is_x86() {
+                // Behind a breakpoint that somebody wrote the code goes on; behind one that nobody should reach there is another or nothing.
+                if b[1] == 0xcc || at + 1 == f.rva + f.size || db.at(at + 1) != i.to_u32() { break }
+                at += 1
+                continue
+            }
+            // `glance` leaves no p-code, and `writes_rdx` looks at that.
+            if !(if db.image.unit() == 4 { w.reader.word(db.image, u32_at(b, 0), at) } else if one != 0 || given != 0 || own != 0 { w.reader.step(sla, db.image, b, 0, at) } else { w.reader.glance(sla, db.image, b, 0, at) }) || w.reader.len == 0 { if !all { return (OPEN_END, at) }; open = (OPEN_END, at); break }
+            let dead = false
+            let jumped = false
+            let called = w.reader.indirect_call
+            for x in w.reader.found {
+                if x.kind != CALL && x.kind != JUMP { continue }
+                if x.kind == CALL { called = true }
+                if x.kind == JUMP && !w.reader.indirect_jump {
+                    jumped = true
+                    if db.at(x.to) == i.to_u32() { w.stack.push(x.to); w.goals.push(x.to); continue }
+                }
+                let raised = one != 0 && lower(w.raise, x.to) < w.raise.len() && w.raise[lower(w.raise, x.to)] == x.to
+                if raised { w.fixed.push((one, at)) }
+                if !raised && own != 0 && goes_to(db, w.quits.ends, x.to) { raised = true; w.fixed.push((own, at)) }
+                let gone = if raised { true } else if db.image.is_code(x.to) { let g = db.at(x.to); g != NONE && facts[g] & DEAD != 0 && db.function(g.to_u64()).rva == x.to } else { lower(cells, x.to) < cells.len() && cells[lower(cells, x.to)] == x.to }
+                if x.kind == JUMP { if !gone { if !all { return (OPEN_END, at) }; open = (OPEN_END, at) }; jumped = true } else { if gone { dead = true } }
+            }
+            if dead || exact && called && !jumped && !w.reader.ends && at + w.reader.len == f.rva + f.size { break }
+            if w.reader.ends {
+                if !jumped {
+                    if !w.reader.indirect_jump { return (RETURNS, at) }
+                    if !all || !w.push_table(db, at) { if !all { return (OPEN_END, at) }; open = (OPEN_END, at) }
+                }
+                break
+            }
+            if w.raise.len() > 0 {
+                // MOV EDX, 1.
+                if b.len() >= 5 && b[0] == 0xba && u32_at(b, 1) == 1 { one = at + 5 }
+                else if one != 0 { let calls = false; for x in w.reader.found { if x.kind == CALL { calls = true } }; if calls || w.reader.indirect_call || w.writes_rdx(sla) { one = 0 } }
+            }
+            if w.quits.ends.len() > 0 {
+                let calls = w.reader.indirect_call
+                let gives = false
+                for x in w.reader.found { if x.kind == CALL { calls = true; if goes_to(db, w.quits.own, x.to) { gives = true } } }
+                if calls { own = 0; given = if gives { at + w.reader.len } else { 0 } }
+                // MOV RCX, RAX, both ways to write it.
+                else if given != 0 && b.len() >= 3 && b[0] == 0x48 && (b[1] == 0x8b && b[2] == 0xc8 || b[1] == 0x89 && b[2] == 0xc1) { own = given }
+                // MOV RCX, -1; OR RCX, -1.
+                else if b.len() >= 7 && b[0] == 0x48 && (b[1] == 0xc7 && b[2] == 0xc1 && u32_at(b, 3) == 0xffff_ffff || b[1] == 0x83 && b[2] == 0xc9 && b[3] == 0xff) { own = at + w.reader.len }
+                else { if own != 0 && w.writes(sla, "CX") { own = 0 }; if given != 0 && w.writes(sla, "AX") { given = 0 } }
+            }
+            at += w.reader.len
+        }
+    }
+    // Somebody comes in between with something else in the register.
+    for x in w.fixed { for g in w.goals { if g >= x.0 && g <= x.1 { return (OPEN_END, x.1) } } }
+    open
+}
+/// The places that the jump at `at` can go to through its table. False if there is no table.
+fn Walk.push_table(mut w: Walk, db: Db, at: u32) -> bool {
+    let lo: u64 = 0
+    let hi = db.switches()
+    while lo < hi { let mid = (lo + hi) / 2; if db.switch_at(mid).site < at { lo = mid + 1 } else { hi = mid } }
+    if lo == db.switches() { return false }
+    let t = db.switch_at(lo)
+    if t.site != at { return false }
+    let b = db.image.bytes(db.exe, t.at)
+    for k in 0..t.count { let to = t.goal(b, k); if to == NONE { return false }; w.stack.push(to); w.goals.push(to) }
+    true
+}
+
+/// Whether a small function reads the limit of the stack, `gs:[0x10]`.
+priv fn has_probe_bytes(db: Db, i: u64) -> bool {
+    let f = db.function(i)
+    let b = db.image.bytes(db.exe, f.rva)
+    let n = std.num.min(f.size.to_u64(), b.len())
+    let k: u64 = 0
+    while k + 9 <= n { if b[k] == 0x65 && b[k + 4] == 0x25 && u32_at(b, k + 5) == 0x10 { return true }; k += 1 }
+    false
+}
+/// Whether a function changes no register but R10, R11 and flags, leaves the stack pointer where it was, and calls nothing.
+priv fn is_probe(mut r: Reader, sla: sleigh.Sla, db: Db, i: u64) -> bool {
+    let f = db.function(i)
+    let b = db.image.bytes(db.exe, f.rva)
+    let at: u64 = 0
+    let stack: i64 = 0
+    let returned = false
+    let saved: u64 = 0
+    while at < f.size.to_u64() {
+        if !r.step(sla, db.image, b, at, f.rva + at.to_u32()) || r.indirect_call || r.indirect_jump { return false }
+        for x in r.found { if x.kind == CALL || (x.kind == JUMP && (x.to < f.rva || x.to - f.rva >= f.size)) { return false } }
+        let p = r.pcode()
+        for o in p.ops {
+            if o.outs == 0 { continue }
+            let v = p.vars[o.first]
+            if v.space == sla.unique { continue }
+            if v.space == sla.code { return false }
+            let name = sla.register_name(v) ?? ""
+            match name {
+                "RSP" => {
+                    let a = p.vars[o.first + 1]
+                    let c = if o.ins == 2 { p.vars[o.first + 2] } else { a }
+                    if a != v || c.space != 0 { return false }
+                    if o.code == 19 { stack = stack.wrapping_add(c.offset.to_i64()) } else { if o.code == 20 { stack = stack.wrapping_sub(c.offset.to_i64()) } else { return false } }
+                }
+                "R10" | "R11" | "R10D" | "R11D" | "R10W" | "R11W" | "R10B" | "R11B" | "RIP" | "CF" | "PF" | "AF" | "ZF" | "SF" | "OF" => saved += 1,
+                _ => return false,
+            }
+        }
+        at += r.len.to_u64()
+        // RET took the address that its call put there.
+        if r.ends && r.found.len() == 0 { if stack != 8 { return false }; returned = true }
+    }
+    returned && saved > 0
+}

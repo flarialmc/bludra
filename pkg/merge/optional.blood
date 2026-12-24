@@ -1,0 +1,264 @@
+namespace merge
+
+// Merges that make the C shorter and are given up when the variables overlap. Ported from merge.cc.
+
+/// Whether a varnode can be merged at all. `mergeTestBasic`.
+@inline
+fn can_merge(fd: ir.Fd, vn: u32) -> bool {
+    if vn == NONE { return false }
+    let v = fd.vars[vn]
+    v.has_cover() && !v.is_implied() && !v.is_proto_partial() && !v.is_spacebase()
+}
+/// Further tests for the input and output of one op. `mergeTestAdjacent`.
+priv fn may_join_neighbour(mut fd: ir.Fd, out: u32, input: u32) -> bool fails { ir.Lowlevel } {
+    if !may_merge(mut fd, out, input)? { return false }
+    if fd.high_is(input, ir.vf.NAMELOCK) && fd.high_is(out, ir.vf.NAMELOCK) { return false }
+    let _ = fd.high_is_type_lock(out)
+    let _ = fd.high_is_type_lock(input)
+    if fd.highs[out].ty != fd.highs[input].ty { return false }
+    // Inputs that no parameter explains are kept apart, unless only side effects read them.
+    for h in [out, input] { if fd.high_is(h, ir.vf.INPUT) { let v = fd.vars[fd.high_input(h)?]; if v.is_illegal_input() && !v.is_indirect_only() { return false } } }
+    for h in [input, out] { let s = fd.high_symbol(h)?; if s != NONE && (fd.syms.symbol(fd.base, s).show & symbols.show.ISOLATE) != 0 { return false } }
+    fd.highs[out].piece == NONE || fd.highs[input].piece == NONE
+}
+/// Further tests for variables that have nothing to do with each other. `mergeTestSpeculative`.
+priv fn may_share(mut fd: ir.Fd, out: u32, input: u32) -> bool fails { ir.Lowlevel } {
+    let apart = ir.vf.PERSIST | ir.vf.INPUT | ir.vf.ADDRTIED
+    may_join_neighbour(mut fd, out, input)? && !fd.high_is(out, apart) && !fd.high_is(input, apart)
+}
+
+/// Merge what goes into and out of each op with this opcode. `mergeOpcode`.
+fn Work.merge_opcode(mut w: Work, mut fd: ir.Fd, code: u8) fails { ir.Lowlevel } {
+    if w.ready {
+        w.copies.clear()
+        for op in w.quick.real { if fd.ops[op].code == code && can_merge(fd, fd.ops[op].out) { w.copies.push(op_at(fd, op)) } }
+        if w.copies.len() > 1 { sort_ops(mut w.copies) }
+        for i in 0..w.copies.len() { w.merge_inputs(mut fd, w.copies[i].op)? }
+        return
+    }
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let op = fd.begin_op(fd.blocks[fd.flow].parts[i])
+        while op != NONE {
+            if fd.ops[op].code == code && can_merge(fd, fd.ops[op].out) { w.merge_inputs(mut fd, op)? }
+            op = fd.next_in_block(op)
+        }
+    }
+}
+priv fn Work.merge_inputs(mut w: Work, mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    for j in 0..fd.num_input(op) {
+        let vn = fd.input(op, j)
+        if w.keeps_places && w.must_be_apart(mut fd, fd.high(out), fd.high(vn), NONE) { continue }
+        if can_merge(fd, vn) && may_merge(mut fd, fd.high(out), fd.high(vn))? { let _ = w.merge(mut fd, fd.high(out), fd.high(vn), false)? }
+    }
+}
+
+/// Merge the inputs of ops with the output where both have the same type. `mergeAdjacent`.
+fn Work.merge_adjacent(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    if w.ready {
+        let q = std.mem.take(mut w.quick)
+        q.refresh(mut fd, mut w.order)
+        // The inputs and outputs of the others are one variable already. The families have to be in their place for this.
+        let real = std.mem.take(mut q.real)
+        w.quick = move q
+        for op in real { w.merge_neighbours(mut fd, env, op)? }
+        w.quick.real = move real
+        return
+    }
+    let op = fd.begin_op_alive()
+    while op != NONE { let at = op; op = fd.next_in_state(op); w.merge_neighbours(mut fd, env, at)? }
+}
+priv fn Work.merge_neighbours(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: u32) fails { ir.Lowlevel } {
+    let out = fd.ops[at].out
+    if fd.ops[at].is_call() || !can_merge(fd, out) { return }
+    let h = fd.high(out)
+    let ty = expr.out_type(mut fd, env, at)
+    for i in 0..fd.num_input(at) {
+        if expr.in_type(mut fd, env, at, i) != ty { continue }
+        let vn = fd.input(at, i)
+        // Joining a family leaves the family's variable, not this one.
+        h = fd.high(out)
+        if !can_merge(fd, vn) || fd.vars[vn].size != fd.vars[out].size || fd.vars[vn].is_free() { continue }
+        let g = fd.high(vn)
+        // One variable already, and the tests would find nothing left to work out.
+        if g == h && !w.plain && (fd.highs[h].highflags & (ir.hf.FLAGSDIRTY | ir.hf.TYPEDIRTY | ir.hf.SYMBOLDIRTY)) == 0 { continue }
+        if w.keeps_places && w.must_be_apart(mut fd, h, g, NONE) { continue }
+        if may_join_neighbour(mut fd, h, g)? && !w.overlap(mut fd, g, h)? { let _ = w.merge(mut fd, h, g, true)? }
+    }
+}
+
+/// Merge variables of the same type. `mergeByDatatype`, for all varnodes.
+fn Work.merge_by_type(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let list = std.mem.take(mut w.list)
+    list.clear()
+    if w.ready { w.quick.with_families(fd, mut w.order) } else { fd.loc_order(mut w.order) }
+    for vn in w.order {
+        if fd.vars[vn].is_free() || !can_merge(fd, vn) { continue }
+        let h = fd.high(vn)
+        if fd.high_is_mark(h) { continue }
+        fd.high_set_mark(h)
+        list.push(h)
+    }
+    for h in list { fd.high_clear_mark(h) }
+    // Variables by type, types in the order of their first variable: a chain through the list for each type.
+    w.kinds.clear()
+    w.chains.clear()
+    w.after.clear()
+    while w.by_type.len() < fd.types.len().to_u64() { w.by_type.push(NONE) }
+    for i in 0..list.len().to_u32() {
+        let _ = fd.high_is_type_lock(list[i])
+        let ty = fd.highs[list[i]].ty
+        w.after.push(NONE)
+        let k = w.by_type[ty]
+        if k == NONE { w.by_type[ty] = w.kinds.len().to_u32(); w.kinds.push(ty); w.chains.push((i, i)) } else { w.after[w.chains[k].1] = i; w.chains[k] = (w.chains[k].0, i) }
+    }
+    for ty in w.kinds { w.by_type[ty] = NONE }
+    for k in 0..w.chains.len() {
+        w.highs.clear()
+        let i = w.chains[k].0
+        // A family has a fixed address, so it is never merged for its type. But it counts for which type comes first, and that matters: a piece
+        // that grows makes those longer that overlap it, whatever their type.
+        while i != NONE { if !w.ready || w.quick.family(list[i]) == NONE { w.highs.push(list[i]) }; i = w.after[i] }
+        w.merge_linear(mut fd)?
+    }
+    w.list = move list
+}
+/// Merge each variable of `highs`, all of one type, with the first one before it that it does not overlap. `mergeLinear`.
+priv fn Work.merge_linear(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let list = std.mem.take(mut w.highs)
+    if list.len() > 1 {
+        for h in list { let _ = w.update_high(mut fd, h) }
+        w.places.clear()
+        for h in list { w.places.push(place_of_high(fd, h)) }
+        proto.sort_exact(mut w.places, { a, b => comes_before(a, b) })
+        if w.ready && w.quick.families.len() > 0 && has_ties(w.places) { w.sort_with_families(mut fd, fd.highs[list[0]].ty) }
+        for i in 0..list.len() { list[i] = w.places[i].high }
+        // The ones that are kept move to the front of `list`. `more` has the positions of those that others may be merged with.
+        w.more.clear()
+        let n: u64 = 0
+        for i in 0..list.len() {
+            let h = list[i]
+            if n == 0 || !w.merge_with_one(mut fd, list, n, h)? {
+                if w.plain || kind_of(fd, h) != APART { w.more.push(n.to_u32()) }
+                list[n] = h
+                n += 1
+            }
+        }
+    }
+    w.highs = move list
+}
+/// Whether two neighbours compare equal. Then where they go depends on everything that is sorted with them.
+priv fn has_ties(list: Vec<HighPlace>) -> bool { for i in 1..list.len() { if !comes_before(list[i - 1], list[i]) { return true } }; false }
+/// Sort `places` again as the original would, with the families that have this type as well, and leave those out afterwards.
+priv fn Work.sort_with_families(mut w: Work, mut fd: ir.Fd, ty: u32) {
+    w.places.clear()
+    fd.loc_order(mut w.order)
+    w.more.clear()
+    for vn in w.order {
+        if fd.vars[vn].is_free() || !can_merge(fd, vn) { continue }
+        let h = fd.high(vn)
+        let _ = fd.high_is_type_lock(h)
+        if fd.highs[h].ty != ty || fd.high_is_mark(h) { continue }
+        fd.high_set_mark(h)
+        w.more.push(h)
+    }
+    for h in w.more { fd.high_clear_mark(h) }
+    for i in 0..w.more.len() { let h = w.more[i]; let _ = w.update_high(mut fd, h); w.places.push(place_of_high(fd, h)) }
+    proto.sort_exact(mut w.places, { a, b => comes_before(a, b) })
+    let families = w.quick.family_of.view_of()
+    w.places.retain { x => x.high.to_u64() >= families.len() || families[x.high] == NONE }
+}
+/// Merge `h` with the first of the `n` variables at the start of `list` that it can be merged with.
+priv fn Work.merge_with_one(mut w: Work, mut fd: ir.Fd, list: Vec<u32>, n: u64, h: u32) -> bool fails { ir.Lowlevel } {
+    w.recall(fd, h)
+    let j: u64 = 0
+    // Every question may work something out about `h`, until there is nothing left to work out. From then on, those that are kept
+    // apart in any case can be passed over.
+    while j < n && (w.plain || (kind_of(fd, h) & DIRTY) != 0) {
+        if may_share(mut fd, list[j], h)? && !w.overlap_known(mut fd, list[j], h)? { w.take_in(mut fd, list[j], h)?; return true }
+        j += 1
+    }
+    if j == n { return false }
+    let mine = kind_of(fd, h)
+    let k: u64 = 0
+    let hi = w.more.len()
+    while k < hi { let mid = (k + hi) / 2; if w.more[mid].to_u64() < j { k = mid + 1 } else { hi = mid } }
+    while k < w.more.len() {
+        let a = list[w.more[k]]
+        k += 1
+        let kind = kind_of(fd, a) | mine
+        if (kind & DIRTY) == 0 && (kind & APART) != 0 { continue }
+        if kind != 0 && !may_share(mut fd, a, h)? { continue }
+        if !w.overlap_known(mut fd, a, h)? { w.take_in(mut fd, a, h)?; return true }
+    }
+    false
+}
+priv fn Work.take_in(mut w: Work, mut fd: ir.Fd, a: u32, h: u32) fails { ir.Lowlevel } {
+    w.join(mut fd, a, h, true, true)?
+    w.update_cover(mut fd, a)
+}
+priv const APART: u32 = 1
+priv const LOOK: u32 = 2
+priv const DIRTY: u32 = 4
+/// What `may_share` would say of a variable: 0 yes with another such one of its type; `APART` no with any; `LOOK` it depends. With
+/// `DIRTY`, asking changes something, because a value has to be worked out first.
+@inline
+priv fn kind_of(fd: ir.Fd, h: u32) -> u32 {
+    let x = fd.highs[h]
+    let dirty = if (x.highflags & (ir.hf.FLAGSDIRTY | ir.hf.TYPEDIRTY | ir.hf.SYMBOLDIRTY)) != 0 { DIRTY } else { 0 }
+    if (x.flags & (ir.vf.PERSIST | ir.vf.INPUT | ir.vf.ADDRTIED)) != 0 { return dirty | APART }
+    if (x.flags & (ir.vf.INDIRECT_CREATION | ir.vf.PROTO_PARTIAL | ir.vf.TYPELOCK | ir.vf.NAMELOCK)) != 0 || x.symbol != NONE || x.piece != NONE { dirty | LOOK } else { dirty }
+}
+/// What `compareHighByBlock` looks at: the first block of the cover, the address of the first member, and that of the op that writes it.
+@derive(Copy)
+struct HighPlace { high: u32, block: i32, written: bool, at: ir.Addr, pc: ir.Addr }
+priv fn place_of_high(fd: ir.Fd, h: u32) -> HighPlace {
+    let c = cover_of(fd, h)
+    let v = fd.vars[fd.highs[h].vars[0]]
+    HighPlace { high: h, block: if c.len() == 0 { 1000000 } else { c[0].block }, written: v.def != NONE, at: v.at(fd), pc: if v.def == NONE { ir.Addr {} } else { fd.op_addr(v.def) } }
+}
+/// `compareHighByBlock`. Ties are possible.
+priv fn comes_before(a: HighPlace, b: HighPlace) -> bool {
+    if a.block != b.block { return a.block < b.block }
+    if a.at != b.at { return a.at.lt(b.at) }
+    if !a.written { return b.written }
+    b.written && a.pc.lt(b.pc)
+}
+
+/// Merge the varnodes of each symbol of the function that is stored in several places. `mergeMultiEntry`.
+fn Work.merge_multi_entry(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let n = fd.syms.multi(fd.base, fd.syms.local_scope()).len()
+    for i in 0..n { let s = fd.syms.multi(fd.base, fd.syms.local_scope())[i]; w.merge_entries(mut fd, s)? }
+}
+priv fn Work.merge_entries(mut w: Work, mut fd: ir.Fd, s: u32) fails { ir.Lowlevel } {
+    let merged = false
+    let skipped = false
+    let clash = false
+    w.more.clear()
+    let size = fd.types.at(fd.syms.symbol(fd.base, s).ty).size
+    let e = fd.syms.symbol(fd.base, s).first
+    while e != NONE {
+        if fd.syms.entry(fd.base, e).size == size {
+            let had = w.more.len()
+            expr.linked_varnodes(mut fd, mut w.hash, e, mut w.more)
+            if w.more.len() == had { skipped = true }
+        }
+        e = fd.syms.next_entry_of(fd.base, e)
+    }
+    if w.more.len() == 0 { return }
+    let h = fd.high(w.more[0])
+    let _ = w.update_high(mut fd, h)
+    for i in 0..w.more.len() {
+        let x = fd.high(w.more[i])
+        h = fd.high(w.more[0])
+        if x == h { continue }
+        let _ = w.update_high(mut fd, x)
+        if may_merge(mut fd, h, x)? && w.merge(mut fd, h, x, false)? { merged = true; continue }
+        fd.syms.set_merge_problems(fd.base, s)
+        fd.highs[x].highflags |= ir.hf.UNMERGED
+        clash = true
+    }
+    if !skipped && !clash { return }
+    let name = fd.syms.name(fd.base, s).to_owned()
+    fd.warning_header("Unable to${if merged { " fully" } else { "" }} merge symbol: $name${if skipped { " -- Some instance varnodes not found." } else { "" }}${if clash { " -- Some merges are forbidden" } else { "" }}")
+}

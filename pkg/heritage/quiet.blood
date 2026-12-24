@@ -1,0 +1,568 @@
+namespace heritage
+
+// `Better.quiet_calls`: not noting at each call that it may change a variable of the frame, but only where something reads the variable afterwards.
+//
+// Whoever has its address may read or write a variable on the stack at every call and every STORE through an unknown pointer. The original says so with an
+// INDIRECT for each of them and each variable, and carries the value through, whether anybody reads it or not: a function with 600 variables and
+// 350 calls got 230,000. `find_live` leaves out such INDIRECTs for registers. For the frame three things depend on them, which are done here instead:
+//
+//   - A write that only a called function reads stays because the INDIRECT reads it. Here it is kept by itself (`force_seen`).
+//   - A later pass finds more reads of a variable, when a LOAD turns out to be one. Then the INDIRECTs between are needed (`regard`).
+//   - A value that was read before a call may not be read again after it: merging sees that by the INDIRECT. So those come back when all passes
+//     are over (`put_back`).
+//
+// `Fd.heritage.quiet` has the ranges, and `left_out` for each the ops at which its INDIRECT was left out. Others are missing because a rule took them away.
+
+/// Whether a place may still change behind the function's back.
+@inline
+priv fn is_shared(fl: u32) -> bool { (fl & (ir.vf.ADDRTIED | ir.vf.NOLOCALALIAS)) == ir.vf.ADDRTIED }
+/// Whether a STORE can reach a place, by what is known about its pointer.
+priv fn reaches(fd: ir.Fd, op: u32, at: ir.Addr, size: u32) -> bool {
+    if !may_reach(fd, op, at.space) { return false }
+    for g in fd.heritage.store_guards { if g.op == op { return g.space == at.space && (wraps(fd, at, size) || (at.offset <= g.max && at.offset + (size - 1).to_u64() >= g.min)) } }
+    true
+}
+/// Where the range is in `quiet`, or how many there are.
+priv fn quiet_at(fd: ir.Fd, at: ir.Addr, size: u32) -> u64 {
+    for i in 0..fd.heritage.quiet.len() { let q = fd.heritage.quiet[i]; if q.at == at && q.size == size { return i } }
+    fd.heritage.quiet.len()
+}
+/// Everything is made for this range now, in one piece.
+fn Work.unquiet(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) {
+    let i: u64 = 0
+    // One that goes on at the start of the space: none of them is sure then. None of `quiet` does that itself.
+    let over = wraps(fd, at, size)
+    let end = if over { at.offset } else { at.offset + (size - 1).to_u64() }
+    while i < fd.heritage.quiet.len() {
+        let q = fd.heritage.quiet[i]
+        if q.at.space == at.space && (over || (q.at.offset <= end && q.at.offset + (q.size - 1).to_u64() >= at.offset)) { let last = fd.heritage.quiet.len() - 1; fd.heritage.quiet[i] = fd.heritage.quiet[last]; fd.heritage.quiet.truncate(last) } else { i += 1 }
+    }
+}
+
+/// INDIRECTs from `first` in `left_out` on were left out for a range.
+fn Work.note_quiet(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32, first: u64) {
+    // A guarded LOAD may read it even if nothing was left out.
+    if !w.shared || (fd.heritage.left_out.len() == first && fd.heritage.load_guards.len() == 0) { return }
+    fd.heritage.quiet.push(ir.Quiet { at, size, first: first.to_u32(), last: fd.heritage.left_out.len().to_u32() })
+    w.hushed.push((at, size))
+}
+/// `find_live` for a range on the stack that is new. False if everything has to be made.
+fn Work.find_quiet(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32, fl: u32) -> bool {
+    if wraps(fd, at, size) || (fl & ir.vf.PERSIST) != 0 || w.removed.len() > 0 || w.astray || w.others.len() > 0 || w.messy == at.space || !w.all_reached { return false }
+    if (fl & ir.vf.ADDRTIED) != 0 && !is_shared(fl) && fd.heritage.load_guards.len() > 0 { return false }
+    for e in w.effects { if !(e.output is .No) { return false } }
+    for c in fd.calls { if c.stack_output_lock { return false } }
+    w.meet(mut fd, at)
+    w.lives.clear()
+    for e in w.events { if e.slot == WRITE && fd.ops[e.op].is_marker() { return false }; w.lives.push((e.key, e.op)) }
+    // Locked operations read what they change.
+    if w.atomics {
+        let op = fd.begin_op_code(ir.opc.CALLOTHER)
+        while op != ir.NONE {
+            if !fd.ops[op].is_dead() && fd.is_atomic_op(op) && fd.ops[op].uses_spacebase_ptr() { let k = w.key_of(fd, op); if k != NOWHERE { w.lives.push((k, op)) } }
+            op = fd.next_op_code(op)
+        }
+        sort_keyed(mut w.lives, mut w.other)
+    }
+    if !w.live_ways(fd, at) { return false }
+    w.shared = is_shared(fl)
+    true
+}
+/// Note that an op got no INDIRECT for the range being worked on.
+@inline
+fn leave_out(mut fd: ir.Fd, op: u32, kind: u8) { fd.heritage.left_out.push(op); fd.heritage.left_kinds.push(kind) }
+/// An op that changes the place, or may do so: a call, one that leaves nothing of what was there, a STORE.
+const MAYBE: u8 = 0
+const SURELY: u8 = 1
+const STORES: u8 = 2
+/// The op at `left_out[i]`, or `NONE` if it does nothing to this place any more.
+@inline
+priv fn Work.still(w: Work, fd: ir.Fd, i: u32, at: ir.Addr, size: u32) -> u32 {
+    let op = fd.heritage.left_out[i]
+    if op == ir.NONE || fd.ops[op].is_dead() || w.key_of(fd, op) == NOWHERE || (fd.heritage.left_kinds[i] == STORES && (fd.ops[op].code != ir.opc.STORE || !reaches(fd, op, at, size))) { ir.NONE } else { op }
+}
+/// New reads of a range that something was left out of: make now what they need.
+fn Work.regard(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    let k = quiet_at(fd, at, size)
+    if k == fd.heritage.quiet.len() { return }
+    let fl = w.known_flags(mut fd, at, size)?
+    if !is_shared(fl) { return }
+    let q = fd.heritage.quiet[k]
+    w.meet(mut fd, at)
+    w.lives.clear()
+    for e in w.events { w.lives.push((e.key, e.op)) }
+    for i in q.first..q.last { if fd.heritage.left_kinds[i] == SURELY { let op = w.still(fd, i, at, size); if op != ir.NONE { w.lives.push((w.key_of(fd, op) | 1, op)) } } }
+    sort_keyed(mut w.lives, mut w.other)
+    w.stamp = fd.renumbered
+    let known = w.spread_back(fd)
+    let m = w.shape(mut fd, at, size)?
+    for stores in [false, true] {
+        for i in q.first..q.last {
+            let kind = fd.heritage.left_kinds[i]
+            if (kind == STORES) != stores { continue }
+            let op = w.still(fd, i, at, size)
+            if op == ir.NONE { continue }
+            w.renew(fd)
+            if known && !w.live_after(fd, op) { continue }
+            fd.heritage.left_out[i] = ir.NONE
+            w.loosen(fd, op)
+            w.carried.push(ir.Carry { by: op, instruction: fd.instruction(fd.op_addr(op)), extra: if stores { ir.of.INDIRECT_STORE } else { 0 }, made: kind == SURELY })
+        }
+        w.carry_all(mut fd, m, !stores)
+    }
+    w.pruning = known
+}
+
+// ---- Writes that only somebody else reads
+
+/// `rule_storevarnode` keeps every variable that it makes. Take that back here: `force_seen` says which are needed.
+fn Work.take_converted(mut w: Work, mut fd: ir.Fd) {
+    w.converted.clear()
+    for vn in w.found {
+        let v = fd.vars[vn]
+        if !v.is_addr_force() || !v.is_written() || fd.space_kind(v.space) != ir.sk.SPACEBASE || !fd.is_stack_store(vn) || fd.ops[v.def].code != ir.opc.COPY { continue }
+        fd.clear_addr_force(vn)
+        w.converted.push(vn)
+    }
+}
+/// Keep what a called function or a guarded LOAD may read.
+fn Work.force_all_seen(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    for vn in w.converted {
+        let v = fd.vars[vn]
+        if !v.is_live() || !v.is_written() { continue }
+        let i = fd.heritage.find(fd, v.at(fd))
+        if i == ir.NONE { continue }
+        let c = fd.heritage.covered[i]
+        let size = c.size.to_u32()
+        if quiet_at(fd, c.at, size) == fd.heritage.quiet.len() { continue }
+        let new = true
+        for x in w.hushed { if x.0 == c.at && x.1 == size { new = false; break } }
+        if new { w.hushed.push((c.at, size)) }
+    }
+    w.converted.clear()
+    for i in 0..w.hushed.len() { let x = w.hushed[i]; let k = quiet_at(fd, x.0, x.1); if k < fd.heritage.quiet.len() { let q = fd.heritage.quiet[k]; w.force_seen(mut fd, q)? } }
+    w.hushed.clear()
+}
+priv fn Work.force_seen(mut w: Work, mut fd: ir.Fd, q: ir.Quiet) fails { ir.Lowlevel } {
+    let (at, size) = (q.at, q.size)
+    if !is_shared(w.known_flags(mut fd, at, size)?) { return }
+    w.lives.clear()
+    w.pieces.clear()
+    let stop = fd.addr_add(at, size.to_i64())
+    let end = if stop.offset < at.offset { ir.NONE } else { fd.begin_loc_addr(stop) }
+    let it = fd.begin_loc_addr(at)
+    while it != end && it != ir.NONE {
+        let vn = it
+        it = fd.next_loc(it)
+        let v = fd.vars[vn]
+        if !v.is_written() { continue }
+        let code = fd.ops[v.def].code
+        // Rules and passes take these apart, and nobody would hand the mark on. So the writes that they join are kept.
+        if code == ir.opc.MULTIEQUAL { continue }
+        // A read of a part of the variable has the place of that part, but writes nothing there.
+        if code == ir.opc.SUBPIECE && v.size < size { let whole = fd.vars[fd.input(v.def, 0)]; if whole.size == size && whole.is_at(fd, at) { continue } }
+        let k = w.key_of(fd, v.def)
+        if k == NOWHERE { continue }
+        if code == ir.opc.INDIRECT {
+            // One by a call is kept as it is. One by a STORE goes when that turns out not to come here, and what it read shows then.
+            if !fd.ops[v.def].is_indirect_store() { if v.size == size { w.lives.push((k | 1, v.def)) }; continue }
+        } else if v.size == size { w.lives.push((k | 1, v.def)) }
+        if !v.is_addr_force() { w.pieces.push(vn) }
+    }
+    if w.pieces.len() == 0 { return }
+    for i in q.first..q.last {
+        let kind = fd.heritage.left_kinds[i]
+        if kind == STORES { continue }
+        let op = w.still(fd, i, at, size)
+        if op != ir.NONE { let k = w.key_of(fd, op); w.lives.push((if kind == SURELY { k | 1 } else { k }, op)) }
+    }
+    let last = at.offset + (size - 1).to_u64()
+    for g in fd.heritage.load_guards {
+        if g.space != at.space || at.offset > g.max || last < g.min || fd.ops[g.op].is_dead() || fd.ops[g.op].code != ir.opc.LOAD { continue }
+        let k = w.key_of(fd, g.op)
+        if k != NOWHERE { w.lives.push((k, g.op)) }
+    }
+    sort_keyed(mut w.lives, mut w.other)
+    let known = w.spread_back(fd)
+    for i in 0..w.pieces.len() { let vn = w.pieces[i]; if !known || w.live_after(fd, fd.vars[vn].def) { fd.set_addr_force(vn) } }
+}
+
+// ---- When all passes are over
+
+/// What the sweep in `restore` meets, in order: an op at which an INDIRECT was left out, one that reads the range, one that writes it. For the others see
+/// `company`.
+priv const ASKS: u32 = 0
+priv const READS: u32 = 1
+priv const WRITES: u32 = 2
+priv const LASTS: u32 = 4
+priv const EARLY: u32 = 8
+priv const ALWAYS: u32 = 16
+/// The function has put a value there, and not only a called one. The original drops INDIRECTs that no such value comes to; here those stay behind which
+/// somebody reads the value from before.
+priv const DIRECT: u32 = 32
+/// What was there before goes on, as far as that is concerned.
+priv const THROUGH: u32 = 64
+
+/// Make the INDIRECTs for the calls and STOREs that a value of the range could be moved past: where a way leads to a read of the variable, or where
+/// another value is there that the variable could become one with. Merging sees by them that the value is still needed at the call, and may be another one behind it.
+pub fn put_back(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if fd.heritage.quiet.len() == 0 { return 0 }
+    w.clear()
+    w.data_space = env.arch.machine.data
+    w.build_tree(mut fd)
+    w.find_barriers(fd)
+    fill(mut w.past, w.walk.len(), 0u8)
+    fill(mut w.ahead, w.walk.len(), 0u8)
+    fill(mut w.fed, w.walk.len(), 0u8)
+    let before = fd.num_ops()
+    w.linking = false
+    for i in 0..fd.heritage.quiet.len() { if fd.renumbered != w.stamp { w.find_barriers(fd) }; let q = fd.heritage.quiet[i]; fd.look()?; w.restore(mut fd, q)? }
+    w.tighten(mut fd)
+    w.active.clear()
+    if w.linking {
+        // What they read is linked like every read that comes late, and `regard` makes what is missing on the way there. It is no surprise.
+        let gone: Vec<i32> = []
+        for i in 0..fd.heritage.info.len() { gone.push(fd.heritage.info[i].dead_removed); fd.heritage.info[i].dead_removed = 0 }
+        let n = try w.one_pass(mut fd, env)
+        for i in 0..gone.len() { fd.heritage.info[i].dead_removed = gone[i] }
+        let _ = n?
+        if !w.all_reached { fill_empty(mut fd, before)? }
+        w.join_equal(mut fd, before)?
+    }
+    fd.heritage.forget_quiet()
+    0
+}
+/// Linking does not come to blocks that the entry does not lead to, and leaves the inputs of MULTIEQUALs empty that come from there. Nothing ever comes that way, so
+/// any value will do: one that comes in by another.
+fn fill_empty(mut fd: ir.Fd, first: u32) fails { ir.Lowlevel } {
+    for op in first..fd.num_ops() {
+        if fd.ops[op].is_dead() || fd.ops[op].code != ir.opc.MULTIEQUAL { continue }
+        let some = ir.NONE
+        let empty = false
+        for i in 0..fd.num_input(op) { let x = fd.input(op, i); if x == ir.NONE { empty = true } else if some == ir.NONE { some = x } }
+        if !empty { continue }
+        if some == ir.NONE { some = fd.ops[op].out }
+        for i in 0..fd.num_input(op) { if fd.input(op, i) == ir.NONE { fd.op_set_input(op, some, i)? } }
+    }
+}
+/// Take away MULTIEQUALs from the op `first` on that join nothing, or the same as another one of their block: no rule comes by any more that would, and two
+/// versions of one place that are there at once cannot be one variable.
+fn Work.join_equal(mut w: Work, mut fd: ir.Fd, first: u32) fails { ir.Lowlevel } {
+    let last = fd.num_ops()
+    let again = true
+    while again {
+        again = false
+        // All of the blocks that have a new one, by block and by what comes in.
+        w.lives.clear()
+        w.sinks.clear()
+        for op in first..last {
+            let o = fd.ops[op]
+            if o.is_dead() || o.code != ir.opc.MULTIEQUAL { continue }
+            let same = lone_input(fd, op)
+            if same != ir.NONE { fd.total_replace(o.out, same)?; fd.op_destroy(op); again = true; continue }
+            w.sinks.push(o.block)
+        }
+        w.sinks.sort()
+        for i in 0..w.sinks.len() {
+            let bl = w.sinks[i]
+            if i > 0 && w.sinks[i - 1] == bl { continue }
+            let x = fd.begin_op(bl)
+            while x != ir.NONE && fd.ops[x].code == ir.opc.MULTIEQUAL { w.lives.push((ways_of(fd, x), x)); x = fd.next_in_block(x) }
+        }
+        w.sinks.clear()
+        sort_keyed(mut w.lives, mut w.other)
+        for i in 1..w.lives.len() {
+            // Most are alone.
+            let k = i
+            let op = w.lives[i].1
+            while k > 0 && w.lives[k - 1].0 == w.lives[i].0 && !fd.ops[op].is_dead() {
+                k -= 1
+                let x = w.lives[k].1
+                if fd.ops[x].is_dead() || (x < first && op < first) || !joins_same(fd, x, op) { continue }
+                again = true
+                let (a, b) = (fd.ops[x].out, fd.ops[op].out)
+                // Like `multi_cse`: what is returned stays, and else of a temporary and a variable the variable.
+                let second = if is_returned(fd, a) { false } else if is_returned(fd, b) { true } else { !fd.vars[a].is_addr_tied() && fd.vars[b].is_addr_tied() }
+                if second { fd.total_replace(a, b)?; fd.op_destroy(x) } else { fd.total_replace(b, a)?; fd.op_destroy(op) }
+            }
+        }
+        w.lives.clear()
+    }
+}
+/// A number for the block of a MULTIEQUAL, the size and what comes in: different for most that are different.
+priv fn ways_of(fd: ir.Fd, op: u32) -> u64 {
+    let out = fd.ops[op].out
+    let h = (fd.ops[op].block.to_u64() << 8) ^ fd.vars[out].size.to_u64()
+    for i in 0..fd.num_input(op) { let x = fd.input(op, i); h = (h ^ (if x == out { 0 } else { past_copy(fd, x) }).to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15); h ^= h >> 29 }
+    h
+}
+/// What a MULTIEQUAL passes on if that is the same from everywhere, and of its own place.
+priv fn lone_input(fd: ir.Fd, op: u32) -> u32 {
+    let out = fd.ops[op].out
+    let found = ir.NONE
+    for i in 0..fd.num_input(op) { let x = fd.input(op, i); if x != out { if found != ir.NONE && x != found { return ir.NONE }; found = x } }
+    if found != ir.NONE && fd.vars[found].size == fd.vars[out].size && fd.vars[found].is_same_place(fd, fd.vars[out]) { found } else { ir.NONE }
+}
+/// Whether two MULTIEQUALs of one block give the same, and may be one: not if they are of two places.
+priv fn joins_same(fd: ir.Fd, a: u32, b: u32) -> bool {
+    let (x, y) = (fd.ops[a].out, fd.ops[b].out)
+    if fd.ops[a].block != fd.ops[b].block || fd.vars[x].size != fd.vars[y].size || fd.num_input(a) != fd.num_input(b) || (fd.vars[x].is_addr_tied() && fd.vars[y].is_addr_tied() && !fd.vars[x].is_same_place(fd, fd.vars[y])) { return false }
+    for i in 0..fd.num_input(a) {
+        let (p, q) = (fd.input(a, i), fd.input(b, i))
+        if p != q && !(p == x && q == y) && past_copy(fd, p) != past_copy(fd, q) { return false }
+    }
+    true
+}
+priv fn past_copy(fd: ir.Fd, vn: u32) -> u32 { let d = fd.vars[vn].def; if d != ir.NONE && fd.ops[d].code == ir.opc.COPY { fd.input(d, 0) } else { vn } }
+priv fn is_returned(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { if fd.ops[fd.reader(it)].code == ir.opc.RETURN { return true }; it = fd.next_descend(it) }
+    false
+}
+/// Where the calls and STOREs are.
+priv fn Work.find_barriers(mut w: Work, fd: ir.Fd) {
+    w.stamp = fd.renumbered
+    w.barriers.clear()
+    for c in fd.calls { if !fd.ops[c.op].is_dead() { let k = w.key_of(fd, c.op); if k != NOWHERE { w.barriers.push(k) } } }
+    let op = fd.begin_op_code(ir.opc.STORE)
+    while op != ir.NONE { if !fd.ops[op].is_dead() { let k = w.key_of(fd, op); if k != NOWHERE { w.barriers.push(k) } }; op = fd.next_op_code(op) }
+    w.barriers.sort()
+}
+/// Whether there is a call or STORE behind `from` and before `to`, both in one block.
+priv fn Work.is_parted(w: Work, from: u64, to: u64) -> bool {
+    let lo: u64 = 0
+    let hi = w.barriers.len()
+    while lo < hi { let mid = (lo + hi) / 2; if w.barriers[mid] <= from { lo = mid + 1 } else { hi = mid } }
+    lo < w.barriers.len() && w.barriers[lo] < to
+}
+/// How a value that is used at `at` is there at other times, by itself or in what is computed from it: 0 only between the same calls and STOREs,
+/// 1 also behind them, `AROUND` if a MULTIEQUAL has to do with it, and then its variable has other values in other places.
+priv fn Work.lasts(w: Work, fd: ir.Fd, vn: u32, at: u64, mut left: u32) -> u8 {
+    let r = fd.begin_descend(vn)
+    let found: u8 = 0
+    while r != ir.NONE {
+        let op = fd.reader(r)
+        r = fd.next_descend(r)
+        let o = fd.ops[op]
+        if o.code == ir.opc.MULTIEQUAL || left == 0 { return AROUND }
+        left -= 1
+        let k = w.key_of(fd, op)
+        if k == NOWHERE { continue }
+        let there: u8 = if (k >> STEP) != (at >> STEP) { 1 } else if k <= at {
+            // It is read again behind `at` only if the block comes round with the same value.
+            if fd.vars[vn].def != ir.NONE && fd.ops[fd.vars[vn].def].block == o.block { continue }
+            1
+        } else if w.is_parted(at, k) { 1 } else { 0 }
+        if there > found { found = there }
+        if o.out == ir.NONE || o.is_call() || o.is_marker() { continue }
+        let more = w.lasts(fd, o.out, at, mut left)
+        if more == AROUND { return AROUND }
+        if more > found { found = more }
+    }
+    found
+}
+/// The same for the time before: whether a call or STORE is between what made the value and `at`.
+priv fn Work.is_old(w: Work, fd: ir.Fd, vn: u32, at: u64, mut left: u32) -> u8 {
+    let v = fd.vars[vn]
+    if v.is_constant() || v.is_annotation() { return 0 }
+    if v.def == ir.NONE { return 1 }
+    let o = fd.ops[v.def]
+    if o.code == ir.opc.MULTIEQUAL || left == 0 { return AROUND }
+    left -= 1
+    let k = w.key_of(fd, v.def)
+    let found: u8 = if (k >> STEP) != (at >> STEP) || w.is_parted(k, at) { 1 } else { 0 }
+    if o.is_call() || o.is_marker() { return found }
+    for i in 0..o.num_input() {
+        let more = w.is_old(fd, fd.input(v.def, i), at, mut left)
+        if more == AROUND { return AROUND }
+        if more > found { found = more }
+    }
+    found
+}
+priv const AROUND: u8 = 2
+/// Look at an op that reads or writes the range: `LASTS` if another value that it has to do with is there behind a later call, `EARLY` if behind an earlier one, or
+/// `ALWAYS`.
+priv fn Work.company(w: Work, fd: ir.Fd, op: u32, at: ir.Addr) -> u32 {
+    let k = w.key_of(fd, op)
+    let o = fd.ops[op]
+    let kind: u32 = 0
+    for i in 0..o.num_input() + 1 {
+        let vn = if i < o.num_input() { fd.input(op, i) } else { o.out }
+        if vn == ir.NONE || (i == o.num_input() && o.is_call()) { continue }
+        let v = fd.vars[vn]
+        if v.is_constant() || v.is_annotation() || v.is_at(fd, at) { continue }
+        // A call takes values, and none of them becomes one with the place.
+        if o.is_call() || o.code == ir.opc.STORE || o.code == ir.opc.RETURN { continue }
+        let after = w.lasts(fd, vn, k, mut 12u32)
+        let before = w.is_old(fd, vn, k, mut 12u32)
+        if after == AROUND || before == AROUND || o.is_marker() { return ALWAYS }
+        if after != 0 { kind |= LASTS }
+        if before != 0 { kind |= EARLY }
+    }
+    kind
+}
+/// `DIRECT` or `THROUGH` for a write. `directwrite` tells only of what is kept for its address, because nobody else asks.
+@inline
+priv fn origin(fd: ir.Fd, vn: u32) -> u32 {
+    let v = fd.vars[vn]
+    if v.is_addr_force() { return if v.is_direct_write() { DIRECT } else { 0 } }
+    if fd.ops[v.def].is_marker() { THROUGH } else { DIRECT }
+}
+priv fn Work.restore(mut w: Work, mut fd: ir.Fd, q: ir.Quiet) fails { ir.Lowlevel } {
+    let (at, size) = (q.at, q.size)
+    if !is_shared(w.known_flags(mut fd, at, size)?) { return }
+    // `lives` has keys, and what is there: for an op at which something was left out 128 times its place in `left_out`. What it reads itself is read before.
+    w.lives.clear()
+    for i in q.first..q.last { let op = w.still(fd, i, at, size); if op != ir.NONE { w.lives.push((w.key_of(fd, op) | 1, (i << 7) | ASKS)) } }
+    if w.lives.len() == 0 { return }
+    // The ops that have to do with other values too.
+    w.sinks.clear()
+    let any = false
+    let even = true
+    let stop = fd.addr_add(at, size.to_i64())
+    let end = if stop.offset < at.offset { ir.NONE } else { fd.begin_loc_addr(stop) }
+    let it = fd.begin_loc_addr(at)
+    while it != end && it != ir.NONE {
+        let vn = it
+        it = fd.next_loc(it)
+        let v = fd.vars[vn]
+        if v.size != size { even = false }
+        if v.is_written() {
+            let k = w.key_of(fd, v.def)
+            if k != NOWHERE { any = true; w.sinks.push(v.def); if v.size == size { w.lives.push((k | 1, WRITES | origin(fd, vn))) } }
+        }
+        let r = fd.begin_descend(vn)
+        while r != ir.NONE {
+            let op = fd.reader(r)
+            r = fd.next_descend(r)
+            let o = fd.ops[op]
+            if o.out == ir.NONE || !fd.vars[o.out].is_at(fd, at) { w.sinks.push(op) }
+            if o.code != ir.opc.MULTIEQUAL { let k = w.key_of(fd, op); if k != NOWHERE { w.lives.push((k, READS)) }; continue }
+            // It passes the value on at the end of the block before.
+            for slot in 0..fd.num_input(op) {
+                if fd.input(op, slot) != vn { continue }
+                let s = w.step_of[fd.blocks[o.block].get_in(slot)]
+                if s != ir.NONE { w.lives.push(((s.to_u64() << STEP) | END, READS)) }
+            }
+        }
+    }
+    if !any { return }
+    if !w.sweep(fd, false) { if w.carried.len() > 0 { w.finish(mut fd, at, size, even)? }; return }
+    // Some are open: no read comes after them. Now the other values count.
+    w.carried.clear()
+    let all = false
+    for i in 0..w.sinks.len() {
+        let op = w.sinks[i]
+        let k = w.key_of(fd, op)
+        if k == NOWHERE { continue }
+        let c = w.company(fd, op, at)
+        if c == ALWAYS { all = true; break }
+        if c & EARLY != 0 { w.lives.push((k, READS)) }
+        if c & LASTS != 0 { w.lives.push((k | 1, LASTS)) }
+    }
+    w.sinks.clear()
+    let _ = w.sweep(fd, all)
+    if w.carried.len() > 0 { w.finish(mut fd, at, size, even)? }
+}
+/// With `even` they read what was there, like all others. Where a part of the variable has versions of its own, linking once more would take those
+/// apart: then they come from nowhere, but the variable does not, and the flag is taken away.
+priv fn Work.finish(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32, even: bool) fails { ir.Lowlevel } {
+    for x in mut w.carried {
+        // `answer` has put the place in `left_out` there.
+        let kind = fd.heritage.left_kinds[x.out]
+        fd.heritage.left_out[x.out] = ir.NONE
+        x.made = !even || kind == SURELY
+        if even && kind == STORES { x.extra = ir.of.INDIRECT_STORE }
+    }
+    for i in 0..w.carried.len() { w.loosen_block(fd.ops[w.carried[i].by].block) }
+    let m = w.shape(mut fd, at, size)?
+    fd.new_indirects(m, mut w.carried, even)
+    if even { w.linking = true }
+    for i in 0..w.carried.len() {
+        let x = w.carried[i]
+        if !even { fd.clear_flags(x.out, ir.vf.INDIRECT_CREATION); continue }
+        // A read like any other for the pass that follows.
+        if !x.made { fd.op_set_input(fd.vars[x.out].def, fd.new_varnode(size, at)?, 0)? }
+    }
+    if !even { fd.note_again(at, size.to_i32()) }
+    w.carried.clear()
+}
+/// Go through `lives` and put into `carried` which ops need their INDIRECT, with `all` every one that a value comes to. Whether there are such ones that do
+/// not need it.
+fn Work.sweep(mut w: Work, fd: ir.Fd, all: bool) -> bool {
+    sort_keyed(mut w.lives, mut w.other)
+    // By block, bit 0: a lasting value comes by at its end, or a read comes after its start, or a value is there at its end. Bit 1: that is decided in the block.
+    for s in w.touched { w.past[s] = 0; w.ahead[s] = 0; w.fed[s] = 0 }
+    w.touched.clear()
+    let i: u64 = 0
+    while i < w.lives.len() {
+        let s = (w.lives[i].0 >> STEP).to_u32()
+        w.touched.push(s)
+        while i < w.lives.len() && (w.lives[i].0 >> STEP).to_u32() == s {
+            let k = w.lives[i].1 & 127
+            if k & 3 == WRITES && k & THROUGH == 0 { w.fed[s] = if k & DIRECT != 0 { 3 } else { 2 } }
+            if k & LASTS != 0 { w.past[s] = 3 } else if k & 3 == WRITES { w.past[s] = 2 }
+            if w.ahead[s] == 0 { if k & 3 == READS { w.ahead[s] = 3 } else if k & 3 == WRITES { w.ahead[s] = 2 } }
+            i += 1
+        }
+    }
+    w.spread_marks(fd)
+    let open = false
+    let from: u64 = 0
+    while from < w.lives.len() {
+        let s = (w.lives[from].0 >> STEP).to_u32()
+        let to = from
+        let any = false
+        while to < w.lives.len() && (w.lives[to].0 >> STEP).to_u32() == s { if w.lives[to].1 & 127 == ASKS { any = true }; to += 1 }
+        if any && w.answer(fd, s, from, to, all) { open = true }
+        from = to
+    }
+    open
+}
+/// The ops in `lives[from..to]`, all in one block.
+priv fn Work.answer(mut w: Work, fd: ir.Fd, s: u32, from: u64, to: u64, all: bool) -> bool {
+    let bl = w.walk[s]
+    let on = false
+    let fed = false
+    let open = false
+    for j in 0..fd.blocks[bl].size_in() { let p = w.step_of[fd.blocks[bl].get_in(j)]; if p != ir.NONE { if w.past[p] & 1 != 0 { on = true }; if w.fed[p] & 1 != 0 { fed = true } } }
+    for j in from..to {
+        let (_, x) = w.lives[j]
+        if x & 127 != ASKS {
+            if x & 3 == WRITES && x & THROUGH == 0 { fed = x & DIRECT != 0 }
+            if x & LASTS != 0 { on = true } else if x & 3 == WRITES { on = false }
+            continue
+        }
+        let read = false
+        let next = j + 1
+        while next < to && (w.lives[next].1 & 3 == ASKS) { next += 1 }
+        if next < to { read = w.lives[next].1 & 3 == READS } else {
+            for o in 0..fd.blocks[bl].size_out() { let t = w.step_of[fd.blocks[bl].get_out(o)]; if t != ir.NONE && w.ahead[t] & 1 != 0 { read = true; break } }
+        }
+        // The program has read the place before this op, and what is read here is needed behind it: that goes for a value too that another call has left there.
+        if !fed && !read { continue }
+        let yes = read || on || all
+        if yes { let by = fd.heritage.left_out[x >> 7]; w.carried.push(ir.Carry { by, instruction: fd.instruction(fd.op_addr(by)), out: x >> 7 }) } else { open = true }
+    }
+    open
+}
+/// Take the marks to the blocks in which nothing decides them.
+priv fn Work.spread_marks(mut w: Work, fd: ir.Fd) {
+    w.todo.clear()
+    let own = w.touched.len()
+    for i in 0..own { let s = w.touched[i]; if w.fed[s] & 1 != 0 { w.todo.push(s) } }
+    while w.todo.try_pop() is .Some(s) {
+        let bl = w.walk[s]
+        for i in 0..fd.blocks[bl].size_out() { let t = w.step_of[fd.blocks[bl].get_out(i)]; if t != ir.NONE && w.fed[t] == 0 { w.fed[t] = 1; w.touched.push(t); w.todo.push(t) } }
+    }
+    for i in 0..own { let s = w.touched[i]; if w.past[s] & 1 != 0 { w.todo.push(s) } }
+    while w.todo.try_pop() is .Some(s) {
+        let bl = w.walk[s]
+        for i in 0..fd.blocks[bl].size_out() { let t = w.step_of[fd.blocks[bl].get_out(i)]; if t != ir.NONE && w.past[t] == 0 { w.past[t] = 1; w.touched.push(t); w.todo.push(t) } }
+    }
+    for i in 0..own { let s = w.touched[i]; if w.ahead[s] & 1 != 0 { w.todo.push(s) } }
+    while w.todo.try_pop() is .Some(s) {
+        let bl = w.walk[s]
+        for i in 0..fd.blocks[bl].size_in() { let p = w.step_of[fd.blocks[bl].get_in(i)]; if p != ir.NONE && w.ahead[p] == 0 { w.ahead[p] = 1; w.touched.push(p); w.todo.push(p) } }
+    }
+}

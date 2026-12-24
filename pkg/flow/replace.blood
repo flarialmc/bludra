@@ -1,0 +1,230 @@
+namespace flow
+
+// Putting other p-code in place of an op: snippets for calls and user operations, and whole functions. Ported from flow.cc and
+// `Funcdata::inlineFlow`.
+
+/// Take the varnodes of an op as parameters of a snippet.
+priv fn Flow.injection(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, id: i32, op: u32, call: u32) fails { ir.Lowlevel } {
+    let first = f.raw.code.ops.len().to_u32()
+    w.tools.expand(env, id, mut f.raw.code)?
+    let end = f.raw.code.ops.len().to_u32()
+    if first == end { let n = env.arch.injects[id.to_u64()].name; fail low("Empty injection: $n") }
+    let _ = f.fill(first, end, f.raw.at[op])
+    for x in first..end { f.extras.push(x) }
+    let starts = f.starts_block(op)
+    let last = f.look(mut fd, env, first, mut starts, call)?.0
+    if starts { let next = f.raw.next(op); if next != ir.NONE { f.mark_block(next) } }
+    if env.arch.injects[id.to_u64()].incidental {
+        let x = first
+        loop {
+            if f.code(x) == num.COPY { f.raw.flags[x] |= ir.RAW_INCIDENTAL }
+            if x == last { break }
+            x = f.raw.next(x)
+        }
+    }
+    f.raw.move_after(first, last, op)
+    f.update_target(op, first)
+    f.destroy(op)
+}
+/// `injectUserOp`.
+priv fn Flow.inject_user_op(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32) fails { ir.Lowlevel } {
+    let o = f.raw.code.ops[op]
+    w.tools.site.clear()
+    w.tools.site.at = f.op_at(op).to_proto()
+    for i in 1..o.ins.to_u32() { let v = f.arg(op, i); w.tools.site.ins.push(proto.Loc { space: v.space, offset: v.offset, size: v.size }) }
+    if o.outs != 0 { let v = f.raw.code.vars[o.first]; w.tools.site.outs.push(proto.Loc { space: v.space, offset: v.offset, size: v.size }) }
+    f.injection(mut fd, env, mut w, env.arch.userops[f.arg(op, 0).offset].inject, op, ir.NONE)?
+}
+/// `injectSubFunction`.
+priv fn Flow.inject_call(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, call: u32) fails { ir.Lowlevel } {
+    let id = fd.calls[call].proto.inject
+    w.tools.site.clear()
+    w.tools.site.at = f.op_at(fd.calls[call].op).to_proto()
+    w.tools.site.call = fd.calls[call].entry.to_proto()
+    f.injection(mut fd, env, mut w, id, fd.calls[call].op, call)?
+    let shift = env.arch.injects[id.to_u64()].shift
+    if shift != 0 { let last = fd.calls.len() - 1; fd.calls[last].param_shift = shift }
+}
+/// Replace everything that waits for it. `injectPcode`.
+fn Flow.replace_all<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, mut s: S) fails { ir.Lowlevel } {
+    let i: u64 = 0
+    while i < f.injects.len() {
+        let op = f.injects[i]
+        i += 1
+        if op == ir.NONE { continue }
+        f.injects[i - 1] = ir.NONE
+        if f.code(op) == num.CALLOTHER { f.inject_user_op(mut fd, env, mut w, op)?; continue }
+        let v = f.arg(op, 0)
+        if fd.space_kind(v.space) != ir.sk.FSPEC { fail low("the original crashes: an indirect call to be replaced") }
+        let call = v.offset.to_u32()
+        if (fd.calls[call].proto.flags & proto.IS_INLINE) == 0 { continue }
+        let name = fd.calls[call].name.clone()
+        if fd.calls[call].proto.inject >= 0 {
+            let id = fd.calls[call].proto.inject.to_u64()
+            f.inject_call(mut fd, env, mut w, call)?
+            fd.warning_header("Function: $name replaced with injection: ${if env.arch.injects[id].kind is .CallFixup { env.arch.injects[id].name.clone() } else { "" }}")
+            f.delete_call(mut fd, call)
+        } else {
+            if f.inline_call(mut fd, env, mut w, call, mut s)? {
+                fd.warning_header("Inlined function: $name")
+                f.delete_call(mut fd, call)
+            }
+        }
+    }
+    f.injects.clear()
+}
+/// A warning for the outermost function: `inline_head->warning`.
+priv fn Flow.head_warning(f: Flow, mut fd: ir.Fd, mut w: Work, why: str, at: ir.Addr) {
+    if (f.flags & FLOW_FORINLINE) != 0 { w.tools.notes.push((at, why.clone())) } else { fd.warning(why, at) }
+}
+/// Put the code of a function in place of a call of it. False if that cannot be done. `inlineSubFunction`.
+priv fn Flow.inline_call<S: Simplify>(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Work, call: u32, mut s: S) -> bool fails { ir.Lowlevel } {
+    if !fd.calls[call].known { return false }
+    let to = fd.calls[call].entry
+    let op = fd.calls[call].op
+    if !f.inlined.contains(fd.addr) { f.inlined.push(fd.addr) }
+    if f.inlined.contains(to) {
+        f.head_warning(mut fd, mut w, "Could not inline here", f.op_at(op))
+        return false
+    }
+    let inner = w.flows.try_pop() ?? Flow.new()
+    let body = w.spare.try_pop() ?? ir.Fd.over(env)
+    body.follow(fd, env)
+    body.name = fd.calls[call].name.clone()
+    body.addr = to
+    // What the function says of itself. The call can differ, by what the user demands.
+    let known = fd.known_function(env, to)
+    body.proto.flags = if to == f.home { f.home_flags } else { if known != ir.NONE { env.function(known).proto.flags } else { 0 } }
+    body.proto.inject = if to == f.home { f.home_inject } else { if known != ir.NONE { env.function(known).proto.inject } else { -1 } }
+    fd.settle_types(mut f.raw)
+    fd.lend_program(mut body)
+    // Its own warnings are about another function and are not kept.
+    std.mem.swap(mut fd.comments, mut body.comments)
+    inner.start(body, ERROR_OUTOFBOUNDS | ERROR_UNIMPLEMENTED | ERROR_BADDATA | ERROR_REINTERPRETED | FLOW_FORINLINE, 0xffff_ffff)
+    inner.expect(env, to)
+    // A piece of another function ends with the call that stood there.
+    if inner.ends.facts & ir.fact.OUTLINED != 0 { inner.ends.better.tail_calls = true }
+    inner.skip_numbers(f.raw.code.ops.len())
+    inner.inlined = std.mem.take(mut f.inlined)
+    inner.home = f.home
+    inner.home_flags = f.home_flags
+    inner.home_inject = f.home_inject
+    let r = try {
+        inner.follow(mut body, env, mut w, mut s)?
+        while inner.ends.doubts.len() > 0 && inner.settle_doubts(mut body, env)? { inner.go_on(mut body, env, mut w, mut s)? }
+    }
+    body.settle_types(mut inner.raw)
+    std.mem.swap(mut fd.comments, mut body.comments)
+    fd.lend_program(mut body)
+    f.inlined = std.mem.take(mut inner.inlined)
+    let done = match r { .Ok(_) => f.weave(mut fd, env, inner, body, op, mut w)?, .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+    w.flows.push(move inner)
+    w.spare.push(move body)
+    if (f.flags & FLOW_FORINLINE) == 0 { while w.tools.notes.len() > 0 { let n = w.tools.notes[0].1.clone(); let at = w.tools.notes[0].0; let _ = try w.tools.notes.remove(0); fd.warning(n, at) } }
+    if done < 0 { return false }
+    if done == 0 { f.inlined.retain { a => a != to } } else { if !f.inlined.contains(to) { f.inlined.push(to) } }
+    f.flags |= POSSIBLE_UNREACHABLE
+    true
+}
+/// Whether all jumps are calls and returns.
+priv fn Flow.is_straight(f: Flow) -> bool {
+    let x = f.raw.first()
+    while x != ir.NONE { let c = f.code(x); if c == num.BRANCH || c == num.CBRANCH || c == num.BRANCHIND { return false }; x = f.raw.next(x) }
+    true
+}
+/// Copy the p-code of an inlined function behind or in place of the call. 0 if it became part of the call's instruction, 1 if it
+/// keeps its addresses, -1 if it cannot be inlined.
+priv fn Flow.weave(mut f: Flow, mut fd: ir.Fd, env: ir.Env, inner: Flow, body: ir.Fd, call_op: u32, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    // `checkEZModel`: straight code without calls.
+    let simple = true
+    let x = inner.raw.first()
+    while x != ir.NONE { if (ir.opc.FLAGS[inner.code(x)] & (ir.of.BRANCH | ir.of.CALL)) != 0 { simple = false }; x = inner.raw.next(x) }
+    // Not in the original: a piece that clang made of others is straight, but can call something, at its end mostly. It has to go in as often as it is called.
+    let piece = !simple && inner.ends.facts & ir.fact.OUTLINED != 0 && inner.is_straight()
+    if piece { simple = true }
+    let back = ir.Addr {}
+    if !simple && (body.proto.flags & proto.NO_RETURN) == 0 {
+        // `testHardInlineRestrictions`.
+        let next = f.raw.next(call_op)
+        if next == ir.NONE { f.head_warning(mut fd, mut w, "No fallthrough prevents inlining here", f.op_at(call_op)); return -1 }
+        back = f.op_at(next)
+        if back == f.op_at(call_op) { f.head_warning(mut fd, mut w, "Return address prevents inlining here", back); return -1 }
+        f.mark_block(next)
+    }
+    // Ops keep their numbers. Where the original makes a halt for a call that is copied, it gives it the number of the op copied
+    // next, and forgets that it used one. Here every op has its own, and `Work.twice` counts how often this happened.
+    f.raw.link()
+    let before = f.raw.at.len()
+    for i in before..inner.raw.at.len() {
+        f.raw.code.ops.push(sleigh.Op { first: 0, ins: 0, outs: 0, code: 0 })
+        f.raw.at.push(if simple { f.raw.at[call_op] } else { inner.raw.at[i] })
+        f.raw.flags.push(ir.RAW_GONE)
+        f.raw.links.push(ir.Link {})
+    }
+    if !simple { for j in body.jumps { let c = fd.spare_jump(); c.copy_partly(j); fd.jumps.push(move c) } }
+    let first = ir.NONE
+    let last = ir.NONE
+    x = inner.raw.first()
+    while x != ir.NONE {
+        let o = inner.raw.code.ops[x]
+        if simple && o.code == num.RETURN { break }
+        let op = x
+        let from = f.raw.code.vars.len().to_u32()
+        let turned = o.code == num.RETURN && !back.is_invalid()
+        if turned {
+            f.raw.code.vars.push(sleigh.Var { offset: back.offset, space: back.space, size: ir.CODE_REF | 1 })
+            f.raw.code.ops[op] = sleigh.Op { first: from, ins: 1, outs: 0, code: num.BRANCH }
+            f.raw.flags[op] = 0
+        } else {
+            if o.outs != 0 { f.raw.code.vars.push(inner.raw.code.vars[o.first]) }
+            for i in 0..o.ins.to_u32() {
+                let v = inner.arg(x, i)
+                // It names a call of the other function, which goes away.
+                if v.space == fd.fspec() { v.offset = std.u64.MAX }
+                f.raw.code.vars.push(v)
+            }
+            f.raw.code.ops[op] = sleigh.Op { first: from, ..o }
+            f.raw.flags[op] = inner.raw.flags[x] & (ir.of.STARTMARK | ir.of.STARTBASIC)
+            f.raw.copied.push((from, f.raw.code.vars.len().to_u32()))
+        }
+        f.raw.append_link(op)
+        f.extras.push(op)
+        let k = ir.raw_list(f.code(op))
+        if k != 4 { f.raw.lists[k].push(op) }
+        if first == ir.NONE { first = op }
+        last = op
+        if piece {
+            if o.code == num.CALL { let e = body.calls[inner.arg(x, 0).offset].entry; f.new_call_to(mut fd, env, op, ir.NONE, e) }
+            if o.code == num.CALLIND { f.new_indirect_call(mut fd, env, op, ir.NONE)? }
+            // The end of a call that never returns.
+            if f.raw.next(op) != ir.NONE { last = f.raw.next(op) }
+        }
+        if !simple && !turned {
+            // `xrefInlinedBranch`.
+            if o.code == num.CALL { let e = body.calls[inner.arg(x, 0).offset].entry; f.new_call_to(mut fd, env, op, ir.NONE, e) }
+            if o.code == num.CALLIND { f.new_indirect_call(mut fd, env, op, ir.NONE)? }
+            if o.code == num.BRANCHIND { let j = f.link_jump(mut fd, op); if j == ir.NONE || fd.jumps[j].addresses.is_empty() { f.tables.push(op) } }
+        }
+        x = inner.raw.next(x)
+    }
+    w.twice += f.raw.at.len().to_u32() - (if inner.raw.at.len() > before { inner.raw.at.len() } else { before }).to_u32()
+    if simple {
+        if first != ir.NONE {
+            f.raw.move_after(first, last, call_op)
+            if f.starts_block(call_op) { f.mark_block(first); f.update_target(call_op, first) } else { f.raw.flags[first] &= ~ir.of.STARTBASIC }
+        }
+        f.destroy(call_op)
+        return 0
+    }
+    for a in inner.unprocessed { f.unprocessed.push(a) }
+    for a in inner.addrs { f.addrs.push(a) }
+    for s in inner.seen {
+        if f.places.get(s.at) != ir.NONE { continue }
+        f.places.set(s.at, f.seen.len().to_u32())
+        f.seen.push(s)
+    }
+    // The call becomes a jump.
+    f.set_code(call_op, num.BRANCH)
+    f.raw.set_first_input(call_op, sleigh.Var { offset: body.addr.offset, space: body.addr.space, size: ir.CODE_REF | 1 })
+    1
+}

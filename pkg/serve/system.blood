@@ -1,0 +1,205 @@
+namespace serve
+
+// The few calls to the system that std has no form of. Linux. A program's `main` hands them out: `provide { serve.Sys } { ... }`.
+
+@derive(Copy)
+@repr(C)
+pub struct SocketName { family: u16 = 0, port: u16 = 0, address: u32 = 0, rest: [u64; 14] = [0; 14] }
+@derive(Copy)
+@repr(C)
+pub struct SocketLen { value: u32 = 128 }
+
+@derive(Copy)
+@repr(C)
+pub struct Space { block: u64 = 0, piece: u64 = 0, blocks: u64 = 0, free: u64 = 0, ours: u64 = 0, rest: [u64; 12] = [0; 12] }
+
+@derive(Copy)
+@repr(C)
+pub struct Priority { value: i32 = 0 }
+
+/// `struct statx`: its third time is when the file was last changed in any way.
+@derive(Copy)
+@repr(C)
+pub struct Known { head: [u64; 12] = [0; 12], seconds: i64 = 0, parts: u64 = 0, rest: [u64; 18] = [0; 18] }
+
+pub shareable extern service Sys {
+    /// `mmap` with its first two arguments taken from a slice, which gets the bytes of the file.
+    fn map_over(mut at: [u8], prot: i32, flags: i32, fd: i32, offset: i64) -> i64 = "mmap";
+    /// Where the ordinary heap ends, when it is asked to grow by nothing.
+    fn sbrk(by: i64) -> i64 = "sbrk";
+    fn mlock(d: [u8]) -> i32 = "mlock";
+    fn mlockall(what: i32) -> i32 = "mlockall";
+    fn madvise(d: [u8], what: i32) -> i32 = "madvise";
+    fn pwrite(fd: i32, d: [u8], at: i64) -> i64 = "pwrite";
+    fn sched_setscheduler(who: i32, how: i32, mut p: Priority) -> i32 = "sched_setscheduler";
+    /// Another name for the same file.
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "link";
+    /// Blocks of a file system, and how many of them are free, in the first five of these.
+    fn fstatvfs(fd: i32, mut about: Space) -> i32 = "fstatvfs";
+    /// What the system knows about a file, see `changed`.
+    fn statx(at: i32, path: std.ffi.CStr, flags: i32, mask: u32, mut about: Known) -> i32 = "statx";
+    /// Bytes and open files through a socket. `msg` is what the C library calls `struct msghdr`, with addresses from `place`.
+    fn sendmsg(fd: i32, @ptr msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr name: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 = "recvmsg";
+    /// The address of the first byte of `d` that is `c`: that is how one learns where bytes lie.
+    fn place(@ptr d: [u8], c: i32, n: u64) -> u64 = "memchr";
+    /// Writes nothing when `n` is 0, but the compiler does not know that: what it knew about `d` it has to forget, and what it wanted to write there has to
+    /// be there. For memory that the kernel is told about by its address only.
+    fn stir(@ptr mut d: [u8], n: u64, flags: u32) -> i64 = "getrandom";
+    fn nice(by: i32) -> i32 = "nice";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn prctl(what: i32, ...a: u64) -> i32 = "prctl";
+    fn getpeername(fd: i32, mut name: SocketName, mut len: SocketLen) -> i32 = "getpeername";
+    fn getsockname(fd: i32, mut name: SocketName, mut len: SocketLen) -> i32 = "getsockname";
+}
+
+/// A file in memory without reading it. `std.ReadMap` cannot be shared between threads. So the file is laid over the inside of an
+/// ordinary Vec, as in pkg/image/program.blood. Here nobody can write to it, not even by mistake, and so the system never makes copies
+/// of pages, also not when they are locked.
+///
+/// When the Vec is freed, its pages have to go back to the system, or the next one who gets them finds a file there that cannot be
+/// written. The C library does so for blocks that it asked the system for, which it does for large ones, **but only when its heap has
+/// no free piece as large**: at the end of the heap up to 64 MB and 128 KB may lie free. So a block is larger than that, and one that
+/// is in the heap nevertheless is given back as it was and another one taken.
+pub struct FileMap { data: Vec<u8>, at: u64, len: u64 }
+
+const READ_ONLY: i32 = 1
+const READ_WRITE: i32 = 3
+const PRIVATE_FIXED: i32 = 0x12
+const ANONYMOUS: i32 = 0x20
+const PAGE: u64 = 0x1_0000
+const OWN_BLOCK: u64 = 128 << 20
+
+pub fn FileMap.none() -> FileMap { FileMap { data: [], at: 0, len: 0 } }
+@inline
+pub fn FileMap.bytes(m: FileMap) -> [u8] from { m } { m.data.view_of()[m.at..m.at + m.len] }
+
+pub fn FileMap.open(path: str) -> FileMap needs { std.sys.Fs, Sys } fails { std.sys.IoError } { FileMap.open_as(path, READ_ONLY)? }
+/// The same for bytes that this process changes for itself: the file stays as it is, and only pages that are changed cost memory.
+fn FileMap.open_own(path: str) -> FileMap needs { std.sys.Fs, Sys } fails { std.sys.IoError } { FileMap.open_as(path, READ_WRITE)? }
+fn FileMap.open_as(path: str, access: i32) -> FileMap needs { std.sys.Fs, Sys } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let r = try map_fd(fd, access)
+    let _ = try std.sys.Fs.close(move fd)
+    r?
+}
+
+fn map_fd(fd: std.os.Fd, access: i32) -> FileMap needs { std.sys.Fs, Sys } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat_fd(fd)?.len
+    if len == 0 { return FileMap.none() }
+    // Blocks of the heap that cannot be used, kept until there is one that can.
+    let aside: Vec<Vec<u8>> = []
+    for _ in 0..16 {
+        let m = FileMap { data: Vec.filled(std.num.max(len + 3 * PAGE, OWN_BLOCK), 0), at: 0, len }
+        if lay_over(mut m.data.view_of_mut(), fd.borrow().raw_fd(), len, access) is .Some(at) { m.at = at; return m }
+        aside.push(std.mem.take(mut m.data))
+    }
+    fail std.sys.IoError { kind: .Invalid, path: "" }
+}
+
+/// Where the file starts in `to`. `None` if `to` is in the heap; then it is as it was.
+fn lay_over(mut to: [u8], fd: i32, len: u64, access: i32) -> Option<u64> needs { Sys } {
+    // The system refuses an address that is no page boundary, which is how the boundary is found.
+    for k in 0..PAGE / 16 {
+        let at = if k == 0 { 4080u64 } else { (k - 1) * 16 }
+        let got = Sys.map_over(mut to[at..at + len], access, PRIVATE_FIXED, fd, 0)
+        if got == -1 { continue }
+        // It answers with the address. Mappings lie above the heap.
+        if got > Sys.sbrk(0) { return .Some(at) }
+        let _ = Sys.map_over(mut to[at..at + len], READ_WRITE, PRIVATE_FIXED | ANONYMOUS, -1, 0)
+        return .None
+    }
+    .None
+}
+
+/// Keep the file in memory, reading it in now. False if that is not allowed.
+pub fn FileMap.hold(m: FileMap) -> bool needs { Sys } { m.len == 0 || Sys.mlock(m.bytes()) == 0 }
+
+/// Read the file in and note its pages in the table of this process, so that nobody has to wait for that in the middle of a question.
+fn FileMap.warm(m: FileMap) needs { Sys } { if m.len > 0 { let _ = Sys.madvise(m.bytes(), 22) } }
+
+/// This thread goes before everything on the machine that has no such right itself, as soon as there is something for it to do; those it starts do not inherit that: 2. Some kernels have
+/// no such right to give to a service (RT_GROUP_SCHED). Then it is the first among the usual ones, and so is whatever it starts from then on: 1. 0 if neither is allowed.
+fn go_first() -> u32 needs { Sys } {
+    let p = Priority { value: 10 }
+    if Sys.sched_setscheduler(0, 0x4000_0002, mut p) == 0 { return 2 }
+    if Sys.nice(-20) == -20 { 1 } else { 0 }
+}
+
+/// Not before others, whoever started this process: the thread that did may have gone first itself. `to` is what `nice` is afterwards, unless it is more already.
+fn give_way(to: i32) needs { Sys } { let now = Sys.nice(0); if now < to { let _ = Sys.nice(to - now) } }
+
+/// What this process has in memory stays there, also what it gets later on, from the moment that it is used.
+pub fn stay() -> bool needs { Sys } { Sys.mlockall(7) == 0 }
+
+/// Give a file a second name. False if that cannot be.
+pub fn link(from: str, to: str) -> bool needs { Sys, std.mem.Arena } {
+    let .Ok(a) = (try std.ffi.CStr.from_str(from)) else { return false }
+    let .Ok(b) = (try std.ffi.CStr.from_str(to)) else { return false }
+    Sys.link(a, b) == 0
+}
+
+/// When a file was last changed, its bytes or what is said about it, in ns. Nobody can set this time, unlike the one that `touch` sets. 0 if nobody says.
+pub fn changed(path: str) -> u64 needs { Sys, std.mem.Arena } {
+    let .Ok(p) = (try std.ffi.CStr.from_str(path)) else { return 0 }
+    let k = Known {}
+    if Sys.statx(-100, p, 0, 0x80, mut k) != 0 { return 0 }
+    k.seconds.to_u64().wrapping_mul(1_000_000_000).wrapping_add(k.parts & 0xffffffff)
+}
+
+/// Bytes that can still be written on the disk that has a file, or 0 if nobody says.
+pub fn disk_free(path: str) -> u64 needs { std.sys.Fs, Sys } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return 0 }
+    let s = Space {}
+    let ok = Sys.fstatvfs(fd.borrow().raw_fd(), mut s) == 0
+    let _ = try std.sys.Fs.close(move fd)
+    if ok { s.ours.saturating_mul(s.piece) } else { 0 }
+}
+
+/// How gladly this process ends when memory runs out: by `more` than whoever started it, up to 1000. The unit says how gladly the server as a whole does, compared with
+/// others on the machine; in it whoever costs least to lose has to go before the front, which is the largest. False if the system does not take it.
+/// Not with `Fs.write`, which writes another file and renames it: there are no other files in /proc.
+fn go_early(more: i64) -> bool needs { std.sys.Fs } {
+    let was: i64 = std.num.parse_i64((std.sys.Fs.read_text("/proc/self/oom_score_adj") ?? "0").trim()) ?? 0
+    let fd = std.sys.Fs.open("/proc/self/oom_score_adj", .WriteOnly) catch { std.sys.IoError { .. } => return false }
+    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str("${std.num.min(was + more, 1000)}"))
+    let _ = try std.sys.Fs.close(move fd)
+    r.is_ok()
+}
+
+pub const NOBODY: u32 = 0xffffffff
+
+/// The user whose process opened the other end of a connection on this machine, or `NOBODY` if that cannot be told: then it is not
+/// believed. The kernel's list of connections has it.
+pub fn opener(fd: i32) -> u32 needs { std.sys.Fs, Sys } {
+    let far = SocketName {}
+    let near = SocketName {}
+    let a = SocketLen {}
+    let b = SocketLen {}
+    if Sys.getpeername(fd, mut far, mut a) != 0 || Sys.getsockname(fd, mut near, mut b) != 0 || far.family != 2 || near.family != 2 { return NOBODY }
+    // The same connection seen from the other end: its near address is our far one.
+    let list = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("/proc/net/tcp", mut list) catch { std.sys.IoError { .. } => return NOBODY }
+    find_opener(list, place(far.address, far.port), place(near.address, near.port))
+}
+
+/// The address at the other end of a connection, or 0 if it has none that says anything: a file, or something else than IPv4.
+fn address_of_peer(fd: i32) -> u32 needs { Sys } { let far = SocketName {}; let n = SocketLen {}; if Sys.getpeername(fd, mut far, mut n) != 0 || far.family != 2 { 0 } else { far.address } }
+
+/// An address and a port as the list has them: `0100007F:1F90`.
+fn place(address: u32, port: u16) -> str { let b = std.bytes.Bytes.new(); b.push_hex(address.to_u64(), 8, .Upper); b.push_byte(':'); b.push_hex((((port & 255) << 8) | (port >> 8)).to_u64(), 4, .Upper); b.to_str() ?? "" }
+
+pub fn find_opener(list: [u8], near: str, far: str) -> u32 {
+    let found = NOBODY
+    for l in std.text.from_utf8_lossy(list).lines() {
+        let w = words(l)
+        // sl local remote state queues timer retransmits uid
+        if w.len() < 8 || w[1] != near || w[2] != far { continue }
+        // Only a connection that is open, and only one of them.
+        if w[3] != "01" || found != NOBODY { return NOBODY }
+        found = (std.num.parse_u64(w[7]) ?? NOBODY.to_u64()).to_u32()
+    }
+    found
+}

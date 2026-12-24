@@ -1,0 +1,1025 @@
+namespace anew
+
+// Code of the C++ library that compilers put in line, as one operation with a name. The numbers of the patterns are in pkg/ir/patterns.blood and the names in
+// pkg/ir/named.blood, for this engine and for pkg/idioms; what each operation does, in full, is in docs/status/idioms.md, and pkg/prove knows it.
+//
+// The walk over all effects between `build` and `sweep` calls in here. Values are in their normal form then: a pattern is checked by making the value that
+// should be there and comparing (`same_value`; the same number is not enough, because blocks that do not lead to each other have values of their own). Nothing is taken out. A match makes the condition of a branch a number; the walk finds out
+// which blocks nobody reaches after that.
+//
+// A match needs all of this, each time:
+//   1. The blocks have one way in, and every way out is the exit or a block that ends the program.
+//   2. They have no effect but those that the name stands for.
+//   3. What is made in them is not read behind them: values that differ where the ways meet have no user.
+//   4. Memory that the operation reads by itself is what the program read.
+
+/// Operations of the library behind those of `NAMED`: their number less `ir.idiom.FIRST`.
+const N_LIBRARY: u32 = 200
+/// Bits of `Ground.library`.
+pub const LIB_DELETE: u32 = 1
+pub const LIB_STRINGS: u32 = 2
+pub const LIB_NEW: u32 = 4
+pub const LIB_ONCE: u32 = 8
+pub const LIB_SHARED: u32 = 16
+pub const LIB_EXTREMES: u32 = 32
+pub const LIB_TEXTS: u32 = 64
+pub const LIB_VECTORS: u32 = 128
+
+@inline
+fn library(which: u64) -> u32 { N_LIBRARY + (which - ir.idiom.FIRST).to_u32() }
+/// The number of operation `name` in `ir.idiom`, or 0.
+pub fn library_of(name: u32) -> u64 { if name < N_LIBRARY { 0 } else { ir.idiom.FIRST + (name - N_LIBRARY).to_u64() } }
+/// The name of operation `name`.
+fn name_of_named(name: u32) -> str { if is_intrinsic(name) { return intrinsic_name(name - N_INTRINSICS) }; if name < N_LIBRARY { return NAMED[name].clone() }; let b = std.bytes.Bytes.new(); ir.idiom.push_name(ir.idiom.FIRST + (name - N_LIBRARY).to_u64(), mut b); (b.to_str() ?? "").clone() }
+
+/// Block `b` ends with a test whether a value is greater than `k`, without sign: where it goes if so, and if not.
+@derive(Copy)
+struct Over { value: u32, k: u64, above: u32, below: u32 }
+/// Condition `c` as a comparison: the value, the number, and whether it holds if the value is greater, without sign.
+fn Engine.over_of(e: Engine, c: u32) -> Option<(u32, u64, bool)> {
+    let v = e.vals[c]
+    if v.op != V_LT && v.op != V_LE { return .None }
+    let p = e.vals[v.a]
+    let q = e.vals[v.b]
+    if p.op == V_CONST {
+        let k = p.number()
+        if v.op == V_LE { if k == 0 { return .None }; k -= 1 }
+        return .Some((v.b, k, true))
+    }
+    if q.op != V_CONST { return .None }
+    let k = q.number()
+    if v.op == V_LT { if k == 0 { return .None }; k -= 1 }
+    .Some((v.a, k, false))
+}
+fn Engine.test_of(e: Engine, b: u32) -> Option<Over> {
+    let l = e.blocks[b]
+    let x = e.fx[l.end - 1]
+    if x.kind != E_BRANCH || l.to == NONE || l.on == NONE || l.to == l.on { return .None }
+    let .Some(o) = e.over_of(x.a) else { return .None }
+    .Some(if o.2 { Over { value: o.0, k: o.1, above: l.to, below: l.on } } else { Over { value: o.0, k: o.1, above: l.on, below: l.to } })
+}
+/// From now on block `b` goes to `t`.
+fn Engine.go_to(mut e: Engine, b: u32, t: u32) {
+    let l = e.blocks[b]
+    let k = e.truth(Where { block: 0, at: 0 }, l.to == t)
+    e.fx[l.end - 1].a = k
+}
+/// Whether the only way to `b` comes from `from`.
+@inline
+fn Engine.only_from(e: Engine, b: u32, from: u32) -> bool { let l = e.blocks[b]; l.preds == 1 && e.preds[l.pred] == from }
+/// Whether a block does nothing but go on.
+@inline
+fn Engine.only_goes(e: Engine, b: u32) -> bool { let l = e.blocks[b]; l.end - l.fx == 1 }
+/// Which of the ways to `b` comes from `from`; `NONE` if none does, or two.
+fn Engine.way_from(e: Engine, b: u32, from: u32) -> u32 {
+    let l = e.blocks[b]
+    let w = NONE
+    for k in 0..l.preds { if e.preds[l.pred + k] == from { if w != NONE { return NONE }; w = k } }
+    w
+}
+/// The same calculation, wherever it was made. What was read from memory is the same only if it was read once.
+fn Engine.same_value(e: Engine, a: u32, b: u32, deep: u32) -> bool {
+    if a == b { return true }
+    let x = e.vals[a]
+    let y = e.vals[b]
+    if deep == 0 || x.op != y.op || x.size != y.size || x.op < V_ADD || x.op >= V_OTHER { return false }
+    let two = x.op != V_NEG && x.op != V_NOT && x.op != V_ZEXT && x.op != V_SEXT && x.op != V_TRUNC && x.op != V_LNOT
+    e.same_value(x.a, y.a, deep - 1) && (!two || e.same_value(x.b, y.b, deep - 1)) && x.c == y.c
+}
+/// Whether an address is `a` and the number `k`.
+@inline
+fn Engine.is_sum(mut e: Engine, w: Where, a: u32, k: u32, sum: u32) -> bool { let x = e.add(w, 8, a, k); e.same_value(x, sum, 4) }
+/// The program ends here: a report with nothing but zeros, and no way back.
+fn Engine.is_death(e: Engine, b: u32) -> bool {
+    let l = e.blocks[b]
+    if l.end - l.fx < 2 { return false }
+    // Before it marks for whoever unwinds the stack.
+    for k in l.fx..l.end - 2 { let y = e.fx[k]; if y.kind != 0 && (y.kind != E_STORE || e.vals[y.a].op != V_STACK) { return false } }
+    let x = e.fx[l.end - 2]
+    if x.kind != E_CALL || e.fx[l.end - 1].kind != E_TRAP || x.count.to_u64() < ir.idiom.REPORT_SEEN || x.count.to_u64() > ir.idiom.REPORT { return false }
+    for k in 0..x.count { let v = e.vals[e.args[x.first + k]]; if v.op != V_CONST || v.number() != 0 { return false } }
+    true
+}
+/// Values where ways meet, a list for each block, made once when somebody asks first: `Engine.meets` has the value and the next of the same block, from 1 on.
+fn Engine.first_meet(mut e: Engine, b: u32) -> u32 {
+    if e.meets_of != e.stamp {
+        e.meets_of = e.stamp
+        e.meets.clear()
+        e.meets.push((0, 0))
+        e.meet_at.clear()
+        for _ in 0..e.blocks.len() { e.meet_at.push(0) }
+        for i in 2..e.vals.len() { let v = e.vals[i]; if v.op == V_PHI { e.meets.push((i.to_u32(), e.meet_at[v.b])); e.meet_at[v.b] = e.meets.len().to_u32() - 1 } }
+    }
+    e.meet_at[b]
+}
+/// How many read a value, up to an effect. Worked out for all when it is asked first, in one walk backwards: users have larger numbers than what they use, but
+/// for what comes round a loop: whatever turns out to be read after the walk has passed it is looked at once more, with all that it reads. Later there may be fewer: whoever wants to know that nobody does is told so too rarely, never wrongly.
+fn Engine.readers(mut e: Engine, x: u32) -> u32 {
+    if !e.read_known { e.count_readers() }
+    if x.to_u64() < e.read_by.len() { e.read_by[x] } else { 1 }
+}
+@inline(never)
+priv fn Engine.count_readers(mut e: Engine) {
+    e.read_known = true
+    let n = e.vals.len()
+    let had = std.num.min(n, e.read_by.len())
+    for i in 0..had { e.read_by[i] = 0 }
+    while e.read_by.len() < n { e.read_by.push(0) }
+    e.read_by.truncate(n)
+    for k in 0..e.fx.len() {
+        let y = e.fx[k]
+        match y.kind {
+            E_STORE => { e.read_by[y.a] += 1; e.read_by[y.b] += 1 }
+            E_BRANCH | E_SWITCH => e.read_by[y.a] += 1,
+            E_RETURN => e.read_by[y.b] += 1,
+            E_CALL | E_NAMED | E_LOCKED => { if y.kind != E_NAMED { e.read_by[y.a] += 1 }; if y.kind == E_LOCKED { e.read_by[y.b] += 1; if y.first != 0 { e.read_by[y.first] += 1 } } else { for i in y.first..y.first + y.count { let o = e.args[i]; e.read_by[o] += 1 } } }
+            _ => {}
+        }
+    }
+    for w in e.waiting { e.read_by[w.value] += 1 }
+    let late: Vec<u32> = []
+    let i = n
+    while i > 2 {
+        i -= 1
+        if e.read_by[i] == 0 { continue }
+        let v = e.vals[i]
+        if v.op < V_PHI || v.op == V_CALL || v.op == V_THREAD { continue }
+        if v.op >= V_ADD && v.op < V_OTHER {
+            e.read_by[v.a] += 1
+            // Of those with one operand it is 0, which is no value.
+            e.read_by[v.b] += 1
+            if v.op == V_PICK { e.read_by[v.c] += 1 }
+        } else if v.op == V_LOAD { e.read_by[v.a] += 1 }
+        // Only here something with a larger number is read.
+        else if v.op == V_PHI { for k in v.a..v.a + v.c { e.count_one(e.args[k], i.to_u32(), mut late) } }
+        else { let k: u32 = 0; loop { let o = e.operand_of(v, k); if o == 0 { break }; e.read_by[o] += 1; k += 1 } }
+    }
+    while late.try_pop() is .Some(x) { e.count_operands(x, 0, mut late) }
+}
+/// Value `i` is read, so its operands are. Those from `passed` on had their turn already: `late` gets each that nobody had read until now.
+priv fn Engine.count_operands(mut e: Engine, i: u32, passed: u32, mut late: Vec<u32>) {
+    let v = e.vals[i]
+    if v.op < V_PHI || v.op == V_CALL || v.op == V_THREAD { return }
+    if v.op >= V_ADD && v.op < V_OTHER {
+        e.count_one(v.a, passed, mut late)
+        // Of those with one operand it is 0, which is no value.
+        e.count_one(v.b, passed, mut late)
+        if v.op == V_PICK { e.count_one(v.c, passed, mut late) }
+    } else if v.op == V_LOAD { e.count_one(v.a, passed, mut late) }
+    else if v.op == V_PHI { for k in v.a..v.a + v.c { e.count_one(e.args[k], passed, mut late) } }
+    else { let k: u32 = 0; loop { let o = e.operand_of(v, k); if o == 0 { break }; e.count_one(o, passed, mut late); k += 1 } }
+}
+@inline
+priv fn Engine.count_one(mut e: Engine, o: u32, passed: u32, mut late: Vec<u32>) {
+    if o >= passed && o > 1 && e.read_by[o] == 0 { late.push(o) }
+    e.read_by[o] += 1
+}
+@inline
+fn Engine.is_read(mut e: Engine, x: u32) -> bool { e.readers(x) != 0 }
+/// Where one gets to from the end of block `from` by going to `to`: past blocks in which nothing happens. `way`: which of the ways to `block` that is, and the
+/// last block that was passed over, or `NONE`, with the way into that.
+@derive(Copy)
+struct Land { block: u32, way: u32, over: u32 = NONE, over_way: u32 = 0 }
+/// The same, with `steps` blocks passed over; `way` is `NONE` if that is not possible.
+priv fn Engine.land(e: Engine, from: u32, to: u32, steps: u32) -> Land {
+    let r = Land { block: to, way: e.way_from(to, from) }
+    for _ in 0..steps {
+        let l = e.blocks[r.block]
+        if r.way == NONE || !e.only_goes(r.block) || l.on == NONE || l.to != NONE || l.mores != 0 || l.head || e.blocks[l.on].head { r.way = NONE; return r }
+        // Several blocks in a row in which ways meet: nobody follows that.
+        if r.over != NONE && e.blocks[r.over].preds > 1 && l.preds > 1 { r.way = NONE; return r }
+        r = Land { block: l.on, way: e.way_from(l.on, r.block), over: if r.over != NONE && l.preds == 1 { r.over } else { r.block }, over_way: if r.over != NONE && l.preds == 1 { r.over_way } else { r.way } }
+    }
+    r
+}
+/// The first block that one gets to from `a` by `p` and from `b` by `q`, and how; the ways are `NONE` if there is none near.
+fn Engine.common(e: Engine, a: u32, p: u32, b: u32, q: u32) -> (Land, Land) {
+    for n in 0..4u32 { for i in 0..n + 1 { let x = e.land(a, p, i); if x.way == NONE { break }; let y = e.land(b, q, n - i); if y.way != NONE && y.block == x.block { return (x, y) } } }
+    (Land { block: p, way: NONE }, Land { block: q, way: NONE })
+}
+/// What a value where ways meet is, for whoever comes by `r`.
+fn Engine.brought(e: Engine, i: u32, r: Land) -> u32 {
+    let v = e.vals[i]
+    let x = e.args[v.a + r.way]
+    if r.over != NONE { let y = e.vals[x]; if y.op == V_PHI && y.b == r.over { return e.args[y.a + r.over_way] } }
+    x
+}
+/// What `finds_same` lets pass besides: on the way that drops out the value is `gone`, on the other one `kept`; or it is the number 0 where the other brings
+/// `zero`, which is 0 there. Values `but` are looked after by who asks.
+@derive(Copy)
+struct Pass { zero: u32 = 0, gone: u32 = 0, kept: u32 = 0, but: [u32; 2] = [0, 0] }
+/// Whoever came by `gone` comes by `kept` from now on, to the same block: whether everybody behind it finds the same values. If `kept` brings nothing, it brings
+/// what `gone` did, with `fill`: that was there before both ways part.
+fn Engine.finds_same(mut e: Engine, gone: Land, kept: Land, pass: Pass, fill: bool) -> bool {
+    if gone.block != kept.block || gone.way == NONE || kept.way == NONE { return false }
+    let j = e.first_meet(gone.block)
+    while j != 0 {
+        let m = (gone.block, e.meets[j].0)
+        j = e.meets[j].1
+        if e.vals[m.1].op != V_PHI || m.1 == pass.but[0] || m.1 == pass.but[1] { continue }
+        let x = e.brought(m.1, gone)
+        let y = e.brought(m.1, kept)
+        if x == y || e.is_void(x) || e.same_value(x, y, 3) { continue }
+        if pass.kept != 0 && x == pass.gone && y == pass.kept { continue }
+        if pass.zero != 0 && y == pass.zero && e.is_const(x) && e.vals[x].number() == 0 || pass.zero != 0 && x == pass.zero && e.is_const(y) && e.vals[y].number() == 0 { continue }
+        if fill && e.is_void(y) && kept.over == NONE { let v = e.vals[m.1]; e.args[v.a + kept.way] = x; continue }
+        if !e.is_read(m.1) { continue }
+        if !e.only_low_read(m.1, x, y) { return false }
+        // Then one of them will do for both, and nobody has to move it.
+        let v = e.vals[m.1]
+        if e.vals[x].op != V_ZEXT {
+            if kept.over == NONE { e.args[v.a + kept.way] = x; e.read_before(m.1, x) }
+        } else if gone.over == NONE && e.is_from(x, y) { e.args[v.a + gone.way] = y; e.read_before(m.1, y) }
+    }
+    true
+}
+/// Whether `x` and `y` have the same low part, and whoever reads the value `v`, which is one of them, reads only that: a compiler that keeps a number over a call moves
+/// the low half of the register, and the upper one is another where nothing was called.
+priv fn Engine.only_low_read(mut e: Engine, v: u32, x: u32, y: u32) -> bool {
+    let a = e.vals[x]
+    let b = e.vals[y]
+    let low = if b.op == V_ZEXT { b.a } else if a.op == V_ZEXT { a.a } else { return false }
+    let size = e.vals[low].size
+    let other = if b.op == V_ZEXT { x } else { y }
+    let o = e.vals[other]
+    // A parameter is a value of the size in which it is read, or a part of the larger one.
+    let w = Where { block: e.vals[v].block, at: e.vals[v].at }
+    let part = if o.op == V_ZEXT && e.vals[o.a].size == size { o.a } else { e.trunc(w, size, other) }
+    // Where the call has several ways in, the one before it is kept on each.
+    let x = e.vals[low]
+    if x.op == V_PHI { for k in x.a..x.a + x.c { if !e.same_value(e.args[k], part, 3) { return false } } } else if !e.same_value(part, low, 3) { return false }
+    e.reads_low(v, size, 2)
+}
+/// Whether `x` is the low part of `y`, made larger again, so that `y` is there wherever `x` is.
+priv fn Engine.is_from(e: Engine, x: u32, y: u32) -> bool {
+    let t = e.vals[e.vals[x].a]
+    if t.op == V_PHI { for k in t.a..t.a + t.c { let u = e.vals[e.args[k]]; if u.op != V_TRUNC || u.a != y { return false } }; return true }
+    e.vals[y].op == V_PARAM || t.op == V_TRUNC && t.a == y
+}
+/// If every way brings `x` to the meeting `v`, whoever reads that reads `x`.
+priv fn Engine.read_before(mut e: Engine, v: u32, x: u32) {
+    let m = e.vals[v]
+    for k in m.a..m.a + m.c { if e.args[k] != x { return } }
+    for i in 2..e.vals.len() {
+        let u = e.vals[i]
+        if u.op == V_TRUNC && u.a == v { e.vals[i].a = x } else if u.op == V_PHI { for k in u.a..u.a + u.c { if e.args[k] == v { e.args[k] = x } } }
+    }
+}
+/// Whether of `v` only the low `size` bytes are read, also `deep` meets of ways further on.
+priv fn Engine.reads_low(mut e: Engine, v: u32, size: u8, deep: u32) -> bool {
+    let some: u32 = 0
+    for i in 2..e.vals.len() {
+        let u = e.vals[i]
+        if u.op == V_TRUNC { if u.a == v && u.size <= size && e.is_read(i.to_u32()) { some += 1 }; continue }
+        if u.op != V_PHI { continue }
+        let n: u32 = 0
+        for k in u.a..u.a + u.c { if e.args[k] == v { n += 1 } }
+        if n == 0 || !e.is_read(i.to_u32()) { continue }
+        if deep == 0 || !e.reads_low(i.to_u32(), size, deep - 1) { return false }
+        some += n
+    }
+    some == e.readers(v)
+}
+/// Whether the function ends in block `a` and in block `b` in the same way, without doing anything else there; `a` may do something up to effect `k`.
+fn Engine.ends_like(e: Engine, a: u32, k: u32, b: u32, from: u32) -> bool {
+    let l = e.blocks[a]
+    let x = e.fx[l.end - 1]
+    let y = e.fx[e.blocks[b].end - 1]
+    if k + 2 != l.end || !e.only_goes(b) || x.kind != E_RETURN || y.kind != E_RETURN { return false }
+    let v = y.b
+    if v != 0 && e.vals[v].op == V_PHI && e.vals[v].b == b { let w = e.way_from(b, from); if w == NONE { return false }; v = e.args[e.vals[v].a + w] }
+    v == x.b || e.same_value(v, x.b, 3)
+}
+/// Block `s` decides whether block `body` runs, whose last deed is effect `k`; else it goes to `other`. Whether everything goes on in the same way behind both,
+/// so that `body` can always run.
+fn Engine.goes_on(mut e: Engine, s: u32, other: u32, body: u32, k: u32, zero: u32) -> bool {
+    let l = e.blocks[body]
+    if k + 2 != l.end { return false }
+    let to = l.on
+    let last = e.fx[l.end - 1]
+    if last.kind == E_BRANCH { if !e.is_const(last.a) { return false }; if e.vals[last.a].number() != 0 { to = l.to } } else if last.kind != E_JUMP { return e.ends_like(body, k, other, s) }
+    let (gone, kept) = e.common(s, other, body, to)
+    e.finds_same(gone, kept, Pass { zero }, true)
+}
+/// Effect `k` is operation `which` of the library now, with these arguments.
+fn Engine.becomes(mut e: Engine, k: u32, which: u64, list: [u32]) {
+    let at = e.args.len().to_u32()
+    for x in list { e.args.push(x) }
+    e.fx[k].kind = E_NAMED
+    e.fx[k].a = library(which)
+    e.fx[k].first = at
+    e.fx[k].count = list.len().to_u32()
+    e.fx[k].size = 0
+    e.fx[k].b = 0
+    e.fx[k].value = 0
+    e.fx[k].floats = 0
+    e.fx[k].unset = 0
+    e.fx[k].doubt = 0
+}
+/// The same with a result, value `v`, which was something else before.
+fn Engine.gives(mut e: Engine, k: u32, which: u64, list: [u32], v: u32, b: u32) {
+    let size = e.vals[v].size
+    e.becomes(k, which, list)
+    e.vals[v] = Value { op: V_CALL, size, a: k, at: k, block: b }
+    e.fx[k].size = size
+    e.fx[k].value = v
+}
+
+// ---- operator delete
+
+/// One test for a large block in front of a call that frees: `a` tests the size and goes to the call past everything else by way `past`; `b` reads what stands in
+/// front of the block, and goes on to the call by way `through`, perhaps over `c`. `to`: where `a` goes if the block is small, which may be an empty block.
+@derive(Copy)
+struct Large { a: u32, b: u32, c: u32, past: u32, through: u32, size: u32, real: u32, to: u32 }
+
+/// The test that begins in block `a` and leads to `d`.
+priv fn Engine.large_at(mut e: Engine, a: u32, d: u32) -> Option<Large> {
+    let .Some(big) = e.test_of(a) else { return .None }
+    if big.k != ir.idiom.SMALL || e.vals[big.value].size != 8 { return .None }
+    let from = if big.below == d { a } else if e.only_goes(big.below) && e.only_from(big.below, a) && e.blocks[big.below].on == d && e.blocks[big.below].to == NONE { big.below } else { return .None }
+    let b = big.above
+    if !e.only_from(b, a) || !e.only_goes(b) { return .None }
+    let .Some(near) = e.test_of(b) else { return .None }
+    let folded = near.k == ir.idiom.FAR_FOLDED
+    if near.k != ir.idiom.FAR && !folded { return .None }
+    let good = if folded { near.above } else { near.below }
+    let death = if folded { near.below } else { near.above }
+    let c = NONE
+    if good != d { c = good; if !e.only_from(c, b) || !e.only_goes(c) || e.blocks[c].on != d || e.blocks[c].to != NONE { return .None } }
+    if !e.is_death(death) { return .None }
+    // `p - 8 - q`, where q was read from p - 8.
+    let v = e.vals[near.value]
+    let s = if v.op == V_ADD && e.is_const(v.b) { e.vals[v.a] } else { v }
+    if s.op != V_SUB { return .None }
+    let q = e.vals[s.b]
+    if q.op != V_LOAD || q.size != 8 || q.block != b { return .None }
+    let w = e.end_of(b)
+    let far = e.sub(w, 8, q.a, s.b)
+    if folded { let k = e.number(w, 8, (ir.idiom.FAR_FOLDED + 1).wrapping_sub(0)); far = e.add(w, 8, far, k) }
+    if !e.same_value(far, near.value, 5) { return .None }
+    let past = e.way_from(d, from)
+    let through = e.way_from(d, if c == NONE { b } else { c })
+    if past == NONE || through == NONE { return .None }
+    .Some(Large { a, b, c, past, through, size: big.value, real: s.b, to: big.below })
+}
+/// What `v` is when block `d` is entered by way `k`.
+@inline
+fn Engine.by_way(e: Engine, d: u32, v: u32, k: u32) -> u32 { let x = e.vals[v]; if x.op == V_PHI && x.b == d { e.args[x.a + k] } else { v } }
+/// Who comes to block `d` by way `i`, before an empty block.
+priv fn Engine.tester(e: Engine, d: u32, i: u32) -> u32 { let a = e.preds[e.blocks[d].pred + i]; let l = e.blocks[a]; if l.preds == 1 && e.only_goes(a) && l.to == NONE { e.preds[l.pred] } else { a } }
+/// Effect `k` of block `d`, its first, calls a function with a block of memory. If a test of its size leads there, both are `operator delete`.
+priv fn Engine.large_delete(mut e: Engine, d: u32, k: u32) -> bool {
+    let l = e.blocks[d]
+    let x = e.fx[k]
+    if k != l.fx || l.preds < 2 || x.count == 0 || x.count > 2 || !e.is_const(x.a) { return false }
+    let p = e.args[x.first]
+    let n = if x.count > 1 { e.args[x.first + 1] } else { 0 }
+    let first = Large { a: NONE, b: NONE, c: NONE, past: 0, through: 0, size: 0, real: 0, to: 0 }
+    let some: u32 = 0
+    let ways: u32 = 0
+    for i in 0..l.preds {
+        let one = e.large_at(e.tester(d, i), d)
+        if one is .Some(t) {
+            // Where that address was calculated: a value is found again only from there on.
+            let w = e.end_of(t.b)
+            let front = e.number(w, 8, 0u64.wrapping_sub(ir.idiom.FRONT))
+            let own = e.by_way(d, p, t.past)
+            if e.by_way(d, p, t.through) != t.real || !e.is_sum(w, own, front, e.vals[t.real].a) { return false }
+            if n != 0 {
+                if !e.same_value(e.by_way(d, n, t.past), t.size, 4) { return false }
+                let more = e.number(w, 8, ir.idiom.MORE)
+                let sum = e.add(w, 8, t.size, more)
+                let or = e.or(w, 8, t.size, more)
+                let got = e.by_way(d, n, t.through)
+                if !e.same_value(got, sum, 4) && !e.same_value(got, or, 4) { return false }
+            }
+            if !e.finds_same(Land { block: d, way: t.through }, Land { block: d, way: t.past }, Pass { but: [p, n] }, false) { return false }
+            if some == 0 { first = t }
+            some += 1
+            ways += 2
+        } else if n != 0 {
+            // It comes with a size that is known to be small.
+            let c = e.by_way(d, n, i)
+            if e.is_const(c) && e.vals[c].number() <= ir.idiom.SMALL { ways += 1 }
+        }
+    }
+    if some == 0 || ways != l.preds || x.value != 0 && e.is_read(x.value) { return false }
+    for i in 0..l.preds { if e.large_at(e.tester(d, i), d) is .Some(t) { e.go_to(t.a, t.to) } }
+    e.tested = if some == 1 { first.a } else { NONE }
+    let own = e.by_way(d, p, first.past)
+    if some == 1 && l.preds == 2 { e.becomes(k, ir.idiom.DELETE, [own, first.size]) } else if n != 0 { e.becomes(k, ir.idiom.DELETE, [p, n]) } else { e.becomes(k, ir.idiom.DELETE, [p]) }
+    true
+}
+
+// ---- Strings
+
+/// Whether `v`, read from memory, is there still at the end of block `b`.
+priv fn Engine.is_there(e: Engine, v: u32, b: u32) -> bool { let x = e.vals[v]; x.op == V_LOAD && (x.b == e.blocks[b].age || x.block == b && e.can_move(x, e.blocks[b].end - 1)) }
+/// `operator delete` in effect `k` of block `d` frees what a string holds, behind a test whether it holds something: then all of it is its end.
+priv fn Engine.string_end(mut e: Engine, d: u32, k: u32) -> bool {
+    let x = e.fx[k]
+    if x.count != 2 { return false }
+    // The test of the size stands alone behind the other one.
+    let f = e.tested
+    if f == NONE || !e.only_goes(f) || e.blocks[f].preds != 1 { return false }
+    let s = e.preds[e.blocks[f].pred]
+    let .Some(o) = e.test_of(s) else { return false }
+    let .Some(t) = ir.idiom.text_by(o.k) else { return false }
+    if o.above != f { return false }
+    let ptr = e.vals[e.args[x.first]]
+    let cap = e.vals[o.value]
+    if ptr.op != V_LOAD || cap.op != V_LOAD || ptr.size != 8 || cap.size != 8 { return false }
+    let w = e.end_of(f)
+    let far = e.number(w, 8, t.fits)
+    if !e.is_sum(w, ptr.a, far, cap.a) { return false }
+    let unit = e.number(w, 8, t.unit)
+    let n = e.mul(w, 8, o.value, unit)
+    n = e.add(w, 8, n, unit)
+    if !e.same_value(n, e.args[x.first + 1], 4) { return false }
+    if !e.is_there(e.args[x.first], f) || !e.is_there(o.value, s) { return false }
+    if !e.goes_on(s, o.below, d, k, 0) { return false }
+    e.go_to(s, f)
+    let at = ptr.a
+    e.becomes(k, if t.unit == 1 { ir.idiom.STRING_END } else { ir.idiom.WSTRING_END }, [at])
+    let _ = e.string_empties(d, k, at, t)
+    true
+}
+/// Behind the end of the string at `at`, effect `k` of block `d`: if the first that is done there makes it an empty one, the operation does that as well.
+priv fn Engine.string_empties(mut e: Engine, d: u32, k: u32, at: u32, t: ir.idiom.Text) -> bool {
+    let j = e.blocks[d].on
+    if e.fx[k + 1].kind != E_JUMP || j == NONE { return false }
+    // Nobody comes there but by `d`: every other way was closed just now.
+    let l = e.blocks[j]
+    for i in 0..l.preds { let p = e.preds[l.pred + i]; if p != d && !e.is_closed(p, j) { return false } }
+    let s = e.split(at)
+    let found: [u32; 3] = [NONE, NONE, NONE]
+    let have: u32 = 0
+    let i = l.fx
+    let last = i
+    while i < l.end && have < 3 {
+        let x = e.fx[i]
+        if x.kind != E_STORE { return false }
+        let p = e.split(x.a)
+        let v = e.vals[x.b]
+        let far = p.1 - s.1
+        let some = NONE
+        if p.0 == s.0 && far >= 0 && far < t.bytes.to_i64() {
+            if v.op != V_CONST { return false }
+            let k = v.number()
+            some = if far == 0 && x.size.to_u64() == t.unit && k == 0 { 0 } else if far == t.size.to_i64() && x.size == 8 && k == 0 { 1 } else if far == t.fits.to_i64() && x.size == 8 && k == t.inside { 2 } else { return false }
+            if found[some] != NONE { return false }
+            found[some] = i
+            have += 1
+            last = i
+        } else if p.0 != s.0 && p.0 > 1 || p.0 == s.0 && far < 0 && far + x.size.to_i64() > 0 { return false }
+        i += 1
+    }
+    if have < 3 || !e.nobody_reads(j, last, at, t.bytes) { return false }
+    for x in found { e.leave_out(x) }
+    e.fx[k].a += 1
+    true
+}
+/// Whether block `p` does not go to `j` any more.
+fn Engine.is_closed(e: Engine, p: u32, j: u32) -> bool {
+    let l = e.blocks[p]
+    let x = e.fx[l.end - 1]
+    x.kind == E_BRANCH && e.is_const(x.a) && (if e.vals[x.a].number() != 0 { l.to } else { l.on }) != j
+}
+/// Whether nothing in block `b` before effect `k` reads one of `size` bytes at `at`: whoever does wants what was there before the stores up to `k`.
+priv fn Engine.nobody_reads(e: Engine, b: u32, k: u32, at: u32, size: u64) -> bool {
+    let _ = k
+    let i = e.blocks[b].made
+    let end = if b.to_u64() + 1 < e.blocks.len() { e.blocks[b + 1].made } else { e.vals.len().to_u32() }
+    while i < end {
+        let v = e.vals[i]
+        if v.op == V_LOAD && v.block == b && v.at <= k && !e.apart(v.a, v.size, at, size.to_u8()) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `operator delete` in effect `k` of block `d` frees the block of three words at one place, from start to end, behind a test whether there is one; perhaps they
+/// become 0 then. That is the end of a vector.
+priv fn Engine.vector_end(mut e: Engine, d: u32, k: u32) -> bool {
+    let x = e.fx[k]
+    let f = e.tested
+    if x.count != 2 || f == NONE || !e.only_goes(f) || e.blocks[f].preds != 1 { return false }
+    let own = e.args[x.first]
+    let size = e.vals[e.args[x.first + 1]]
+    let p = e.vals[own]
+    if p.op != V_LOAD || p.size != 8 || size.op != V_SUB || size.b != own { return false }
+    let cap = e.vals[size.a]
+    if cap.op != V_LOAD || cap.size != 8 { return false }
+    let w = e.end_of(f)
+    let room = e.number(w, 8, ir.idiom.VECTOR_ROOM)
+    if !e.is_sum(w, p.a, room, cap.a) || !e.is_there(own, f) || !e.is_there(size.a, f) && cap.b != x.age { return false }
+    let s = e.preds[e.blocks[f].pred]
+    let .Some((zero, some)) = e.equals(s, own, 0) else { return false }
+    if some != f { return false }
+    // What is written behind it.
+    let l = e.blocks[d]
+    let at = e.split(p.a)
+    let set: u32 = 0
+    for i in k + 1..l.end - 1 {
+        let y = e.fx[i]
+        if y.kind == 0 { continue }
+        let q = e.split(y.a)
+        let far = q.1 - at.1
+        if y.kind != E_STORE || q.0 != at.0 || !e.is_const(y.b) || e.vals[y.b].number() != 0 || far < 0 || far & 7 != 0 || y.size < 8 || far + y.size.to_i64() > ir.idiom.VECTOR_BYTES.to_i64() { return false }
+        for b in 0..(y.size / 8).to_u32() { set = set | (1u32 << (far.to_u32() / 8 + b)) }
+    }
+    if set != 0 && set != 7 || !e.goes_on(s, zero, d, l.end - 2, own) { return false }
+    for i in k + 1..l.end - 1 { e.leave_out(i) }
+    e.go_to(s, f)
+    e.becomes(k, if set == 0 { ir.idiom.VECTOR_END } else { ir.idiom.VECTOR_CLEAR }, [p.a])
+    true
+}
+
+/// Block `b` ends with the test whether the characters of a string lie outside of it, and both ways lead to where the pointer to them is known.
+priv fn Engine.string_data(mut e: Engine, b: u32, o: Over, t: ir.idiom.Text) -> bool {
+    let cap = e.vals[o.value]
+    if cap.op != V_LOAD || cap.size != 8 || !e.is_there(o.value, b) { return false }
+    let (far, near) = e.common(b, o.above, b, o.below)
+    if far.way == NONE || far.over != NONE && !e.only_from(far.over, b) || near.over != NONE && !e.only_from(near.over, b) { return false }
+    // The one value that differs.
+    let one: u32 = 0
+    let j = e.first_meet(far.block)
+    while j != 0 {
+        let m = (far.block, e.meets[j].0)
+        j = e.meets[j].1
+        // Something else by now.
+        if e.vals[m.1].op != V_PHI { continue }
+        let x = e.brought(m.1, far)
+        let y = e.brought(m.1, near)
+        if x == y || e.is_void(x) || e.is_void(y) { continue }
+        let p = e.vals[x]
+        if one == 0 && p.op == V_LOAD && p.size == 8 && (e.vals[m.1].c == 2 || p.block != b && far.over == p.block) && e.is_string_at(b, x, y, o.value, t) { one = m.1; continue }
+        if e.is_read(m.1) { return false }
+    }
+    if one == 0 { return false }
+    let s = e.brought(one, near)
+    if e.vals[one].c != 2 {
+        // Others come there too. Then what was read is where the characters are, and both ways bring that; nobody else has it.
+        let x = e.brought(one, far)
+        let v = e.vals[one]
+        if near.over != NONE && e.blocks[near.over].preds != 1 { return false }
+        let i = e.first_meet(far.block)
+        while i != 0 { let m = e.meets[i]; i = m.1; if m.0 != one && e.vals[m.0].op == V_PHI && e.brought(m.0, far) == x { return false } }
+        e.args[v.a + near.way] = x
+        e.vals[x] = Value { op: V_DATA, size: 8, which: if t.unit == 1 { 0 } else { 1 }, a: e.vals[x].a, b: e.blocks[b].age, at: e.blocks[b].end - 1, block: b }
+        e.go_to(b, o.below)
+        return true
+    }
+    let l = e.blocks[far.block]
+    e.vals[one] = Value { op: V_DATA, size: 8, which: if t.unit == 1 { 0 } else { 1 }, a: s, b: e.fx[l.fx].age, at: l.fx, block: far.block }
+    e.go_to(b, o.below)
+    true
+}
+/// Whether `x` was read from the string at `s`, whose capacity is `cap`, and is there still at the end of block `b`, or was read behind it before anything happened.
+priv fn Engine.is_string_at(mut e: Engine, b: u32, x: u32, s: u32, cap: u32, t: ir.idiom.Text) -> bool {
+    let p = e.vals[x]
+    let w = e.end_of(b)
+    let k = e.number(w, 8, t.fits)
+    // Each way may have calculated the address for itself.
+    e.same_value(p.a, s, 3) && e.is_sum(w, s, k, e.vals[cap].a) && (e.is_there(x, b) || p.b == e.blocks[b].age && p.block > b)
+}
+
+/// Its text: `string::data(s)`.
+fn Engine.data_text(mut e: Engine, g: Ground, v: Value) fails { Refused } {
+    let at = e.args.len().to_u32()
+    e.args.push(v.a)
+    e.named_text(g, library(if v.which == 0 { ir.idiom.STRING_DATA } else { ir.idiom.WSTRING_DATA }), at, 1)?
+}
+
+// ---- operator new
+
+/// Effect `k` of block `z` reports that there is no memory. If all that leads there is a call of the allocator that gave nothing, both are `operator new`.
+priv fn Engine.operator_new(mut e: Engine, g: Ground, z: u32, k: u32) -> bool {
+    let m = e.blocks[z]
+    let told = e.fx[k]
+    if told.count == 0 || m.end - k != 2 || e.fx[k + 1].kind != E_JUMP || m.preds != 1 || told.value != 0 && e.is_read(told.value) { return false }
+    let a = e.preds[m.pred]
+    let l = e.blocks[a]
+    let last = e.fx[l.end - 1]
+    if last.kind != E_BRANCH || l.end - l.fx < 2 { return false }
+    let c = e.vals[last.a]
+    if c.op != V_EQ && c.op != V_NE || !e.is_const(c.b) || e.vals[c.b].number() != 0 { return false }
+    let zero = if c.op == V_EQ { l.to } else { l.on }
+    let next = if c.op == V_EQ { l.on } else { l.to }
+    if zero != z || next == z { return false }
+    // The call is what happened last.
+    let r = c.a
+    let q = l.end - 2
+    let x = e.fx[q]
+    if x.kind != E_CALL || x.value != r || e.vals[r].op != V_CALL || e.vals[r].size != 8 || x.count == 0 { return false }
+    for i in m.fx..k { if !e.is_written_before(a, q, e.fx[i]) { return false } }
+    // `(*(*heap)[slot])(heap, n)`
+    let entry = e.vals[x.a]
+    if entry.op != V_LOAD { return false }
+    let at = e.split(entry.a)
+    let table = e.vals[at.0]
+    let heap = e.args[x.first]
+    if at.1 != g.heap_slot.to_i64() || table.op != V_LOAD || table.a != heap || e.vals[heap].op != V_LOAD || !e.is_const(e.vals[heap].a) || e.vals[e.vals[heap].a].number() != e.base + g.heap.to_u64() { return false }
+    let n = e.args[told.first]
+    if x.count > 1 { let s = e.args[x.first + 1]; if s != n && !e.same_value(s, n, 4) && !(e.is_const(s) && e.is_const(n) && e.vals[s].number() == e.vals[n].number()) { return false }; n = s }
+    let (gone, kept) = e.common(z, m.on, a, next)
+    if !e.finds_same(gone, kept, Pass { zero: r }, false) { return false }
+    e.go_to(a, next)
+    e.gives(q, ir.idiom.NEW, [n], r, a)
+    let large = e.allocate_large(a, q, next)
+    let _ = e.allocate(g, a)
+    let _ = large
+    true
+}
+/// Whether store `x` writes to a place of the frame what block `a` has written there before its effect `k`: a mark for whoever unwinds the stack.
+priv fn Engine.is_written_before(e: Engine, a: u32, k: u32, x: Effect) -> bool {
+    if x.kind != E_STORE || e.vals[x.a].op != V_STACK { return false }
+    let i = k
+    while i > e.blocks[a].fx {
+        i -= 1
+        let y = e.fx[i]
+        if y.kind == 0 { continue }
+        if y.kind != E_STORE { return false }
+        if y.a == x.a && y.size == x.size && y.b == x.b { return true }
+        if !e.apart(y.a, y.size, x.a, x.size) { return false }
+    }
+    false
+}
+/// Effect `k`, the last of block `a`, asks for n + 0x27 bytes; in `j` behind it the result is moved to a multiple of 32, with what it was in front.
+priv fn Engine.allocate_large(mut e: Engine, a: u32, k: u32, j: u32) -> bool {
+    let l = e.blocks[j]
+    let c = e.fx[k].value
+    let x = e.fx[l.fx]
+    if x.kind != E_STORE || x.size != 8 || x.b != c { return false }
+    for i in 0..l.preds { let p = e.preds[l.pred + i]; if p != a && !e.is_past_report(p, a) { return false } }
+    let w = e.end_of(j)
+    let more = e.number(w, 8, ir.idiom.MORE)
+    let line = e.number(w, 8, 0u64.wrapping_sub(ir.idiom.LINE))
+    let front = e.number(w, 8, 0u64.wrapping_sub(ir.idiom.FRONT))
+    let at = e.vals[x.a]
+    if at.op != V_ADD || at.b != front { return false }
+    let to = at.a
+    let mask = e.vals[to]
+    let sum = mask.a
+    if mask.op != V_AND || mask.b != line || e.vals[sum].op != V_ADD || e.vals[sum].a != c || e.vals[sum].b != more { return false }
+    // Nobody else reads what the allocator gave: the test for 0, the sum and this store do, and the sum only the mask.
+    if e.readers(c) > 3 || e.readers(sum) > 1 { return false }
+    // How many bytes were wanted.
+    let n = e.args[e.fx[k].first]
+    let v = e.vals[n]
+    let u = e.end_of(a)
+    let size: u32 = 0
+    if v.op == V_CONST || v.op == V_ADD && e.is_const(v.b) { let less = e.number(u, 8, 0u64.wrapping_sub(ir.idiom.MORE)); size = e.add(u, 8, n, less) }
+    else if v.op == V_OR && e.is_const(v.b) && e.vals[v.b].number() == ir.idiom.MORE && e.may_have(v.a, 8) & ir.idiom.MORE == 0 { size = v.a }
+    else { return false }
+    e.leave_out(l.fx)
+    e.gives(k, ir.idiom.LARGE, [size], to, a)
+    true
+}
+/// Whether block `p` only tells that the allocator, which was asked in block `a`, has nothing left.
+priv fn Engine.is_past_report(e: Engine, p: u32, a: u32) -> bool { e.blocks[p].preds == 1 && e.preds[e.blocks[p].pred] == a && e.is_closed(a, p) }
+/// Where one gets from block `b`, past what happens no more.
+priv fn Engine.behind(e: Engine, b: u32) -> Land {
+    let at = b
+    let r = Land { block: b, way: NONE }
+    for _ in 0..4u32 {
+        let l = e.blocks[at]
+        let x = e.fx[l.end - 1]
+        let to = if x.kind == E_JUMP { l.on } else if x.kind == E_BRANCH && e.is_const(x.a) { if e.vals[x.a].number() != 0 { l.to } else { l.on } } else { NONE }
+        if to == NONE { return Land { block: at, way: NONE } }
+        r = Land { block: to, way: e.way_from(to, at) }
+        let m = e.blocks[to]
+        for k in m.fx..m.end - 1 { if e.fx[k].kind != 0 { return r } }
+        for i in 0..m.preds { let p = e.preds[m.pred + i]; if p != at && !e.is_past_report(p, at) { return r } }
+        at = to
+    }
+    r
+}
+/// The two forms, chosen by the size: `n < 0x1000 ? operator_new(n) : allocate_large(n)`. `b` has one of them.
+priv fn Engine.allocate(mut e: Engine, g: Ground, b: u32) -> bool {
+    let _ = g.library
+    if e.blocks[b].preds != 1 { return false }
+    let s = e.preds[e.blocks[b].pred]
+    let .Some(o) = e.test_of(s) else { return false }
+    let p = e.blocks[o.below]
+    let q = e.blocks[o.above]
+    if p.end - p.fx < 2 || p.end - p.fx != q.end - q.fx { return false }
+    let x = e.fx[p.end - 2]
+    let y = e.fx[q.end - 2]
+    if !e.only_from(o.below, s) || !e.only_from(o.above, s) || x.kind != E_NAMED || y.kind != E_NAMED || x.a != library(ir.idiom.NEW) || y.a != library(ir.idiom.LARGE) { return false }
+    // What each writes in front of it is the same.
+    for i in 0..p.end - p.fx - 2 { let f = e.fx[p.fx + i]; let h = e.fx[q.fx + i]; if f.kind != h.kind || f.kind != 0 && (f.kind != E_STORE || f.a != h.a || f.b != h.b || f.size != h.size) { return false } }
+    let n = e.args[x.first]
+    if !e.same_value(n, e.args[y.first], 4) { return false }
+    if !(if e.same_value(n, o.value, 4) { o.k == ir.idiom.SMALL } else { e.counts_bytes(s, o, n) }) { return false }
+    let gone = e.behind(o.above)
+    let kept = e.behind(o.below)
+    if !e.finds_same(gone, kept, Pass { gone: y.value, kept: x.value }, false) { return false }
+    e.go_to(s, o.below)
+    let k = p.end - 2
+    e.fx[k].a = library(ir.idiom.ALLOCATE)
+    true
+}
+/// Whether the test `o` at the end of block `b` of a count says that the bytes `n` made of it are over 0xfff. They must not overflow: the count was limited before.
+@overflow(wrap)
+priv fn Engine.counts_bytes(e: Engine, b: u32, o: Over, n: u32) -> bool {
+    let v = e.vals[n]
+    let add: u64 = 0
+    let c = n
+    if v.op == V_ADD && e.is_const(v.b) { add = e.vals[v.b].number(); c = v.a; v = e.vals[c] }
+    let times: u64 = 1
+    if v.op == V_MUL && e.is_const(v.b) { times = e.vals[v.b].number(); c = v.a } else if v.op == V_SHL && e.is_const(v.b) && e.vals[v.b].number() < 17 { times = 1u64 << e.vals[v.b].number(); c = v.a }
+    if times == 0 || times > 0x10000 || add > 0xffff || o.k > ir.idiom.SMALL { return false }
+    if times * o.k + add > ir.idiom.SMALL || times * (o.k + 1) + add <= ir.idiom.SMALL { return false }
+    let x = e.vals[c]
+    // A count of four bytes is limited by that.
+    let short = x.op == V_ZEXT && e.vals[x.a].size <= 4
+    if c != o.value && !(short && x.a == o.value) {
+        // The greater of the count and a small number: then a test of the count is one of that.
+        let some: u32 = if x.op == V_NAMED && x.which.to_u32() == library(ir.idiom.UMAX) && e.args[x.a] == o.value { e.args[x.a + 1] } else if x.op == V_PICK && x.c == o.value { x.b } else if x.op == V_PICK && x.b == o.value { x.c } else { 0 }
+        if some == 0 || !e.is_const(some) { return false }
+        let least = e.vals[some].number()
+        if x.op == V_PICK {
+            // `v > k ? v : c`, where c is k or one more.
+            let .Some(t) = e.over_of(x.a) else { return false }
+            if t.0 != o.value || t.2 != (x.c == o.value) || least != t.1 && least != t.1 + 1 { return false }
+        }
+        if times * least + add > ir.idiom.SMALL || least > o.k + 1 { return false }
+    }
+    let most = (std.u64.MAX - add) / times
+    if short && most >= 0xffff_ffff { return true }
+    if e.may_have(c, 8) <= most { return true }
+    // `x | 15` is not negative if x is not.
+    let own = o.value
+    if e.vals[own].op == V_OR && e.is_const(e.vals[own].b) && e.vals[e.vals[own].b].number() <= ir.idiom.SMALL { own = e.vals[own].a }
+    let at = b
+    for _ in 0..12u32 {
+        if e.blocks[at].preds != 1 { return false }
+        let p = e.preds[e.blocks[at].pred]
+        if most >= std.i64.MAX.to_u64() {
+            let l = e.blocks[p]
+            let y = e.fx[l.end - 1]
+            if y.kind == E_BRANCH && l.to != l.on {
+                let z = e.vals[y.a]
+                if z.op == V_SLT && z.a == own && e.is_const(z.b) && e.vals[z.b].number() == 0 && l.on == at || z.op == V_SLE && z.b == own && e.is_const(z.a) && e.vals[z.a].number() == 0 && l.to == at { return true }
+            }
+        }
+        if e.test_of(p) is .Some(t) { if t.value == o.value && t.below == at && t.k <= most { return true } }
+        at = p
+    }
+    false
+}
+
+// ---- Static objects
+
+/// `*(int *)(storage of this module and thread + 4)`
+priv fn Engine.is_epoch(e: Engine, i: u32) -> bool {
+    let v = e.vals[i]
+    if v.op != V_LOAD || v.size != 4 { return false }
+    let s = e.split(v.a)
+    let m = e.vals[s.0]
+    if s.1 != ir.idiom.EPOCH.to_i64() || m.op != V_LOAD { return false }
+    let t = e.vals[m.a]
+    for x in (if t.op == V_ADD { [t.a, t.b] } else { [m.a, m.a] }) { let y = e.vals[x]; if y.op == V_LOAD { let z = e.split(y.a); if z.1 == 0x58 && e.vals[z.0].op == V_THREAD { return true } } }
+    false
+}
+/// Whether `v` is what stands at `guard` at the end of block `b`. If something may have been written on one of the ways there, each has read it.
+priv fn Engine.is_guard(e: Engine, v: u32, guard: u32, b: u32) -> bool {
+    let x = e.vals[v]
+    if x.op == V_LOAD { return x.size == 4 && x.a == guard && e.is_there(v, b) }
+    if x.op != V_PHI || x.b != b || e.blocks[b].head { return false }
+    for k in e.blocks[b].fx..e.blocks[b].end - 1 { if e.fx[k].kind != 0 { return false } }
+    for k in 0..x.c { let p = e.preds[e.blocks[b].pred + k]; let y = e.args[x.a + k]; let z = e.vals[y]; if e.is_closed(p, b) { continue }; if z.op != V_LOAD || z.size != 4 || z.a != guard || !e.is_there(y, p) && z.b != e.blocks[p].age { return false } }
+    true
+}
+/// Effect `k`, alone in block `h`, asks whether the object behind a guard is still to be made: if the test of the thread's epoch leads there, both are one question.
+priv fn Engine.asks_guard(mut e: Engine, h: u32, k: u32) -> bool {
+    let l = e.blocks[h]
+    let x = e.fx[k]
+    if l.preds != 1 || k != l.fx || l.end - k != 2 || x.count == 0 || x.value != 0 && e.is_read(x.value) { return false }
+    let last = e.fx[k + 1]
+    if last.kind != E_BRANCH || !e.is_const(x.a) { return false }
+    let guard = e.args[x.first]
+    let c = e.vals[last.a]
+    if c.op != V_EQ && c.op != V_NE || !e.is_const(c.b) || e.vals[c.b].number() != ir.idiom.UNMADE || !e.is_const(guard) { return false }
+    let v = e.vals[c.a]
+    if v.op != V_LOAD || v.size != 4 || v.a != guard { return false }
+    let a = e.preds[l.pred]
+    let m = e.blocks[a]
+    let first = e.fx[m.end - 1]
+    if first.kind != E_BRANCH || m.to != h || m.on == h { return false }
+    let t = e.vals[first.a]
+    if t.op != V_SLT || !e.is_epoch(t.a) || !e.is_there(t.a, a) || !e.is_guard(t.b, guard, a) { return false }
+    let past = if c.op == V_EQ { l.on } else { l.to }
+    let (gone, kept) = e.common(a, m.on, h, past)
+    if !e.finds_same(gone, kept, Pass {}, kept.over == NONE) { if !e.old_guards.contains((h, k)) { e.old_guards.push((h, k)) }; return false }
+    e.go_to(a, h)
+    e.becomes(k, ir.idiom.ONCE, [guard])
+    let w = Where { block: h, at: k + 1 }
+    let r = e.new_value(Value { op: V_CALL, size: 1, a: k, at: k, block: h })
+    e.fx[k].size = 1
+    e.fx[k].value = r
+    let yes = if c.op == V_EQ { r } else { e.lnot(w, r) }
+    e.fx[k + 1].a = yes
+    true
+}
+
+// ---- Shared pointers
+
+/// The way that the end of block `b` takes if value `v` is `k`, and the other one.
+priv fn Engine.equals(e: Engine, b: u32, v: u32, k: u64) -> Option<(u32, u32)> {
+    let l = e.blocks[b]
+    let x = e.fx[l.end - 1]
+    if x.kind != E_BRANCH || l.to == l.on { return .None }
+    let c = e.vals[x.a]
+    if c.op != V_EQ && c.op != V_NE || c.a != v || !e.is_const(c.b) || e.vals[c.b].number() != k { return .None }
+    .Some(if c.op == V_EQ { (l.to, l.on) } else { (l.on, l.to) })
+}
+/// If effect `k` changes the count at `far` of an object by `by`, the object.
+priv fn Engine.counts(e: Engine, k: u32, far: u64, by: u64) -> u32 {
+    let x = e.fx[k]
+    if x.kind != E_LOCKED || x.size != 4 || x.floats != L_ADD && x.floats != L_SUB || !e.is_const(x.b) { return 0 }
+    let n = e.vals[x.b].number()
+    if (if x.floats == L_SUB { 0u64.wrapping_sub(n) & 0xffff_ffff } else { n }) != by & 0xffff_ffff { return 0 }
+    let v = e.vals[x.a]
+    if v.op != V_ADD || !e.is_const(v.b) { return 0 }
+    if e.vals[v.b].number() == far { return v.a }
+    // The block lies in something bigger: its address is a sum too.
+    let q = x.at
+    let _ = q
+    0
+}
+/// If effect `k` calls the function at `slot` of the table of object `c` with it.
+priv fn Engine.calls_slot(e: Engine, k: u32, c: u32, slot: i64) -> bool {
+    let x = e.fx[k]
+    if x.kind != E_CALL || x.count == 0 || e.args[x.first] != c || x.count > 2 || x.count == 2 && x.doubt >> 1 & 1 == 0 { return false }
+    let t = e.vals[x.a]
+    if t.op != V_LOAD { return false }
+    let s = e.split(t.a)
+    let m = e.vals[s.0]
+    if slot == 0 && t.a != s.0 && m.op != V_LOAD { return false }
+    s.1 == slot && m.op == V_LOAD && m.a == c
+}
+/// Behind effect `k` of block `a`, a weak reference less on `c`: the last one calls entry 1 of its table. The way where it is not the last.
+priv fn Engine.weak_half(mut e: Engine, a: u32, k: u32, c: u32) -> Option<u32> {
+    if k + 2 != e.blocks[a].end || e.fx[k].value == 0 { return .None }
+    let .Some((d, t)) = e.equals(a, e.fx[k].value, 1) else { return .None }
+    let m = e.blocks[d]
+    if d == t || !e.only_from(d, a) || !e.calls_slot(m.fx, c, 8) || e.fx[m.fx].value != 0 && e.is_read(e.fx[m.fx].value) { return .None }
+    if m.end - m.fx != 2 { return .None }
+    let last = e.fx[m.end - 1]
+    if last.kind == E_RETURN { return if e.ends_like(d, m.fx, t, a) { .Some(t) } else { .None } }
+    if last.kind != E_JUMP { return .None }
+    let (gone, kept) = e.common(d, m.on, a, t)
+    if e.finds_same(gone, kept, Pass {}, false) { .Some(t) } else { .None }
+}
+/// Effect `k` of block `b` is a locked operation: all of the release or the copy of a `shared_ptr` that it belongs to.
+fn Engine.known_locked(mut e: Engine, g: Ground, b: u32, k: u32) -> bool {
+    if g.library & LIB_SHARED == 0 { return false }
+    let c = e.counts(k, ir.idiom.USES, std.u64.MAX)
+    if c != 0 { return e.release_shared(b, k, c) }
+    c = e.counts(k, ir.idiom.WEAKS, std.u64.MAX)
+    if c != 0 {
+        let .Some(t) = e.weak_half(b, k, c) else { return false }
+        e.go_to(b, t)
+        e.becomes(k, ir.idiom.WEAK_RELEASE_SET, [c])
+        let _ = e.null_test(b, k, c, ir.idiom.WEAK_RELEASE)
+        return true
+    }
+    c = e.counts(k, ir.idiom.USES, 1)
+    if c != 0 { return e.add_reference(b, k, c, false) }
+    c = e.counts(k, ir.idiom.WEAKS, 1)
+    if c != 0 { return e.add_reference(b, k, c, true) }
+    false
+}
+priv fn Engine.release_shared(mut e: Engine, b: u32, k: u32, c: u32) -> bool {
+    if k + 2 != e.blocks[b].end || e.fx[k].value == 0 { return false }
+    let .Some((d, t)) = e.equals(b, e.fx[k].value, 1) else { return false }
+    let m = e.blocks[d]
+    // The last use: entry 0, and one weak reference less.
+    if d == t || !e.only_from(d, b) || m.end - m.fx != 3 || !e.calls_slot(m.fx, c, 0) || e.fx[m.fx].value != 0 && e.is_read(e.fx[m.fx].value) || e.counts(m.fx + 1, ir.idiom.WEAKS, std.u64.MAX) != c { return false }
+    let .Some(u) = e.weak_half(d, m.fx + 1, c) else { return false }
+    let (gone, kept) = e.common(d, u, b, t)
+    if gone.way != NONE { if !e.finds_same(gone, kept, Pass {}, false) { return false } }
+    // Each way has an end of its own.
+    else if !(e.only_goes(u) && e.only_goes(t) && e.fx[e.blocks[u].fx].kind == E_RETURN && e.fx[e.blocks[t].fx].kind == E_RETURN && e.fx[e.blocks[u].fx].b == e.fx[e.blocks[t].fx].b) { return false }
+    e.go_to(b, t)
+    e.becomes(k, ir.idiom.SHARED_RELEASE_SET, [c])
+    let _ = e.null_test(b, k, c, ir.idiom.SHARED_RELEASE)
+    true
+}
+/// Effect `k` is all that block `b` does, and it runs only if `c` is not 0: `which` tests that by itself.
+priv fn Engine.null_test(mut e: Engine, b: u32, k: u32, c: u32, which: u64) -> bool {
+    let l = e.blocks[b]
+    if l.preds != 1 || k != l.fx || l.end - k != 2 { return false }
+    let s = e.preds[l.pred]
+    let .Some((zero, some)) = e.equals(s, c, 0) else { return false }
+    if some != b || zero == b || !e.goes_on(s, zero, b, k, c) { return false }
+    e.go_to(s, b)
+    e.fx[k].a = library(which)
+    true
+}
+/// One more reference to `c`. Behind it the pointer may be read a second time from where it stands: `ref_count::copy`.
+priv fn Engine.add_reference(mut e: Engine, b: u32, k: u32, c: u32, weak: bool) -> bool {
+    let l = e.blocks[b]
+    if l.preds != 1 || k != l.fx || l.end - k != 2 || e.fx[k + 1].kind != E_JUMP || e.fx[k].value != 0 && e.is_read(e.fx[k].value) { return false }
+    let s = e.preds[l.pred]
+    let .Some((zero, some)) = e.equals(s, c, 0) else { return false }
+    if some != b || zero == b { return false }
+    let (gone, kept) = e.common(s, zero, b, l.on)
+    if gone.way == NONE { return false }
+    // Read again behind the count, from the same place.
+    let p = e.vals[c]
+    let r: u32 = 0
+    if p.op == V_LOAD && e.is_there(c, s) {
+        let j = e.first_meet(gone.block)
+        while j != 0 { let m = (gone.block, e.meets[j].0); j = e.meets[j].1; if e.vals[m.1].op == V_PHI { let y = e.brought(m.1, kept); let q = e.vals[y]; if q.op == V_LOAD && q.size == 8 && q.block == b && q.a == p.a && y != c { let x = e.brought(m.1, gone); if e.is_const(x) && e.vals[x].number() == 0 { r = y } } } }
+    }
+    if !e.finds_same(gone, kept, Pass { zero: if r != 0 { r } else { c } }, false) { return false }
+    if r != 0 {
+        e.go_to(s, b)
+        e.gives(k, if weak { ir.idiom.COPY_WEAK } else { ir.idiom.COPY_REF }, [p.a], r, b)
+        return true
+    }
+    e.go_to(s, b)
+    e.becomes(k, if weak { ir.idiom.ADD_WEAK } else { ir.idiom.ADD_REF }, [c])
+    true
+}
+
+// ---- What the walk calls
+
+/// Effect `k` of block `b` calls something. True if it has become something with a name.
+fn Engine.known_call(mut e: Engine, g: Ground, b: u32, k: u32) -> bool {
+    let x = e.fx[k]
+    if x.count == 0 || !e.is_const(x.a) { return false }
+    if g.library & LIB_NEW != 0 && g.no_memory != 0 && e.vals[x.a].number() == e.base + g.no_memory.to_u64() { return e.operator_new(g, b, k) }
+    if g.library & LIB_ONCE != 0 && e.asks_guard(b, k) {
+        // A test of the same guard before this one was left alone if this one read what it had read.
+        if e.old_guards.len() > 0 { e.read_known = false }
+        for i in 0..e.old_guards.len() { let y = e.old_guards[i]; if e.fx[y.1].kind == E_CALL { let _ = e.asks_guard(y.0, y.1) } }
+        return true
+    }
+    if g.library & (LIB_DELETE | LIB_STRINGS) == 0 || !e.large_delete(b, k) { return false }
+    if g.library & LIB_STRINGS != 0 && e.string_end(b, k) { return true }
+    if g.library & LIB_VECTORS != 0 { let _ = e.vector_end(b, k) }
+    true
+}
+/// Block `b` ends with a condition.
+fn Engine.known_branch(mut e: Engine, g: Ground, b: u32) -> bool {
+    if g.library & LIB_STRINGS == 0 { return false }
+    let .Some(o) = e.test_of(b) else { return false }
+    let .Some(t) = ir.idiom.text_by(o.k) else { return false }
+    e.string_data(b, o, t)
+}
+
+/// Whether operation `name` works on numbers with a point.
+@inline
+fn is_real_name(name: u16) -> bool { let k = name.to_u64() + ir.idiom.FIRST - N_LIBRARY.to_u64(); k == ir.idiom.MIN_FLOAT || k == ir.idiom.MAX_FLOAT }
+/// The sign that operation `name` compares its operands with, as `N_SIGNED` or `N_UNSIGNED`, or `N_LOW` if it is none of these: smin, smax, umin, umax.
+@inline
+fn sign_of_named(name: u32) -> u8 { let k = name.to_u64() + ir.idiom.FIRST - N_LIBRARY.to_u64(); if k == ir.idiom.SMIN || k == ir.idiom.SMAX { N_SIGNED } else if k == ir.idiom.UMIN || k == ir.idiom.UMAX { N_UNSIGNED } else { N_LOW } }
+/// `cond ? a : b`, if it is the greater or the smaller of two; else 0. Asked by `Engine.pick`.
+fn Engine.extreme(mut e: Engine, w: Where, size: u8, cond: u32, a: u32, b: u32) -> u32 {
+    let c = e.vals[cond]
+    // As MINSS and MAXSS do it, also for what is no number.
+    if c.op == V_FLT && e.vals[c.a].size == size && size <= 8 {
+        if c.a == a && c.b == b { return e.named(w, library(ir.idiom.MIN_FLOAT), size, [a, b]) }
+        if c.a == b && c.b == a { return e.named(w, library(ir.idiom.MAX_FLOAT), size, [a, b]) }
+        return 0
+    }
+    if c.op < V_LT || c.op > V_SLE || e.vals[c.a].size != size || size > 8 { return 0 }
+    let sign = c.op >= V_SLT
+    let less = if c.a == a && c.b == b { true } else if c.a == b && c.b == a { false } else {
+        // `v > k ? v : c`, where c is k or one more. Equal numbers make no difference.
+        let v = if e.is_const(c.a) { c.b } else { c.a }
+        let n = if v == a { b } else if v == b { a } else { return 0 }
+        if !e.is_const(n) || !(e.is_const(c.a) || e.is_const(c.b)) { return 0 }
+        let k = e.vals[if v == c.b { c.a } else { c.b }].number()
+        let m = e.vals[n].number()
+        let equal = c.op == V_LE || c.op == V_SLE
+        // The least number that counts as greater.
+        let greater = v == c.b
+        let first = if greater == equal { k } else { k.wrapping_add(1) & ones(size) }
+        if first == 0 || sign && first == 1u64 << (8 * size.to_u64() - 1) { return 0 }
+        if m != first && m != (first - 1) { return 0 }
+        // Whether the smaller of both is taken.
+        greater != (v == a)
+    }
+    let x = if e.is_const(a) { b } else { a }
+    let y = if x == a { b } else { a }
+    e.named(w, library(if sign { if less { ir.idiom.SMIN } else { ir.idiom.SMAX } } else if less { ir.idiom.UMIN } else { ir.idiom.UMAX }), size, [x, y])
+}
+
+/// `cond ? a : b`, if that is where the characters of a string are; else 0. Asked by `Engine.pick`, while nothing has happened since both were read.
+fn Engine.data_by(mut e: Engine, w: Where, cond: u32, a: u32, b: u32) -> u32 {
+    let .Some(o) = e.over_of(cond) else { return 0 }
+    let .Some(t) = ir.idiom.text_by(o.1) else { return 0 }
+    let x = if o.2 { a } else { b }
+    let s = if o.2 { b } else { a }
+    let p = e.vals[x]
+    let cap = e.vals[o.0]
+    if p.op != V_LOAD || p.size != 8 || !e.same_value(p.a, s, 3) || p.b != e.age || cap.op != V_LOAD || cap.size != 8 || cap.b != e.age { return 0 }
+    let k = e.number(w, 8, t.fits)
+    if !e.is_sum(w, s, k, cap.a) { return 0 }
+    e.new_value(Value { op: V_DATA, size: 8, which: if t.unit == 1 { 0 } else { 1 }, a: s, b: e.age, at: w.at, block: w.block })
+}

@@ -1,0 +1,344 @@
+namespace infer
+
+// Putting in the casts that C needs. Ported from ActionSetCasts in coreaction.cc.
+
+/// ActionSetCasts: how many times something was cast, marked or resolved.
+pub fn set_casts(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    fd.cast_phase_index = fd.num_vars()
+    let count: i32 = 0
+    // Making the list costs more than it saves where little is stepped over.
+    let listed = fd.ops.len() >= ir.MANY_OPS
+    if listed { w.shown.begin(fd) } else { w.shown.forget_all() }
+    for k in 0..fd.blocks[fd.flow].parts.len() {
+        if listed { w.shown.open(fd.blocks[fd.flow].parts[k]) }
+        let op = fd.begin_op(fd.blocks[fd.flow].parts[k])
+        while op != ir.NONE {
+            // What is put in after `op` is looked at too.
+            if !fd.ops[op].not_printed() {
+                if fd.ops[op].code != ir.opc.CAST { count += cast_op(mut fd, env, mut w, op)? }
+                if listed && fd.is_shown(op) { w.shown.add(op) }
+            }
+            op = fd.next_in_block(op)
+        }
+        if listed { w.shown.close() }
+    }
+    if listed { w.shown.end() }
+    count
+}
+
+/// One op, with short cuts for what most need: nothing.
+priv fn cast_op(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !env.options.better.imports { return cast_one(mut fd, env, mut w, op)? }
+    mark_widened(mut fd, op)
+    let count = cast_one(mut fd, env, mut w, op)?
+    mark_long_unsigned(mut fd, op)
+    count
+}
+priv fn cast_one(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let tys: [u32; 4] = [ir.NONE; 4]
+    let need = look(mut fd, op, mut tys)
+    if need is .All { return cast_all(mut fd, env, mut w, op)? }
+    let code = fd.ops[op].code
+    let count: i32 = 0
+    if need is .None { count = mark_constants(mut fd, op) } else { for i in 0..fd.num_input(op) { if cast_input(mut fd, env, op, i)? { count += 1 } } }
+    if code == ir.opc.LOAD { check_pointer(mut fd, op, fd.ops[op].out) }
+    if code == ir.opc.STORE { check_pointer(mut fd, op, fd.input(op, 2)) }
+    // Casts of the inputs give it other inputs, and `tys` holds no longer.
+    if fd.ops[op].out != ir.NONE && !(need is .None && output_fits(mut fd, op, tys)) && cast_output(mut fd, env, op)? { count += 1 }
+    count
+}
+/// `markExplicitUnsigned` and `markExplicitLongSize` for the constants among the inputs. How many were marked.
+@inline
+priv fn mark_constants(mut fd: ir.Fd, op: u32) -> i32 {
+    let code = fd.ops[op].code
+    if !ir.inherits_sign(code) { return 0 }
+    let count: i32 = 0
+    for i in 0..fd.num_input(op) {
+        if !fd.vars[fd.input(op, i)].is_constant() { continue }
+        let a = expr.mark_unsigned(mut fd, op, i)
+        let b = expr.mark_long(mut fd, op, i)
+        if a || b { count += 1 }
+    }
+    count
+}
+/// `v - 1U >> 1` with a signed `v` of 8 bytes is calculated with a sign: a number of 4 bytes has no say there. So `1ULL`. Not in the original either.
+priv fn mark_long_unsigned(mut fd: ir.Fd, op: u32) {
+    if !ir.inherits_sign(fd.ops[op].code) { return }
+    for i in 0..fd.num_input(op) {
+        let v = fd.input(op, i)
+        if fd.vars[v].is_constant() && fd.vars[v].size == 8 && fd.is_unsigned_print(v) && fd.vars[v].off(fd) <= 0xffff_ffff { fd.set_long_print(v) }
+    }
+}
+/// `(uint8)((int)v + 1)` puts copies of the sign in front where the program puts zeros. The sum is unsigned because of the constant, so that has
+/// to show: `1U`. Not in the original, which leaves the `U` out because the reader does not calculate; prototypes with parameters of 8 bytes, such as
+/// that of `malloc`, bring this up.
+priv fn mark_widened(mut fd: ir.Fd, op: u32) {
+    let code = fd.ops[op].code
+    if code != ir.opc.INT_ADD && code != ir.opc.INT_SUB && code != ir.opc.INT_MULT && code != ir.opc.INT_XOR && code != ir.opc.INT_OR { return }
+    let out = fd.ops[op].out
+    let c = fd.input(op, 1)
+    if fd.vars[out].size != 4 || !fd.vars[c].is_constant() || !fd.vars[out].is_implied() { return }
+    let reader = fd.lone_descend(out)
+    if reader == ir.NONE || fd.ops[reader].code != ir.opc.INT_ZEXT { return }
+    if fd.types.at(fd.high_type(out)).meta != types.TYPE_UINT || fd.types.at(fd.high_type(c)).meta != types.TYPE_UINT || fd.types.at(fd.high_type(fd.input(op, 0))).meta != types.TYPE_INT { return }
+    fd.set_unsigned_print(c)
+}
+priv fn cast_all(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    // The opcode before it is changed here decides about warnings.
+    let code = fd.ops[op].code
+    if code == ir.opc.PTRADD { undo_ptradd(mut fd, op)? }
+    if code == ir.opc.PTRSUB { undo_ptrsub(mut fd, op) }
+    let count: i32 = 0
+    for i in 0..fd.num_input(op) { if resolve_union(mut fd, env, mut w, op, i)? { count += 1 } }
+    let out = fd.ops[op].out
+    if out != ir.NONE {
+        let ty = fd.high_type(out)
+        if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { let _ = expr.resolve_in_flow(mut fd, env, mut w.unions, ty, op, -1)? }
+    }
+    // The inputs first, because the output may depend on them.
+    for i in 0..fd.num_input(op) { if cast_input(mut fd, env, op, i)? { count += 1 } }
+    if code == ir.opc.LOAD { check_pointer(mut fd, op, fd.ops[op].out) }
+    if code == ir.opc.STORE { check_pointer(mut fd, op, fd.input(op, 2)) }
+    if out != ir.NONE && cast_output(mut fd, env, op)? { count += 1 }
+    count
+}
+/// A PTRADD whose pointer no longer points to elements of that size becomes a sum again.
+priv fn undo_ptradd(mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    let size = fd.vars[fd.input(op, 2)].off(fd).to_i32()
+    let ty = fd.high_read_type(fd.input(op, 0), op)
+    let t = fd.types.at(ty)
+    if t.meta != types.TYPE_PTR || fd.types.at(t.elem).align_size.to_i64() != size.to_i64().wrapping_mul(t.word.to_i64()) { fd.op_undo_ptradd(op, true)? }
+}
+/// A PTRSUB whose pointer has no such component becomes a sum or a copy.
+priv fn undo_ptrsub(mut fd: ir.Fd, op: u32) {
+    let ty = fd.read_type(fd.input(op, 0), op)
+    let off = fd.vars[fd.input(op, 1)].off(fd)
+    if expr.is_ptrsub(mut fd, ty, off.to_i64(), 0, 0) { return }
+    if off == 0 { fd.op_remove_input(op, 1); fd.op_set_opcode(op, ir.opc.COPY) } else { fd.op_set_opcode(op, ir.opc.INT_ADD) }
+}
+
+/// `checkPointerIssues`: warn if a pointer does not fit what is read or written through it.
+priv fn check_pointer(mut fd: ir.Fd, op: u32, vn: u32) {
+    if fd.op_does_special_printing(op) { return }
+    let name = if fd.ops[op].code == ir.opc.LOAD { "Load" } else { "Store" }
+    let ty = fd.high_read_type(fd.input(op, 1), op)
+    let is_pointer = fd.types.at(ty).meta == types.TYPE_PTR
+    if !is_pointer || fd.types.at(fd.types.at(ty).elem).size != fd.vars[vn].size.to_i32() { fd.warning("$name size is inaccurate", fd.op_addr(op)) }
+    if !is_pointer || fd.types.at(ty).space == ir.NONE { return }
+    let have = fd.types.at(ty).space
+    let want = fd.vars[fd.input(op, 0)].off(fd).to_u32()
+    if want != have && fd.spaces[have].contain != want { fd.warning("$name refers to '${fd.spaces[want].name}' but pointer attribute is '${fd.spaces[have].name}'", fd.op_addr(op)) }
+}
+
+/// `testStructOffset0`: would a pointer to the first field of what `have` points to do for `want`?
+priv fn first_field_fits(fd: ir.Fd, want: u32, have: u32) -> bool {
+    if fd.types.at(have).meta != types.TYPE_PTR { return false }
+    let whole = fd.types.at(fd.types.at(have).elem)
+    let a = fd.types.at(want).elem
+    let b = ir.NONE
+    if whole.meta == types.TYPE_STRUCT {
+        if whole.fields.len() == 0 || whole.fields[0].offset != 0 { return false }
+        b = whole.fields[0].ty
+        if fd.types.at(a).meta == types.TYPE_ARRAY { a = fd.types.at(a).elem }
+        if fd.types.at(b).meta == types.TYPE_ARRAY { b = fd.types.at(b).elem }
+    } else { if whole.meta != types.TYPE_ARRAY { return false }; b = whole.elem }
+    // `void *` is left as it is.
+    fd.types.at(a).meta != types.TYPE_VOID && fd.types.cast_to(.C, a, b, true, true) == ir.NONE
+}
+/// `isOpIdentical`: may a variable of one type always stand for one of the other?
+priv fn same_use(fd: ir.Fd, a: u32, b: u32) -> bool {
+    let x = a
+    let y = b
+    while fd.types.at(x).meta == types.TYPE_PTR && fd.types.at(y).meta == types.TYPE_PTR { x = fd.types.at(x).elem; y = fd.types.at(y).elem }
+    expr.untypedef(fd, x) == expr.untypedef(fd, y)
+}
+
+/// `insertPtrsubZero`: a PTRSUB before `op` that leads from input `slot` to its first component, of type `ty`.
+priv fn insert_ptrsub(mut fd: ir.Fd, op: u32, slot: u64, ty: u32) -> u32 fails { ir.Lowlevel } {
+    let vn = fd.input(op, slot)
+    let new = fd.new_op(2, fd.op_addr(op))
+    let out = fd.new_unique_out(fd.vars[vn].size, new)?
+    let _ = fd.update_type(out, ty)
+    fd.set_implied(out)
+    fd.op_set_opcode(new, ir.opc.PTRSUB)
+    fd.op_set_input(new, vn, 0)?
+    let zero = fd.new_constant(4, 0)
+    fd.op_set_input(new, zero, 1)?
+    fd.op_set_input(op, out, slot)?
+    fd.op_insert_before(new, op)
+    new
+}
+
+/// `resolveUnion`: settle which field an input of a union type means. True if that shows in the code.
+priv fn resolve_union(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32, slot: u64) -> bool fails { ir.Lowlevel } {
+    let vn = fd.input(op, slot)
+    if fd.vars[vn].is_annotation() { return false }
+    let ty = fd.high_type(vn)
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return false }
+    let at = slot.to_i32()
+    let known = expr.get_union_choice(fd, ty, op, at)
+    if known is .None {
+        // The last chance to find out from the use.
+        let _ = expr.resolve_in_flow(mut fd, env, mut w.unions, ty, op, at)?
+        known = expr.get_union_choice(fd, ty, op, at)
+    }
+    let .Some(c) = known else { return false }
+    if c.field < 0 { return false }
+    if fd.types.at(ty).meta == types.TYPE_PTR {
+        let want = fd.read_type(vn, op)
+        if fd.types.cast_to(.C, want, c.resolved, true, true) != ir.NONE { return false }
+        let new = insert_ptrsub(mut fd, op, slot, want)?
+        let _ = expr.set_union_choice(mut fd, ty, new, -1, c)
+        return true
+    }
+    if fd.vars[vn].is_implied() {
+        // The field an expression is written to and read from need not be named when it is the same.
+        if fd.vars[vn].is_written() && expr.get_union_choice(fd, ty, fd.vars[vn].def, -1) is .Some(d) && d.field == c.field { return false }
+        fd.set_implied_field(vn)
+    }
+    true
+}
+/// `tryResolutionAdjustment`: can a union mean the field that has the type `want` here, so that no cast is needed?
+priv fn choose_field(mut fd: ir.Fd, want: u32, op: u32, slot: i32) -> bool fails { ir.Lowlevel } {
+    if fd.types.at(want).has(types.T_NEEDS_RESOLUTION) { return false }
+    let vn = if slot < 0 { fd.ops[op].out } else { fd.input(op, slot.to_u64()) }
+    let ty = fd.high_type(vn)
+    if !fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { return false }
+    let is_pointer = fd.types.at(ty).meta == types.TYPE_PTR
+    // A pointer cannot be written through one of its fields.
+    if slot < 0 && is_pointer { return false }
+    let field = fd.types.compatible_field(ty, want)
+    if field < 0 { return false }
+    let c = expr.make_choice(mut fd, ty, field)
+    if !expr.set_union_choice(mut fd, ty, op, slot, c) { return false }
+    if slot >= 0 && is_pointer && fd.vars[vn].is_written() {
+        let d = fd.vars[vn].def
+        if fd.ops[d].code != ir.opc.PTRSUB || fd.ty(fd.input(d, 0)) != ty {
+            let new = insert_ptrsub(mut fd, op, slot.to_u64(), c.resolved)?
+            let _ = expr.set_union_choice(mut fd, ty, new, -1, c)
+        }
+    }
+    true
+}
+/// `tryResolutionCopy`: the same for both sides of a COPY.
+priv fn choose_fields_of_copy(mut fd: ir.Fd, op: u32) -> bool {
+    let out = fd.ops[op].out
+    if out == ir.NONE { return false }
+    let b = fd.high_type(out)
+    let a = fd.high_type(fd.input(op, 0))
+    let open_a = fd.types.at(a).has(types.T_NEEDS_RESOLUTION)
+    let open_b = fd.types.at(b).has(types.T_NEEDS_RESOLUTION)
+    if !open_a && !open_b { return false }
+    let field_a: i32 = -1
+    let field_b: i32 = -1
+    if open_a { field_a = fd.types.compatible_field(a, b); if field_a < 0 { return false } }
+    if open_b && fd.types.at(b).meta != types.TYPE_PTR {
+        field_b = fd.types.compatible_field(b, if field_a >= 0 { fd.types.depend(a, field_a.to_u32()) } else { a })
+        if field_b < 0 { return false }
+    }
+    if field_a >= 0 { let c = expr.make_choice(mut fd, a, field_a); if !expr.set_union_choice(mut fd, a, op, 0, c) { return false } }
+    if field_b >= 0 { let c = expr.make_choice(mut fd, b, field_b); if !expr.set_union_choice(mut fd, b, op, -1, c) { return false } }
+    true
+}
+
+/// `castInput`: give an input the type the op wants, if it has another. True if anything changed.
+priv fn cast_input(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> bool fails { ir.Lowlevel } {
+    let ty = expr.in_cast(mut fd, env, op, slot)
+    if ty == ir.NONE {
+        let a = expr.mark_unsigned(mut fd, op, slot)
+        let b = expr.mark_long(mut fd, op, slot)
+        return a || b
+    }
+    let vn = fd.input(op, slot)
+    let from = vn
+    let v = fd.vars[vn]
+    if v.is_written() && fd.ops[v.def].code == ir.opc.CAST {
+        // No cast of a cast.
+        if v.is_implied() {
+            if fd.lone_descend(vn) == op {
+                let _ = fd.update_type(vn, ty)
+                if fd.ty(vn) == ty { return true }
+            }
+            from = fd.input(v.def, 0)
+            if ty == fd.ty(from) { fd.op_set_input(op, from, slot)?; return true }
+        }
+    } else if v.is_constant() {
+        let _ = fd.update_type(vn, ty)
+        if fd.ty(vn) == ty { return true }
+    } else if fd.types.at(ty).meta == types.TYPE_PTR && first_field_fits(fd, ty, fd.high_read_type(vn, op)) {
+        let new = insert_ptrsub(mut fd, op, slot, ty)?
+        inherit(mut fd, vn, new, op, slot)
+        return true
+    } else if if fd.ops[op].code == ir.opc.COPY { choose_fields_of_copy(mut fd, op) } else { choose_field(mut fd, ty, op, slot.to_i32())? } { return true }
+    let new = fd.new_op(1, fd.op_addr(op))
+    let out = fd.new_unique_out(fd.vars[from].size, new)?
+    let _ = fd.update_type(out, ty)
+    fd.set_implied(out)
+    fd.op_set_opcode(new, ir.opc.CAST)
+    fd.op_set_input(new, from, 0)?
+    fd.op_set_input(op, out, slot)?
+    fd.op_insert_before(new, op)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { expr.force_union_choice(mut fd, ty, -1, new, -1) }
+    inherit(mut fd, vn, new, op, slot)
+    true
+}
+/// `new` now reads `vn` in place of `op`, and means the same field if that is a union.
+priv fn inherit(mut fd: ir.Fd, vn: u32, new: u32, op: u32, slot: u64) {
+    let ty = fd.high_type(vn)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd, ty, new, 0, op, slot.to_i32()) }
+}
+
+/// `castOutput`: put a cast after an op whose result has another type than its output. True if there is one.
+priv fn cast_output(mut fd: ir.Fd, env: ir.Env, op: u32) -> bool fails { ir.Lowlevel } {
+    let token = expr.out_token(mut fd, env, op)
+    let out = fd.ops[op].out
+    let whole = fd.high_type(out)
+    if token == whole {
+        if fd.types.at(token).has(types.T_NEEDS_RESOLUTION) {
+            // The value is written as a union, not as one of its fields.
+            let c = expr.make_choice(mut fd, token, -1)
+            let _ = expr.set_union_choice(mut fd, token, op, -1, c)
+        }
+        return false
+    }
+    let ty = fd.high_def_type(out)
+    let force = false
+    if fd.vars[out].is_implied() {
+        // An expression has the type C gives it.
+        if fd.vars[out].is_type_lock() {
+            let reader = fd.lone_descend(out)
+            // What a RETURN reads is written like a variable.
+            if reader == ir.NONE || fd.ops[reader].code != ir.opc.RETURN { force = !same_use(fd, ty, token) }
+        } else {
+            let take = fd.types.at(ty).meta != types.TYPE_PTR
+            if !take && fd.types.at(token).meta == types.TYPE_PTR {
+                // Except a pointer to something with components.
+                let meta = fd.types.at(fd.types.at(ty).elem).meta
+                take = meta != types.TYPE_ARRAY && meta != types.TYPE_STRUCT && meta != types.TYPE_UNION
+            }
+            if take {
+                let _ = fd.update_type(out, token)
+                ty = fd.high_def_type(out)
+            }
+        }
+    }
+    let code = ir.opc.CAST
+    if !force {
+        if fd.types.at(ty).meta == types.TYPE_PTR && first_field_fits(fd, ty, token) { code = ir.opc.PTRSUB }
+        else if fd.types.cast_to(.C, ty, token, false, true) == ir.NONE { return false }
+        if choose_field(mut fd, token, op, -1)? { return false }
+    }
+    let vn = fd.new_unique(fd.vars[out].size)
+    let _ = fd.update_type(vn, token)
+    fd.set_implied(vn)
+    let new = fd.new_op(if code == ir.opc.CAST { 1 } else { 2 }, fd.op_addr(op))
+    fd.op_set_opcode(new, code)
+    fd.op_set_output(new, out)?
+    fd.op_set_input(new, vn, 0)?
+    if code != ir.opc.CAST { let zero = fd.new_constant(4, 0); fd.op_set_input(new, zero, 1)? }
+    fd.op_set_output(op, vn)?
+    fd.op_insert_after(new, op)
+    if fd.types.at(token).has(types.T_NEEDS_RESOLUTION) { expr.force_union_choice(mut fd, token, -1, new, 0) }
+    if fd.types.at(whole).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd, whole, new, -1, op, -1) }
+    true
+}

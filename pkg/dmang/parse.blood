@@ -1,0 +1,1223 @@
+namespace dmang
+
+// Reads mangled names. Ported from the parseInternal methods of mdemangler.*. Where the original
+// also prints while it parses, `check_*` finds out whether that printing would have crashed.
+
+/// What the original's iterator returns past the end, and also for a real U+FFFF.
+const DONE: u16 = 0xffff
+
+/// 1 for a letter or digit, 2 for `_` and `$`, 4 for the other characters a name may have.
+@inline
+priv fn class_of(c: u16) -> u8 {
+    if c < 128 {
+        let low = c | 32
+        if (low >= 'a' && low <= 'z') || (c >= '0' && c <= '9') { return 1 }
+        return match c { '_' | '$' => 2, '<' | '>' | '-' | '.' => 4, _ => 0 }
+    }
+    if is_letter(c) { 1 } else { 0 }
+}
+
+@inline
+priv fn within(c: u16, lo: u16, hi: u16) -> bool { c >= lo && c <= hi }
+
+@inline
+priv fn is_digit(c: u16) -> bool { c >= '0' && c <= '9' }
+
+/// The ASCII character, or 0.
+@inline
+priv fn ascii(c: u16) -> u8 { if c < 128 { c.to_u8() } else { 0 } }
+
+@inline
+priv fn Symbol.peek(s: Symbol, ahead: u32) -> u16 {
+    let i = s.at + ahead
+    if i >= s.len { return DONE }
+    if s.is_wide { s.wide[i] } else { s.source[i].to_u16() }
+}
+
+/// The current character, stepping over it. At the end this stays at the end.
+@inline
+priv fn Symbol.take(mut s: Symbol) -> u16 {
+    if s.at >= s.len { s.at = s.len; return DONE }
+    let c = s.peek(0)
+    s.at += 1
+    c
+}
+
+/// The bytes between two positions. A position past the end crashes the original.
+priv fn Symbol.span(s: Symbol, from: u32, to: u32) -> Span fails { Fault } {
+    if from > s.len || to > s.len || from > to { fail .Unprintable }
+    if !s.is_wide { return Span { at: from, len: to - from } }
+    let at = s.places[from]
+    Span { at, len: s.places[to] - at }
+}
+
+@inline
+priv fn Symbol.enter(mut s: Symbol) fails { Fault } {
+    if s.depth >= s.options.max_depth { fail .TooDeep }
+    s.depth += 1
+}
+
+/// Move entries pushed on the stack since `from` into `items`.
+priv fn Symbol.collect(mut s: Symbol, from: u64) -> List {
+    let first = s.items.len().to_u32()
+    for i in from..s.stack.len() { let v = s.stack[i]; s.items.push(v) }
+    s.stack.truncate(from)
+    List { first, count: s.items.len().to_u32() - first }
+}
+
+priv fn Symbol.add_name(mut s: Symbol, n: Name) -> u32 { s.names.push(n); s.names.len().to_u32() - 1 }
+
+priv fn Symbol.add_type(mut s: Symbol, t: Type) -> u32 { s.types.push(t); s.types.len().to_u32() - 1 }
+
+priv fn Symbol.reset(mut s: Symbol) {
+    s.root = .Nothing
+    s.items.clear()
+    s.nums.clear()
+    s.names.clear()
+    s.types.clear()
+    s.mods.clear()
+    s.cvs.clear()
+    s.bases.clear()
+    s.funcs.clear()
+    s.infos.clear()
+    s.objects.clear()
+    s.literals.clear()
+    s.values.clear()
+    s.bytes.clear()
+    s.stack.clear()
+    s.at = 0
+    s.depth = 0
+    s.memory.name_count = 0
+    s.memory.type_count = 0
+    s.no_memory = false
+    s.arg_count = 0
+    s.risky = 0
+}
+
+/// Take in a name. Everything but plain ASCII is widened to UTF-16.
+priv fn Symbol.begin(mut s: Symbol, name: [u8]) fails { Fault } {
+    s.reset()
+    s.source.clear()
+    s.wide.clear()
+    s.places.clear()
+    s.len = 0
+    s.pen.refill(s.options)
+    if name.len() > s.options.max_input.to_u64() { fail .TooLarge }
+    let source = std.bytes.Bytes.from_vec(std.mem.replace(mut s.source, []))
+    source.push_bytes(name)
+    s.source = source.into_vec()
+    s.is_wide = !std.bytes.is_ascii(name)
+    s.len = name.len().to_u32()
+    let blank = true
+    if s.is_wide {
+        let i: u64 = 0
+        while i < name.len() {
+            let d = std.bytes.decode_utf8_at(name, i) catch { std.Malformed { .. } => fail .NotUtf8 }
+            s.places.push(i.to_u32())
+            if d.c < 0x10000 { s.wide.push(d.c.to_u16()) } else {
+                let v = d.c - 0x10000
+                s.wide.push((0xd800 + (v >> 10)).to_u16())
+                s.wide.push((0xdc00 + (v & 0x3ff)).to_u16())
+                s.places.push(i.to_u32())
+            }
+            i += d.len
+        }
+        s.places.push(name.len().to_u32())
+        s.len = s.wide.len().to_u32()
+        for c in s.wide { if !is_space(c) { blank = false; break } }
+    } else {
+        for c in name { if !is_space(c.to_u16()) { blank = false; break } }
+    }
+    if blank { fail .Bad }
+}
+
+priv fn is_space(c: u16) -> bool {
+    within(c, 9, 13) || within(c, 28, 32) || c == 0x1680 || within(c, 0x2000, 0x200a) && c != 0x2007 || within(c, 0x2028, 0x2029) || c == 0x205f || c == 0x3000
+}
+
+// Printing that the original does while it parses.
+
+priv fn Symbol.check_name(mut s: Symbol, n: u32) fails { Fault } {
+    if s.risky == 0 { return }
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.try_name(s, n)?
+    s.pen = move pen
+}
+
+priv fn Symbol.check_type(mut s: Symbol, t: u32) fails { Fault } {
+    if s.risky == 0 { return }
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.try_type(s, t)?
+    s.pen = move pen
+}
+
+priv fn Symbol.check_object(mut s: Symbol, o: u32) fails { Fault } {
+    if s.risky == 0 { return }
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    let _ = pen.object_is_empty(s, o)?
+    s.pen = move pen
+}
+
+// Numbers and names.
+
+priv fn Symbol.number(mut s: Symbol, signed: bool) -> Num fails { Fault } {
+    let n = Num {}
+    if signed && s.peek(0) == '?' { n.negative = true; s.at += 1 }
+    let c = s.peek(0)
+    if is_digit(c) {
+        s.at += 1
+        n.low = (c - '0').to_u64() + 1
+        return n
+    }
+    if !((c >= 'A' && c <= 'P') || c == '@') { fail .Bad }
+    let from = s.at
+    loop {
+        let d = s.peek(0)
+        if d < 'A' || d > 'P' { break }
+        n.low = (n.low << 4) | (d - 'A').to_u64()
+        s.at += 1
+    }
+    n.digits = s.span(from, s.at)?
+    if s.peek(0) == '@' { s.at += 1 }
+    n
+}
+
+/// Read `count` numbers.
+priv fn Symbol.numbers(mut s: Symbol, count: u32, signed: bool) -> List fails { Fault } {
+    let first = s.nums.len().to_u32()
+    for i in 0..count { let _ = i; let n = s.number(signed)?; s.nums.push(n) }
+    List { first, count }
+}
+
+/// Characters allowed in a name, and the `@` that ends it.
+priv fn Symbol.fragment(mut s: Symbol) -> Span fails { Fault } {
+    let from = s.at
+    while class_of(s.peek(0)) != 0 { s.at += 1 }
+    let text = s.span(from, s.at)?
+    if s.peek(0) == '@' { s.at += 1 }
+    text
+}
+
+priv fn Symbol.remember(mut s: Symbol, n: u32) fails { Fault } {
+    if s.no_memory { fail .Unprintable }
+    if s.memory.name_count < 10 { s.memory.names[s.memory.name_count] = n; s.memory.name_count += 1 }
+}
+
+/// A name that a digit can refer back to, or such a digit.
+priv fn Symbol.reusable(mut s: Symbol) -> u32 fails { Fault } {
+    let c = s.peek(0)
+    if c == '?' {
+        let n = s.template()?
+        s.check_name(n)?
+        s.remember(n)?
+        return n
+    }
+    if is_digit(c) {
+        s.at += 1
+        if s.no_memory { fail .Unprintable }
+        let i = (c - '0').to_u32()
+        if i >= s.memory.name_count { fail .Bad }
+        return s.add_name(.Ref { to: s.memory.names[i] })
+    }
+    let first = s.at == 1
+    let text = s.fragment()?
+    let n = s.add_name(if first { s.guard(text)? } else { .Plain { text } })
+    s.remember(n)?
+    n
+}
+
+/// Compiler-made statics are known by their prefix, at the start of the whole name only.
+priv fn Symbol.guard(s: Symbol, text: Span) -> Name fails { Fault } {
+    let t: [u8] = s.source[text.at..text.at + text.len]
+    if t.eq(b"$S1") { return .Guard { text, skip: 2 } }
+    let skip: u32 = if t.starts_with(b"$TSS") { 4 } else if t.starts_with(b"$RT") { 3 } else { return .Plain { text } }
+    for i in skip.to_u64()..t.len() { if t[i] < '0' || t[i] > '9' { fail .Bad } }
+    .Guard { text, skip }
+}
+
+/// `?$` and a name with arguments. Back references inside start afresh, except to arguments.
+priv fn Symbol.template(mut s: Symbol) -> u32 fails { Fault } {
+    if s.peek(0) != '?' || s.peek(1) != '$' { fail .Bad }
+    s.enter()?
+    s.at += 2
+    if s.no_memory { fail .Unprintable }
+    let saved = s.memory
+    s.memory.name_count = 0
+    s.memory.type_count = 0
+    let base = s.basic()?
+    let args = s.template_args()?
+    s.memory = saved
+    s.depth -= 1
+    s.add_name(.Template { base, args })
+}
+
+/// The innermost part of an object's own name, before its scopes.
+priv fn Symbol.basic(mut s: Symbol) -> u32 fails { Fault } {
+    if s.peek(0) != '?' { return s.reusable()? }
+    match s.peek(1) {
+        '$' => s.template()?,
+        '?' => {
+            let object = s.object_at()?
+            // Read and dropped, as the original does.
+            let _ = s.scope()?
+            s.add_name(.Embedded { object })
+        }
+        _ => { s.at += 1; s.special_at()? }
+    }
+}
+
+priv fn Symbol.special_at(mut s: Symbol) -> u32 fails { Fault } {
+    s.enter()?
+    let group: u8 = 0
+    let code = ascii(s.take())
+    let sub: u8 = 0
+    let of = NONE
+    let named = false
+    if code == '_' {
+        group = 1
+        code = ascii(s.take())
+        match code {
+            'C' => of = s.literal()?,
+            'P' => { of = s.special_at()?; s.check_name(of)? }
+            'R' => {
+                sub = ascii(s.take())
+                if sub == '0' { of = s.type_at_point(false)?; s.check_type(of)? }
+                if sub == '1' { of = s.numbers(3, true)?.first; let _ = s.numbers(1, false)? }
+                if sub < '0' || sub > '4' { s.risky += 1 }
+            }
+            '_' => {
+                group = 2
+                code = ascii(s.take())
+                if code == 'E' || code == 'F' {
+                    if s.peek(0) == '?' {
+                        of = s.object_at()?
+                        s.check_object(of)?
+                        if s.peek(0) == '@' { s.at += 1 }
+                    } else {
+                        named = true
+                        of = s.basic()?
+                        s.check_name(of)?
+                    }
+                }
+                if code == 'K' { let text = s.fragment()?; of = s.add_name(.Plain { text }) }
+            }
+            _ => {}
+        }
+    }
+    s.depth -= 1
+    s.add_name(.Special { group, code, sub, named, of })
+}
+
+/// Enclosing scopes, innermost first, up to an `@`.
+priv fn Symbol.scope(mut s: Symbol) -> List fails { Fault } {
+    let from = s.stack.len()
+    loop {
+        let c = s.peek(0)
+        if c == DONE || c == '@' { break }
+        let at = s.at
+        let n = s.scope_part()?
+        if s.at == at { break }
+        s.stack.push(n)
+    }
+    if s.peek(0) == '@' { s.at += 1 }
+    s.collect(from)
+}
+
+priv fn Symbol.scope_part(mut s: Symbol) -> u32 fails { Fault } {
+    if s.peek(0) != '?' { return s.reusable()? }
+    match s.peek(1) {
+        '?' => s.nested()?,
+        '$' => s.reusable()?,
+        'A' => {
+            s.at += 1
+            let text = s.fragment()?
+            let n = s.add_name(.Anonymous { text })
+            s.remember(n)?
+            n
+        }
+        'I' => {
+            s.at += 2
+            let name = s.reusable()?
+            s.add_name(.Interface { name })
+        }
+        'Q' => {
+            s.at += 2
+            s.enter()?
+            let scope = s.scope()?
+            s.depth -= 1
+            s.add_name(.Group { scope })
+        }
+        k if is_digit(k) || within(k, 'B', 'P') => {
+            s.at += 1
+            let num = s.numbers(1, false)?.first
+            s.add_name(.Block { num })
+        }
+        _ => {
+            if !s.llvm { fail .Bad }
+            s.nested()?
+        }
+    }
+}
+
+/// A function or variable used as a scope. MSVC writes one more `?` than LLVM does.
+priv fn Symbol.nested(mut s: Symbol) -> u32 fails { Fault } {
+    if s.peek(1) == '?' && !s.llvm { s.at += 1 }
+    let from = s.at
+    let object = s.object_at()?
+    let text = s.span(from, s.at)?
+    s.add_name(.Nested { object, text })
+}
+
+// Objects.
+
+/// The constructor, destructor, conversion or other special name inside any template, or `NONE`.
+priv fn Symbol.inner_special(s: Symbol, name: u32) -> u32 {
+    let n = name
+    loop {
+        match s.names[n] {
+            .Template { base, .. } => { n = base }
+            .Special { .. } => return n,
+            _ => return NONE,
+        }
+    }
+}
+
+priv fn Symbol.set_of(mut s: Symbol, n: u32, to: u32) {
+    if s.names[n] is .Special { group, code, sub, named, .. } { s.names[n] = .Special { group, code, sub, named, of: to } }
+}
+
+priv fn Symbol.object_at(mut s: Symbol) -> u32 fails { Fault } {
+    if s.peek(0) != '?' { fail .Bad }
+    s.enter()?
+    s.at += 1
+    let o = Object { embedded: s.peek(0) == '?' && s.peek(1) == '?' }
+    if s.peek(0) == '?' && s.peek(1) == '@' {
+        s.at += 2
+        let from = s.at
+        while class_of(s.peek(0)) == 1 { s.at += 1 }
+        if s.at - from != 32 || s.peek(0) != '@' { fail .Bad }
+        o.hash = s.span(from, s.at)?
+        s.at += 1
+    } else {
+        o.path.name = s.basic()?
+        o.path.scope = s.scope()?
+        let special = s.inner_special(o.path.name)
+        let cast = false
+        let rtti: u8 = 0
+        let literal = false
+        if special != NONE && s.names[special] is .Special { group, code, sub, .. } {
+            if group == 0 {
+                if (code == '0' || code == '1') && o.path.scope.count > 0 {
+                    let head = s.items[o.path.scope.first]
+                    s.check_name(head)?
+                    s.set_of(special, head)
+                }
+                cast = code == 'B'
+            }
+            // These two look at the name itself, not inside a template.
+            if group == 1 && special == o.path.name { if code == 'R' { rtti = sub }; literal = code == 'C' }
+        }
+        if !literal && s.peek(0) != DONE {
+            let i = s.info_head(rtti)?
+            s.info_body(mut i, cast)?
+            s.infos.push(i)
+            o.info = s.infos.len().to_u32() - 1
+            if cast && i.func != NONE && s.funcs[i.func].has_return {
+                let returns = s.funcs[i.func].returns
+                s.check_type(returns)?
+                s.set_of(special, returns)
+            }
+        }
+    }
+    s.depth -= 1
+    s.objects.push(o)
+    s.objects.len().to_u32() - 1
+}
+
+/// The letters that say what kind of object this is, up to where its own fields start.
+priv fn Symbol.info_head(mut s: Symbol, rtti: u8) -> Info fails { Fault } {
+    s.enter()?
+    let based = s.peek(0) == '_'
+    if based { s.at += 1 }
+    let c = ascii(s.take())
+    let i = Info { kind: .Bare, code: c }
+    match c {
+        '$' => i = s.info_special(rtti)?,
+        _ if c >= '0' && c <= '4' => {
+            i.kind = .Data
+            if c < '3' { i.storage = .Static; i.access = match c { '0' => .Private, '1' => .Protected, _ => .Public } }
+        }
+        '5' => i.kind = .Guard,
+        '6' => i.kind = if rtti == '4' { .Locator } else { .VfTable },
+        '7' => i.kind = .VbTable,
+        '8' => i.kind = match rtti { '0' => .TypeDescriptor, '1' => .BaseDescriptor, '2' => .BaseArray, '3' => .Hierarchy, _ => .Bare },
+        '9' => {}
+        _ if c >= 'A' && c <= 'X' => {
+            let k = c - 'A'
+            i.access = match k / 8 { 0 => .Private, 1 => .Protected, _ => .Public }
+            i.kind = .Method
+            match k % 8 / 2 {
+                0 => i.reach = k % 2 + 1,
+                1 => i.storage = .Static,
+                2 => i.storage = .Virtual,
+                _ => { i.kind = .Adjustor; i.storage = .Virtual; i.thunk = true; i.reach = k % 2 + 1 }
+            }
+        }
+        'Y' | 'Z' => i.kind = .Function,
+        _ => fail .Bad,
+    }
+    if based && is_function(i.kind) { i.base = s.base_at()? }
+    s.depth -= 1
+    i
+}
+
+priv fn is_function(kind: InfoKind) -> bool {
+    kind is .Function | .Method | .VCall | .Adjustor | .Vtordisp | .VtordispEx
+}
+
+/// What follows `$`.
+priv fn Symbol.info_special(mut s: Symbol, rtti: u8) -> Info fails { Fault } {
+    let c = ascii(s.take())
+    match c {
+        _ if c >= '0' && c <= '5' => Info { kind: .Vtordisp, code: c, access: access_of(c), storage: .Virtual, thunk: true, reach: (c - '0') % 2 + 1 },
+        'B' => Info { kind: .VCall, code: c, thunk: true },
+        'R' => {
+            let d = ascii(s.take())
+            if d < '0' || d > '5' { fail .Bad }
+            Info { kind: .VtordispEx, code: d, access: access_of(d), storage: .Virtual, thunk: true }
+        }
+        '$' => {
+            let special = ascii(s.take())
+            let extern_c = special == 'J' || special == 'N' || special == 'O'
+            if extern_c {
+                let n = s.take()
+                if !is_digit(n) { fail .Bad }
+                for k in '0'..n { let _ = k; let _ = s.take() }
+            } else if !(special == 'F' || special == 'H' || special == 'L' || special == 'M' || special == 'Q') { fail .Bad }
+            let i = s.info_head(rtti)?
+            if extern_c { i.extern_c = true }
+            i.special = special
+            i
+        }
+        _ => fail .Bad,
+    }
+}
+
+priv fn access_of(c: u8) -> Access { match (c - '0') / 2 { 0 => .Private, 1 => .Protected, _ => .Public } }
+
+priv fn Symbol.info_body(mut s: Symbol, mut i: Info, cast: bool) fails { Fault } {
+    match i.kind {
+        .Data => {
+            i.type = s.type_at_point(false)?
+            i.cv = s.cv(Cv {}, false, true, true)?
+        }
+        .Guard => i.nums = s.numbers(1, false)?,
+        .VfTable | .VbTable | .Locator => {
+            i.cv = s.cv(Cv {}, false, true, true)?
+            let from = s.stack.len()
+            while s.peek(0) != '@' && s.peek(0) != DONE {
+                let at = s.at
+                let scope = s.scope()?
+                // Nothing here can be part of a name. The original would try again for ever.
+                if s.at == at { fail .Unprintable }
+                let n = s.add_name(.Group { scope })
+                s.stack.push(n)
+            }
+            i.bases = s.collect(from)
+            if s.peek(0) == '@' { s.at += 1; i.closed = true }
+        }
+        .Function => i.func = s.func(Func { conversion: cast, base: i.base }, false)?,
+        .Method => i.func = s.func(Func { conversion: cast, base: i.base }, i.storage != .Static)?,
+        .Adjustor => { i.nums = s.numbers(1, false)?; i.func = s.func(Func { conversion: cast, base: i.base }, true)? }
+        .Vtordisp => { i.nums = s.numbers(2, false)?; i.func = s.func(Func { conversion: cast, base: i.base }, true)? }
+        .VtordispEx => { i.nums = s.numbers(4, false)?; i.func = s.func(Func { conversion: cast, base: i.base }, true)? }
+        .VCall => {
+            i.nums = s.numbers(1, false)?
+            i.model = ascii(s.take())
+            if i.model < 'A' || i.model > 'L' { fail .Bad }
+            // The based model has its own base, apart from the function's.
+            let base = i.base
+            i.base = if i.model >= 'I' { s.base_at()? } else { NONE }
+            i.func = s.func(Func { conversion: cast, has_args: false, has_return: false, base }, false)?
+        }
+        _ => {}
+    }
+}
+
+// Types.
+
+/// Only these can be referred back to.
+priv fn Symbol.is_reusable_type(s: Symbol, t: u32) -> bool {
+    match s.types[t] {
+        .Basic { kind, .. } => !(kind is .Void | .NoReturn | .Char | .Short | .Int | .Long | .Float | .Double | .LongDouble | .VarArgs),
+        .Named { .. } | .Custom { .. } | .Wrap(_) | .W64(_) => true,
+        _ => false,
+    }
+}
+
+/// Any type. `highest` keeps the constness of an outermost pointer.
+priv fn Symbol.type_at_point(mut s: Symbol, highest: bool) -> u32 fails { Fault } {
+    match s.peek(0) {
+        '?' => { s.at += 1; s.wrap(.Question, false, false)? }
+        'X' => { s.at += 1; s.add_type(.Basic { kind: .Void, sign: .Plain }) }
+        _ => s.primary(highest)?,
+    }
+}
+
+priv fn Symbol.primary(mut s: Symbol, highest: bool) -> u32 fails { Fault } {
+    match s.peek(0) {
+        'A' => { s.at += 1; s.wrap(.Reference, false, false)? }
+        'B' => { s.at += 1; s.wrap(.Reference, false, highest)? }
+        _ => s.simple(highest)?,
+    }
+}
+
+priv fn Symbol.path_at(mut s: Symbol) -> Path fails { Fault } {
+    let name = s.reusable()?
+    Path { name, scope: s.scope()? }
+}
+
+priv fn Symbol.named(mut s: Symbol, tag: Tag) -> u32 fails { Fault } {
+    let base: u8 = 0
+    if tag is .Enum {
+        base = ascii(s.take())
+        if base < '0' || base > '7' { fail .Bad }
+    }
+    let path = s.path_at()?
+    s.add_type(.Named { tag, base, path })
+}
+
+priv fn Symbol.simple(mut s: Symbol, highest: bool) -> u32 fails { Fault } {
+    let c = ascii(s.take())
+    let sign: Sign = .Plain
+    let kind: Basic = match c {
+        '?' => { let path = s.path_at()?; return s.add_type(.Custom { path, bare: false }) }
+        '$' => return s.extended(highest)?,
+        'C' => { sign = .Signed; .Char }
+        'D' => .Char,
+        'E' => { sign = .Unsigned; .Char }
+        'F' => .Short,
+        'G' => { sign = .Unsigned; .Short }
+        'H' => .Int,
+        'I' => { sign = .Unsigned; .Int }
+        'J' => .Long,
+        'K' => { sign = .Unsigned; .Long }
+        'L' => return s.named(.Segment)?,
+        'M' => .Float,
+        'N' => .Double,
+        'O' => .LongDouble,
+        'P' | 'Q' | 'R' | 'S' => return s.wrap(.Pointer, highest && (c == 'Q' || c == 'S'), highest && c >= 'R')?,
+        'T' => return s.named(.Union)?,
+        'U' => return s.named(.Struct)?,
+        'V' => return s.named(.Class)?,
+        'W' => return s.named(.Enum)?,
+        'X' => .Void,
+        'Y' => return s.named(.Cointerface)?,
+        'Z' => .VarArgs,
+        '@' => .NoReturn,
+        '_' => match ascii(s.take()) {
+            '$' => { s.enter()?; let of = s.simple(false)?; s.depth -= 1; return s.add_type(.W64 { of }) }
+            'D' => .Int8,
+            'E' => { sign = .Unsigned; .Int8 }
+            'F' => .Int16,
+            'G' => { sign = .Unsigned; .Int16 }
+            'H' => .Int32,
+            'I' => { sign = .Unsigned; .Int32 }
+            'J' => .Int64,
+            'K' => { sign = .Unsigned; .Int64 }
+            'L' => .Int128,
+            'M' => { sign = .Unsigned; .Int128 }
+            'N' => .Bool,
+            'O' => return s.wrap(.Array, false, false)?,
+            'P' => .Auto,
+            'Q' => .Char8,
+            'R' => .Unknown,
+            'S' => .Char16,
+            'T' => .DecltypeAuto,
+            'U' => .Char32,
+            'V' => .UnknownV,
+            'W' => .Wchar,
+            'X' => return s.named(.Coclass)?,
+            'Y' => return s.named(.Cointerface)?,
+            '_' => {
+                let object = s.object_at()?
+                s.check_object(object)?
+                s.risky += 1
+                return s.add_type(.External { object })
+            }
+            _ => fail .Bad,
+        },
+        _ => fail .Bad,
+    }
+    s.add_type(.Basic { kind, sign })
+}
+
+/// What follows `$` in a type: a second `$` and a letter.
+priv fn Symbol.extended(mut s: Symbol, highest: bool) -> u32 fails { Fault } {
+    if s.take() != '$' { fail .Bad }
+    let kind: Basic = match s.take() {
+        'A' => return s.wrap(.Function, false, false)?,
+        'B' => return s.wrap(.Direct, false, false)?,
+        'C' => return s.wrap(.Data, false, false)?,
+        'Q' => return s.wrap(.Rvalue, false, false)?,
+        'R' => return s.wrap(.Rvalue, false, highest)?,
+        'Y' => { let path = s.path_at()?; return s.add_type(.Custom { path, bare: true }) }
+        'T' => .NullPtr,
+        'V' => .EmptyPack,
+        'Z' => .EndPack,
+        _ => fail .Bad,
+    }
+    s.add_type(.Basic { kind, sign: .Plain })
+}
+
+priv fn Symbol.wrap(mut s: Symbol, kind: Wrap, is_const: bool, is_volatile: bool) -> u32 fails { Fault } {
+    s.enter()?
+    let mark: Mark = match kind {
+        .Question => .Question,
+        .Pointer => .Pointer,
+        .Reference => .Reference,
+        .Rvalue => .Rvalue,
+        .Array => .Array,
+        _ => .Other,
+    }
+    let cv = s.cv(Cv { mark, function: kind is .Function }, false, !(kind is .Function | .Direct), !(kind is .Direct))?
+    let to = if s.cvs[cv].function {
+        let func = s.func(Func { this_cv: s.cvs[cv].this_cv }, false)?
+        s.add_type(.Function { func })
+    } else if s.peek(0) == 'Y' {
+        s.at += 1
+        // The count wraps to 32 bits. Each bound takes a character, so a large one soon fails.
+        let count = s.number(false)?.low.to_u32().to_i32()
+        let bounds = if count > 0 { s.numbers(count.to_u32(), false)? } else { List {} }
+        let of = s.primary(false)?
+        s.add_type(.Array { bounds, of })
+    } else if kind is .Question { s.primary(false)? } else { s.simple(false)? }
+    if kind is .Question && s.peek(0) == '`' {
+        // A suffix of eight hex digits, which is not printed.
+        let k: u32 = 1
+        while k <= 8 && is_hex(s.peek(k)) { k += 1 }
+        if k == 9 { s.at += 9 }
+    }
+    s.depth -= 1
+    s.mods.push(Mod { kind, is_const, is_volatile, cv, to })
+    s.add_type(.Wrap { mod: s.mods.len().to_u32() - 1 })
+}
+
+priv fn is_hex(c: u16) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+/// Qualifiers. `start` has what is known beforehand; `props` and `quals` say which parts are present.
+priv fn Symbol.cv(mut s: Symbol, start: Cv, is_this: bool, props: bool, quals: bool) -> u32 fails { Fault } {
+    s.enter()?
+    let v = start
+    let managed = false
+    if props {
+        v.prefix.first = s.items.len().to_u32()
+        let _ = s.cv_prefix(mut v, is_this)?
+        loop {
+            if s.peek(0) != '$' { break }
+            s.at += 1
+            s.cv_managed(mut v)?
+            managed = true
+            if !s.cv_prefix(mut v, is_this)? { break }
+        }
+    }
+    if quals { s.cv_quals(mut v)? }
+    if v.function && (managed || v.prefix.count != 0 || v.mark is .Question) { fail .Bad }
+    s.depth -= 1
+    s.cvs.push(v)
+    s.cvs.len().to_u32() - 1
+}
+
+priv fn Symbol.cv_prefix(mut s: Symbol, mut v: Cv, is_this: bool) -> bool fails { Fault } {
+    let found = false
+    loop {
+        let c = s.peek(0)
+        match c {
+            'E' => v.ptr64 = true,
+            'F' => v.unaligned = true,
+            'I' => v.restrict = true,
+            'G' | 'H' => {
+                if !is_this { fail .Bad }
+                if c == 'G' { v.lvalue = true } else { v.rvalue = true }
+            }
+            _ => return found,
+        }
+        if c != 'G' && c != 'H' { s.items.push(c.to_u32()); v.prefix.count += 1 }
+        s.at += 1
+        found = true
+    }
+}
+
+/// C++/CLI properties after `$`.
+priv fn Symbol.cv_managed(mut s: Symbol, mut v: Cv) fails { Fault } {
+    let c = s.peek(0)
+    match c {
+        'A' => { s.at += 1; v.gc = true }
+        'B' => { s.at += 1; if !(v.mark is .Plain | .Other) { v.pin = true } }
+        'C' => { s.at += 1; v.property = true; if v.mark is .Plain { v.mark = .Pointer } }
+        _ if is_digit(c) => {
+            s.at += 1
+            v.cli_array = true
+            v.rank = (c - '0').to_i32() * 16 + s.take().to_i32() - 48
+        }
+        _ => fail .Bad,
+    }
+}
+
+priv fn Symbol.cv_quals(mut s: Symbol, mut v: Cv) fails { Fault } {
+    let c = s.take()
+    match c {
+        'A' | 'B' | 'C' | 'D' | 'G' | 'H' | 'J' | 'K' | 'L' => v.data = true,
+        'M' | 'N' | 'O' | 'P' => { v.data = true; v.based = true }
+        '0' | '1' => { v.data = true; v.member = true }
+        '2' | '3' | '4' | '5' => { v.data = true; v.based = true; v.member = true }
+        '6' | '7' => v.function = true,
+        '8' | '9' => { v.function = true; v.member = true }
+        '_' => {
+            v.function = true
+            v.based = true
+            match s.take() { 'A' | 'B' => {}, 'C' | 'D' => v.member = true, _ => fail .Bad }
+        }
+        DONE => {}
+        _ if within(c, 'Q', 'Z') => { v.data = true; v.member = true }
+        _ => fail .Bad,
+    }
+    match c {
+        'B' | 'J' | 'N' | 'R' | 'V' | 'Z' | '3' => v.is_const = true,
+        'C' | 'G' | 'K' | 'O' | 'S' | 'W' | '0' | '4' => v.is_volatile = true,
+        'D' | 'H' | 'L' | 'P' | 'T' | 'X' | '1' | '5' => { v.is_const = true; v.is_volatile = true }
+        _ => {}
+    }
+    if v.member {
+        v.class = s.path_at()?
+        if v.function { v.this_cv = s.cv(Cv {}, true, true, true)? }
+    }
+    if v.based { v.base = s.base_at()? }
+}
+
+priv fn Symbol.base_at(mut s: Symbol) -> u32 fails { Fault } {
+    let c = s.take()
+    if c == DONE { fail .Bad }
+    let code = ascii(c)
+    let b: Base = if s.options.bits != 16 {
+        match code {
+            '0' => .Void,
+            '2' => {
+                let path = s.path_at()?
+                s.check_name(path.name)?
+                for i in 0..path.scope.count { let part = s.items[path.scope.first + i]; s.check_name(part)? }
+                .Path { path }
+            }
+            '5' => .Pointer,
+            _ => .Other,
+        }
+    } else {
+        match code {
+            '0' => .Void,
+            '1' => .Own,
+            '2' | '3' | '4' | '6' | '8' => .Fixed { code },
+            '5' => .Pointer,
+            '7' => { let name = s.basic()?; s.check_name(name)?; .Segment { name } }
+            _ => .Other,
+        }
+    }
+    s.bases.push(b)
+    s.bases.len().to_u32() - 1
+}
+
+// Functions and arguments.
+
+/// The rest of a function type. `has_this` reads the qualifiers of `this` first.
+priv fn Symbol.func(mut s: Symbol, start: Func, has_this: bool) -> u32 fails { Fault } {
+    if s.no_memory { fail .Unprintable }
+    s.enter()?
+    let f = start
+    if has_this { f.this_cv = s.cv(Cv {}, true, true, true)? }
+    f.convention = ascii(s.take())
+    if f.convention < 'A' || f.convention > 'Z' { fail .Bad }
+    if f.has_return { f.returns = s.type_at_point(f.conversion)? }
+    if f.has_args {
+        f.args = s.args_at()?
+        f.throws = if s.peek(0) == '_' && s.peek(1) == 'E' { s.at += 2; .Nothing } else if s.peek(0) == 'Z' { s.at += 1; .Any } else { .Types { args: s.args_at()? } }
+    }
+    s.depth -= 1
+    s.funcs.push(f)
+    s.funcs.len().to_u32() - 1
+}
+
+priv fn Symbol.args_at(mut s: Symbol) -> List fails { Fault } {
+    let from = s.stack.len()
+    loop {
+        let c = s.peek(0)
+        match c {
+            '@' => { s.at += 1; break }
+            'X' => {
+                s.at += 1
+                let t = s.add_type(.Basic { kind: .Void, sign: .Plain })
+                s.stack.push(t)
+                if s.peek(0) == '@' { fail .Bad }
+                if s.stack.len() == from + 1 { break }
+            }
+            'Z' => {
+                s.at += 1
+                let t = s.add_type(.Basic { kind: .VarArgs, sign: .Plain })
+                s.stack.push(t)
+                break
+            }
+            _ if is_digit(c) => {
+                s.at += 1
+                let i = (c - '0').to_u32()
+                if i >= s.memory.type_count { fail .Bad }
+                let t = s.add_type(.Ref { to: s.memory.types[i] })
+                s.stack.push(t)
+            }
+            _ => {
+                let t = s.primary(true)?
+                s.stack.push(t)
+                if s.memory.type_count < 10 && s.is_reusable_type(t) { s.memory.types[s.memory.type_count] = t; s.memory.type_count += 1 }
+            }
+        }
+    }
+    s.collect(from)
+}
+
+priv fn Symbol.add_arg(mut s: Symbol, t: u32) {
+    s.stack.push(t)
+    if s.arg_count < 10 { s.args[s.arg_count] = t; s.arg_count += 1 }
+}
+
+priv fn Symbol.template_args(mut s: Symbol) -> List fails { Fault } {
+    let from = s.stack.len()
+    loop {
+        let c = s.peek(0)
+        match c {
+            '@' => { s.at += 1; break }
+            DONE => break,
+            'X' => { s.at += 1; let t = s.add_type(.Basic { kind: .Void, sign: .Plain }); s.stack.push(t) }
+            'Z' => fail .Bad,
+            '?' => { s.at += 1; let num = s.numbers(1, false)?.first; let t = s.add_type(.Param { num }); s.add_arg(t) }
+            _ if is_digit(c) => {
+                s.at += 1
+                let i = (c - '0').to_u32()
+                if i >= s.arg_count { fail .Bad }
+                let t = s.add_type(.Ref { to: s.args[i] })
+                s.stack.push(t)
+            }
+            '$' if s.peek(1) == '$' && s.peek(2) == 'V' => s.at += 3,
+            '$' if s.peek(1) == '$' && s.peek(2) == '$' && s.peek(3) == 'V' => s.at += 4,
+            '$' if s.peek(1) != '$' => {
+                let value = s.value()?
+                if value != NONE { let t = s.add_type(.Value { value }); s.add_arg(t) }
+            }
+            _ => {
+                let t = s.primary(true)?
+                if !(s.types[t] is .Basic { kind: .EmptyPack | .EndPack, .. }) {
+                    if s.is_reusable_type(t) { s.add_arg(t) } else { s.stack.push(t) }
+                }
+            }
+        }
+    }
+    s.collect(from)
+}
+
+/// A template argument that is a value. `NONE` if it prints as nothing, which the original leaves out.
+priv fn Symbol.value(mut s: Symbol) -> u32 fails { Fault } {
+    s.at += 1
+    let v = Value { code: ascii(s.take()) }
+    match v.code {
+        '0' | 'D' | 'Q' => v.nums = s.numbers(1, true)?,
+        'F' => v.nums = s.numbers(2, true)?,
+        'G' => v.nums = s.numbers(3, true)?,
+        '1' | 'E' | 'H' | 'I' | 'J' => {
+            v.object = s.object_at()?
+            s.check_object(v.object)?
+            if v.code >= 'H' { v.nums = s.numbers((v.code - 'G').to_u32(), true)? }
+            if v.code == 'E' && s.may_be_empty(v.object) {
+                let pen = std.mem.replace(mut s.pen, Pen.new())
+                let empty = pen.object_is_empty(s, v.object)?
+                s.pen = move pen
+                if empty { return NONE }
+            }
+        }
+        '2' => {
+            let at = s.at
+            v.float = true
+            v.nums = s.numbers(2, true) catch { Fault.Bad => { v.float = false; s.at = at; List {} }, _ => ? }
+            if !v.float {
+                v.type = s.type_at_point(true)?
+                s.check_type(v.type)?
+                if s.peek(0) != '@' {
+                    // The original never looks for the end again, so it reads until something is wrong.
+                    while true {
+                        let i = s.info_head(0)?
+                        s.info_body(mut i, false)?
+                        if i.type != NONE { s.check_type(i.type)? }
+                        if i.func != NONE { let t = s.add_type(.Function { func: i.func }); s.check_type(t)? }
+                    }
+                }
+                s.at += 1
+            }
+        }
+        'R' => {
+            v.text = s.fragment()?
+            v.nums = s.numbers(1, true)?
+            if v.text.len == 0 { return NONE }
+        }
+        'S' => return NONE,
+        _ => fail .Bad,
+    }
+    s.values.push(v)
+    s.values.len().to_u32() - 1
+}
+
+/// Whether an object could print as nothing: not if it has a plain name.
+priv fn Symbol.may_be_empty(s: Symbol, o: u32) -> bool {
+    let object = s.objects[o]
+    if object.hash.len != 0 { return false }
+    match s.name_at(object.path.name) { .Plain(text) => text.len == 0, _ => true }
+}
+
+// String literals.
+
+priv fn Symbol.literal(mut s: Symbol) -> u32 fails { Fault } {
+    if s.take() != '@' || s.take() != '_' { fail .Bad }
+    let kind = ascii(s.take())
+    let size: u32 = if kind == '1' { 2 } else { 1 }
+    let length = s.number(false)?.low.to_u32()
+    let crc = s.number(false)?.low
+    if length.to_i32() < 0 { fail .Unprintable }
+    let first = s.bytes.len().to_u32()
+    let count: u32 = 0
+    while s.peek(0) != '@' && count < length { let b = s.literal_byte()?; s.bytes.push(b); count += 1 }
+    // The original steps past the end here if there is no `@`.
+    s.at += 1
+    let address: Option<u64> = .None
+    if s.peek(0) != DONE { address = .Some(s.number(false)?.low) }
+    let bytes = Span { at: first, len: count }
+    let l = Literal { kind, length, crc, crc_ok: true, bytes, address }
+    if length <= 32 * size {
+        if length % size != 0 { fail .Unprintable }
+        l.crc_ok = s.crc(l, size) == crc
+    }
+    s.literals.push(l)
+    s.literals.len().to_u32() - 1
+}
+
+priv fn Symbol.literal_byte(mut s: Symbol) -> u8 fails { Fault } {
+    let c = s.take()
+    let class = class_of(c)
+    if class == 1 || class == 2 { return c.to_u8() }
+    if c != '?' || s.peek(0) == DONE { fail .Bad }
+    let d = s.take()
+    if d >= 'a' && d <= 'z' { return (d - 'a').to_u8() + 0xe1 }
+    if d >= 'A' && d <= 'Z' { return (d - 'A').to_u8() + 0xc1 }
+    match d {
+        '0' => ',',
+        '1' => '/',
+        '2' => '\\',
+        '3' => ':',
+        '4' => '.',
+        '5' => ' ',
+        '6' => '\n',
+        '7' => '\t',
+        '8' => '\'',
+        '9' => '-',
+        '$' => {
+            let v: u8 = 0
+            for i in 0u32..2 {
+                let _ = i
+                let x = s.take()
+                if x < 'A' || x > 'P' { fail .Bad }
+                v = (v << 4) | (x - 'A').to_u8()
+            }
+            v
+        }
+        _ => fail .Bad,
+    }
+}
+
+/// The checksum MSVC puts in the name, over the bytes as they are in memory.
+priv fn Symbol.crc(s: Symbol, l: Literal, size: u32) -> u64 {
+    let crc: u32 = 0xffffffff
+    for i in 0..l.length {
+        // The name has the high byte of each wide character first.
+        let k = i ^ (size - 1)
+        let b: u8 = if k < l.bytes.len { s.bytes[l.bytes.at + k] } else { 0 }
+        for bit in 0u32..8 {
+            let out = crc >> 31
+            crc = crc << 1
+            if (out ^ (b >> bit.to_u8()).to_u32()) & 1 != 0 { crc = crc ^ 0x04c11db7 }
+        }
+    }
+    crc.reverse_bits().to_u64()
+}
+
+// The whole name.
+
+/// Read a mangled name of any kind: a symbol, a type name such as `.?AVFoo@@`, or a C name.
+pub fn Symbol.parse(mut s: Symbol, name: [u8]) fails { Fault } {
+    s.begin(name)?
+    if s.options.known_only && s.peek(0) > 'z' { fail .Bad }
+    s.llvm = false
+    s.whole() catch { Fault.Bad => { s.reset(); s.llvm = true; s.whole()? }, _ => ? }
+    if s.at < s.len && !s.options.allow_extra { s.root = .Nothing; fail .Extra }
+}
+
+/// Read a type name, with or without the leading `.`.
+pub fn Symbol.parse_type(mut s: Symbol, name: [u8]) fails { Fault } {
+    s.begin(name)?
+    s.llvm = false
+    s.whole_type(s.peek(0) == '.') catch {
+        // The original steps over the first character here whether or not it is a dot.
+        Fault.Bad => { s.reset(); s.llvm = true; s.whole_type(true)? }
+        _ => ?
+    }
+    if s.at < s.len && !s.options.allow_extra { s.root = .Nothing; fail .Extra }
+}
+
+priv fn Symbol.whole_type(mut s: Symbol, dot: bool) fails { Fault } {
+    if dot { s.at += 1 }
+    let t = s.type_at_point(false)?
+    s.root = .Type { type: t }
+}
+
+priv fn Symbol.whole(mut s: Symbol) fails { Fault } {
+    let c = s.peek(0)
+    let d = s.peek(1)
+    if c == '.' && std.bytes.find_byte(s.source, 1, s.source.len(), '.') == s.source.len() {
+        // A type is made before the memory, and this one reads a whole object as it is made.
+        s.no_memory = d == '_' && s.peek(2) == '_'
+        s.whole_type(true)?
+        return
+    }
+    if c == '?' {
+        if d == '@' {
+            s.at += 2
+            if s.peek(0) == '?' && s.peek(1) == '@' { fail .Bad }
+            let o = s.object_at()?
+            s.root = .CodeView { object: o }
+            return
+        }
+        if d == '$' {
+            let n = s.template() catch { Fault.Bad => NONE, _ => ? }
+            if n != NONE && s.at == s.len { s.root = .Template { name: n }; return }
+            s.reset()
+        }
+        let o = s.object_at()?
+        s.root = .Object { object: o }
+        return
+    }
+    if c == '_' && (d == '_' || (d >= 'A' && d <= 'Z')) { s.reserved()?; return }
+    s.c_name()?
+}
+
+priv fn Symbol.digits(mut s: Symbol) -> Span fails { Fault } {
+    let from = s.at
+    while is_digit(s.peek(0)) { s.at += 1 }
+    s.span(from, s.at)?
+}
+
+/// Exception tables and other names the implementation reserves.
+priv fn Symbol.reserved(mut s: Symbol) fails { Fault } {
+    let k: u64 = 0
+    while k < RESERVED.len() && !std.bytes.starts_with(s.source, RESERVED[k].0) { k += 1 }
+    let kind: Reserved = .Unknown
+    let text = Span { at: 0, len: s.source.len().to_u32() }
+    let from = s.stack.len()
+    let of = NONE
+    if k == RESERVED.len() { s.at = s.len } else {
+        kind = RESERVED[k].1
+        s.at = RESERVED[k].0.len().to_u32()
+        match kind {
+            .ThrowInfo | .CatchableTypes => { text = s.digits()?; of = s.type_at_point(false)? }
+            .CatchableType => loop {
+                let o = s.object_at()?
+                s.stack.push(o)
+                text = s.digits()?
+                if s.peek(0) == DONE || text.len != 0 { break }
+            },
+            .Catch | .CatchSym | .UnwindFunclet => {
+                let o = s.object_at()?
+                s.stack.push(o)
+                s.at += 1
+                // Past the end there are no digits.
+                if s.at <= s.len { text = s.digits()? } else { text = Span {} }
+            }
+            .Bracket => {
+                text = Span { at: 2, len: s.at - 3 }
+                let o = s.object_at()?
+                s.stack.push(o)
+            }
+            _ => { let o = s.object_at()?; s.stack.push(o) }
+        }
+    }
+    let objects = s.collect(from)
+    s.root = .Reserved { kind, text, type: of, objects }
+}
+
+/// In the order the original tries them.
+const RESERVED: [(str, Reserved); 16] = [
+    ("__TI", .ThrowInfo),
+    ("_TI", .ThrowInfo),
+    ("__CTA", .CatchableTypes),
+    ("__CT", .CatchableType),
+    ("_CTA", .CatchableTypes),
+    ("_CT", .CatchableType),
+    ("__catch$$", .Catch),
+    ("__catchsym$$", .CatchSym),
+    ("__unwindfunclet$$", .UnwindFunclet),
+    ("__tryblocktable$$", .TryBlocks),
+    ("__unwindtable$$", .UnwindTable),
+    ("__ehhandler$$", .Handler),
+    ("__m2mep@", .Bracket),
+    ("__mep@", .Bracket),
+    ("__t2m@", .Bracket),
+    ("__unep@", .Bracket),
+]
+
+/// A C name. For functions the decoration around it gives the calling convention.
+priv fn Symbol.c_name(mut s: Symbol) fails { Fault } {
+    if !s.options.function { let text = s.fragment()?; s.root = .C { text, convention: 4, bytes: 0 }; return }
+    let convention: u8 = match s.peek(0) { '@' => 2, '_' => 0, _ => 3 }
+    if convention != 3 { s.at += 1 }
+    let text = s.fragment()?
+    if s.peek(0) == '@' {
+        if convention != 3 { fail .Bad }
+        s.at += 1
+    } else if convention == 0 {
+        s.at -= 1
+        if s.take() == '@' { convention = 1 }
+    }
+    if s.options.bits != 32 && convention != 3 {
+        s.at = 0
+        let whole = s.fragment()?
+        s.root = .C { text: whole, convention: 4, bytes: 0 }
+        return
+    }
+    let bytes: i32 = 0
+    if convention != 0 {
+        let rest = s.span(s.at, s.len)?
+        s.at = s.len
+        bytes = parse_i32(s.source[rest.at..rest.at + rest.len])?
+    }
+    s.root = .C { text, convention, bytes }
+}
+
+priv fn parse_i32(t: [u8]) -> i32 fails { Fault } {
+    let i: u64 = 0
+    let negative = t.len() > 0 && t[0] == '-'
+    if t.len() > 0 && (t[0] == '-' || t[0] == '+') { i = 1 }
+    if i == t.len() { fail .Bad }
+    let v: i64 = 0
+    while i < t.len() {
+        let c = std.bytes.decode_utf8_at(t, i) catch { std.Malformed { .. } => fail .NotUtf8 }
+        let x = digit_of(c.c)
+        if x > 9 { fail .Bad }
+        v = v * 10 + x.to_i64()
+        if v > 0x80000000 { fail .Bad }
+        i += c.len
+    }
+    if negative { v = 0 - v }
+    if v > 0x7fffffff { fail .Bad }
+    v.to_i32()
+}

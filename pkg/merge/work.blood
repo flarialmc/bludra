@@ -1,0 +1,168 @@
+namespace merge
+
+// Which varnodes become one variable, and which values get a name. Ported from merge.cc, variable.cc and coreaction.cc.
+//
+//   group.blood      a variable's cover, variables that are pieces of one another, and joining two variables
+//   overlap.blood    whether two variables are ever alive with different values: HighIntersectTest
+//   members.blood    which members of a big variable are alive in a block
+//   required.blood   merges that must be, for storage with an address and for MULTIEQUAL and INDIRECT
+//   range.blood      the first kind in one step for all varnodes at one address
+//   snip.blood       cutting reads that would make such a merge impossible
+//   optional.blood   merges that are only tried: COPYs, neighbours, same type, symbols in several places
+//   copies.blood     COPYs that the merges made or made useless
+//   explicit.blood   which values are variables and which are parts of expressions
+//   actions.blood    the actions
+//   quick.blood      the short way through all of them, for a pipeline that wants only C
+
+/// A stretch of one block in which a varnode is alive, for finding overlaps by sorting.
+@derive(Copy)
+struct Span { from: i64 = 0, to: i64 = 0, vn: u32 = 0 }
+/// Part of a cover, with the places in the block that `cover_index` gives for its ends.
+@derive(Copy)
+struct Part { block: i32 = 0, start: u32 = NONE, stop: u32 = NONE, from: u32 = 0, to: u32 = 0 }
+@derive(Copy)
+struct Chained { part: Part = Part {}, vn: u32 = NONE, behind: u32 = NONE }
+/// A varnode by the block that makes it, BlockVarnode, and the place in the block.
+@derive(Copy)
+struct Version { block: i32 = 0, place: u32 = 0, vn: u32 = 0 }
+/// Varnodes with the same storage: a slice of `Work.versions`. `last` is the last byte, `reach` the highest one of this and all
+/// classes before it. If `sorted`, the slice is in the order of `Work.list`. `plain`: see `is_plain`.
+@derive(Copy)
+struct Class { offset: u64 = 0, last: u64 = 0, reach: u64 = 0, from: u32 = 0, to: u32 = 0, sorted: bool = false, plain: bool = false }
+
+/// An op and where it is. In lists sorted by block and order.
+@derive(Copy)
+struct OpAt { block: i32 = 0, order: u32 = 0, op: u32 = 0 }
+
+/// Memory that is kept between functions, so that nothing is allocated once it has grown.
+@derive(Default)
+pub struct Work {
+    /// Writes of 16 bytes are common, `better.keeps_wide`, or `better.corrections`. Reads are compared with them by their bytes, not by where they begin. See `may_overlap`.
+    pub wide_stores: bool = false
+    /// Whether the function has handlers. What is stored for a call that does not come back is read by nothing but that call, through its address.
+    pub with_handlers: bool = false
+    /// Not in the original, `better.corrections`: a place on the stack is not one variable with a pointer to it. See own.blood.
+    pub keeps_places: bool = false
+    /// The same for every place that somebody may look at through a pointer: `better.strings` and `allocations`, whose operations no longer say what they read.
+    pub spares_seen: bool = false
+    /// Do everything the way the original does, one step at a time.
+    pub plain: bool = false
+    /// `assign` takes the long way, so that the state after every action is Ghidra's.
+    pub exact: bool = false
+    /// Do the work that is skipped as well, and fail if it would have made a difference.
+    pub check: bool = false
+    /// Look at every version of a place, also where nobody touched one, and fail if that makes a difference.
+    pub prove: bool = false
+    /// For pairs.blood.
+    rows: Vec<Row> = []
+    back: Vec<Back> = []
+    list: Vec<u32> = []
+    highs: Vec<u32> = []
+    more: Vec<u32> = []
+    /// Varnodes by location, and where in that list each storage begins and ends.
+    order: Vec<u32> = []
+    bounds: Vec<u64> = []
+    versions: Vec<Version> = []
+    classes: Vec<Class> = []
+    spans: Vec<Span> = []
+    alive: Vec<Span> = []
+    /// Lives of the varnodes in `list`: for each a slice of `lives`, or `NONE` if it was not worked out or has changed.
+    lives: Vec<Part> = []
+    life: Vec<(u32, u32)> = []
+    /// The lives of the members of one variable, those in the same block linked together. `latest` has the last one of each block.
+    chain: Vec<Chained> = []
+    /// Covers under construction.
+    whole: Vec<ir.CoverBlock> = []
+    part: Vec<ir.CoverBlock> = []
+    /// A cover by block index, and the blocks it has.
+    dense: Vec<Part> = []
+    latest: Vec<u32> = []
+    used: Vec<u32> = []
+    /// Varnodes of one block for the overlap test, and other variables to carry tests over to.
+    near: Vec<u32> = []
+    yes: Vec<u32> = []
+    no: Vec<u32> = []
+    pairs: Vec<u32> = []
+    /// Results of tests with one variable, by the other one: `round`, plus 1 if they overlap. Less than `round` means none.
+    known: Vec<u32> = []
+    round: u32 = 0
+    reads: Vec<(u32, u32)> = []
+    pieces: Vec<ir.Piece> = []
+    /// Variables by type while they are merged: which types there are, the first and last variable of each and the next of each
+    /// variable, as positions in `list`, and the number of each type.
+    kinds: Vec<u32> = []
+    chains: Vec<(u32, u32)> = []
+    after: Vec<u32> = []
+    by_type: Vec<u32> = []
+    places: Vec<HighPlace> = []
+    ops: Vec<OpAt> = []
+    copies: Vec<OpAt> = []
+    /// Variables with two COPYs of one value from outside, and the first member of each.
+    shadowed: Vec<(u32, u32)> = []
+    stack: Vec<(u32, u32)> = []
+    /// All calls and all STOREs, while the implied values are looked for.
+    calls: Vec<OpAt> = []
+    stores: Vec<OpAt> = []
+    index: Index = Index {}
+    /// The lists of the short way, and whether they are of this function.
+    quick: Quick = Quick {}
+    ready: bool = false
+    hash: expr.DynamicHash = expr.DynamicHash {}
+}
+
+@inline
+fn Part.is_empty(p: Part) -> bool { p.start == ir.COVER_NULL && p.stop == ir.COVER_NULL }
+@inline
+fn part_of(fd: ir.Fd, c: ir.CoverBlock) -> Part { Part { block: c.block, start: c.start, stop: c.stop, from: fd.cover_index(c.start), to: fd.cover_index(c.stop) } }
+/// `Fd.cover_block_contain`, for a part that is not empty.
+@inline
+fn Part.holds(p: Part, place: u32) -> bool { if p.from <= p.to { place >= p.from && place <= p.to } else { place <= p.to || place >= p.from } }
+/// `Fd.cover_block_boundary`: 2 at the start, 1 at the stop, otherwise 0.
+@inline
+fn Part.edge(p: Part, place: u32) -> i32 { if p.from == place && p.start != ir.COVER_NULL { 2 } else if p.to == place { 1 } else { 0 } }
+/// `Fd.cover_block_merge`. Working out the places once for each part is most of the difference: those of an INDIRECT take four loads.
+fn Part.join(a: Part, b: Part) -> Part {
+    if b.is_empty() { return a }
+    if a.is_empty() { return Part { block: a.block, ..b } }
+    let around_a = a.from == 0 && b.stop == ir.COVER_END
+    let in_b = around_a || b.holds(a.from)
+    let around_b = b.from == 0 && a.stop == ir.COVER_END
+    let in_a = around_b || a.holds(b.from)
+    let out = a
+    if in_b && in_a && (a.from != b.from || around_a || around_b) { return Part { block: a.block, start: ir.COVER_NULL, stop: ir.COVER_END, from: 0, to: std.u32.MAX } }
+    if in_b { out.start = b.start; out.from = b.from } else if !in_a {
+        if a.from < b.from { out.stop = b.stop; out.to = b.to } else { out.start = b.start; out.from = b.from }
+        return out
+    }
+    if around_b || b.holds(a.to) { out.stop = b.stop; out.to = b.to }
+    out
+}
+
+@inline
+fn oops(why: str) -> ir.Lowlevel { ir.Lowlevel { why: why.clone() } }
+
+/// Sort ops by block and order.
+fn sort_ops(mut list: Vec<OpAt>) { list.sort_unstable_by { a, b => if a.block != b.block { a.block.cmp(b.block) } else { a.order.cmp(b.order) } } }
+@inline
+fn op_at(fd: ir.Fd, op: u32) -> OpAt { OpAt { block: fd.op_block_index(op), order: fd.ops[op].order, op } }
+/// Whether one of these ops, none of them a MULTIEQUAL or INDIRECT, lies strictly inside a cover and `counts`.
+/// Looks only at those in the blocks of the cover.
+fn any_inside(fd: ir.Fd, c: [ir.CoverBlock], list: [OpAt], counts: u32 -> bool) -> bool {
+    if list.len() == 0 { return false }
+    for p in c {
+        let from = fd.cover_index(p.start)
+        let to = fd.cover_index(p.stop)
+        // A part that goes round starts with the block.
+        let first = if from <= to { from } else { 0 }
+        let lo: u64 = 0
+        let hi = list.len()
+        while lo < hi { let mid = (lo + hi) / 2; let x = list[mid]; if x.block < p.block || (x.block == p.block && x.order < first) { lo = mid + 1 } else { hi = mid } }
+        while lo < list.len() && list[lo].block == p.block {
+            let x = list[lo]
+            lo += 1
+            if from <= to && x.order > to { break }
+            if fd.cover_block_contain(p, x.op) && fd.cover_block_boundary(p, x.op) == 0 && counts(x.op) { return true }
+        }
+    }
+    false
+}

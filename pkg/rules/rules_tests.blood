@@ -1,0 +1,334 @@
+namespace rules
+
+priv fn ram(offset: u64) -> ir.Addr { ir.Addr { space: 1, offset } }
+/// Describe a program with one block of code to `fd`.
+priv fn begin(mut fd: ir.Traced) {
+    fd.now.unique_next = 0x1000
+    fd.now.addr = ram(0x100)
+    // Dead code may go only after the first heritage.
+    fd.now.heritage.pass = 1
+    let b = fd.new_block_basic(fd.now.flow)
+    fd.set_basic_block_range(b, ram(0x100), ram(0x200))
+}
+priv fn small() -> ir.Traced {
+    let fd = ir.Traced.new(ir.Fd.new())
+    fd.set_spaces([
+        ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+        ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+    ])
+    begin(mut fd)
+    move fd
+}
+/// An op at the end of the block, with a new temporary as output.
+priv fn add(mut fd: ir.Traced, at: u64, code: u8, a: u32, b: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(if b == ir.NONE { 1 } else { 2 }, ram(at))
+    fd.op_set_opcode(op, code)
+    let _ = fd.new_unique_out(4, op)?
+    fd.op_set_input(op, a, 0)?
+    if b != ir.NONE { fd.op_set_input(op, b, 1)? }
+    fd.op_insert_end(op, fd.now.blocks[fd.now.flow].parts[0])
+    op
+}
+/// `((x + 1) + 2) - y` in memory, so that it stays; with a use of nothing.
+priv fn sample(mut fd: ir.Traced) -> u32 fails { ir.Lowlevel } {
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    let y = fd.set_input_varnode(fd.new_varnode(4, ram(16))?)?
+    let a = add(mut fd, 0x100, ir.opc.INT_ADD, fd.new_constant(4, 1), x)?
+    let b = add(mut fd, 0x104, ir.opc.INT_ADD, fd.now.ops[a].out, fd.new_constant(4, 2))?
+    let c = add(mut fd, 0x108, ir.opc.INT_SUB, fd.now.ops[b].out, y)?
+    let d = add(mut fd, 0x10c, ir.opc.COPY, fd.now.ops[c].out, ir.NONE)?
+    fd.set_addr_force(fd.now.ops[d].out)
+    d
+}
+
+test "the tables agree with the files of rules" {
+    let seen: Vec<u32> = []
+    for which in 0..3u32 {
+        let count: Vec<u32> = []
+        for c in 0..CODES { let _ = c; count.push(0) }
+        let last: u32 = 0
+        for row in rows(which) {
+            assert seen.is_empty() || row.id > last
+            last = row.id
+            seen.push(row.id)
+            for c in 0..CODES { if row.ops.is_empty() || row.ops.contains(c.to_u8()) { count[c] += 1 } }
+        }
+        for c in count { assert c.to_u64() <= MAX_RULES }
+    }
+    assert seen.len() == 161
+    let ported: Vec<u32> = []
+    for file in ports() { for p in file { assert seen.contains(p.id) && !ported.contains(p.id); ported.push(p.id) } }
+}
+
+test "a pool does the same in every mode" {
+    let env = ir.Env.blank()
+    let p = Pool.new(0, [])
+    let first = ""
+    for mode in [Mode.Full, Mode.Tracked, Mode.Checked] {
+        let fd = small()
+        let d = sample(mut fd)?
+        let st = State.default()
+        assert p.run(mut fd, env, mut st, mode)? >= 5
+        // What is left is x + (3 + y * -1) in some order, and the COPY that is kept.
+        assert fd.now.ops[d].code == ir.opc.COPY
+        let state = fd.dump(env).to_str()?
+        if first == "" { first = state } else { assert state == first }
+        assert p.run(mut fd, env, mut st, mode)? == 0
+    }
+}
+
+test "only what a change concerns is visited again" {
+    let env = ir.Env.blank()
+    let p = Pool.new(0, [])
+    let fd = small()
+    let d = sample(mut fd)?
+    let st = State.default()
+    let _ = p.run(mut fd, env, mut st, .Tracked)?
+    let seen = st.visits
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 0 && st.visits == seen
+    // An op that nothing reads is due, and is gone at once, but the pool looks once more, as the original does.
+    let x = fd.input(d, 0)
+    let extra = add(mut fd, 0x10c, ir.opc.INT_NEGATE, x, ir.NONE)?
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 1 && !fd.op_is_live(extra)
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 0
+    // The same value again is no change.
+    seen = st.visits
+    fd.set_nzm(x, fd.nzm(x))
+    fd.set_consumed(x, fd.consumed(x))
+    fd.set_flags(x, ir.vf.COVERDIRTY)
+    fd.set_mark(x)
+    fd.clear_mark(x)
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 0 && st.visits == seen
+}
+
+test "an op made before the one being visited waits for the next pass, one after it does not" {
+    let fd = small()
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    let a = add(mut fd, 0x100, ir.opc.COPY, x, ir.NONE)?
+    let b = add(mut fd, 0x104, ir.opc.COPY, x, ir.NONE)?
+    fd.track_begin()
+    let first = fd.track_next(0, 0)
+    assert fd.track_op_at(first) == a
+    let at = fd.track_next(0, first + 1)
+    assert fd.track_op_at(at) == b
+    fd.track_skip(0, fd.track_place(a))
+    fd.track_open(0, a)
+    fd.track_close()
+    fd.track_skip(0, fd.track_place(b))
+    fd.track_open(0, b)
+    let same = add(mut fd, 0x104, ir.opc.COPY, x, ir.NONE)?
+    let before = add(mut fd, 0x100, ir.opc.COPY, x, ir.NONE)?
+    fd.track_close()
+    assert !fd.track_new_ops()
+    let next = fd.track_next(0, fd.track_place(b) + 1)
+    assert fd.track_op_at(next) == same && fd.track_next(0, next + 1) == ir.NONE
+    assert fd.track_op_at(fd.track_next(0, 0)) == before
+    // Many more for one instruction move everybody, and keep the order.
+    for i in 0..200u64 { let _ = i; let _ = add(mut fd, 0x100, ir.opc.COPY, x, ir.NONE)? }
+    assert fd.track_new_ops()
+    let it = fd.begin_op_all()
+    let last: i64 = -1
+    while it != ir.NONE { assert fd.track_place(it).to_i64() > last; last = fd.track_place(it).to_i64(); it = fd.next_op_all(it) }
+}
+
+test "the record is cleaned instead of growing, and still works" {
+    let env = ir.Env.blank()
+    let p = Pool.new(0, [])
+    let fd = small()
+    let d = sample(mut fd)?
+    let st = State.default()
+    let _ = p.run(mut fd, env, mut st, .Tracked)?
+    let heap: u64 = 0
+    // Enough for the array to be full twice after it has been cleaned for the first time, from a million entries on.
+    for i in 0..600000u64 {
+        if i == 400000 { heap = std.perf.heap_allocs() }
+        fd.track_forget()
+        assert p.pass(mut fd, env, mut st, .Tracked)? == 0
+    }
+    assert std.perf.heap_allocs() == heap
+    let seen = st.visits
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 0 && st.visits == seen
+    fd.clear_addr_force(fd.now.ops[d].out)
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 1 && fd.now.ops[d].is_dead()
+}
+
+test "nothing is allocated for the second function" {
+    let env = ir.Env.blank()
+    let p = Pool.new(0, [])
+    let fd = small()
+    let st = State.default()
+    let heap: u64 = 0
+    for round in 0..3u64 {
+        if round == 2 { heap = std.perf.heap_allocs() }
+        if round > 0 { fd.reset(); begin(mut fd); st.reset() }
+        let _ = sample(mut fd)?
+        assert p.run(mut fd, env, mut st, .Tracked)? >= 5
+    }
+    assert std.perf.heap_allocs() == heap
+}
+
+test "new ops one after another do not move ops elsewhere, and take what is due with them when they push others along" {
+    let fd = small()
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    for i in 0..40u64 { let _ = add(mut fd, 0x100 + 4 * i, ir.opc.COPY, x, ir.NONE)? }
+    fd.track_begin()
+    // Look at every second op in pool 1, so that some are due and some are not.
+    for i in 0..20u32 { fd.track_skip(1, fd.track_place(i * 2)); fd.track_open(1, i * 2); fd.track_close() }
+    let far = fd.track_place(30)
+    for i in 0..12u64 {
+        let _ = i
+        let _ = add(mut fd, 0x110, ir.opc.COPY, x, ir.NONE)?
+        let _ = add(mut fd, 0x110, ir.opc.COPY, x, ir.NONE)?
+        assert !fd.track_new_ops()
+    }
+    assert fd.track_place(30) == far
+    // Pool 1 finds just the ops that are due, in order.
+    let at = fd.track_next(1, 0)
+    let it = fd.begin_op_all()
+    while it != ir.NONE {
+        if fd.track_is_due(1, it) || it >= 40 {
+            assert at != ir.NONE && fd.track_op_at(at) == it && fd.track_place(it) == at
+            at = fd.track_next(1, at + 1)
+        }
+        it = fd.next_op_all(it)
+    }
+    assert at == ir.NONE
+}
+
+test "an op that a rule applied to is tried again even if nothing changed" {
+    // V >> V reads V twice, and `selectcse` finds the op equal to itself, on every pass: the original never ends here.
+    let env = ir.Env.blank()
+    let p = Pool.new(0, ["selectcse"])
+    for mode in [Mode.Full, Mode.Tracked, Mode.Checked] {
+        let fd = small()
+        let x = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+        let _ = add(mut fd, 0x100, ir.opc.INT_SRIGHT, x, x)?
+        fd.now.heritage.covered.push(ir.Covered { at: ir.Addr { space: 2, offset: 0 }, size: 0x10000 })
+        let st = State.default()
+        for i in 0..4u64 { let _ = i; assert p.pass(mut fd, env, mut st, mode)? == 1 }
+    }
+}
+
+test "needs about input 2, constants but 0, and marked lower halves" {
+    let fd = small()
+    let x = fd.set_input_varnode(fd.new_varnode(4, ram(8))?)?
+    let p = Pool.new(0, ["none"])
+    let code = ir.opc.SUBPIECE.to_u64()
+    p.add(code, 1, Port { id: 1, b: [NONZERO] })
+    p.add(code, 2, Port { id: 2, lower: true, a: [INPUT], b: [NONZERO] })
+    p.add(code, 3, Port { id: 3, third: [CONST] })
+    for (c, want, marked) in [(0u64, 0b100u64, 0b110u64), (1, 0b111, 0b111), (4, 0b111, 0b111)] {
+        let op = add(mut fd, 0x100, ir.opc.SUBPIECE, x, fd.new_constant(4, c))?
+        // Input 2 is not there, which satisfies everything.
+        assert p.likely(fd, op, code, 0, EVERYTHING) == want
+        fd.set_precis_lo(fd.now.ops[op].out)
+        assert p.likely(fd, op, code, 0, EVERYTHING) == marked
+    }
+    let op = fd.new_op(3, ram(0x104))
+    fd.op_set_opcode(op, ir.opc.STORE)
+    let q = Pool.new(0, ["none"])
+    q.add(ir.opc.STORE.to_u64(), 1, Port { id: 1, third: [NONZERO] })
+    q.add(ir.opc.STORE.to_u64(), 2, Port { id: 2 })
+    for i in 0..2u64 { fd.op_set_input(op, fd.new_constant(8, 1), i)? }
+    for (c, want) in [(0u64, 0b10u64), (1, 0b11), (9, 0b11)] {
+        fd.op_set_input(op, fd.new_constant(4, c), 2)?
+        assert q.likely(fd, op, ir.opc.STORE.to_u64(), 0, EVERYTHING) == want
+    }
+    fd.op_set_input(op, x, 2)?
+    assert q.likely(fd, op, ir.opc.STORE.to_u64(), 0, EVERYTHING) == 0b10
+}
+
+test "a visit that reads more than there is room for is no other visit" {
+    // `selectcse` looks at every reader of V: 3,000 here, and the record makes sure of room for 2,048.
+    let env = ir.Env.blank()
+    let p = Pool.new(0, ["selectcse"])
+    let fd = small()
+    let x = fd.now.set_input_varnode(fd.now.new_varnode(4, ram(8))?)?
+    let y = fd.now.set_input_varnode(fd.now.new_varnode(4, ram(16))?)?
+    let shift = add(mut fd, 0x100, ir.opc.INT_SRIGHT, x, y)?
+    for i in 0..3000u64 { let _ = i; let _ = add(mut fd, 0x104, ir.opc.INT_NEGATE, x, ir.NONE)? }
+    let st = State.default()
+    let partial: u32 = 0
+    for i in 0..3000u64 {
+        // A few more readers now and then, so that the end of the record comes at another place of the visit every time.
+        if i % 50 == 0 { for k in 0..37u64 { let _ = k; let _ = add(mut fd, 0x104, ir.opc.INT_NEGATE, x, ir.NONE)? } }
+        assert p.pass(mut fd, env, mut st, .Checked)? == 0
+        if fd.track_is_due(0, shift) { partial += 1; assert p.pass(mut fd, env, mut st, .Checked)? == 0 && !fd.track_is_due(0, shift) }
+    }
+    // It did happen, and the visit after it was complete.
+    assert partial > 0 && partial < 100
+    assert p.pass(mut fd, env, mut st, .Tracked)? == 0 && !fd.track_is_due(0, shift)
+}
+
+/// `fails`: a rule fails in that visit, so nobody ends it.
+priv fn leaves_nothing(fails: bool) fails { ir.Lowlevel } {
+    let fd = small()
+    for round in 0..2u64 {
+        if round > 0 { fd.reset(); begin(mut fd) }
+        let x = fd.now.set_input_varnode(fd.now.new_varnode(4, ram(8))?)?
+        let a = add(mut fd, 0x100, ir.opc.COPY, x, ir.NONE)?
+        let b = add(mut fd, 0x104, ir.opc.COPY, x, ir.NONE)?
+        // Another op this time: what is left over would speak for the first one.
+        let op = if round == 0 { a } else { b }
+        // In the second function this varnode is there from the start. In the first one the last visit makes it.
+        let late = if round > 0 { fd.now.new_unique(4) } else { ir.NONE }
+        fd.track_begin()
+        fd.track_skip(0, fd.track_place(op))
+        fd.track_open(0, op)
+        for i in 0..20u32 { let _ = fd.nzm(i % 2) }
+        if round == 0 { late = fd.now.new_unique(4) }
+        let _ = fd.v(late)
+        if fails && round == 0 { continue }
+        fd.track_close()
+        assert !fd.track_is_due(0, op)
+        if round == 0 { continue }
+        fd.now.set_flags(late, ir.vf.TYPELOCK)
+        fd.track_begin()
+        assert fd.track_is_due(0, op)
+    }
+}
+test "what the last visit of a function makes and reads is forgotten for the next function" { leaves_nothing(false)? }
+test "and what a visit has read in which a rule failed" { leaves_nothing(true)? }
+
+test "a write on the stack reaches what begins before its last byte and ends behind its first" {
+    // `mov dword [rbp+i-0x1e], eax` with i 1 or 2, and two bytes at rbp-0x1a.
+    let r = reached(0xffff_ffff_ffff_ffe3, 0xffff_ffff_ffff_ffe4, 4)
+    assert r.0 <= 0xffff_ffff_ffff_ffe0 && r.1 == 0xffff_ffff_ffff_ffe7
+    assert reached(4, std.u64.MAX - 1, 8) == (0, std.u64.MAX)
+}
+test "two parts of what a call may change are taken from where the lower one begins, whichever is looked at first" {
+    for mended in [true, false] {
+        let env = ir.Env.blank()
+        env.options.better.no_return = mended
+        let fd = small()
+        let x = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+        let call = add(mut fd, 0x100, ir.opc.INT_ADD, fd.new_constant(4, 1), fd.new_constant(4, 2))?
+        let ind = fd.new_op(2, ram(0x100))
+        fd.op_set_opcode(ind, ir.opc.INDIRECT)
+        let whole = fd.new_varnode_out(8, ram(8), ind)?
+        fd.op_set_input(ind, x, 0)?
+        fd.op_set_input(ind, fd.new_varnode_iop(call), 1)?
+        fd.op_insert_before(ind, call)
+        let parts: Vec<u32> = []
+        for low in [1u64, 0] {
+            let op = fd.new_op(2, ram(0x104))
+            fd.op_set_opcode(op, ir.opc.SUBPIECE)
+            let _ = fd.new_unique_out(1, op)?
+            fd.op_set_input(op, whole, 0)?
+            fd.op_set_input(op, fd.new_constant(4, low), 1)?
+            fd.op_insert_end(op, fd.now.blocks[fd.now.flow].parts[0])
+            parts.push(op)
+        }
+        fd.set_consumed(x, 0xffff)
+        let w = Work.default()
+        assert rule_pullsub_indirect(mut fd, env, mut w, parts[0])? == 1
+        let now = fd.now.vars[fd.now.input(parts[0], 0)]
+        assert now.size == 2 && now.offset == 8
+        let from = fd.now.vars[fd.now.input(now.def, 0)].def
+        assert fd.now.ops[from].code == ir.opc.SUBPIECE && fd.now.input(from, 0) == x
+        // The original takes them from the byte that the first one wants.
+        assert fd.now.vars[fd.now.input(from, 1)].offset == (if mended { 0u64 } else { 1 })
+    }
+}

@@ -1,0 +1,507 @@
+namespace heritage
+
+// What calls, stores, loads and returns do to a range: the ops that carry its value through them. Ported from Heritage::guard
+// and the functions it calls in heritage.cc.
+//
+// The original asks about every call what it does to every range. Here calls with the same convention are asked once for each
+// range (`Effects`), and a range that no call touches costs nothing for each call.
+
+/// `guard`: make all accesses of the range as wide as the range, and add what other ops do to it.
+fn Work.guard(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: ir.Addr, size: u32, effects: bool) fails { ir.Lowlevel } {
+    for i in 0..w.reads.len() {
+        let vn = w.reads[i]
+        let it = fd.begin_descend(vn)
+        // Taking old markers away may have removed the reader.
+        if it == ir.NONE { continue }
+        if fd.next_descend(it) != ir.NONE { fail ir.Lowlevel { why: "Free varnode with multiple reads" } }
+        if fd.vars[vn].size < size { vn = w.widen_read(mut fd, vn, fd.reader(it), at, size)? }
+        w.want(vn)
+    }
+    for i in 0..w.writes.len() {
+        let vn = w.writes[i]
+        if fd.vars[vn].size < size {
+            let before = w.readers
+            w.writes[i] = w.widen_write(mut fd, env, vn, at, size)?
+            if w.sized && w.readers > before { w.accesses[vn].key |= KEEPS }
+            vn = w.writes[i]
+        }
+        w.activate(vn)
+    }
+    w.pruning = false
+    w.holding = false
+    w.begin_place(fd)
+    w.astray = false
+    for vn in w.active { if fd.vars[vn].off(fd) != at.offset { w.exits = true; w.astray = true } else if fd.vars[vn].def != ir.NONE { w.note_exit(fd, fd.vars[vn].def) } }
+    if w.fresh { return w.guard_fresh(mut fd, env, at, size)? }
+    // Without a read there is nothing to link, and in lean mode nothing to make either, unless something else takes the value.
+    if w.lean && w.readers == 0 && effects && w.is_dead(fd, env, at, size) { w.dead = true; return }
+    // Once is enough. Two INDIRECTs for one place and call would confuse the renaming.
+    let kind = fd.space_kind(at.space)
+    if !effects { if w.quiet && kind == ir.sk.SPACEBASE { w.regard(mut fd, at, size)? }; return }
+    // Nothing passes values in temporaries.
+    if kind == ir.sk.INTERNAL { if w.lean && w.exits { w.pruning = w.find_live(mut fd, at, 0) }; return }
+    let fl = w.known_flags(mut fd, at, size)?
+    let busy = w.ask_calls(fd, env, at, size.to_i32())
+    let left = fd.heritage.left_out.len()
+    if w.quiet && kind == ir.sk.SPACEBASE {
+        w.unquiet(mut fd, at, size)
+        w.returned = fd.output_active && !(fd.proto.fit_output(env.arch, at.to_proto(), size.to_i32()) is .No)
+        w.holding = (busy || w.is_stored(fd, at.space)) && w.find_quiet(mut fd, at, size, fl)
+        w.pruning = w.holding
+        w.shared = w.holding && w.shared
+    } else if w.lean && (busy || w.exits) {
+        w.returned = fd.output_active && !(fd.proto.fit_output(env.arch, at.to_proto(), size.to_i32()) is .No)
+        w.pruning = if kind == ir.sk.SPACEBASE { busy && w.find_stack(mut fd, env, at, size, fl) } else { w.find_live(mut fd, at, fl) }
+    }
+    if busy { w.guard_calls(mut fd, env, fl, at, size)? }
+    w.guard_returns(mut fd, env, fl, at, size)?
+    if fd.high_ptr_possible(env, at, size) {
+        w.guard_stores(mut fd, at, size)?
+        if w.atomics { w.guard_atomics(mut fd, fl, at, size)? }
+        w.guard_loads(mut fd, fl, at, size)?
+    }
+    // The original would have made varnodes here: see `prune`.
+    if w.holding { fd.check_laned(size, at); w.note_quiet(mut fd, at, size, left) }
+}
+// ---- Calls
+
+/// Whether the parameters of this prototype give the answers, and not its model alone.
+priv fn has_own_answers(f: proto.Func) -> bool {
+    if f.effects.len() > 0 || f.output_locked() || f.has(proto.VOID_INPUT_LOCK) { return true }
+    for p in f.ins { if p.has(proto.TYPE_LOCK) { return true } }
+    false
+}
+/// Whether nothing can read a range that no op reads: no call, no RETURN, and nothing through a pointer.
+priv fn Work.is_dead(mut w: Work, fd: ir.Fd, env: ir.Env, at: ir.Addr, size: u32) -> bool {
+    if w.removed.len() > 0 || w.others.len() > 0 || w.astray || !w.all_reached || !w.dies_soon(fd, at.space) || (fd.high_ptr_possible(env, at, size) && w.is_stored(fd, at.space)) { return false }
+    for vn in w.writes { if fd.ops[fd.vars[vn].def].is_marker() { return false } }
+    let f = fd.query_properties(at, size, ir.Addr {})
+    if f.flags != 0 { return false }
+    if fd.output_active && !(fd.proto.fit_output(env.arch, at.to_proto(), size.to_i32()) is .No) { return false }
+    w.busy = w.ask_calls(fd, env, at, size.to_i32())
+    if w.busy { for e in w.effects { if !(e.output is .No) || !(e.input is .No) { return false } } }
+    true
+}
+/// Find the calls that give the same answers to every question.
+fn Work.sort_calls(mut w: Work, fd: ir.Fd, env: ir.Env) {
+    if w.answers_for != env.arch.id || w.answers.len() == 0 { w.answers_for = env.arch.id.clone(); fill(mut w.answers, 1024, Answer {}) }
+    w.kind_of.clear()
+    w.effects.clear()
+    w.group_at.clear()
+    for c in fd.calls { w.group_at.push(fd.instruction(fd.op_addr(c.op))) }
+    let last: u32 = 0
+    for i in 0..fd.calls.len().to_u32() {
+        let own = has_own_answers(fd.calls[i].proto)
+        let k = w.effects.len().to_u32()
+        if !own {
+            // Mostly it is the same as for the call before.
+            if last < k && same_answers(fd, w.effects[last].call, i) { k = last } else {
+                for j in 0..k { if j < 64 && same_answers(fd, w.effects[j].call, i) { k = j; break } }
+            }
+        }
+        if k.to_u64() == w.effects.len() { w.effects.push(Effects { call: i, own }) }
+        w.kind_of.push(k)
+        last = k
+    }
+}
+priv fn same_answers(fd: ir.Fd, a: u32, b: u32) -> bool {
+    let x = fd.calls[a]
+    let y = fd.calls[b]
+    x.proto.model == y.proto.model && x.proto.flags == y.proto.flags && x.stack_offset == y.stack_offset && !has_own_answers(x.proto)
+}
+/// Where the called function sees an address, and whether it may be a parameter there.
+@inline
+priv fn seen_by(fd: ir.Fd, c: u32, at: ir.Addr) -> (proto.Addr, bool) {
+    if fd.space_kind(at.space) != ir.sk.SPACEBASE { return (at.to_proto(), true) }
+    let off = fd.calls[c].stack_offset
+    if off == ir.OFFSET_UNKNOWN { return (at.to_proto(), false) }
+    (proto.Addr { space: at.space, offset: fd.wrap(at.space, at.offset.wrapping_sub(off)) }, true)
+}
+/// Ask every kind of call about a range. False if none does anything to it.
+fn Work.ask_calls(mut w: Work, fd: ir.Fd, env: ir.Env, at: ir.Addr, size: i32) -> bool {
+    let any = false
+    let fixed = fd.space_kind(at.space) == ir.sk.PROCESSOR
+    for k in 0..w.effects.len() {
+        let c = w.effects[k].call
+        let own = w.effects[k].own
+        let a = if own || !fixed { ask(fd, env, c, at, size) } else {
+            // The same few registers come up again in every function.
+            let model = fd.calls[c].proto.model
+            let flags = fd.calls[c].proto.flags
+            let i = ((at.offset ^ (size.to_u64() << 40) ^ (model.to_u64() << 48) ^ (at.space.to_u64() << 56)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54).to_u32()
+            let known = w.answers[i]
+            if known.offset != at.offset || known.space != at.space || known.size != size || known.model != model || known.flags != flags {
+                known = ask(fd, env, c, at, size)
+                known.model = model
+                known.flags = flags
+                w.answers[i] = known
+            }
+            known
+        }
+        let quiet = a.effect == proto.UNAFFECTED && a.output is .No && !(a.input is .Justified | .ContainedBy)
+        if !quiet { any = true }
+        w.effects[k] = Effects { call: c, own, quiet, effect: a.effect, output: a.output, input: a.input }
+    }
+    any
+}
+priv fn ask(fd: ir.Fd, env: ir.Env, c: u32, at: ir.Addr, size: i32) -> Answer {
+    let (there, known) = seen_by(fd, c, at)
+    let a = Answer { offset: at.offset, space: at.space, size, effect: fd.calls[c].proto.effect(env.arch, there, size) }
+    if known {
+        a.output = fd.calls[c].proto.fit_output(env.arch, there, size)
+        a.input = fd.calls[c].proto.fit_input(env.arch, there, size)
+    }
+    a
+}
+/// Make the INDIRECTs in `carried`, which carry the range through ops. Their first inputs are empty until the range is linked.
+fn Work.carry_all(mut w: Work, mut fd: ir.Fd, m: ir.Mold, hold: bool) {
+    if w.carried.len() == 0 { return }
+    fd.new_indirects(m, mut w.carried, hold)
+    for x in w.carried {
+        if !x.made { w.readers += 1 }
+        w.note_exit(fd, x.by)
+        w.active.push(x.out)
+        w.writes.push(x.out)
+    }
+    w.carried.clear()
+}
+/// One such INDIRECT at once. Gives what it writes.
+fn Work.carry(mut w: Work, mut fd: ir.Fd, m: ir.Mold, by: u32, group: u32, extra: u32) -> u32 {
+    w.carried.push(ir.Carry { by, instruction: group, extra })
+    w.carry_all(mut fd, m, false)
+    w.writes[w.writes.len() - 1]
+}
+/// A new write in the block of an op.
+@inline
+fn Work.note_exit(mut w: Work, fd: ir.Fd, op: u32) { let s = w.step_of[fd.ops[op].block]; if s != ir.NONE && w.lowest[s] < s { w.exits = true } }
+/// `ParamActive::whichTrial`: whether a place is on the list already. Like the original, it looks at the first trial alone for a
+/// single byte.
+@inline
+priv fn tried(trials: [proto.Trial], m: proto.Machine, at: proto.Addr, size: u32) -> bool {
+    let last = m.plus(at, (size - 1).to_i64())
+    for t in trials {
+        // Nothing else can overlap, but what is in the space of joined places.
+        if t.at.space == at.space || t.at.space == m.join { if m.overlap(at, t.at, t.size) >= 0 || (size > 1 && m.overlap(last, t.at, t.size) >= 0) { return true } }
+        if size <= 1 { return false }
+    }
+    false
+}
+/// `tried` for the inputs of a call. Ranges mostly come in order of address, so remember where the last trial of a space ended.
+priv fn Work.has_trial(mut w: Work, fd: ir.Fd, i: u64, m: proto.Machine, at: proto.Addr, size: u32) -> bool {
+    while w.trial_ends.len() <= i { w.trial_ends.push(TrialEnd {}) }
+    let count = fd.calls[i].input.trials.len()
+    let t = w.trial_ends[i]
+    if t.space != at.space || t.count != count {
+        t = TrialEnd { space: at.space, count }
+        for x in fd.calls[i].input.trials {
+            let last = x.at.offset.wrapping_add((x.size - 1).to_i64().to_u64())
+            if x.at.space == m.join || (x.at.space == at.space && (x.size <= 0 || last < x.at.offset)) { t.space = ir.NONE; break }
+            if x.at.space == at.space && (!t.any || last > t.last) { t.any = true; t.last = last }
+        }
+        w.trial_ends[i] = t
+    }
+    if t.space == at.space && at.space != m.join && (!t.any || at.offset > t.last) && at.offset.wrapping_add((size - 1).to_u64()) >= at.offset { return false }
+    tried(fd.calls[i].input.trials, m, at, size)
+}
+/// A trial was added for a place that `has_trial` was asked about.
+priv fn Work.note_trial(mut w: Work, i: u64, at: proto.Addr, size: u32) {
+    let last = at.offset.wrapping_add((size - 1).to_u64())
+    let t = w.trial_ends[i]
+    if t.space != at.space || last < at.offset { w.trial_ends[i].space = ir.NONE; return }
+    if !t.any || last > t.last { t.last = last }
+    t.any = true
+    t.count += 1
+    w.trial_ends[i] = t
+}
+/// `guardCalls`.
+fn Work.guard_calls(mut w: Work, mut fd: ir.Fd, env: ir.Env, fl: u32, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    let n = size.to_i32()
+    let machine = env.arch.machine
+    let hold = (fl & ir.vf.ADDRTIED) != 0
+    let m = ir.Mold {}
+    for i in 0..fd.calls.len() {
+        let e = w.effects[w.kind_of[i]]
+        if e.quiet { continue }
+        let call = fd.calls[i].op
+        let out = fd.ops[call].out
+        if out != ir.NONE && fd.vars[out].is_at(fd, at) && fd.vars[out].size == size { continue }
+        let (there, known) = seen_by(fd, i.to_u32(), at)
+        let effect = e.effect
+        let possible = false
+        if fd.calls[i].output_active && known {
+            if !(e.output is .No) {
+                if effect != proto.KILLED && fd.calls[i].proto.output_killed() { effect = proto.KILLED }
+                if e.output is .ContainedBy {
+                    w.carry_all(mut fd, m, hold)
+                    if w.guard_big_output(mut fd, env, i, at, there, size)? { effect = proto.UNAFFECTED }
+                } else if !tried(fd.calls[i].output.trials, machine, there, size) {
+                    fd.calls[i].output.register(machine, there, n)
+                    possible = true
+                }
+            }
+        } else if fd.calls[i].stack_output_lock && known && !(e.output is .No) {
+            effect = proto.UNKNOWN_EFFECT
+            w.carry_all(mut fd, m, hold)
+            if w.guard_stack_output(mut fd, env, i, at, there, size, e.output is .ContainedBy)? { effect = proto.UNAFFECTED }
+        }
+        if fd.calls[i].input_active && known {
+            if e.input is .Justified {
+                if !w.has_trial(fd, i, machine, there, size) {
+                    fd.calls[i].input.register(machine, there, n)
+                    w.note_trial(i, there, size)
+                    w.carry_all(mut fd, m, hold)
+                    let vn = w.append_whole(mut fd, call, at, size)?
+                    w.want(vn)
+                }
+            } else if e.input is .ContainedBy { w.carry_all(mut fd, m, hold); w.guard_big_input(mut fd, env, i, at, there, size)? }
+        }
+        // The first dead code pass would remove it.
+        if w.holding { w.renew(fd) }
+        if w.pruning && !possible && !(w.holding && effect == proto.RETURN_ADDRESS) && fd.renumbered == w.stamp && !w.live_after(fd, call) {
+            if effect != proto.UNAFFECTED { if !w.holding { w.prune(mut fd, at, size) } else if w.shared { leave_out(mut fd, call, if effect == proto.KILLED { SURELY } else { MAYBE }) } }
+            continue
+        }
+        if effect == proto.UNKNOWN_EFFECT || effect == proto.RETURN_ADDRESS {
+            if m.size == 0 { m = w.shape(mut fd, at, size)? }
+            w.loosen(fd, call)
+            w.carried.push(ir.Carry { by: call, instruction: w.group_at[i] })
+            if effect == proto.RETURN_ADDRESS { w.carry_all(mut fd, m, hold); fd.set_return_address(w.writes[w.writes.len() - 1]) }
+        } else if effect == proto.KILLED {
+            if m.size == 0 { m = w.shape(mut fd, at, size)? }
+            w.loosen(fd, call)
+            w.carried.push(ir.Carry { by: call, instruction: w.group_at[i], made: true, possible })
+        }
+    }
+    w.carry_all(mut fd, m, hold)
+}
+/// `guardCallOverlappingInput`: the range is bigger than any parameter, so a piece of it goes to the call.
+priv fn Work.guard_big_input(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64, at: ir.Addr, there: proto.Addr, size: u32) fails { ir.Lowlevel } {
+    let (found, loc) = fd.calls[i].proto.biggest_input(env.arch, there, size.to_i32())
+    if !found { return }
+    let m = env.arch.machine
+    let part = fd.addr_add(at, loc.offset.wrapping_sub(there.offset).to_i32().to_i64())
+    if fd.calls[i].input.which(m, part.to_proto(), size.to_i32()) >= 0 { return }
+    let cut = fd.addr_justified_contain(at, size, part, loc.size, false)
+    let call = fd.calls[i].op
+    let op = op_with(mut fd, 2, fd.op_addr(call), ir.opc.SUBPIECE)
+    let whole = w.new_whole(mut fd, at, size)?
+    w.want(whole)
+    fd.op_set_input(op, whole, 0)?
+    let c = fd.new_constant(4, cut.to_i64().to_u64())
+    fd.op_set_input(op, c, 1)?
+    let vn = fd.new_varnode_out(loc.size, part, op)?
+    fd.op_insert_before(op, call)
+    fd.calls[i].input.register(m, part.to_proto(), loc.size.to_i32())
+    fd.op_insert_input(call, vn, fd.num_input(call))?
+}
+/// A PIECE of `high` or `low` bytes next to `have`, after `after`.
+priv fn attach(mut fd: ir.Fd, call: u32, new: u32, slot: u64, have: u32, size: u32, at: ir.Addr, after: u32) -> u32 fails { ir.Lowlevel } {
+    let op = op_with(mut fd, 2, fd.op_addr(call), ir.opc.PIECE)
+    fd.op_set_input(op, new, slot)?
+    fd.op_set_input(op, have, 1 - slot)?
+    let out = fd.new_varnode_out(size, at, op)?
+    fd.op_insert_after(op, after)
+    out
+}
+/// `tryOutputOverlapGuard` and `guardOutputOverlap`: a call may return a value in a part of the range. That and the rest are made
+/// by the call, and put together.
+priv fn Work.guard_big_output(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64, at: ir.Addr, there: proto.Addr, size: u32) -> bool fails { ir.Lowlevel } {
+    let .Some(loc) = fd.calls[i].proto.biggest_output(env.arch, there, size.to_i32()) else { return false }
+    let m = env.arch.machine
+    let part = fd.addr_add(at, loc.offset.wrapping_sub(there.offset).to_i32().to_i64())
+    if fd.calls[i].output.which(m, part.to_proto(), size.to_i32()) >= 0 { return false }
+    let call = fd.calls[i].op
+    let front = part.offset.wrapping_sub(at.offset).to_u32()
+    let back = size - loc.size - front
+    let big = fd.is_big_endian(part.space)
+    let made = fd.new_indirect_creation(call, part, loc.size, true)?
+    let all = fd.ops[made].out
+    let after = call
+    if front != 0 {
+        // The original names the INDIRECT just made, not the call, as the cause.
+        let op = fd.new_indirect_creation(made, at, front, false)?
+        all = attach(mut fd, made, fd.ops[op].out, if big { 0 } else { 1 }, all, front + loc.size, at, after)?
+        after = fd.vars[all].def
+    }
+    if back != 0 {
+        let op = fd.new_indirect_creation(call, fd.addr_add(part, loc.size.to_i64()), back, false)?
+        all = attach(mut fd, made, fd.ops[op].out, if big { 1 } else { 0 }, all, size, at, after)?
+    }
+    w.note_exit(fd, call)
+    w.activate(all)
+    w.writes.push(all)
+    fd.calls[i].output.register(m, part.to_proto(), loc.size.to_i32())
+    true
+}
+/// One side of the return value in `guardOutputOverlapStack`: the value before the call goes through it with an INDIRECT.
+priv fn Work.through_call(mut w: Work, mut fd: ir.Fd, call: u32, at: ir.Addr, size: u32, part: ir.Addr, len: u32) -> u32 fails { ir.Lowlevel } {
+    let whole = w.new_whole(mut fd, at, size)?
+    w.want(whole)
+    let op = op_with(mut fd, 2, fd.op_addr(call), ir.opc.SUBPIECE)
+    let cut = fd.new_constant(4, fd.addr_justified_contain(at, size, part, len, false).to_i64().to_u64())
+    fd.op_set_input(op, cut, 1)?
+    fd.op_set_input(op, whole, 0)?
+    let ind = fd.new_indirect_op(call, part, len, 0)?
+    fd.op_set_output(op, fd.input(ind, 0))?
+    fd.op_insert_before(op, call)
+    fd.ops[ind].out
+}
+/// `tryOutputStackGuard`: the call returns a value on the stack, at a place that is known and overlaps the range.
+priv fn Work.guard_stack_output(mut w: Work, mut fd: ir.Fd, env: ir.Env, i: u64, at: ir.Addr, there: proto.Addr, size: u32, inside: bool) -> bool fails { ir.Lowlevel } {
+    let call = fd.calls[i].op
+    if inside {
+        let .Some(loc) = fd.calls[i].proto.biggest_output(env.arch, there, size.to_i32()) else { return false }
+        let part = fd.addr_add(at, loc.offset.wrapping_sub(there.offset).to_i32().to_i64())
+        let front = part.offset.wrapping_sub(at.offset).to_u32()
+        let back = size - loc.size - front
+        let big = fd.is_big_endian(part.space)
+        let all = fd.ops[call].out
+        if all == ir.NONE { all = fd.new_varnode_out(loc.size, part, call)? }
+        let after = call
+        if front != 0 {
+            let new = w.through_call(mut fd, call, at, size, at, front)?
+            all = attach(mut fd, call, new, if big { 0 } else { 1 }, all, front + loc.size, at, after)?
+            after = fd.vars[all].def
+        }
+        if back != 0 {
+            let new = w.through_call(mut fd, call, at, size, fd.addr_add(part, loc.size.to_i64()), back)?
+            all = attach(mut fd, call, new, if big { 1 } else { 0 }, all, size, at, after)?
+        }
+        w.note_exit(fd, call)
+        w.activate(all)
+        w.writes.push(all)
+        return true
+    }
+    // The return value holds the whole range.
+    let o = ir.addr_of(fd.calls[i].proto.out.at)
+    let len = fd.calls[i].proto.out.size.to_u32()
+    let place = fd.addr_add(o, at.offset.wrapping_sub(there.offset).to_i32().to_i64())
+    let out = fd.ops[call].out
+    let new = ir.NONE
+    if out == ir.NONE { out = fd.new_varnode_out(len, place, call)?; new = out; w.late.push(out); w.stray_space = at.space }
+    if size < len {
+        let op = op_with(mut fd, 2, fd.op_addr(call), ir.opc.SUBPIECE)
+        let cut = fd.new_constant(4, fd.addr_justified_contain(place, len, at, size, false).to_i64().to_u64())
+        fd.op_set_input(op, cut, 1)?
+        fd.op_set_input(op, out, 0)?
+        new = fd.new_varnode_out(size, at, op)?
+        fd.op_insert_after(op, call)
+    }
+    if new != ir.NONE { w.note_exit(fd, call); w.activate(new); w.writes.push(new) }
+    true
+}
+
+// ---- Stores, loads, returns
+
+/// Whether a STORE goes through a pointer that may point into this space.
+@inline
+fn may_reach(fd: ir.Fd, op: u32, space: u32) -> bool {
+    if fd.ops[op].is_dead() { return false }
+    let to = fd.vars[fd.input(op, 0)].off(fd).to_u32()
+    to == space || (fd.spaces[space].contain == to && fd.ops[op].uses_spacebase_ptr())
+}
+/// Whether any STORE may write to this space. Asked once for each space in a pass.
+fn Work.is_stored(mut w: Work, fd: ir.Fd, space: u32) -> bool {
+    // A locked operation writes too; which places, `guard_atomics` finds out.
+    if w.atomics && (space == w.data_space || fd.space_kind(space) == ir.sk.SPACEBASE) { return true }
+    while w.stored.len() <= space { w.stored.push(0) }
+    if w.stored[space] == 0 {
+        w.stored[space] = 2
+        let op = fd.begin_op_code(ir.opc.STORE)
+        while op != ir.NONE && !may_reach(fd, op, space) { op = fd.next_op_code(op) }
+        if op != ir.NONE { w.stored[space] = 1 }
+    }
+    w.stored[space] == 1
+}
+/// `guardStores`.
+fn Work.guard_stores(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    if !w.is_stored(fd, at.space) { return }
+    let m = ir.Mold {}
+    let op = fd.begin_op_code(ir.opc.STORE)
+    while op != ir.NONE {
+        if may_reach(fd, op, at.space) {
+            if w.holding { w.renew(fd) }
+            if w.holding && !w.live_after(fd, op) { if w.shared { leave_out(mut fd, op, STORES) }; op = fd.next_op_code(op); continue }
+            if m.size == 0 { m = w.shape(mut fd, at, size)? }
+            w.loosen(fd, op)
+            w.carried.push(ir.Carry { by: op, instruction: fd.instruction(fd.op_addr(op)), extra: ir.of.INDIRECT_STORE })
+        }
+        op = fd.next_op_code(op)
+    }
+    w.carry_all(mut fd, m, false)
+}
+/// `guardLoads`: a LOAD through an index may read the range, so its value has to be there.
+fn Work.guard_loads(mut w: Work, mut fd: ir.Fd, fl: u32, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    if (fl & ir.vf.ADDRTIED) == 0 || w.holding { return }
+    if w.peeking && (fl & ir.vf.PERSIST) == 0 && !w.has_own_copy(fd) { w.peek(mut fd, at); return }
+    let i: u64 = 0
+    while i < fd.heritage.load_guards.len() {
+        let g = fd.heritage.load_guards[i]
+        if fd.ops[g.op].is_dead() || fd.ops[g.op].code != ir.opc.LOAD { let _ = try fd.heritage.load_guards.remove_copy(i); continue }
+        i += 1
+        if g.space != at.space || at.offset < g.min || at.offset > g.max { continue }
+        let op = w.keep(mut fd, g.op, at, size, false)?
+        fd.heritage.load_copies.push(op)
+    }
+}
+/// A COPY of the range onto itself before an op, with an output that must be kept.
+priv fn Work.keep(mut w: Work, mut fd: ir.Fd, before: u32, at: ir.Addr, size: u32, returns: bool) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(1, fd.op_addr(before))
+    let out = fd.new_varnode_out(size, at, op)?
+    fd.set_addr_force(out)
+    w.activate(out)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    if returns { fd.mark_return_copy(op) }
+    let vn = w.new_whole(mut fd, at, size)?
+    w.want(vn)
+    fd.op_set_input(op, vn, 0)?
+    fd.op_insert_before(op, before)
+    op
+}
+/// `guardReturns` and `guardReturnsOverlapping`: the range may be the return value of the function, and what belongs to the
+/// program has to be there at the end.
+fn Work.guard_returns(mut w: Work, mut fd: ir.Fd, env: ir.Env, fl: u32, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    let m = env.arch.machine
+    if fd.output_active {
+        let fit = fd.proto.fit_output(env.arch, at.to_proto(), size.to_i32())
+        if fit is .ContainedBy { w.guard_big_return(mut fd, env, at, size)? } else if !(fit is .No) {
+            fd.output.register(m, at.to_proto(), size.to_i32())
+            let op = fd.begin_op_code(ir.opc.RETURN)
+            while op != ir.NONE {
+                if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 {
+                    let vn = w.append_whole(mut fd, op, at, size)?
+                    w.want(vn)
+                }
+                op = fd.next_op_code(op)
+            }
+        }
+    }
+    if (fl & ir.vf.PERSIST) == 0 { return }
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() { let _ = w.keep(mut fd, op, at, size, true)? }
+        op = fd.next_op_code(op)
+    }
+}
+priv fn Work.guard_big_return(mut w: Work, mut fd: ir.Fd, env: ir.Env, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    let .Some(loc) = fd.proto.biggest_output(env.arch, at.to_proto(), size.to_i32()) else { return }
+    let part = ir.Addr { space: loc.space, offset: loc.offset }
+    fd.output.register(env.arch.machine, part.to_proto(), loc.size.to_i32())
+    let cut = loc.offset.wrapping_sub(at.offset).to_i32()
+    if fd.is_big_endian(loc.space) { cut = (size - loc.size).to_i32() - cut }
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && fd.ops[op].get_halt_type() == 0 {
+            let vn = w.new_whole(mut fd, at, size)?
+            let sub = op_with(mut fd, 2, fd.op_addr(op), ir.opc.SUBPIECE)
+            fd.op_set_input(sub, vn, 0)?
+            let c = fd.new_constant(4, cut.to_i64().to_u64())
+            fd.op_set_input(sub, c, 1)?
+            fd.op_insert_before(sub, op)
+            let out = fd.new_varnode_out(loc.size, part, sub)?
+            w.want(vn)
+            fd.op_insert_input(op, out, fd.num_input(op))?
+        }
+        op = fd.next_op_code(op)
+    }
+}

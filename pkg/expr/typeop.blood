@@ -1,0 +1,579 @@
+namespace expr
+
+// What each opcode says about types: of its inputs and output taken alone, and how a type passes from one to another.
+// Ported from the TypeOp classes in typeop.cc, Varnode::getLocalType, and the classes in userop.cc that know types.
+// Slot -1 is the output. Nothing here knows Java's rules, nor its constant pool.
+
+priv const U: u8 = types.TYPE_UNKNOWN
+priv const S: u8 = types.TYPE_INT
+priv const N: u8 = types.TYPE_UINT
+priv const B: u8 = types.TYPE_BOOL
+priv const F: u8 = types.TYPE_FLOAT
+/// `metain` and `metaout` by opcode, and TYPE_UNKNOWN for a TypeOp without them.
+pub const META_IN: [u8; 75] = [
+    U, U, U, U, U, U, U, U, U, U, U, S, S, S, S, N, N, N, S, S, S, N, S, S, S, N, N, N, N, S, N, S, S, N, S, N, S,
+    B, B, B, B, F, F, F, F, U, F, F, F, F, F, F, F, F, S, F, F, F, F, F, U, U, U, U, U, S, S, U, S, U, S, S, U, U, S,
+]
+pub const META_OUT: [u8; 75] = [
+    U, U, U, U, U, U, U, U, U, U, U, B, B, B, B, B, B, N, S, S, S, B, B, B, S, N, N, N, N, S, N, S, S, N, S, N, S,
+    B, B, B, B, B, B, B, B, U, B, F, F, F, F, F, F, F, F, F, S, F, F, F, U, U, U, U, U, S, S, U, U, U, U, N, S, S, S,
+]
+
+/// Numbers of the user operations that Ghidra adds itself.
+pub const STRING_DATA: u64 = 0x1000_0000
+pub const VOLATILE_READ: u64 = 0x1000_0001
+pub const VOLATILE_WRITE: u64 = 0x1000_0002
+pub const MEMCPY: u64 = 0x1000_0003
+pub const STRNCPY: u64 = 0x1000_0004
+pub const WCSNCPY: u64 = 0x1000_0005
+
+@inline
+fn word_of(fd: ir.Fd, space: u32) -> u32 { fd.spaces[space].word_size }
+/// `Varnode::getSpaceFromConst`, for the first input of a LOAD or STORE: bytes in a unit of that space.
+@inline
+fn target_word(fd: ir.Fd, op: u32) -> u32 { word_of(fd, fd.v(fd.arg(op, 0)).off(fd).to_u32()) }
+/// A pointer to nothing in particular, as used in place of one into the stack.
+fn blank_pointer(mut fd: ir.Fd, env: ir.Env, size: i32) -> u32 {
+    let byte = fd.types.base(1, types.TYPE_UNKNOWN)
+    fd.types.pointer(size, byte, word_of(fd, env.arch.machine.data))
+}
+
+// ---- Types an op gives by itself
+
+/// `PcodeOp::outputTypeLocal`: the type of an op's output, from the op alone.
+pub fn out_type(mut fd: ir.Fd, env: ir.Env, op: u32) -> u32 {
+    let o = fd.o(op)
+    // The flag for calls does not say: the string operation loses it.
+    if o.code >= ir.opc.CALL && o.code <= ir.opc.CALLOTHER {
+        let t = called_out_type(mut fd, env, op, o.code)
+        if t != ir.NONE { return t }
+    }
+    fd.types.base(fd.v(o.out).size.to_i32(), META_OUT[o.code])
+}
+priv fn called_out_type(mut fd: ir.Fd, env: ir.Env, op: u32, code: u8) -> u32 {
+    if code == ir.opc.CALLOTHER { return user_out_type(mut fd, env, op) }
+    let c = call_of(fd, op, code)
+    if c == ir.NONE { ir.NONE } else { fixed_output(fd, c) }
+}
+/// The type of what a call returns if it is locked, or suggested, or `NONE`.
+pub fn fixed_output(fd: ir.Fd, call: u32) -> u32 {
+    let p = fd.calls[call].proto.out
+    if !p.has(types.P_TYPE_LOCK) { return if fd.hints.is_empty() { ir.NONE } else { suggested(fd, fd.calls[call].op) } }
+    let meta = fd.types.at(p.ty).meta
+    // Of an integer in a signature only the size is locked.
+    if meta == types.TYPE_UNKNOWN && !fd.hints.is_empty() { let h = suggested(fd, fd.calls[call].op); if h != ir.NONE { return h } }
+    if meta == types.TYPE_VOID { ir.NONE } else { p.ty }
+}
+/// The type that somebody suggests for the output of an op: `ir.Fd.hints`.
+priv fn suggested(fd: ir.Fd, op: u32) -> u32 { if op == ir.NONE || fd.ops[op].out == ir.NONE { ir.NONE } else { fd.hint_at(fd.op_addr(op).offset, fd.vars[fd.ops[op].out].size) } }
+/// What is known about the call an op makes: a position in `fd.calls`, or `NONE`.
+pub fn call_of(fd: ir.Fd, op: u32, code: u8) -> u32 {
+    fd.see_symbols()
+    if code == ir.opc.CALL {
+        // A call that was destroyed has no inputs left.
+        if fd.arg(op, 0) == ir.NONE { return ir.NONE }
+        let at = fd.v(fd.arg(op, 0))
+        return if fd.space_kind(at.space) == ir.sk.FSPEC { at.off(fd).to_u32() } else { ir.NONE }
+    }
+    if code == ir.opc.CALLIND { fd.get_call_specs(op) } else { ir.NONE }
+}
+
+/// `PcodeOp::inputTypeLocal`: the type an op wants for an input, from the op alone.
+pub fn in_type(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    let o = fd.o(op)
+    let size = fd.v(fd.arg(op, slot)).size.to_i32()
+    let meta = META_IN[o.code]
+    match o.code {
+        // CBRANCH: a reference to code, and a condition.
+        5 => if slot == 1 { meta = B } else { return code_pointer(mut fd, size, fd.v(fd.arg(op, 0)).space) },
+        // CALL, CALLIND, CALLOTHER, RETURN
+        7 | 8 => {
+            if slot == 0 { return if o.code == ir.opc.CALL { fd.types.base(size, meta) } else { code_pointer(mut fd, size, fd.op_addr(op).space) } }
+            let c = call_of(fd, op, o.code)
+            if c != ir.NONE {
+                let t = fixed_param(fd, c, slot - 1, if o.code == ir.opc.CALL { size } else { std.i32.MAX })
+                if t != ir.NONE { return t }
+            }
+        }
+        9 => { let t = user_in_type(mut fd, env, op, slot); if t != ir.NONE { return t } }
+        10 => if slot != 0 && o.block != ir.NONE {
+            fd.see_symbols()
+            let t = fd.types.at(fd.proto.out.ty)
+            if t.meta != types.TYPE_VOID && t.size == size { return fd.proto.out.ty }
+        },
+        // INT_LEFT, INT_RIGHT, INT_SRIGHT: how far to shift is a number, never a character.
+        29 | 30 | 31 => if slot == 1 { return fd.types.base_no_char(size, types.TYPE_INT) },
+        // The original takes the size of the value, not of the reference to the op.
+        61 => if slot != 0 { return code_pointer(mut fd, fd.v(fd.arg(op, 0)).size.to_i32(), fd.op_addr(fd.v(fd.arg(op, 1)).off(fd).to_u32()).space) },
+        // INSERT, ZPULL, SPULL: the value itself, and then a position and a width.
+        70 => if slot <= 1 { meta = U },
+        71 | 74 => if slot == 0 { meta = U },
+        _ => {}
+    }
+    fd.types.base(size, meta)
+}
+priv fn code_pointer(mut fd: ir.Fd, size: i32, space: u32) -> u32 {
+    let code = fd.types.code()
+    fd.types.pointer(size, code, word_of(fd, space))
+}
+/// The type of a parameter if it is fixed: locked, or a `this` pointer to a structure. A locked one must fit in `room` bytes.
+pub fn fixed_param(fd: ir.Fd, call: u32, i: u64, room: i32) -> u32 {
+    if !fd.argument_hints.is_empty() && i < 16 {
+        let h = ir.hint_in(fd.argument_hints, (fd.op_addr(fd.calls[call].op).offset << 4) | i)
+        // What somebody has said of the parameter counts more, but not that it has a size.
+        if h != ir.NONE && fd.types.at(h).size <= room && !(i < fd.calls[call].proto.ins.len() && fd.calls[call].proto.ins[i].has(types.P_TYPE_LOCK) && fd.types.at(fd.calls[call].proto.ins[i].ty).meta != types.TYPE_UNKNOWN) { return h }
+    }
+    if i >= fd.calls[call].proto.ins.len() { return ir.NONE }
+    let p = fd.calls[call].proto.ins[i]
+    if !p.live { return ir.NONE }
+    let t = fd.types.at(p.ty)
+    if p.has(types.P_TYPE_LOCK) { return if t.meta != types.TYPE_VOID && t.size <= room { p.ty } else { ir.NONE } }
+    if p.has(types.P_THIS) && t.meta == types.TYPE_PTR && fd.types.at(t.elem).meta == types.TYPE_STRUCT { p.ty } else { ir.NONE }
+}
+
+/// `UserPcodeOp::getOutputLocal`, or `NONE`.
+priv fn user_out_type(mut fd: ir.Fd, env: ir.Env, op: u32) -> u32 {
+    let id = fd.v(fd.arg(op, 0)).off(fd)
+    if id == STRING_DATA { return fd.ty(fd.o(op).out) }
+    if ir.packed.is_one(id) { return packed_type(mut fd, id, fd.v(fd.o(op).out).size, -1) }
+    if id == VOLATILE_READ && fd.op_does_special_propagation(op) { return volatile_type(mut fd, fd.v(fd.arg(op, 1)).at(fd), fd.v(fd.o(op).out).size, fd.op_addr(op)) }
+    if id >= ir.idiom.UMIN && id <= ir.idiom.MAX_FLOAT { return fd.types.base(fd.v(fd.o(op).out).size.to_i32(), extreme_meta(id)) }
+    if ir.is_atomic(id) { return fd.types.base(fd.v(fd.o(op).out).size.to_i32(), atomic_meta(id)) }
+    if id >= MEMCPY && id <= WCSNCPY { copy_pointer(mut fd, env, id) } else if fd.hints.is_empty() { ir.NONE } else { suggested(fd, op) }
+}
+/// `UserPcodeOp::getInputLocal`, or `NONE`.
+priv fn user_in_type(mut fd: ir.Fd, env: ir.Env, op: u32, slot: u64) -> u32 {
+    let id = fd.v(fd.arg(op, 0)).off(fd)
+    if ir.packed.is_one(id) {
+        let vn = fd.arg(op, slot)
+        // A mask that a comparison made stays one of integers, whatever it masks.
+        let what = ir.packed.op_of(id)
+        if what >= ir.packed.AND && what <= ir.packed.NOT && slot > 0 && fd.def_code(vn) == ir.opc.CALLOTHER {
+            let from = fd.v(fd.arg(fd.v(vn).def, 0)).off(fd)
+            if ir.packed.is_one(from) && ir.packed.op_of(from) >= ir.packed.EQ && ir.packed.op_of(from) <= ir.packed.GT { return packed_type(mut fd, from, fd.v(vn).size, -1) }
+        }
+        return packed_type(mut fd, id, fd.v(vn).size, slot.to_i32())
+    }
+    if id == VOLATILE_WRITE && slot == 2 && fd.op_does_special_propagation(op) { return volatile_type(mut fd, fd.v(fd.arg(op, 1)).at(fd), fd.v(fd.arg(op, 2)).size, fd.op_addr(op)) }
+    if id >= ir.idiom.UMIN && id <= ir.idiom.MAX_FLOAT && slot > 0 { return fd.types.base(fd.v(fd.arg(op, slot)).size.to_i32(), extreme_meta(id)) }
+    if ir.is_atomic(id) && slot > 0 {
+        let size = fd.v(fd.arg(op, 2)).size.to_i32()
+        let ty = fd.types.base(size, atomic_meta(id))
+        return if slot == 1 { fd.types.pointer(fd.types.sizes.pointer, ty, word_of(fd, env.arch.machine.data)) } else { ty }
+    }
+    if id >= ir.MEMSET && id <= ir.MEMMOVE && slot > 0 {
+        if slot == 3 || slot == 2 && id == ir.MEMSET { return fd.types.base(fd.v(fd.arg(op, slot)).size.to_i32(), types.TYPE_INT) }
+        let void = fd.types.void()
+        return fd.types.pointer(fd.types.sizes.pointer, void, word_of(fd, env.arch.machine.data))
+    }
+    if id < MEMCPY || id > WCSNCPY || slot == 0 || slot > 3 { return ir.NONE }
+    if slot == 3 { fd.types.base(4, types.TYPE_INT) } else { copy_pointer(mut fd, env, id) }
+}
+/// What the smaller or the greater of two numbers is: unsigned, signed or a float. Without it a float would go on as an integer, without a cast.
+priv fn extreme_meta(id: u64) -> u8 { if id >= ir.idiom.MIN_FLOAT { types.TYPE_FLOAT } else if id >= ir.idiom.SMIN { S } else { N } }
+/// What a locked operation takes its operands for.
+priv fn atomic_meta(id: u64) -> u8 { if id == ir.FETCH_ADD || id == ir.FETCH_SUB || id == ir.FETCH_RSUB { S } else if id == ir.EXCHANGE || id == ir.COMPARE_EXCHANGE { U } else { N } }
+/// What the operations that copy memory point to: anything, `char` or `wchar_t`.
+priv fn copy_pointer(mut fd: ir.Fd, env: ir.Env, id: u64) -> u32 {
+    let to = if id == MEMCPY { fd.types.void() } else { fd.types.char(if id == STRNCPY { fd.types.sizes.char } else { fd.types.sizes.wchar }) ?? ir.NONE }
+    fd.types.pointer(fd.types.sizes.pointer, to, word_of(fd, env.arch.machine.data))
+}
+/// The type of volatile memory: that of the global symbol there, or `NONE`.
+priv fn volatile_type(mut fd: ir.Fd, at: ir.Addr, size: u32, using: ir.Addr) -> u32 {
+    fd.see_symbols()
+    fd.ask(symbols.ask.SYMBOL, fd.syms.global_scope(), at.to_proto(), size.to_i32())
+    let e = fd.syms.query_container(fd.base, fd.syms.global_scope(), at.to_proto(), size.to_i32(), using.to_proto())
+    if e == ir.NONE { e } else { fd.syms.sized_type(fd.base, mut fd.types, e, at.to_proto(), size.to_i32()) }
+}
+
+/// `Varnode::getLocalType`: the most specific type that the ops around a varnode give it, and whether nothing may change it
+/// from below.
+pub fn local_type(mut fd: ir.Fd, env: ir.Env, vn: u32) -> (u32, bool) fails { ir.Lowlevel } {
+    let v = fd.v(vn)
+    if v.is_type_lock() { return (fd.ty(vn), false) }
+    let ty = ir.NONE
+    if v.def != ir.NONE {
+        ty = out_type(mut fd, env, v.def)
+        if fd.op_stops_type_propagation(v.def) { return (ty, true) }
+    }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let t = in_type(mut fd, env, op, fd.get_slot(op, vn))
+        if ty == ir.NONE || fd.types.rank(t, ty) < 0 { ty = t }
+    }
+    if ty == ir.NONE { fail ir.Lowlevel { why: "NULL local type" } }
+    (ty, false)
+}
+
+// ---- A pointer into a space's symbols
+
+/// `TypeSpacebase::getAddress`: where an offset of a pointer into a space leads.
+@overflow(wrap)
+pub fn spacebase_addr(fd: ir.Fd, space: u32, off: u64) -> ir.Addr { ir.Addr { space, offset: fd.wrap(space, off * word_of(fd, space).to_u64()) } }
+/// `TypeSpacebase::getSubType`: the type of the symbol at an offset in bytes, and the offset within it.
+@overflow(wrap)
+pub fn spacebase_sub(mut fd: ir.Fd, ty: u32, off: i64) -> types.Sub {
+    fd.see_symbols()
+    let space = fd.types.at(ty).space
+    let at = spacebase_addr(fd, space, off.to_u64() / word_of(fd, space).to_u64()).to_proto()
+    let s = fd.syms.scope_by_id(fd.base, fd.types.at(ty).scope)
+    if s == ir.NONE { return types.Sub { ty: ir.NONE, off } }
+    fd.ask(symbols.ask.SYMBOL, s, at, 1)
+    let e = fd.syms.query_container(fd.base, s, at, 1, proto.Addr {})
+    if e != ir.NONE {
+        let x = fd.syms.entry(fd.base, e)
+        return types.Sub { ty: fd.syms.symbol(fd.base, x.symbol).ty, off: (at.offset - x.offset).to_i64() + x.piece_at.to_i64() }
+    }
+    if fd.syms.owns(fd.base, s, at, 1) { types.Sub { ty: fd.types.base(1, types.TYPE_UNKNOWN), off: 0 } } else { types.Sub { ty: ir.NONE, off } }
+}
+/// `TypePointer::downChain` for every pointer, those into a space included. See `Factory.down_chain`.
+pub fn down_chain(mut fd: ir.Fd, ty: u32, off: i64, wrap: bool) -> types.Step {
+    let t = fd.types.at(ty)
+    if !(fd.types.at(t.elem).kind is .Spacebase) { return fd.types.down_chain(ty, off, wrap) }
+    let size = t.size
+    let word = t.word
+    let s = spacebase_sub(mut fd, t.elem, off)
+    if s.ty == ir.NONE { return types.Step { ty: ir.NONE, off: s.off } }
+    types.Step { ty: fd.types.pointer_strip_array(size, s.ty, word), off: s.off }
+}
+/// Whether a pointer type is one into a space, for `Var.as_component`.
+@inline
+pub fn is_whole_space(fd: ir.Fd, ty: u32) -> bool { let t = fd.types.at(ty); t.elem != types.NONE && fd.types.at(t.elem).kind is .Spacebase }
+/// `isPtrsubMatching` for every type.
+@overflow(wrap)
+pub fn is_ptrsub(mut fd: ir.Fd, ty: u32, off: i64, extra: i64, times: i64) -> bool {
+    let t = fd.types.at(ty)
+    if !(t.kind is .Pointer | .PointerRel) || !(fd.types.at(t.elem).kind is .Spacebase) || (t.kind is .PointerRel && t.stripped == ir.NONE) { return fd.types.is_ptrsub(ty, off, extra, times) }
+    let w = t.word.to_i64()
+    let s = spacebase_sub(mut fd, t.elem, off * w)
+    if s.ty == ir.NONE || s.off != 0 { return false }
+    let more = extra * w
+    let to = fd.types.at(s.ty)
+    if to.meta == types.TYPE_CODE { return more >= 0 }
+    (more >= 0 && more < to.size.to_i64()) || fd.types.array_slack(s.ty, more)
+}
+
+// ---- Passing a type on
+
+/// `TypeOp::floatSignManipulation`: FLOAT_ABS or FLOAT_NEG if an op only changes the sign bit, else `opc.MAX`.
+pub fn float_sign(fd: ir.Fd, op: u32) -> u8 {
+    let o = fd.o(op)
+    if o.code != ir.opc.INT_AND && o.code != ir.opc.INT_XOR { return ir.opc.MAX }
+    let c = fd.v(fd.arg(op, 1))
+    if !c.is_constant() { return ir.opc.MAX }
+    let all = num.mask(c.size)
+    if o.code == ir.opc.INT_AND { return if c.equals(fd, all >> 1) { ir.opc.FLOAT_ABS } else { ir.opc.MAX } }
+    if c.equals(fd, all ^ (all >> 1)) { ir.opc.FLOAT_NEG } else { ir.opc.MAX }
+}
+/// `propagateToPointer`: the pointer through which a value of type `ty` is read or written. Never a pointer to a pointer to
+/// something known.
+pub fn to_pointer(mut fd: ir.Fd, ty: u32, size: i32, word: u32) -> u32 {
+    let t = fd.types.at(ty)
+    // That 16 bytes are moved at once says nothing about what is there. The original has no such type.
+    if t.meta == types.TYPE_UNKNOWN && t.size > 10 { return ir.NONE }
+    let to = if t.meta == types.TYPE_PTR { fd.types.base(t.size, types.TYPE_UNKNOWN) } else if t.meta == types.TYPE_PARTIALSTRUCT { fd.types.piece_component(ty) } else { ty }
+    fd.types.pointer(size, to, word)
+}
+/// `propagateFromPointer`: the type of `size` bytes behind a pointer, or `NONE`.
+pub fn from_pointer(mut fd: ir.Fd, ty: u32, size: i32) -> u32 {
+    let t = fd.types.at(ty)
+    if t.meta != types.TYPE_PTR { return ir.NONE }
+    let to = fd.types.at(t.elem)
+    if to.has(types.T_VARIABLE_LENGTH) { return ir.NONE }
+    if to.size == size { return t.elem }
+    // For another size only parts of an enum pass.
+    if t.has(types.T_PTRREL) {
+        let r = fd.types.exact_piece(t.parent, t.offset, size)
+        return if r != ir.NONE && fd.types.at(r).has(types.T_ENUM) { r } else { ir.NONE }
+    }
+    if to.has(types.T_ENUM) && !to.has(types.T_HAS_STRIPPED) { fd.types.partial_enum(t.elem, 0, size) } else { ir.NONE }
+}
+/// Not in the original: what is read or written through a `code *` is a byte. C has no values that are functions. `declared_types`.
+@inline
+pub fn is_code(fd: ir.Fd, ty: u32) -> bool { ty != ir.NONE && fd.types.at(ty).meta == types.TYPE_CODE }
+/// `propagateAcrossCompare`, from one side of a comparison to the other.
+pub fn across_compare(mut fd: ir.Fd, env: ir.Env, ty: u32, from: u32, to: u32) -> u32 {
+    let t = fd.types.at(ty)
+    if fd.v(from).is_spacebase() { return blank_pointer(mut fd, env, t.size) }
+    // A pointer into the middle of a structure says little about the other side.
+    if t.has(types.T_PTRREL) && !fd.v(to).is_constant() && fd.types.at(t.parent).meta == types.TYPE_STRUCT && t.offset >= 0 {
+        let size = t.size
+        let word = t.word
+        let byte = fd.types.base(1, types.TYPE_UNKNOWN)
+        return fd.types.pointer(size, byte, word)
+    }
+    ty
+}
+
+/// The size of what a pointer points to if it is a power of two and has no components. Then only the rest of a division by it matters when the
+/// pointer is moved. Otherwise 0.
+pub fn unit_of(fd: ir.Fd, ty: u32) -> u64 {
+    let t = fd.types.at(ty)
+    if !(t.kind is .Pointer) || t.word != 1 || t.truncate != types.NONE { return 0 }
+    let to = fd.types.at(t.elem)
+    let m = to.meta
+    let n = to.align_size.to_i64().to_u64()
+    if !(to.kind is .Base | .Pointer) || to.truncate != types.NONE || to.has(types.T_ENUM | types.T_VARIABLE_LENGTH | types.T_NEEDS_RESOLUTION) || m == types.TYPE_VOID || m == types.TYPE_CODE || n - 1 > 15 || n & (n - 1) != 0 { return 0 }
+    n
+}
+/// How an ADD, PTRADD or PTRSUB moves a pointer: by nothing, by a constant, not a pointer, or by some whole elements.
+@derive(Copy, Eq)
+priv enum Move { Zero, By, No, Free }
+@inline
+priv fn constant_move(off: u64) -> (Move, u64) { (if off == 0 { .Zero } else { .By }, off) }
+/// `propagateAddPointer`. `size` is that of what the pointer points to. Asks for the temporary type of the other input.
+@overflow(wrap)
+priv fn pointer_move(fd: ir.Fd, op: u32, slot: i32, size: i32) -> (Move, u64) {
+    let o = fd.o(op)
+    if o.code == ir.opc.PTRADD {
+        if slot != 0 { return (.No, 0) }
+        let c = fd.v(fd.arg(op, 1))
+        let mult = fd.v(fd.arg(op, 2)).off(fd)
+        if c.is_constant() { return constant_move(c.off(fd) * mult & num.mask(c.size)) }
+        return if size != 0 && mult % size.to_i64().to_u64() != 0 { (.No, 0) } else { (.Free, 0) }
+    }
+    if o.code == ir.opc.PTRSUB { return if slot != 0 { (.No, 0) } else { constant_move(fd.v(fd.arg(op, 1)).off(fd)) } }
+    if o.code != ir.opc.INT_ADD { return (.No, 0) }
+    let other = fd.arg(op, (1 - slot).to_u64())
+    let v = fd.v(other)
+    if v.is_constant() {
+        let t = fd.temp(other)
+        return if t != ir.NONE && fd.types.at(t).meta == types.TYPE_PTR { (.No, 0) } else { constant_move(v.off(fd)) }
+    }
+    if v.is_written() && fd.o(v.def).code == ir.opc.INT_MULT {
+        let c = fd.v(fd.arg(v.def, 1))
+        // Times -1 is probably the difference of two pointers.
+        if c.is_constant() && (c.equals(fd, num.mask(c.size)) || (size != 0 && c.off(fd) % size.to_i64().to_u64() != 0)) { return (.No, 0) }
+        return (.Free, 0)
+    }
+    (if size == 1 { .Free } else { .No }, 0)
+}
+/// The same for a constant and a pointer to something without components, asking for less: 1 if it is no pointer after that, 2 if it has the
+/// same type, 0 if this has to be found out in the general way.
+priv fn moved_by_units(fd: ir.Fd, ty: u32, op: u32, slot: i32) -> u32 {
+    let unit = unit_of(fd, ty)
+    let o = fd.o(op)
+    if unit == 0 { return 0 }
+    if o.code == ir.opc.INT_ADD {
+        let other = fd.arg(op, (1 - slot).to_u64())
+        let v = fd.v(other)
+        if !v.is_constant() { return 0 }
+        let t = fd.temp(other)
+        if t != ir.NONE && fd.types.at(t).meta == types.TYPE_PTR { return 1 }
+        return if v.has_none(fd, unit - 1) { 2 } else { 1 }
+    }
+    if o.code == ir.opc.PTRADD && slot == 0 && fd.v(fd.arg(op, 1)).is_constant() && fd.v(fd.arg(op, 2)).has_none(fd, unit - 1) { return 2 }
+    0
+}
+/// Is there a variable at `off` in the space that `base` points to whose type somebody stated?
+pub fn is_stated(fd: ir.Fd, base: u32, off: i64) -> bool {
+    let space = fd.types.at(base).space
+    let s = fd.syms.scope_by_id(fd.base, fd.types.at(base).scope)
+    if s == ir.NONE { return true }
+    let at = spacebase_addr(fd, space, off.to_u64() / word_of(fd, space).to_u64()).to_proto()
+    let e = fd.syms.query_container(fd.base, s, at, 1, proto.Addr {})
+    e != ir.NONE && fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol).is_type_locked()
+}
+/// For `ir.Better.stack_pointers`: `ty` for the address of the variable at `off` in the space that `base` points to, or one level less if that variable
+/// has a pointer to a pointer that nobody stated.
+priv fn level_address(mut fd: ir.Fd, ty: u32, base: u32, off: i64) -> u32 {
+    let p = fd.types.at(ty)
+    let v = fd.types.at(p.elem)
+    if v.meta != types.TYPE_PTR { return ty }
+    let u = fd.types.at(v.elem)
+    if u.meta != types.TYPE_PTR { return ty }
+    if is_stated(fd, base, off) { return ty }
+    let (size, word) = (p.size, p.word)
+    let (inner, inner_word) = (v.size, v.word)
+    let least = u.size
+    let unknown = fd.types.base(least, types.TYPE_UNKNOWN)
+    let one = fd.types.pointer(inner, unknown, inner_word)
+    fd.types.pointer(size, one, word)
+}
+/// `propagateAddIn2Out`: the type of the output of an ADD, PTRADD or PTRSUB from pointer `ty` in input `slot`, or `NONE`.
+@overflow(wrap)
+pub fn add_to_out(mut fd: ir.Fd, env: ir.Env, ty: u32, op: u32, slot: i32) -> u32 {
+    let t = fd.types.at(ty)
+    if fd.is_recorded() {
+        let same = moved_by_units(fd, ty, op, slot)
+        if same == 1 { return ir.NONE }
+        if same == 2 && !fd.v(fd.arg(op, slot.to_u64())).is_spacebase() { return ty }
+    }
+    let how = pointer_move(fd, op, slot, fd.types.at(t.elem).align_size)
+    if how.0 is .No { return ir.NONE }
+    let now = ty
+    if !(how.0 is .Free) {
+        let off = (how.1 * t.word.to_u64()).to_i64()
+        let wrap = fd.o(op).code != ir.opc.PTRSUB
+        let parent = ir.NONE
+        let parent_off: i64 = 0
+        loop {
+            let s = down_chain(mut fd, now, off, wrap)
+            if s.parent != ir.NONE { parent = s.parent; parent_off = s.parent_off }
+            if env.options.better.stack_pointers && s.off == 0 && s.ty != ir.NONE && fd.types.at(fd.types.at(now).elem).kind is .Spacebase { s.ty = level_address(mut fd, s.ty, fd.types.at(now).elem, off) }
+            now = s.ty
+            off = s.off
+            if now == ir.NONE || off == 0 { break }
+        }
+        if parent != ir.NONE {
+            // Keep the structure or array the pointer is in.
+            let to = if now == ir.NONE { fd.types.base(1, types.TYPE_UNKNOWN) } else { fd.types.at(now).elem }
+            now = fd.types.pointer_relative(parent, to, parent_off.to_i32())
+        }
+        if now == ir.NONE { return if how.0 is .Zero { ty } else { ir.NONE } }
+    }
+    if fd.v(fd.arg(op, slot.to_u64())).is_spacebase() {
+        let p = fd.types.at(now)
+        if fd.types.at(p.elem).meta == types.TYPE_SPACEBASE {
+            let size = p.size
+            let word = p.word
+            let byte = fd.types.base(1, types.TYPE_UNKNOWN)
+            return fd.types.pointer(size, byte, word)
+        }
+    }
+    now
+}
+
+/// `TypeOpPiece::computeByteOffsetForComposite`: where an input of a PIECE lies in the whole.
+pub fn piece_offset(fd: ir.Fd, op: u32, slot: i32) -> i32 {
+    let hi = fd.v(fd.arg(op, 0))
+    if fd.is_big_endian(hi.space) { if slot == 0 { 0 } else { hi.size.to_i32() } } else { if slot == 0 { fd.v(fd.arg(op, 1)).size.to_i32() } else { 0 } }
+}
+/// `TypeOpSubpiece::computeByteOffsetForComposite`: where the output of a SUBPIECE lies in its input.
+@overflow(wrap)
+pub fn subpiece_offset(fd: ir.Fd, op: u32) -> i32 {
+    let v = fd.v(fd.arg(op, 0))
+    let low = fd.v(fd.arg(op, 1)).off(fd).to_i32()
+    if fd.is_big_endian(v.space) { v.size.to_i32() - fd.v(fd.o(op).out).size.to_i32() - low } else { low }
+}
+/// The component of `ty` that is all of `size` bytes from `off`, or `NONE`.
+priv fn part_of(mut fd: ir.Fd, ty: u32, off: i64, size: i32) -> u32 {
+    let s = types.Sub { ty, off }
+    while s.ty != ir.NONE && (s.off != 0 || fd.types.at(s.ty).size != size) {
+        s = if fd.types.at(s.ty).kind is .Spacebase { spacebase_sub(mut fd, s.ty, s.off) } else { fd.types.sub_type(s.ty, s.off) }
+    }
+    s.ty
+}
+/// Whether pointers have a near and a far form, and `from` and `to` bytes are those.
+@inline
+priv fn near_far(fd: ir.Fd, near: u32, far: u32) -> bool { near.to_i32() == fd.types.sizes.pointer && far.to_i32() == fd.types.sizes.alt_pointer }
+
+/// `TypeOp::propagateType`: the type that `to`, in slot `outslot`, gets through `op` when `from`, in slot `inslot`, has type
+/// `ty`; or `NONE` if none passes this way.
+pub fn pass_type(mut fd: ir.Fd, env: ir.Env, mut w: UnionWork, ty: u32, op: u32, from: u32, to: u32, inslot: i32, outslot: i32) -> u32 fails { ir.Lowlevel } {
+    let o = fd.o(op)
+    let meta = fd.types.at(ty).meta
+    match o.code {
+        // COPY, MULTIEQUAL, INDIRECT
+        1 | 60 | 61 => {
+            if inslot != -1 && outslot != -1 { return ir.NONE }
+            if o.code == ir.opc.INDIRECT && (o.is_indirect_creation() || inslot == 1 || outslot == 1) { return ir.NONE }
+            if fd.v(from).is_spacebase() { blank_pointer(mut fd, env, fd.types.at(ty).size) } else { ty }
+        }
+        // LOAD, STORE
+        2 | 3 => {
+            if inslot == 0 || outslot == 0 || fd.v(from).is_spacebase() { return ir.NONE }
+            let size = fd.v(to).size.to_i32()
+            // Not in the original: one access to two or four integers at once says little about what lies behind them. Four floats are nearly always one of many.
+            if inslot == (if o.code == ir.opc.LOAD { -1 } else { 2 }) && is_vector(fd, ty) && !(size == 16 && fd.types.at(fd.types.at(ty).fields[0].ty).meta == types.TYPE_FLOAT) { return ir.NONE }
+            if inslot == (if o.code == ir.opc.LOAD { -1 } else { 2 }) { to_pointer(mut fd, ty, size, target_word(fd, op)) } else { let r = from_pointer(mut fd, ty, size); if env.options.better.declared_types && is_code(fd, r) { ir.NONE } else { r } }
+        }
+        // INT_EQUAL, INT_NOTEQUAL, INT_LESS, INT_LESSEQUAL
+        11 | 12 | 15 | 16 => if inslot == -1 || outslot == -1 { ir.NONE } else { across_compare(mut fd, env, ty, from, to) },
+        // INT_SLESS, INT_SLESSEQUAL
+        13 | 14 => if inslot == -1 || outslot == -1 || meta != types.TYPE_INT { ir.NONE } else { ty },
+        // INT_ADD
+        19 => {
+            if meta != types.TYPE_PTR { return if (meta == types.TYPE_INT || meta == types.TYPE_UINT) && outslot == 1 && fd.v(fd.arg(op, 1)).is_constant() { ty } else { ir.NONE } }
+            if inslot == -1 || outslot != -1 { ir.NONE } else { add_to_out(mut fd, env, ty, op, inslot) }
+        }
+        // INT_XOR, INT_AND, INT_OR
+        26 | 27 | 28 => {
+            if !fd.types.at(ty).has(types.T_ENUM) && (meta != types.TYPE_FLOAT || float_sign(fd, op) == ir.opc.MAX) { return ir.NONE }
+            if fd.v(from).is_spacebase() { blank_pointer(mut fd, env, fd.types.at(ty).size) } else { ty }
+        }
+        // PIECE
+        62 => {
+            let a = fd.v(from).size
+            let b = fd.v(to).size
+            if fd.types.sizes.alt_pointer != 0 && meta == types.TYPE_PTR {
+                if (inslot == 1 && outslot == -1 && near_far(fd, a, b)) || (inslot == -1 && outslot == 1 && near_far(fd, b, a)) { return fd.types.resize_pointer(ty, b.to_i32()) }
+                return ir.NONE
+            }
+            if inslot != -1 { ir.NONE } else { part_of(mut fd, ty, piece_offset(fd, op, outslot).to_i64(), b.to_i32()) }
+        }
+        // SUBPIECE
+        63 => {
+            let size = fd.v(to).size
+            if fd.types.sizes.alt_pointer != 0 && meta == types.TYPE_PTR && inslot == -1 && outslot == 0 {
+                return if fd.v(fd.arg(op, 1)).equals(fd, 0) && near_far(fd, fd.v(from).size, size) { fd.types.resize_pointer(ty, size.to_i32()) } else { ir.NONE }
+            }
+            if inslot != 0 || outslot != -1 { return ir.NONE }
+            let off = subpiece_offset(fd, op).to_i64()
+            if meta == types.TYPE_UNION || meta == types.TYPE_PARTIALUNION {
+                // The choice is kept under a slot of its own, because slot 0 has that of the whole.
+                let .Some(r) = resolve_truncation(mut fd, env, mut w, ty, off, op, 1)? else { return ir.NONE }
+                return part_of(mut fd, r.ty, r.off, size.to_i32())
+            }
+            part_of(mut fd, ty, off, size.to_i32())
+        }
+        // PTRADD, PTRSUB
+        65 | 66 => if meta != types.TYPE_PTR || inslot == -1 || outslot != -1 || (o.code == ir.opc.PTRADD && inslot == 2) { ir.NONE } else { add_to_out(mut fd, env, ty, op, inslot) },
+        // SEGMENTOP
+        67 => if inslot == 0 || inslot == 1 || outslot == 0 || outslot == 1 || fd.v(from).is_spacebase() || meta != types.TYPE_PTR { ir.NONE } else { fd.types.resize_pointer(ty, fd.v(to).size.to_i32()) },
+        // NEW
+        69 => if inslot == 0 && outslot == -1 && fd.def_code(fd.arg(op, 0)) == ir.opc.CPOOLREF { ty } else { ir.NONE },
+        _ => ir.NONE,
+    }
+}
+
+// ---- Packed operations: ir.packed
+
+/// The type of an input, by its position, or of the output, -1, of a packed operation.
+fn packed_type(mut fd: ir.Fd, id: u64, size: u32, slot: i32) -> u32 {
+    let what = ir.packed.op_of(id)
+    let kind = ir.packed.kind_of(id)
+    if slot != 0 && id & ir.packed.SURE == 0 && ir.packed.is_move(what) && !(what == ir.packed.SELECT && slot == 1) && size > ir.packed.lane_size(id) { return fd.unknown_type(size) }
+    if slot == 0 { return fd.types.base(size.to_i32(), types.TYPE_UINT) }
+    if what == ir.packed.CHOOSE && slot == 1 || (what == ir.packed.ALL || what == ir.packed.ANY) && slot < 0 { return fd.types.base(size.to_i32(), types.TYPE_BOOL) }
+    // Numbers beside the values: which lanes, how far.
+    if slot > 0 && (what == ir.packed.SWIZZLE && slot == 2 || what == ir.packed.SHUFFLE && slot == 3 || what >= ir.packed.SHL && what <= ir.packed.SAR && slot == 2) { return fd.types.base(size.to_i32(), types.TYPE_UINT) }
+    if what == ir.packed.SIGNS && slot < 0 { return fd.types.base(size.to_i32(), types.TYPE_UINT) }
+    // Comparisons give masks; conversions go from one kind to the other.
+    if slot < 0 && what >= ir.packed.EQ && what <= ir.packed.GT || slot < 0 && what == ir.packed.TO_INT || slot > 0 && what == ir.packed.TO_FLOAT || (what == ir.packed.SELECT || what == ir.packed.ALL || what == ir.packed.ANY || what == ir.packed.SIGNS) && slot == 1 { kind = if ir.packed.lane_size(id) == 8 { ir.packed.I8 } else if kind == ir.packed.F4 { ir.packed.I4 } else { kind } }
+    vector_type(mut fd, kind, size)
+}
+/// A vector of lanes of a kind, or the kind itself if there is only one lane. The names are those of GLSL and its extensions.
+pub fn vector_type(mut fd: ir.Fd, kind: u64, size: u32) -> u32 {
+    let real = kind <= ir.packed.F8
+    let lane = ir.packed.lane_size(kind)
+    if size <= lane { return fd.types.base(size.to_i32(), if real { types.TYPE_FLOAT } else if lane < 4 { types.TYPE_UINT } else { types.TYPE_INT }) }
+    let name = match kind {
+        ir.packed.F4 => if size == 16 { "vec4" } else { "vec2" },
+        ir.packed.F8 => "dvec2",
+        ir.packed.I1 => if size == 16 { "u8vec16" } else { "u8vec8" },
+        ir.packed.I2 => if size == 16 { "i16vec8" } else { "i16vec4" },
+        ir.packed.I4 => if size == 16 { "ivec4" } else { "ivec2" },
+        _ => "i64vec2",
+    }
+    let known = fd.types.find(name, 0)
+    if known != types.NONE { return known }
+    let made: Option<u32> = try {
+        // Small ones are structures, so that a lane is `v.x` wherever a field would be.
+        if lane < 4 { fd.types.lanes_named(size.to_i32(), name)? } else {
+            let one = fd.types.base(lane.to_i32(), if real { types.TYPE_FLOAT } else { types.TYPE_INT })
+            let ty = fd.types.structure(name)?
+            let list: Vec<types.Field> = []
+            for i in 0..size / lane { list.push(types.Field { ident: (i * lane).to_i32(), offset: (i * lane).to_i32(), name: LANES[i].clone(), ty: one }) }
+            fd.types.set_fields(ty, move list, [], size.to_i32(), lane.to_i32(), types.T_WHOLE | types.T_LANES)?
+            ty
+        }
+    }
+    made ?? fd.unknown_type(size)
+}
+priv const LANES: [str; 4] = ["x", "y", "z", "w"]
+/// Whether a type is one of `vector_type` with lanes that have names.
+@inline
+pub fn is_vector(fd: ir.Fd, ty: u32) -> bool { fd.types.at(ty).has(types.T_LANES) }

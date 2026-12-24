@@ -1,0 +1,137 @@
+namespace pdb_tool
+
+// `pdb speed FILE.pdb [GHIDRA EXE [say | through | bare [ROUNDS]]]`: how long each step takes, the best of several runs; with an executable also what it
+// costs to tell the decompiler of a function, and what the decompiler takes for it. `through`: what it costs for one function after the other,
+// without decompiling them, and which take longest. `bare`: the same without the variables of each function.
+
+priv fn now() -> u64 { std.perf.now_ns() }
+priv fn one(name: str, mut times: Vec<u64>) -> str {
+    let n = times.len()
+    if n == 0 { return "" }
+    times.sort()
+    let sum: u64 = 0
+    for x in times { sum += x }
+    "$name: $n times, middle ${times[n / 2]} ns, 99 of 100 below ${times[n * 99 / 100]} ns, mean ${sum / n} ns\n"
+}
+
+fn speed(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, pdb.Bad, types.Bad, symbols.Bad, ir.BadEnv, pe.Bad } {
+    let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+    defer { let _ = try std.ReadMap.close(move f); () }
+    let d = std.ReadMap.view_of(f)
+    let mb = d.len().to_f64() / 1e6
+    let out = "${d.len()} bytes\n"
+    let best: [u64; 4] = [std.u64.MAX; 4]
+    for _ in 0..3 {
+        let t0 = now()
+        let p = pdb.Pdb.open(d)?
+        let t1 = now()
+        p.index(d)?
+        let t2 = now()
+        p.index_places(d)?
+        let t3 = now()
+        let took: [u64; 4] = [t1 - t0, t2 - t1, t3 - t2, t3 - t0]
+        for i in 0u64..4 { best[i] = std.num.min(best[i], took[i]) }
+    }
+    let steps: [str; 4] = ["open", "index of types", "index of addresses", "all three"]
+    for i in 0u64..4 { out.push("${steps[i]}: ${best[i] / 1000} us, ${(mb / (best[i].to_f64() / 1e9)).to_i64()} MB/s\n") }
+    let p = pdb.Pdb.open(d)?
+    let alone = pdb.Pdb.open(d)?
+    p.index(d)?
+    p.index_places(d)?
+    out.push("${p.modules.len()} modules, ${p.types.end - p.types.first} types, ${p.places.len()} addresses in modules and globals\n")
+    let some: Vec<pdb.Place> = []
+    let step = if a.len() > 4 && (a[4] == "through" || a[4] == "bare") { 1 } else { std.num.max(p.places.len() / 20_000, 1) }
+    let functions: Vec<pdb.Place> = []
+    for i in 0..p.places.len() { let x = p.places[i]; if i % step == 0 && x.module > 0 && !x.inside { some.push(x) } }
+    let q = pdb.Reader.new()
+    let times: Vec<u64> = []
+    for x in some { let t = now(); let r = q.about(p, d, x.rva, [])?; times.push(now() - t); if r.is_function && r.symbol.module > 0 { functions.push(r.symbol) } }
+    out.push(one("names of an address, indexed", mut times))
+    times.clear()
+    for i in 0..functions.len() { let x = functions[i]; if i % (functions.len() / 500 + 1) != 0 { continue }; let t = now(); let _ = q.about(alone, d, x.rva, [])?; times.push(now() - t) }
+    out.push(one("names of a function, nothing indexed", mut times))
+    times.clear()
+    for x in functions { let t = now(); let _ = p.function_at(d, x.rva + 1)?; times.push(now() - t) }
+    out.push(one("the function around an address, indexed", mut times))
+    times.clear()
+    for x in functions { let t = now(); let _ = p.body(d, x)?; times.push(now() - t) }
+    out.push(one("variables of a function", mut times))
+    times.clear()
+    for x in functions { let t = now(); let z = pdb.Types.new(pdb.Options { bases: true, varargs: true }); let b = p.body(d, x)?; if b.ty != 0 { let _ = try z.of(p, d, b.ty) }; times.push(now() - t) }
+    out.push(one("type of a function, from nothing", mut times))
+    std.sys.Stdio.write_out(out)?
+    if a.len() < 4 { return 0 }
+    let shelf = langs.Shelf.open("${a[2]}/Ghidra/Processors")
+    let i = shelf.fetch("x86:LE:64:default:windows")?
+    let exe = std.sys.Fs.read(a[3])?
+    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    p.read_tables(d, exe)?
+    shelf.envs[i].stock()?
+    let l = pdb.Layer.new(p, shelf.envs[i], image.base, pdb.LayerOptions { variables: a.len() < 5 || a[4] != "bare" })
+    let dc = decomp.Decompiler.new(shelf.envs[i])
+    dc.note_questions(true)
+    // All functions one after the other, without decompiling them: what it costs in a run through the whole program.
+    if a.len() > 4 && (a[4] == "through" || a[4] == "bare") {
+        let rounds = if a.len() > 5 { parse(a[5]) } else { 2 }
+        let places: Vec<Vec<u32>> = [[] for _ in functions]
+        for k in 0..functions.len() { l.read(p, d, shelf.envs[i], functions[k].rva, mut places[k])? }
+        for r in 0..rounds {
+            let times: Vec<u64> = []
+            let lays: Vec<u64> = []
+            let slow: Vec<(u64, u64, u32, u64)> = []
+            for k in 0..functions.len() {
+                let rva = functions[k].rva
+                let t0 = now()
+                let ok: Option<()> = try l.prepare(p, d, shelf.envs[i], mut dc.fd.now.types, rva, places[k])
+                let t1 = now()
+                if (try dc.begin(shelf.envs[i], image.base + rva.to_u64())).is_err() || ok is .None { continue }
+                let t2 = now()
+                let _: Option<()> = try l.lay(mut shelf.envs[i], mut dc.fd.now)
+                let t3 = now()
+                times.push(t1 - t0)
+                lays.push(t3 - t2)
+                if t1 - t0 + t3 - t2 > 200_000 { slow.push((t1 - t0 + t3 - t2, t1 - t0, rva, places[k].len())) }
+            }
+            if r < 3 || r + 1 == rounds { std.sys.Stdio.write_out("round $r: ${one("find out", mut times)}round $r: ${one("lay", mut lays)}")? }
+            slow.sort()
+            if r < 2 { for j in 0..slow.len() { if j + 8 >= slow.len() { let x = slow[j]; std.sys.Stdio.write_out("  slow: ${hex_address(image.base + x.2.to_u64())} ${x.0} ns, ${x.1} of it to find out, ${x.3} places\n")? } } }
+        }
+        return 0
+    }
+    let loads: Vec<u64> = []
+    let moves: Vec<u64> = []
+    let runs: Vec<u64> = []
+    let firsts: Vec<u64> = []
+    let failed: u32 = 0
+    let places: Vec<u32> = []
+    let before = 0u64
+    // Twice, and the second counts: then what functions share is there, as in a program that runs on.
+    for round in 0..2 {
+        let step = functions.len() / 1400 + 1
+        before = l.again
+        for k in 0..functions.len() {
+            if k % step != 0 { continue }
+            let rva = functions[k].rva
+            let at = image.base + rva.to_u64()
+            if a.len() > 4 { std.sys.Stdio.eprintln("at ${hex_address(at)}") }
+            // Whoever decompiles knows the places already: `pkg/batch` has them from scanning the code.
+            l.read(p, d, shelf.envs[i], rva, mut places)?
+            for _ in 0..200 {
+                let t0 = now()
+                let ok: Option<()> = try l.prepare(p, d, shelf.envs[i], mut dc.fd.now.types, rva, places)
+                let t1 = now()
+                let begun: Option<()> = try dc.begin(shelf.envs[i], at)
+                let t2 = now()
+                let laid: Option<()> = try l.lay(mut shelf.envs[i], mut dc.fd.now)
+                let t3 = now()
+                let r: Option<()> = try { dc.analyze(shelf.envs[i])? }
+                let t4 = now()
+                if ok is .None || begun is .None || laid is .None || r is .None { failed += 1 }
+                if round == 0 { firsts.push(t1 - t0 + t3 - t2) } else { loads.push(t1 - t0); moves.push(t3 - t2); runs.push(t4 - t3) }
+                if !l.learn(p, d, shelf.envs[i], mut dc.fd.now)? { break }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${one("tell of a function, the first time", mut firsts)}${one("find out, the second time", mut loads)}${one("lay it over the function", mut moves)}${one("decompile it", mut runs)}done again: $before the first time, ${l.again - before} the second; structures filled: ${l.filled}; types: ${l.held()}; failed: $failed\n")?
+    0
+}

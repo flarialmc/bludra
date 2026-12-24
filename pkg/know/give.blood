@@ -1,0 +1,709 @@
+namespace know
+
+// Lays what is known over a function that is about to be decompiled. docs/KNOWLEDGE.md, *In the C*.
+//
+// Only the function's own layer of types and symbols is changed, and `functions` of the thread's Env. When nothing is known about
+// anything the function asks for, nothing is touched at all.
+
+/// An address the function can ask about, and how many bytes from there. `call`: as the target of a call.
+@derive(Copy, Eq)
+pub struct Ask { pub at: u64, pub size: u32 = 1, pub call: bool = false }
+
+/// One for each thread, used for one function after another.
+pub struct Giver {
+    pub program: u64
+    /// Executable memory, from and to.
+    pub code: Vec<(u64, u64)>
+    w: Builder
+    /// Addresses that were looked up for this function.
+    seen: Set<u64> = Set.new()
+    near: Vec<u64> = []
+    // Memory of `lay`.
+    sorted: Vec<Ask> = []
+    list: Vec<Here> = []
+    calls: Vec<bool> = []
+    locals: Vec<u32> = []
+    remarks: Vec<u32> = []
+    labels: Vec<u32> = []
+    text: str = ""
+    /// Places that mean something else to whoever uses this, in order: slots of imports. Nothing is laid there.
+    pub apart: Vec<u64> = []
+    /// What could not be used, for this function: a claim whose type is gone, for example.
+    pub notes: Vec<str> = []
+    /// Records that went into it.
+    pub used: Vec<u32> = []
+    spare: Vec<ir.KnownFunction> = []
+    /// What the function asked about, from the last `run`: for `Uses`.
+    pub places: Vec<symbols.AskedPlace> = []
+    pub names: Vec<symbols.AskedName> = []
+    /// What made another round necessary: the questions that had an answer nobody had laid over.
+    pub late: Vec<symbols.AskedPlace> = []
+    asks: Vec<Ask> = []
+    /// Fail where the original would because of what is known about variables, instead of leaving them out. For comparisons.
+    pub strict: bool = false
+    no_locals: bool = false
+    /// Claims about variables: those whose place somebody has found again under another key, and those of this round that no variable of the C answers to.
+    moved: Map<u32, str> = Map.new()
+    gone: Vec<u32> = []
+    /// Those with less trust than `local_trust` whose variable has no name or type from what counts more.
+    free: Vec<u32> = []
+    pub unfit: Vec<u32> = []
+    /// Of `unfit`, those whose very variable is there and has the name of somebody whose word counts more. Two names of variables that are one here are not such: then the later one is lost.
+    outdone: Vec<u32> = []
+    /// Names that were given to a wider value and stand on the lowest part of it: the name, its bytes, and those of the whole.
+    narrowed: Vec<(str, u32, u32)> = []
+    /// Names for variables that only the text has: they are given once it is there, by `print`.
+    names_later: Vec<(u32, str)> = []
+    /// And those that a symbol has already, some with a type. The text need not show it, and can have several variables for it.
+    laid_names: Vec<(u32, bool, str)> = []
+    again: bool = false
+    /// The error that came with them.
+    without: str = ""
+    rounds: u32 = 0
+    /// Prototypes and types that a tool only guessed are left out: for the new engine, where they give way to what the code shows and to pkg/typing. Names stay.
+    pub no_guesses: bool = false
+    /// Its own prototype is left out if nobody said it with at least this trust. For comparisons.
+    pub own_trust: u8 = 0
+    /// Places around the current function that somebody else lays down, with the names that hold here: a PDB. In order.
+    pub covered: Vec<u64> = []
+    /// Claims about variables that count less than this are left out.
+    pub local_trust: u8 = 0
+    /// Jumps of the function that are a call and a return, in order. For comparisons with a database that has them.
+    pub leaving: Vec<u64> = []
+}
+pub fn Giver.new(program: u64, code: Vec<(u64, u64)>) -> Giver { Giver { program, code: code.clone(), w: Builder { lenient: true } } }
+fn Giver.is_code(g: Giver, at: u64) -> bool { for z in g.code { if at >= z.0 && at < z.1 { return true } }; false }
+
+/// Did somebody's prototype go into the function, its own or that of one it calls?
+pub fn Giver.has_proto(g: Giver, b: Base) -> bool { for i in g.used { if b.record(i).kind is .Proto { return true } }; false }
+fn Giver.is_apart(g: Giver, at: u64) -> bool { has(g.apart, at) || has(g.covered, at) }
+priv fn has(v: [u64], at: u64) -> bool { let lo: u64 = 0; let hi = v.len(); while lo < hi { let mid = (lo + hi) / 2; if v[mid] < at { lo = mid + 1 } else { hi = mid } }; lo < v.len() && v[lo] == at }
+
+/// What is said about one address.
+@derive(Copy)
+priv struct Here { at: u64, name: u32 = NO, proto: u32 = NO, data: u32 = NO, noreturn: bool = false, inline: bool = false, any: bool = false }
+priv fn here(b: Base, p: u64, at: u64) -> Here {
+    let h = Here { at }
+    b.each_at(p, at, at) { t =>
+        let y = b.things[t]
+        if y.best != NO && b.raw_value(y.best).len() > 0 {
+            match y.kind {
+                .Name => { h.name = y.best; h.any = true }
+                .Proto => { h.proto = y.best; h.any = true }
+                .Data => { h.data = y.best; h.any = true }
+                .Flag => { let r = b.record(y.best); if same(b.raw_value(y.best), b"1") { h.any = true; if r.part(b.line(y.best)) == "inline" { h.inline = true } else { h.noreturn = true } } }
+                _ => {}
+            }
+        }
+        true
+    }
+    h
+}
+/// Of what is said about an address, what counts for this function.
+priv fn Giver.heeded(g: Giver, b: Base, h: Here) -> Here {
+    if !g.no_guesses { return h }
+    let r = h
+    if r.proto != NO && is_guess(b, r.proto) { r.proto = NO }
+    if r.data != NO && is_guess(b, r.data) { r.data = NO }
+    r.any = r.name != NO || r.proto != NO || r.data != NO || r.noreturn || r.inline
+    r
+}
+priv fn is_guess(b: Base, i: u32) -> bool { b.record(i).source is .IdaAuto | .Tool }
+/// Does anybody say something about this address that a function asking for it could see? The size of a global counts.
+pub fn Giver.knows(mut g: Giver, b: Base, at: u64) -> bool { here(b, g.program, at).any || b.around(g.program, at) != NO }
+
+/// Lay what is known over the function of `fd`, after `Decompiler.begin`. `asks` is what it can ask for, in any order, with repeats;
+/// `own` is where its code is, from and to. False if nothing is known and nothing was changed.
+pub fn Giver.lay(mut g: Giver, b: Base, mut env: ir.Env, mut fd: ir.Fd, asks: [Ask], own: [(u64, u64)]) -> bool fails { ir.Lowlevel } {
+    let sorted = std.mem.take(mut g.sorted)
+    let list = std.mem.take(mut g.list)
+    let calls = std.mem.take(mut g.calls)
+    let locals = std.mem.take(mut g.locals)
+    let remarks = std.mem.take(mut g.remarks)
+    let labels = std.mem.take(mut g.labels)
+    sorted.clear()
+    list.clear()
+    calls.clear()
+    locals.clear()
+    remarks.clear()
+    labels.clear()
+    let r = try g.lay_with(b, mut env, mut fd, asks, own, mut sorted, mut list, mut calls, mut locals, mut remarks, mut labels)
+    g.sorted = move sorted
+    g.list = move list
+    g.calls = move calls
+    g.locals = move locals
+    g.remarks = move remarks
+    g.labels = move labels
+    match r { .Ok(some) => some, .Err(e) => fail bad(e.why) }
+}
+priv fn Giver.lay_with(mut g: Giver, b: Base, mut env: ir.Env, mut fd: ir.Fd, asks: [Ask], own: [(u64, u64)], mut sorted: Vec<Ask>, mut list: Vec<Here>, mut calls: Vec<bool>, mut locals: Vec<u32>, mut remarks: Vec<u32>, mut labels: Vec<u32>) -> bool fails { ir.Lowlevel } {
+    g.w.reset(b)
+    g.notes.clear()
+    g.used.clear()
+    if g.seen.len() > 0 { g.seen.clear() }
+    while env.functions.try_pop() is .Some(x) { g.spare.push(move x) }
+    let p = g.program
+    if b.program(p) == NO { return false }
+    let me = fd.addr.offset
+    let code = fd.addr.space
+    for a in asks { sorted.push(a) }
+    sorted.sort_by { x, y => if x.at != y.at { x.at.cmp(y.at) } else { if x.call == y.call { .Equal } else if x.call { .Less } else { .Greater } } }
+    for a in sorted {
+        // What begins there, and what else is in reach.
+        let found: Vec<u64> = std.mem.take(mut g.near)
+        found.clear()
+        found.push(a.at)
+        // Also a global that begins before it. Its type says how far it goes; one that is too short is a symbol somewhere else, and
+        // does no harm.
+        let t = b.around(p, a.at)
+        if t != NO { found.push(b.things[t].at) }
+        if a.size > 1 { b.each_at(p, a.at + 1, a.at + a.size.to_u64() - 1) { x => found.push(b.things[x].at); true } }
+        for at in found {
+            if at == me || !g.seen.insert(at) || g.is_apart(at) { continue }
+            let h = g.heeded(b, here(b, p, at))
+            if h.any { list.push(h); calls.push(a.call && at == a.at) }
+        }
+        g.near = move found
+    }
+    let mine = g.heeded(b, here(b, p, me))
+    if mine.proto != NO && b.record(mine.proto).source.trust() < g.own_trust { mine.proto = NO }
+    // A library's own prototype has names for the parameters, which what is part of a mangled name has not.
+    if mine.proto != NO && !is_better(b, mine.proto) && from_library(env, fd.addr) != ir.NONE { mine.proto = NO }
+    b.each_at(p, me, me) { t => if b.things[t].kind is .Local && b.things[t].best != NO && !g.no_locals { locals.push(b.things[t].best) }; true }
+    if !g.strict { locals.sort_by { x, y => let (r, q) = (b.record(x), b.record(y)); if r.source.trust() != q.source.trust() { q.source.trust().cmp(r.source.trust()) } else { q.time.cmp(r.time) } } }
+    for o in own {
+        b.each_at(p, o.0, o.1 - 1) { t =>
+            let y = b.things[t]
+            if y.best != NO && b.raw_value(y.best).len() > 0 {
+                if y.kind is .Comment && is_shown(b, y.best) { remarks.push(y.best) }
+                if y.kind is .Name && y.at != me { labels.push(y.best) }
+            }
+            true
+        }
+    }
+    if list.is_empty() && !mine.any && locals.is_empty() && remarks.is_empty() && labels.is_empty() { return false }
+    let top = fd.syms.global_scope()
+    let locked = symbols.flag.NAMELOCK | symbols.flag.TYPELOCK
+    for k in 0..list.len() {
+        let h = list[k]
+        let slot = env.function_at(ir.Addr { space: code, offset: h.at.wrapping_add(ir.OUTSIDE) })
+        if slot != ir.NONE { g.import(b, mut env, mut fd, h, slot)?; continue }
+        let known = from_library(env, ir.Addr { space: code, offset: h.at })
+        if known != ir.NONE { g.import(b, mut env, mut fd, h, known)?; continue }
+        let inside = false
+        for o in own { if h.at >= o.0 && h.at < o.1 { inside = true } }
+        let at = proto.Addr { space: code, offset: h.at }
+        let is_function = h.proto != NO || h.noreturn || h.inline || (h.data == NO && g.is_code(h.at) && (calls[k] || !inside))
+        if is_function { g.function(b, mut env, mut fd, h)?; continue }
+        // A label of its own code comes with the others below.
+        if inside && h.data == NO { continue }
+        g.global(b, env, mut fd, h, top, at, locked)?
+    }
+    env.functions.sort_by { x, y => x.entry.offset.cmp(y.entry.offset) }
+    for i in labels {
+        let r = b.record(i)
+        let at = proto.Addr { space: code, offset: r.at }
+        if fd.syms.query_function(fd.base, top, at) != ir.NONE { continue }
+        let name = shown_name(b.value(i), r.at)
+        if name.is_empty() { continue }
+        let y = fd.syms.add_label(fd.base, env.arch, fd.storage.joins, mut fd.types, fd.syms.local_scope(), at, name) catch { symbols.Bad { why } => fail ir.Lowlevel { why } }
+        fd.syms.set_attribute(fd.base, fd.types, y, locked)
+        g.used.push(i)
+    }
+    g.itself(b, env, mut fd, mine)?
+    for i in locals { if g.strict || !g.gone.contains(i) { g.local(b, env, mut fd, i) } }
+    fd.refresh_params()
+    for n in g.w.notes { g.notes.push(n.clone()) }
+    for i in remarks {
+        let r = b.record(i)
+        let kind = if r.part(b.line(i)) == "function" { ir.cm.HEADER } else { ir.cm.USER2 }
+        let _ = fd.add_comment(kind, ir.Addr { space: code, offset: if kind == ir.cm.HEADER { me } else { r.at } }, b.value(i))
+        g.used.push(i)
+    }
+    true
+}
+priv fn is_shown(b: Base, i: u32) -> bool { b.record(i).source.trust() > 2 }
+priv fn bad(why: str) -> ir.Lowlevel { ir.Lowlevel { why: why.clone() } }
+
+/// A prototype that another tool guessed counts less than the signature that pkg/params read from the code of the whole program. Those only
+/// ever have too few parameters, never too many, so a guess with more of them stays.
+priv fn gives_way(env: ir.Env, at: u64, source: Source, count: u64) -> bool {
+    if !(source is .IdaAuto | .Tool) || env.facts.signs.is_empty() || !env.options.better.signatures { return false }
+    let i = env.facts.function_at(at)
+    if i == ir.NONE || i >= env.facts.signs.len() { return false }
+    if env.facts.words { let s = sign.ArmSign { word: env.facts.signs[i] }; return s.known() && (s.integers() + s.floats() + s.stack()).to_u64() >= count }
+    let s = sign.Sign { word: env.facts.signs[i] }
+    s.known() && s.count().to_u64() >= count
+}
+
+/// A function that this one can call: its name, and a prototype, which is an open one if nobody has given it another.
+priv fn Giver.function(mut g: Giver, b: Base, mut env: ir.Env, mut fd: ir.Fd, h: Here) fails { ir.Lowlevel } {
+    let name = std.mem.take(mut g.text)
+    name.clear()
+    if h.name != NO { name.push(shown_name(b.value(h.name), h.at)) }
+    if name.is_empty() { name.push("FUN_"); name.push(hex_text(h.at)) }
+    let k = g.spare.try_pop() ?? ir.KnownFunction { proto: proto.Func.new(env.arch, mut fd.types, env.arch.default_model) }
+    k.proto.reset(env.arch, mut fd.types, env.arch.default_model)
+    k.entry = ir.Addr { space: fd.addr.space, offset: h.at }
+    if h.proto != NO {
+        let source = b.value(h.proto)
+        let r = try g.w.parse_proto(b, g.program, mut fd.types, env.arch, mut fd.storage, source)
+        match r {
+            .Ok(x) if gives_way(env, h.at, b.record(h.proto).source, x.ins.len()) => {},
+            .Ok(x) => {
+                let why = try { k.proto.set_pieces(env.arch, mut fd.types, mut fd.storage, x)?; "" } catch { proto.Bad { why } => why.clone() }
+                if why.len() > 0 { g.notes.push("prototype of $name: $why"); k.proto.reset(env.arch, mut fd.types, env.arch.default_model) } else {
+                    g.used.push(h.proto)
+                    if g.w.open_result { k.proto.lock_output(false); k.proto.clear_unlocked_output(mut fd.types) }
+                    // As symbols of the called function its parameters would have locked names, which variables here are named after.
+                    for i in 0..k.proto.ins.len() { if k.proto.ins[i].name.len() > 0 { k.proto.ins[i].flags |= proto.NAME_LOCK } }
+                }
+            }
+            .Err(e) => g.notes.push("prototype of $name: ${e.why}"),
+        }
+    }
+    if h.noreturn { k.proto.flags |= proto.NO_RETURN }
+    if h.inline { k.proto.flags |= proto.IS_INLINE }
+    let y = fd.syms.add_function(fd.base, env.arch, fd.storage.joins, mut fd.types, fd.syms.global_scope(), k.entry.to_proto(), name) catch { symbols.Bad { why } => fail bad(why) }
+    if h.name != NO { g.used.push(h.name) }
+    k.name.clear()
+    k.name.push(name)
+    g.text = move name
+    k.store.kind = .Symbols
+    k.store.scope = fd.syms.symbol(fd.base, y).id
+    env.functions.push(move k)
+}
+/// An import that a library has a prototype for. Whoever says something else of it is right, for this function.
+priv fn Giver.import(mut g: Giver, b: Base, mut env: ir.Env, mut fd: ir.Fd, h: Here, slot: u32) fails { ir.Lowlevel } {
+    let named = h.name != NO && is_better(b, h.name)
+    let typed = h.proto != NO && is_better(b, h.proto)
+    if !named && !typed && !h.noreturn {
+        // One in the program itself has no symbol yet; for a slot, others make it.
+        if env.function(slot).entry.offset == h.at {
+            let _ = fd.syms.add_function(fd.base, env.arch, fd.storage.joins, mut fd.types, fd.syms.global_scope(), env.function(slot).entry.to_proto(), env.function(slot).name) catch { symbols.Bad { why } => fail bad(why) }
+            if h.name != NO { g.used.push(h.name) }
+        }
+        return
+    }
+    let n = env.functions.len()
+    let had = env.function(slot).proto.clone()
+    let name = env.function(slot).name.clone()
+    let special = env.function(slot).special
+    let entry = env.function(slot).entry
+    g.function(b, mut env, mut fd, Here { proto: if typed { h.proto } else { NO }, name: if named { h.name } else { NO }, inline: false, ..h })?
+    if env.functions.len() != n + 1 { return }
+    env.functions[n].entry = entry
+    if !named { env.functions[n].name = move name }
+    if !typed { env.functions[n].proto = move had; env.functions[n].special = special; if h.noreturn { env.functions[n].proto.flags |= proto.NO_RETURN } }
+}
+priv fn is_better(b: Base, i: u32) -> bool { b.record(i).source.trust() > Source.Library.trust() }
+/// The prototype that a library has for a function of the program itself, as a number for `Env.function`, or `NONE`. Unlike `Env.function_at` it needs
+/// no order in `Env.functions`.
+priv fn from_library(env: ir.Env, at: ir.Addr) -> u32 {
+    let lo: u64 = 0
+    let hi = env.imports.len()
+    while lo < hi { let mid = (lo + hi) / 2; if env.imports[mid].entry.lt(at) { lo = mid + 1 } else { hi = mid } }
+    if lo < env.imports.len() && env.imports[lo].entry == at { (env.functions.len() + lo).to_u32() } else { ir.NONE }
+}
+/// A global. One that has only a name is one byte of nothing in particular, as in Ghidra; one that has only a type gets Ghidra's name.
+priv fn Giver.global(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, h: Here, top: u32, at: proto.Addr, locked: u32) fails { ir.Lowlevel } {
+    let ty = types.NONE
+    let name = if h.name != NO { shown_name(b.value(h.name), h.at) } else { "" }
+    let named = !name.is_empty()
+    if !named { name = "DAT_${hex_text(h.at)}" }
+    if h.data != NO {
+        let r = try g.w.parse(b, g.program, mut fd.types, env.arch, mut fd.storage, b.value(h.data))
+        match r {
+            .Ok(x) => {
+                let t = fd.types.at(x.0)
+                // A type can lose its size later, when something that it has in it is taken away.
+                if t.size <= 0 || t.has(types.T_INCOMPLETE) || t.meta == types.TYPE_VOID || t.meta == types.TYPE_CODE { g.notes.push("type of $name: nothing is known of its size") } else { ty = x.0; g.used.push(h.data) }
+            }
+            .Err(e) => g.notes.push("type of $name: ${e.why}"),
+        }
+    }
+    let bits = if ty == types.NONE { symbols.flag.NAMELOCK } else { locked }
+    if ty == types.NONE { if !named { return }; ty = fd.types.base(1, types.TYPE_UNKNOWN) }
+    let r = try fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, top, name, ty, at, proto.Addr {})
+    let e: u32 = match r { .Ok(e) => e, .Err(x) => { g.notes.push("$name: ${x.why}"); return } }
+    fd.syms.set_attribute(fd.base, fd.types, fd.syms.entry(fd.base, e).symbol, bits)
+    if h.name != NO { g.used.push(h.name) }
+}
+/// The function itself.
+priv fn Giver.itself(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, h: Here) fails { ir.Lowlevel } {
+    let name = if h.name != NO { shown_name(b.value(h.name), h.at) } else { "" }
+    if !name.is_empty() {
+        let y = fd.syms.query_function(fd.base, fd.syms.global_scope(), fd.addr.to_proto())
+        fd.syms.rename(fd.base, y, name)
+        fd.name = move name
+        g.used.push(h.name)
+    }
+    if h.proto != NO {
+        let r = try g.w.parse_proto(b, g.program, mut fd.types, env.arch, mut fd.storage, b.value(h.proto))
+        match r {
+            .Ok(x) if gives_way(env, h.at, b.record(h.proto).source, x.ins.len()) => {},
+            .Ok(x) => { if g.set_own(env, mut fd, x, g.w.open_result)? { g.used.push(h.proto) } }
+            .Err(e) => g.notes.push("its prototype: ${e.why}"),
+        }
+    } else if h.any {
+        // Only if something is said of this very function: otherwise a claim about anything that it asks for, such as a cell of Control Flow Guard, would change its C.
+        let k = from_library(env, fd.addr)
+        if k != ir.NONE { let _ = g.set_own(env, mut fd, env.function(k).proto.pieces(), false)? }
+    }
+    if h.noreturn { fd.proto.flags |= proto.NO_RETURN }
+}
+/// For whoever has no `Giver`: after `Decompiler.begin`, give a function that a library knows (`winapi.give`) its prototype.
+pub fn lay_library(env: ir.Env, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let k = from_library(env, fd.addr)
+    if k == ir.NONE { return }
+    let g = Giver.new(0, [])
+    let _ = g.set_own(env, mut fd, env.function(k).proto.pieces(), false)?
+}
+/// Give the function itself a prototype, whose result can be left open. False if that does not work.
+priv fn Giver.set_own(mut g: Giver, env: ir.Env, mut fd: ir.Fd, x: proto.Pieces, open_result: bool) -> bool fails { ir.Lowlevel } {
+    let scope = fd.syms.local_scope()
+    let using = proto.Addr { space: fd.addr.space, offset: env.arch.machine.spaces[fd.addr.space].wrap(fd.addr.offset.wrapping_sub(1)) }
+    let why = try { fd.syms.set_pieces(fd.base, env.arch, mut fd.storage, mut fd.types, scope, using, mut fd.proto, x)?; "" } catch { symbols.Bad { why } => why.clone(), proto.Bad { why } => why.clone() }
+    if why.len() > 0 { g.notes.push("its prototype: $why") }
+    if open_result { fd.proto.lock_output(false); fd.proto.clear_unlocked_output(mut fd.types) }
+    fd.refresh_params()
+    fd.set_effects(env)
+    why.is_empty()
+}
+/// A variable by its place.
+priv fn Giver.local(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, i: u32) {
+    let source = b.value(i)
+    let part = b.record(i).part(b.line(i))
+    if source.is_empty() || (b.record(i).source.trust() < g.local_trust && !g.free.contains(i)) { return }
+    if !g.strict { if g.moved.lookup(i) is .Some(p) { part = p } }
+    let why = try {
+        let (ty, name) = g.w.parse_local(b, g.program, mut fd.types, env.arch, mut fd.storage, source)?
+        // A name alone changes nothing but itself: it is given at the end, see `name_locals`. Ghidra would keep the variable apart from others for it.
+        // With `lazy` somebody else takes the types too: `names_of_locals`.
+        if ty == types.NONE && !g.strict || g.w.lazy { return }
+        g.place_local(env, mut fd, part, ty, name)?
+        ""
+    } catch { Refused { why, .. } => why.clone(), symbols.Bad { why } => why.clone(), proto.Bad { why } => why.clone() }
+    if why.len() > 0 { g.notes.push("$part: $why") } else { g.used.push(i) }
+}
+priv fn Giver.place_local(mut g: Giver, env: ir.Env, mut fd: ir.Fd, part: str, given: u32, name: str) fails { Refused, symbols.Bad, proto.Bad } {
+    let _ = g.program
+    let ty = given
+    let code = fd.addr.space
+    let scope = fd.syms.local_scope()
+    let bits = (if given == types.NONE { 0u32 } else { symbols.flag.TYPELOCK }) | (if name.is_empty() { 0u32 } else { symbols.flag.NAMELOCK })
+    let .Some(spot) = place_of(part) else { fail no("not a place") }
+    let y = ir.NONE
+    match spot {
+        .Param(k) => {
+            if !fd.proto.input_locked() || k >= fd.num_param_symbols() { fail no("the function has no prototype with this parameter") }
+            y = fd.param_symbol(k)
+            if given != types.NONE { fail no("the type of a parameter belongs in the prototype") }
+            fd.syms.rename(fd.base, y, name)
+        }
+        .Stack(v) => {
+            if ty == types.NONE { ty = fd.types.base(1, types.TYPE_UNKNOWN) }
+            let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, scope, name, ty, proto.Addr { space: env.arch.machine.stack, offset: v.to_u64() }, proto.Addr {})?
+            y = fd.syms.entry(fd.base, e).symbol
+        }
+        .Register { at } => {
+            let loc = env.arch.machine.register(part.split(":")[1])?
+            if ty == types.NONE { ty = fd.types.base(loc.size.to_i32(), types.TYPE_UNKNOWN) }
+            let e = fd.syms.add_symbol(fd.base, env.arch, fd.storage.joins, fd.types, scope, name, ty, proto.Addr { space: loc.space, offset: loc.offset }, proto.Addr { space: code, offset: at })?
+            y = fd.syms.entry(fd.base, e).symbol
+        }
+        // Where that is, Ghidra's own key has to say: `name_locals` finds it, and in the next round it is laid by that.
+        .At { .. } | .Part { .. } | .Enters { .. } => { fail no("its place is known after the passes") }
+        .Hash { hash, at } => {
+            if ty == types.NONE { ty = fd.types.base(1, types.TYPE_UNKNOWN) }
+            y = fd.syms.add_dynamic(fd.base, env.arch, fd.types, scope, name, ty, proto.Addr { space: code, offset: at }, hash)?
+        }
+    }
+    fd.syms.set_attribute(fd.base, fd.types, y, bits)
+}
+/// After the passes and before printing: names of variables, and whether those with a type are there. One whose key no longer leads anywhere is looked for by the
+/// other places that it had, and then laid again in another round; one that nobody finds is left out, so that the C declares nothing that it does not use.
+pub fn Giver.name_locals<W: ir.Watch>(mut g: Giver, b: Base, env: ir.Env, mut d: decomp.Decompiler<W>) {
+    g.unfit.clear()
+    g.outdone.clear()
+    g.narrowed.clear()
+    g.names_later.clear()
+    g.laid_names.clear()
+    if g.strict || g.no_locals || g.locals.is_empty() { return }
+    let own = env.options.better.local_names || env.options.better.split_variables
+    let all: Vec<Variable> = []
+    if !own || g.has_typed(b, env, mut d.fd.now) { variables(mut d, env, mut all, true) }
+    let named: Map<u32, str> = Map.new()
+    let renamed = false
+    for i in g.locals {
+        let source = b.value(i)
+        if source.is_empty() { continue }
+        let r = b.record(i)
+        let (part, also) = (r.part(b.line(i)), also_of(r, b.line(i)))
+        let Ok((ty, name)) = try g.w.parse_local(b, g.program, mut d.fd.now.types, env.arch, mut d.fd.now.storage, source) else { g.unfit.push(i); continue }
+        if own && ty == types.NONE { if !name.is_empty() { g.names_later.push((i, move name)) }; continue }
+        // One that was laid with its type has its name. Its key can be another one now, and the old one can lead to a neighbour.
+        if ty != types.NONE && !name.is_empty() {
+            let there = false
+            for v in all { if v.name == name { there = !named.contains(v.symbol); if there { named.insert(v.symbol, part.clone()) } } }
+            if there { g.laid_names.push((i, true, move name)); continue }
+        }
+        let at = find_sized(all, if g.moved.lookup(i) is .Some(p) { p } else { part.clone() }, also, size_of_claim(r, b.line(i)))
+        let .Some(k) = at else {
+            g.unfit.push(i)
+            if ty != types.NONE && !g.gone.contains(i) { g.gone.push(i); g.again = true }
+            continue
+        }
+        if r.source.trust() < g.local_trust && !g.free.contains(i) {
+            // Beside a PDB: whatever it says of this variable goes before. Of the others nothing was known, and a type is laid in the next round.
+            if d.fd.now.syms.symbol(d.fd.now.base, all[k].symbol).flags & (symbols.flag.TYPELOCK | symbols.flag.NAMELOCK) != 0 { g.unfit.push(i); g.outdone.push(i); continue }
+            if ty != types.NONE { g.free.push(i); if all[k].part != part { g.moved.insert(i, all[k].part.clone()) }; g.again = true; continue }
+        }
+        if ty != types.NONE && all[k].part != part && !part.starts_with("param:") && !g.moved.contains(i) && !g.gone.contains(i) { g.moved.insert(i, all[k].part.clone()); g.again = true; continue }
+        if name.is_empty() { continue }
+        // Two names for one variable: those with more trust come first in `locals`, and the first one stays.
+        if named.lookup(all[k].symbol) is .Some(p) { g.unfit.push(i); if p == part { g.outdone.push(i) }; continue }
+        named.insert(all[k].symbol, part.clone())
+        // Two variables of one name would be one in the C.
+        let mine = all[k].symbol
+        loop { let twice = false; for v in all { if v.symbol != mine && v.name == name { twice = true } }; if !twice { break }; name.push("_") }
+        if all[k].name != name { d.fd.now.syms.rename(d.fd.now.base, mine, name); renamed = true; for j in 0..all.len() { if all[j].symbol == mine { all[j].name = name.clone() } } }
+        g.laid_names.push((i, ty != types.NONE, move name))
+    }
+    // The prototype has names of its own.
+    if renamed { d.fd.now.refresh_params() }
+}
+/// Whether one of the claims says a type.
+priv fn Giver.has_typed(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd) -> bool {
+    for i in g.locals {
+        let source = b.value(i)
+        if source.is_empty() { continue }
+        if (try g.w.parse_local(b, g.program, mut fd.types, env.arch, mut fd.storage, source)) is .Ok(x) { if x.0 != types.NONE { return true } }
+    }
+    false
+}
+/// After the passes: names of variables, and the text. Variables that only the text has get theirs when it is there; then it is written once more, and is the same
+/// but for the names.
+pub fn Giver.print<W: ir.Watch>(mut g: Giver, b: Base, env: ir.Env, mut d: decomp.Decompiler<W>) fails { ir.Lowlevel } {
+    d.printer.forget_names()
+    g.name_locals(b, env, mut d)
+    d.printer.function(d.fd.now, env)?
+    let later = std.mem.take(mut g.names_later)
+    // If the printer could not do it that way, it is Ghidra's text.
+    let own = d.printer.has_own_names()
+    let sits: Vec<(u32, str)> = []
+    for x in std.mem.take(mut g.laid_names) {
+        let n = count_word(d.text(), x.2)
+        if n > 1 || n == 1 && (own || !x.1) { g.used.push(x.0); sits.push((x.0, x.2.clone())) }
+        else if own { later.push((x.0, x.2.clone())) }
+        // Ghidra declares what has a type also where nothing uses it: then the next round does without.
+        else { g.unfit.push(x.0); if x.1 && !g.gone.contains(x.0) { g.gone.push(x.0); g.again = true } }
+    }
+    if later.is_empty() { return }
+    let all: Vec<Variable> = []
+    shown_variables(mut d, env, mut all, true)
+    let named: Map<u32, str> = Map.new()
+    // Which variables have one of these names already, and whose word it is.
+    let taken: Map<u32, u32> = Map.new()
+    for x in sits { for k in 0..all.len() { if all[k].name == x.1 { named.insert(k.to_u32(), b.record(x.0).part(b.line(x.0))); taken.insert(k.to_u32(), x.0) } } }
+    let given: Vec<(u32, str)> = []
+    for (i, name) in later {
+        let r = b.record(i)
+        let .Some(k) = find_sized(all, r.part(b.line(i)), also_of(r, b.line(i)), size_of_claim(r, b.line(i))) else { g.unfit.push(i); continue }
+        let locked = d.fd.now.syms.symbol(d.fd.now.base, all[k].symbol).flags & (symbols.flag.TYPELOCK | symbols.flag.NAMELOCK) != 0
+        // Those with more trust come first, and the first one stays. So does the name in a PDB, and that of a claim with a type, which are laid beforehand.
+        let theirs = locked && (!own || d.fd.now.syms.display(d.fd.now.base, all[k].symbol) == all[k].name)
+        let less = theirs && r.source.trust() < g.local_trust
+        let mine = r.part(b.line(i))
+        if less { g.unfit.push(i); g.outdone.push(i); continue }
+        if taken.lookup(k.to_u32()) is .Some(o) { if b.record(o).source.trust() < r.source.trust() { g.unfit.push(o); let _ = named.remove(k.to_u32()); let _ = taken.remove(k.to_u32()) } }
+        if named.lookup(k.to_u32()) is .Some(p) { g.unfit.push(i); if p == mine { g.outdone.push(i) }; continue }
+        named.insert(k.to_u32(), move mine)
+        let wide = split_from(all, k, r.part(b.line(i)))
+        if wide != 0 { g.narrowed.push((name.clone(), all[k].size, wide)) }
+        if all[k].name != name {
+            if own {
+                let n = name.clone()
+                let more: u32 = 2
+                while count_word(d.text(), n) > 0 { let mine = false; for v in all { if v.name == n { mine = true } }; if mine { break }; n = "${name}_$more"; more += 1 }
+                given.push((all[k].rep, n))
+            } else { d.fd.now.syms.rename(d.fd.now.base, all[k].symbol, name) }
+        }
+        g.used.push(i)
+    }
+    if own { if given.is_empty() { return }; d.printer.call_them(d.fd.now, move given) } else { d.fd.now.refresh_params() }
+    d.printer.out.out.clear()
+    d.printer.function(d.fd.now, env)?
+}
+/// Has somebody said something about a variable of the function that was laid over last?
+pub fn Giver.has_locals(g: Giver) -> bool { !g.locals.is_empty() }
+/// What somebody calls a variable, for whoever finds it by himself: the key of the claim, the other places, the name, and whether a person or an agent said it. `used_name` hears whether he did.
+/// `ty` is its type, or `types.NONE`, and `said` how the claim has it: `float speed`. The name can be empty then. `less`: what a PDB says of the variable goes before.
+pub struct Naming { pub record: u32, pub human: bool = false, pub part: str, pub also: Vec<str>, pub name: str, pub ty: u32 = types.NONE, pub said: str = "", pub less: bool = false, pub size: u32 = 0 }
+/// All names for variables of the function that was laid over last, those with more trust first.
+pub fn Giver.names_of_locals(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd) -> Vec<Naming> {
+    let out: Vec<Naming> = []
+    g.unfit.clear()
+    g.outdone.clear()
+    g.narrowed.clear()
+    for i in g.locals {
+        let source = b.value(i)
+        if source.is_empty() { continue }
+        let Ok((ty, name)) = try g.w.parse_local(b, g.program, mut fd.types, env.arch, mut fd.storage, source) else { g.unfit.push(i); continue }
+        if name.is_empty() && ty == types.NONE { continue }
+        let r = b.record(i)
+        out.push(Naming { record: i, human: r.source is .Person | .Agent, part: r.part(b.line(i)), also: also_of(r, b.line(i)), name: move name, ty, said: source.clone(), less: r.source.trust() < g.local_trust, size: size_of_claim(r, b.line(i)) })
+    }
+    out
+}
+/// Whether record `i` is seen in the C that was made last.
+pub fn Giver.shows(g: Giver, i: u32) -> bool { g.used.contains(i) && !g.unfit.contains(i) }
+pub fn Giver.outdone_name(mut g: Giver, record: u32) { g.outdone.push(record) }
+/// What the C does not show of the names that people and agents gave to its variables, a line for each, to stand below it: the name, what the variable was called, and its key, by which the
+/// server's `var` takes it back. A name that another variable has by now was put back by somebody.
+pub fn Giver.unplaced(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, mut out: Vec<u8>) {
+    let shown: Set<str> = Set.new()
+    if g.unfit.is_empty() && g.narrowed.is_empty() { return }
+    let name_of: Vec<(u32, str)> = []
+    for i in g.locals { if (try g.w.parse_local(b, g.program, mut fd.types, env.arch, mut fd.storage, b.value(i))) is .Ok(x) { name_of.push((i, x.1.clone())) } }
+    for x in name_of { if g.shows(x.0) { let _ = shown.insert(x.1.clone()) } }
+    for x in name_of {
+        let r = b.record(x.0)
+        if x.1.is_empty() || !(r.source is .Person | .Agent) || !g.unfit.contains(x.0) || g.outdone.contains(x.0) || !shown.insert(x.1.clone()) { continue }
+        let was = text_of(r.word(b.line(x.0), "was"))
+        if !was.is_empty() && !is_plain_name(std.bytes.of_str(was)) { was = "" }
+        out.push_bytes(std.bytes.of_str("// named earlier, not placed: ${x.1} (${if was.is_empty() { "" } else { "was $was, " }}${r.part(b.line(x.0))})\n"))
+    }
+    for x in g.narrowed { out.push_bytes(std.bytes.of_str("// ${x.0} is the lowest ${x.1} of the ${x.2} bytes that were called so\n")) }
+}
+priv fn is_plain_name(d: [u8]) -> bool { for c in d { if !is_letter(c) && !is_digit(c) { return false } }; true }
+pub fn Giver.used_name(mut g: Giver, record: u32, yes: bool) { if yes { g.used.push(record) } else { g.unfit.push(record) } }
+/// The other places of the variable that record `i` is about.
+pub fn Base.other_places(b: Base, i: u32) -> Vec<str> { also_of(b.record(i), b.line(i)) }
+/// How many bytes the variable had for which a claim was made, `size:8`, or 0.
+pub fn size_of_claim(r: Record, line: [u8]) -> u32 { let n = read_int(r.word(line, "size")) ?? 0; if n > 0 && n < 1 << 20 { n.to_u32() } else { 0 } }
+/// The other places that a claim about a variable was given, `also:KEY`.
+fn also_of(r: Record, line: [u8]) -> Vec<str> { [text_of(std.bytes.of_str(x[5..])) for x in std.text.from_utf8_lossy(r.field(line, F_MORE)).split("\t") if x.starts_with("also:")] }
+
+/// From the next `lay` on: whether structures that are only pointed to are laid without their members, for whoever asks with `look_into`.
+pub fn Giver.set_lazy(mut g: Giver, yes: bool) { g.w.lazy = yes }
+/// After `lay` with `set_lazy`: give type `i` of the function its members. False if nobody knows any.
+pub fn Giver.look_into(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, i: u32) -> bool { let name: str = fd.types.at(i).name.clone(); g.w.look_into(b, g.program, mut fd.types, env.arch, mut fd.storage, name) }
+/// Put a type and all that it needs into the function that was laid over last. False if it does not work, or nothing is known of its members.
+pub fn Giver.make_type(mut g: Giver, b: Base, env: ir.Env, mut fd: ir.Fd, name: str) -> bool {
+    let r: Result<u32, Refused> = try g.w.make(b, g.program, mut fd.types, env.arch, mut fd.storage, name)
+    match r { .Ok(t) => !fd.types.at(t).has(types.T_INCOMPLETE), .Err(e) => { g.notes.push("$name: ${e.why}"); false } }
+}
+
+/// The types that went into the function, by name, with their records.
+pub fn Giver.types(g: Giver) -> view Vec<(str, u32)> { g.w.order }
+
+/// Something else that is laid over a function each time that it is decompiled, after what is known: names that a program gives by itself,
+/// or types that were worked out. It gives way to what is there already.
+pub trait More { fn lay(mut m: Self, mut env: ir.Env, mut fd: ir.Fd) fails { ir.Lowlevel }; }
+pub struct Nothing {}
+impl More for Nothing { fn lay(mut m: Self, mut env: ir.Env, mut fd: ir.Fd) fails { ir.Lowlevel } { let _ = (env.functions.len(), fd.addr.offset) } }
+
+/// Decompile a function with everything that is known about what it asks for, and print it. `asks` is what is known before to be asked,
+/// such as from `Collector`; with more in it fewer functions have to be done twice. Gives how often it was done. Fails as
+/// `Decompiler.run` does. `d.text()` has the C, `places` and `names` what was asked.
+pub fn Giver.run<W: ir.Watch>(mut g: Giver, b: Base, mut env: ir.Env, mut d: decomp.Decompiler<W>, at: u64, asks: [Ask], own: [(u64, u64)]) -> u32 fails { ir.Lowlevel } { let n = Nothing {}; g.run_with(b, mut env, mut d, at, asks, own, mut n)? }
+/// As `run`, with something more.
+pub fn Giver.run_with<W: ir.Watch, M: More>(mut g: Giver, b: Base, mut env: ir.Env, mut d: decomp.Decompiler<W>, at: u64, asks: [Ask], own: [(u64, u64)], mut more: M) -> u32 fails { ir.Lowlevel } {
+    g.start(mut d, asks)
+    loop {
+        let r = try {
+            d.printer.out.out.clear()
+            d.begin(env, at)?
+            g.lay_next(b, mut env, mut d.fd.now, own)?
+            more.lay(mut env, mut d.fd.now)?
+            d.analyze(env)?
+            g.print(b, env, mut d)?
+        }
+        if g.is_done(b, env, mut d, at, if r is .Err(e) { e.why.clone() } else { "" })? { return g.rounds }
+    }
+}
+/// The same in steps, for whoever has a loop of their own, as in `run_with`: `start`, and then in each round `lay_next` after `begin`, and
+/// `is_done` at the end.
+pub fn Giver.start<W: ir.Watch>(mut g: Giver, mut d: decomp.Decompiler<W>, asks: [Ask]) {
+    d.note_questions(true)
+    g.asks.clear()
+    g.late.clear()
+    g.no_locals = false
+    g.moved.clear()
+    g.gone.clear()
+    g.free.clear()
+    g.again = false
+    g.without.clear()
+    g.rounds = 0
+    for a in asks { g.asks.push(a) }
+}
+pub fn Giver.lay_next(mut g: Giver, b: Base, mut env: ir.Env, mut fd: ir.Fd, own: [(u64, u64)]) fails { ir.Lowlevel } {
+    g.rounds += 1
+    for j in g.leaving { fd.overrides.flow.push(ir.FlowOverride { at: ir.Addr { space: env.arch.machine.code, offset: j }, kind: .CallReturn }) }
+    let list = std.mem.take(mut g.asks)
+    let r = try g.lay(b, mut env, mut fd, list, own)
+    g.asks = move list
+    if r is .Err(e) { fail bad(e.why) }
+}
+/// Was everything laid over that the function at `at` has asked for? Otherwise it has to be done again. `why` is the error of this round, or
+/// "", and fails if doing it again does not help.
+pub fn Giver.is_done<W: ir.Watch>(mut g: Giver, b: Base, env: ir.Env, mut d: decomp.Decompiler<W>, at: u64, why: str) -> bool fails { ir.Lowlevel } {
+    g.places.clear()
+    g.names.clear()
+    if !d.asked(mut g.places, mut g.names) && g.rounds < MOST_ROUNDS { return false }
+    if g.rounds < MOST_ROUNDS && g.is_short(b, env.arch.machine.code, at) { return false }
+    if !why.is_empty() {
+        // Two types for one place are an error to the decompiler. One wrong variable should not take the whole function away.
+        let had = false
+        b.each_at(g.program, at, at) { t => if b.things[t].kind is .Local && b.things[t].best != NO { had = true }; true }
+        if g.strict || g.no_locals || !had { fail bad(why) }
+        g.no_locals = true
+        g.without = why.clone()
+        return false
+    }
+    if g.again && g.rounds < MOST_ROUNDS { g.again = false; return false }
+    if g.no_locals { g.notes.push("what is known about its variables was left out, because with it: ${g.without}") }
+    true
+}
+/// Each round adds something, but a function could go on asking for more for a long time.
+const MOST_ROUNDS: u32 = 20
+/// Add to `asks` what was asked, has an answer, and was not laid over. True if there is any.
+priv fn Giver.is_short(mut g: Giver, b: Base, space: u32, own: u64) -> bool {
+    let had = g.asks.len()
+    for k in 0..g.places.len() {
+        let q = g.places[k]
+        if q.space != space { continue }
+        let new = false
+        // A global that begins before the place can reach into it.
+        let t = b.around(g.program, q.first)
+        let from = if t == NO { q.first } else { b.things[t].at }
+        let last = std.u64.MAX
+        let call = (q.kinds & symbols.ask.FUNCTION) != 0
+        for z in [(from, from), (q.first, q.last)] {
+            b.each_at(g.program, z.0, z.1) { x =>
+                let at = b.things[x].at
+                if at != last && at != own && !g.has(at) && !g.is_apart(at) && here(b, g.program, at).any { g.asks.push(Ask { at, call }); new = true }
+                last = at
+                true
+            }
+        }
+        if new { g.late.push(q) }
+    }
+    let out: Vec<u32> = []
+    for k in 0..g.names.len() {
+        b.named(g.program, g.names[k].name, mut out)
+        for t in out { let at = b.things[t].at; if at != own && !g.has(at) && !g.is_apart(at) { g.asks.push(Ask { at }) } }
+        if !g.names[k].more { continue }
+        b.starting(g.program, "${g.names[k].name}_", mut out)
+        for t in out { let at = b.things[t].at; if at != own && !g.has(at) && !g.is_apart(at) { g.asks.push(Ask { at }) } }
+    }
+    g.asks.len() > had
+}
+/// Was this address looked up for the last round, or will it be for the next one?
+priv fn Giver.has(g: Giver, at: u64) -> bool {
+    if g.seen.contains(at) { return true }
+    let i = g.asks.len()
+    while i > 0 && i + 64 > g.asks.len() { i -= 1; if g.asks[i].at == at { return true } }
+    false
+}

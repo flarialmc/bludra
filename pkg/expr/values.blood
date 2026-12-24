@@ -1,0 +1,591 @@
+namespace expr
+
+// Which values can reach a varnode: value set analysis over the part of a function that flows into a few varnodes.
+// Ported from ValueSet, ValueSetRead, Widener, Partition and ValueSetSolver in rangeutil.cc.
+
+/// Largest step inferred for a set.
+const MAX_STEP: i32 = 32
+/// Count of a node that is not part of a loop any more.
+const DONE: i32 = 0x7fff_ffff
+
+/// What to do with a set that keeps growing.
+@derive(Copy)
+pub enum Widener {
+    /// `WidenerFull`: at iteration `wide`, grow the unstable end to a landmark; without one, or at iteration `full`, let the set
+    /// hold everything.
+    Full(i32, i32)
+    /// `WidenerNone`: stop at this iteration. The sets are then not complete, but show start and step of a loop.
+    None(i32)
+}
+pub const WIDEN_FULL: Widener = Widener.Full(2, 5)
+pub const WIDEN_NONE: Widener = Widener.None(3)
+
+/// A range that applies to input `slot` of an op, if its values are of kind `kind`. The next one is `next`.
+@derive(Copy)
+struct Equation { slot: i32, kind: i32, range: num.CircleRange, next: u32 }
+
+/// Ghidra's ValueSet: the values a varnode can have.
+@derive(Copy)
+pub struct ValueSet {
+    pub vn: u32 = ir.NONE
+    /// `typeCode`: 0 for plain values, 1 for offsets from the stack pointer.
+    pub kind: i32 = 0
+    pub range: num.CircleRange = num.CircleRange {}
+    /// Whether an end of the range stayed the same in the last iteration.
+    pub left_stable: bool = false
+    pub right_stable: bool = false
+    /// Order of a depth-first walk, then the number of iterations.
+    priv count: i32 = 0
+    priv code: u8 = ir.opc.MAX
+    priv params: i32 = 0
+    priv equations: u32 = ir.NONE
+    /// The part this is the head of, and the next set to work out.
+    priv part: u32 = ir.NONE
+    priv next: u32 = ir.NONE
+}
+/// Ghidra's ValueSetRead: the values an op can read, which a branch before it may have limited.
+@derive(Copy)
+pub struct ValueSetRead {
+    pub op: u32 = ir.NONE
+    pub slot: i32 = 0
+    pub kind: i32 = 0
+    pub range: num.CircleRange = num.CircleRange {}
+    pub left_stable: bool = false
+    pub right_stable: bool = false
+    priv limit: num.CircleRange = num.CircleRange {}
+    priv limit_kind: i32 = -1
+}
+/// Ghidra's Partition: sets, linked by `next`, that depend on each other and are repeated until none of them changes.
+@derive(Copy)
+struct Part { first: u32 = ir.NONE, last: u32 = ir.NONE, dirty: bool = false }
+/// A call of `visit` or `component` that has not returned.
+@derive(Copy)
+struct Visit { set: u32, part: u32, edge: u32, head: i32 = 0, looped: bool = false, inside: u32 = ir.NONE }
+
+/// Ghidra's ValueSetSolver. Keep one and use it again, for any function: it only allocates to grow. It reads the function
+/// without marking anything in it.
+@derive(Default)
+pub struct Solver {
+    /// One for each varnode that matters, in Ghidra's order. A varnode asked for twice has two, and the last one counts.
+    pub sets: Vec<ValueSet> = []
+    /// In the order they were asked for. Ghidra keeps them by address and time of the op.
+    pub reads: Vec<ValueSetRead> = []
+    pub iterations: i32 = 0
+    priv set_at: Vec<u32> = []
+    priv read_at: Vec<u32> = []
+    priv equations: Vec<Equation> = []
+    priv roots: Vec<u32> = []
+    /// Part 0 is everything.
+    priv parts: Vec<Part> = []
+    priv nodes: Vec<u32> = []
+    priv calls: Vec<Visit> = []
+    priv blocks: Seen = Seen {}
+    priv splits: Seen = Seen {}
+}
+
+/// The set of a varnode, or `NONE` if it is not part of the system. Also Ghidra's `isMark` while the system is built.
+@inline
+pub fn Solver.set_of(s: Solver, vn: u32) -> u32 {
+    if vn.to_u64() >= s.set_at.len() { return ir.NONE }
+    let i = s.set_at[vn]
+    if i.to_u64() < s.sets.len() && s.sets[i].vn == vn { i } else { ir.NONE }
+}
+/// `getValueSetRead`: position in `reads` of what an op reads, or `NONE`.
+@inline
+pub fn Solver.read_of(s: Solver, op: u32) -> u32 {
+    if op.to_u64() >= s.read_at.len() { return ir.NONE }
+    let i = s.read_at[op]
+    if i.to_u64() < s.reads.len() && s.reads[i].op == op { i } else { ir.NONE }
+}
+
+/// `newValueSet` and `setVarnode`.
+priv fn Solver.add(mut s: Solver, fd: ir.Fd, vn: u32, kind: i32) -> u32 {
+    let v = fd.vars[vn]
+    let x = ValueSet { vn, kind }
+    if kind != 0 {
+        x.range = num.CircleRange.single(0, v.size)
+        x.left_stable = true
+        x.right_stable = true
+    } else { if v.is_written() {
+        x.code = fd.ops[v.def].code
+        x.params = fd.num_input(v.def).to_i32()
+        if x.code == ir.opc.INDIRECT { x.code = ir.opc.COPY; x.params = 1 }
+    } else { if v.is_constant() {
+        x.range = num.CircleRange.single(v.off(fd), v.size)
+        x.left_stable = true
+        x.right_stable = true
+    } else { x.range = num.CircleRange.full(v.size) } } }
+    let i = s.sets.len().to_u32()
+    while s.set_at.len() <= vn { s.set_at.push(0) }
+    s.set_at[vn] = i
+    s.sets.push(x)
+    i
+}
+priv fn Solver.set_full(mut s: Solver, fd: ir.Fd, i: u32) {
+    s.sets[i].range = num.CircleRange.full(fd.vars[s.sets[i].vn].size)
+    s.sets[i].kind = 0
+}
+/// `ValueSet::addEquation`: they are kept by slot, and later ones after earlier ones.
+priv fn Solver.add_equation(mut s: Solver, set: u32, slot: i32, kind: i32, range: num.CircleRange) {
+    let before = ir.NONE
+    let at = s.sets[set].equations
+    while at != ir.NONE && s.equations[at].slot <= slot { before = at; at = s.equations[at].next }
+    let i = s.equations.len().to_u32()
+    s.equations.push(Equation { slot, kind, range, next: at })
+    if before == ir.NONE { s.sets[set].equations = i } else { s.equations[before].next = i }
+}
+
+/// `establishValueSets`: find every varnode that flows into `sinks` and what is known about it from branches. `reads` are ops
+/// whose first input among those varnodes is wanted as it is at the op. Offsets are taken from `stack`, if it is not `NONE`.
+/// INDIRECTs count as copies if `through_indirect`, or if they come from a STORE.
+pub fn Solver.establish(mut s: Solver, fd: ir.Fd, sinks: [u32], reads: [u32], stack: u32, through_indirect: bool) {
+    s.sets.clear()
+    s.reads.clear()
+    s.equations.clear()
+    s.roots.clear()
+    s.parts.clear()
+    s.nodes.clear()
+    s.iterations = 0
+    let at: u64 = 0
+    if stack != ir.NONE {
+        let i = s.add(fd, stack, 1)
+        s.roots.push(i)
+        at = 1
+    }
+    for vn in sinks { let _ = s.add(fd, vn, 0) }
+    // The work list is the list of sets.
+    while at < s.sets.len() {
+        let vn = s.sets[at].vn
+        at += 1
+        let v = fd.vars[vn]
+        let i = s.set_at[vn]
+        if !v.is_written() {
+            // The constant operand of an operation is looked at together with the other one.
+            if !v.is_constant() || v.is_spacebase() || lone_reader_is_unary(fd, vn) { s.roots.push(i) }
+            continue
+        }
+        let o = fd.ops[v.def]
+        if o.code == ir.opc.INDIRECT {
+            if through_indirect || o.is_indirect_store() { s.reach(fd, fd.input(v.def, 0)) }
+            else { s.set_full(fd, i); s.roots.push(i) }
+        } else { if is_opaque(o.code) { s.set_full(fd, i); s.roots.push(i) }
+        else { for x in fd.inputs_of(v.def) { if !fd.vars[x].is_annotation() { s.reach(fd, x) } } } }
+    }
+    for op in reads {
+        let n = fd.num_input(op)
+        for slot in 0..n {
+            if s.set_of(fd.input(op, slot)) == ir.NONE { continue }
+            let i = s.read_of(op)
+            if i == ir.NONE {
+                i = s.reads.len().to_u32()
+                while s.read_at.len() <= op { s.read_at.push(0) }
+                s.read_at[op] = i
+                s.reads.push(ValueSetRead { op })
+            }
+            s.reads[i].slot = slot.to_i32()
+            break
+        }
+    }
+    s.find_constraints(fd, reads)
+    s.order(fd)
+}
+priv fn Solver.reach<R: ir.Reader>(mut s: Solver, fd: R, vn: u32) { if s.set_of(vn) == ir.NONE { let _ = s.add(fd.plain(), vn, 0) } }
+priv fn lone_reader_is_unary(fd: ir.Fd, vn: u32) -> bool {
+    let op = fd.lone_descend(vn)
+    op != ir.NONE && fd.num_input(op) == 1
+}
+/// Ops whose result is never predicted.
+priv fn is_opaque(c: u8) -> bool {
+    match c {
+        ir.opc.CALL | ir.opc.CALLIND | ir.opc.CALLOTHER | ir.opc.LOAD | ir.opc.NEW | ir.opc.SEGMENTOP | ir.opc.CPOOLREF => true,
+        _ => c >= ir.opc.FLOAT_ADD && c <= ir.opc.FLOAT_ROUND,
+    }
+}
+
+// ---- What branches say about values
+
+/// `generateConstraints`: look at every condition that leads into a block with an op of the system, or into one above it.
+priv fn Solver.find_constraints(mut s: Solver, fd: ir.Fd, reads: [u32]) {
+    s.blocks.list.clear()
+    for i in 0..s.sets.len() {
+        let op = fd.vars[s.sets[i].vn].def
+        if op == ir.NONE { continue }
+        let bl = fd.ops[op].block
+        if fd.ops[op].code != ir.opc.MULTIEQUAL { s.climb(fd, bl); continue }
+        for j in 0..fd.blocks[bl].size_in() { s.climb(fd, fd.blocks[bl].get_in(j)) }
+    }
+    for op in reads { s.climb(fd, fd.ops[op].block) }
+    s.splits.list.clear()
+    for i in 0..s.blocks.list.len() {
+        let bl = s.blocks.list[i]
+        for j in 0..fd.blocks[bl].size_in() {
+            let from = fd.blocks[bl].get_in(j)
+            if fd.blocks[from].size_out() != 2 { continue }
+            let last = fd.last_op(from)
+            if last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH || !s.splits.add(from) { continue }
+            s.from_branch(fd, last)
+        }
+    }
+}
+priv fn Solver.climb(mut s: Solver, fd: ir.Fd, from: u32) {
+    let bl = from
+    while bl != ir.NONE && s.blocks.add(bl) { bl = fd.blocks[bl].idom }
+}
+/// `constraintsFromCBranch`.
+priv fn Solver.from_branch(mut s: Solver, fd: ir.Fd, branch: u32) {
+    let start = fd.input(branch, 1)
+    let vn = start
+    while s.set_of(vn) == ir.NONE {
+        if !fd.vars[vn].is_written() { return }
+        let op = fd.vars[vn].def
+        let n = fd.num_input(op)
+        if fd.ops[op].is_call() || fd.ops[op].is_marker() || n == 0 || n > 2 { return }
+        vn = fd.input(op, 0)
+        if n == 2 {
+            if fd.vars[vn].is_constant() { vn = fd.input(op, 1) }
+            else { if !fd.vars[fd.input(op, 1)].is_constant() { s.from_comparison(fd, op, branch); return } }
+        }
+    }
+    s.along(fd, 0, num.CircleRange.from_bool(true), start, vn, branch)
+}
+/// `constraintsFromPath`: take the range for `start` back to `end`, which is in the system, and on from there.
+priv fn Solver.along(mut s: Solver, fd: ir.Fd, kind: i32, range: num.CircleRange, start: u32, end: u32, branch: u32) {
+    let r = range
+    let vn = start
+    while vn != end {
+        // The original crashes if this path misses `end`.
+        if !fd.vars[vn].is_written() { return }
+        vn = pull_back(fd, mut r, fd.vars[vn].def, false).vn
+        if vn == ir.NONE { return }
+    }
+    loop {
+        s.apply(fd, vn, kind, r, branch)
+        if !fd.vars[vn].is_written() { return }
+        let op = fd.vars[vn].def
+        if fd.ops[op].is_call() || fd.ops[op].is_marker() { return }
+        vn = pull_back(fd, mut r, op, false).vn
+        if vn == ir.NONE || s.set_of(vn) == ir.NONE { return }
+    }
+}
+/// `applyConstraints`: `vn` is in `range` if `branch` is taken. Tell every op that reads it where that is decided.
+priv fn Solver.apply(mut s: Solver, fd: ir.Fd, vn: u32, kind: i32, range: num.CircleRange, branch: u32) {
+    let bare = fd.plain()
+    let split = bare.ops[branch].block
+    let flip = bare.ops[branch].is_boolean_flip()
+    let yes = bare.blocks[split].get_out(if flip { 0 } else { 1 })
+    let no = bare.blocks[split].get_out(if flip { 1 } else { 0 })
+    let yes_only = fd.restricted_by_conditional(yes, split)
+    let no_only = fd.restricted_by_conditional(no, split)
+    let opposite = range
+    let _ = opposite.invert()
+    let set = s.set_of(vn)
+    if bare.vars[vn].is_written() && s.sets[set].code == ir.opc.MULTIEQUAL {
+        // A landmark for widening.
+        s.add_equation(set, s.sets[set].params, kind, range)
+    }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = bare.reader(it)
+        it = bare.next_descend(it)
+        let read = s.read_of(op)
+        let to = ir.NONE
+        if read == ir.NONE {
+            if bare.ops[op].out != ir.NONE { to = s.set_of(bare.ops[op].out) }
+            if to == ir.NONE { continue }
+        }
+        let bl = bare.ops[op].block
+        let slot = fd.get_slot(op, vn)
+        let side: i32 = 0
+        if bare.ops[op].code == ir.opc.MULTIEQUAL && (bl == yes || bl == no) {
+            // If both ways lead here, only the edge from the condition itself tells anything.
+            if (if bl == yes { yes_only } else { no_only }) || bare.blocks[bl].get_in(slot) == split { side = if bl == yes { 1 } else { -1 } }
+        } else {
+            if bare.ops[op].code == ir.opc.MULTIEQUAL { bl = bare.blocks[bl].get_in(slot) }
+            while bl != ir.NONE && bl != split && bl != yes && bl != no { bl = bare.blocks[bl].idom }
+            if bl == yes { if yes_only { side = 1 } } else { if bl == no && no_only { side = -1 } }
+        }
+        if side == 0 { continue }
+        let r = if side > 0 { range } else { opposite }
+        if read == ir.NONE { s.add_equation(to, slot.to_i32(), kind, r) }
+        else { if s.reads[read].slot == slot.to_i32() { s.reads[read].limit_kind = kind; s.reads[read].limit = r } }
+    }
+}
+/// `checkRelativeConstant`: whether `vn` is a fixed distance from the stack pointer. Gives the kind and the distance.
+priv fn Solver.distance(s: Solver, fd: ir.Fd, from: u32) -> Option<(i32, u64)> {
+    let vn = from
+    let v: u64 = 0
+    loop {
+        let i = s.set_of(vn)
+        if i != ir.NONE && s.sets[i].kind != 0 { return .Some((s.sets[i].kind, v)) }
+        if !fd.vars[vn].is_written() { return .None }
+        let op = fd.vars[vn].def
+        let c = fd.ops[op].code
+        if c == ir.opc.INT_ADD || c == ir.opc.PTRSUB {
+            let k = fd.vars[fd.input(op, 1)]
+            if !k.is_constant() { return .None }
+            v = v.wrapping_add(k.off(fd)) & num.mask(k.size)
+        } else { if c != ir.opc.COPY && c != ir.opc.INDIRECT { return .None } }
+        vn = fd.input(op, 0)
+    }
+}
+/// `generateRelativeConstraint`: a comparison of two unknowns, one of which may be at a fixed distance from the stack pointer.
+priv fn Solver.from_comparison(mut s: Solver, fd: ir.Fd, op: u32, branch: u32) {
+    let c = fd.ops[op].code
+    // Unsigned comparisons of pointers count as signed ones of their distances.
+    if c == ir.opc.INT_LESS { c = ir.opc.INT_SLESS } else { if c == ir.opc.INT_LESSEQUAL { c = ir.opc.INT_SLESSEQUAL } }
+    if c != ir.opc.INT_SLESS && c != ir.opc.INT_SLESSEQUAL && c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL { return }
+    let slot: u32 = 1
+    let d = s.distance(fd, fd.input(op, 0))
+    if d is .None { slot = 0; d = s.distance(fd, fd.input(op, 1)) }
+    let .Some(k) = d else { return }
+    let vn = fd.input(op, slot.to_u64())
+    let r = num.CircleRange.from_bool(true)
+    if !r.pull_back2(c, k.1, slot, fd.vars[vn].size, 1) { return }
+    let end = vn
+    while s.set_of(end) == ir.NONE {
+        if !fd.vars[end].is_written() { return }
+        let by = fd.vars[end].def
+        let b = fd.ops[by].code
+        if b != ir.opc.COPY && b != ir.opc.PTRSUB && !(b == ir.opc.INT_ADD && fd.vars[fd.input(by, 1)].is_constant()) { return }
+        end = fd.input(by, 0)
+    }
+    s.along(fd, k.0, r, vn, end, branch)
+}
+
+// ---- The order to work in
+
+priv fn Solver.prepend(mut s: Solver, set: u32, part: u32) {
+    s.sets[set].next = s.parts[part].first
+    s.parts[part].first = set
+    if s.parts[part].last == ir.NONE { s.parts[part].last = set }
+}
+/// `ValueSetEdge::getNext`: the set the next edge of a call leads to, or `NONE`. `root` stands for a varnode before all others.
+priv fn Solver.follow(mut s: Solver, fd: ir.Fd, call: u64, root: u32) -> u32 {
+    let e = s.calls[call].edge
+    if s.calls[call].set == root {
+        if e.to_u64() >= s.roots.len() { return ir.NONE }
+        s.calls[call].edge = e + 1
+        return s.roots[e]
+    }
+    let found = ir.NONE
+    while e != ir.NONE && found == ir.NONE {
+        let out = fd.ops[fd.reader(e)].out
+        e = fd.next_descend(e)
+        if out != ir.NONE { found = s.set_of(out) }
+    }
+    s.calls[call].edge = e
+    found
+}
+priv fn Solver.first_edge<R: ir.Reader>(s: Solver, fd: R, set: u32, root: u32) -> u32 { if set == root { 0 } else { fd.begin_descend(s.sets[set].vn) } }
+priv fn Solver.enter<R: ir.Reader>(mut s: Solver, fd: R, set: u32, part: u32, root: u32, mut index: i32) {
+    index += 1
+    s.nodes.push(set)
+    s.sets[set].count = index
+    s.calls.push(Visit { set, part, edge: s.first_edge(fd, set, root), head: index })
+}
+/// `establishTopologicalOrder`: Bourdoncle's weak topological order. The original's `visit` and `component` call each other as
+/// deep as the data flow is long; here the calls are a list.
+priv fn Solver.order(mut s: Solver, fd: ir.Fd) {
+    let root = s.sets.len().to_u32()
+    s.sets.push(ValueSet {})
+    s.parts.push(Part {})
+    s.calls.clear()
+    let index: i32 = 0
+    s.enter(fd, root, 0, root, mut index)
+    while s.calls.len() > 0 {
+        let top = s.calls.len() - 1
+        let next = s.follow(fd, top, root)
+        let c = s.calls[top]
+        // Loops found inside a loop go into that one's part.
+        let into = if c.inside == ir.NONE { c.part } else { c.inside }
+        if next != ir.NONE {
+            if s.sets[next].count == 0 { s.enter(fd, next, into, root, mut index) }
+            else { if c.inside == ir.NONE { s.calls[top].reached(s.sets[next].count) } }
+            continue
+        }
+        if c.inside == ir.NONE && c.head == s.sets[c.set].count {
+            s.sets[c.set].count = DONE
+            if c.looped {
+                // Everything found since belongs to the loop. Walk it again, as a part of its own.
+                while s.nodes[s.nodes.len() - 1] != c.set { s.sets[s.nodes[s.nodes.len() - 1]].count = 0; s.nodes.truncate(s.nodes.len() - 1) }
+                s.nodes.truncate(s.nodes.len() - 1)
+                s.calls[top].inside = s.parts.len().to_u32()
+                s.calls[top].edge = s.first_edge(fd, c.set, root)
+                s.parts.push(Part {})
+                continue
+            }
+            s.nodes.truncate(s.nodes.len() - 1)
+            s.prepend(c.set, c.part)
+        }
+        if c.inside != ir.NONE {
+            s.prepend(c.set, c.inside)
+            s.sets[c.set].part = c.inside
+            let p = s.parts[c.inside]
+            s.sets[p.last].next = s.parts[c.part].first
+            s.parts[c.part].first = p.first
+            if s.parts[c.part].last == ir.NONE { s.parts[c.part].last = p.last }
+        }
+        s.calls.truncate(top)
+        if top > 0 && s.calls[top - 1].inside == ir.NONE { s.calls[top - 1].reached(c.head) }
+    }
+    s.parts[0].first = s.sets[root].next
+    s.sets.truncate(root.to_u64())
+}
+/// Something with number `n` can be reached. If it was entered before this call, there is a loop.
+priv fn Visit.reached(mut c: Visit, n: i32) { if n <= c.head { c.head = n; c.looped = true } }
+
+// ---- Working it out
+
+/// `solve`: repeat each part until nothing changes, or stop after `max` sets have been worked out. Can be called again with
+/// another widener, and then starts from the sets as they are.
+pub fn Solver.solve(mut s: Solver, fd: ir.Fd, max: i32, w: Widener) {
+    s.iterations = 0
+    for x in mut s.sets { x.count = 0 }
+    // Parts that are being repeated, innermost last.
+    let open = std.mem.take(mut s.nodes)
+    open.clear()
+    let at = s.parts[0].first
+    while at != ir.NONE {
+        s.iterations += 1
+        if s.iterations > max { break }
+        let x = s.sets[at]
+        if x.part != ir.NONE && (open.len() == 0 || open[open.len() - 1] != x.part) {
+            open.push(x.part)
+            s.parts[x.part].dirty = false
+            let first = s.parts[x.part].first
+            s.sets[first].count = w.reset_count(s.sets[first].count)
+        }
+        let changed = s.iterate(fd, at, w)
+        if changed && open.len() > 0 { s.parts[open[open.len() - 1]].dirty = true }
+        let again = false
+        while !again && open.len() > 0 && s.parts[open[open.len() - 1]].last == at {
+            let p = open[open.len() - 1]
+            if s.parts[p].dirty {
+                s.parts[p].dirty = false
+                if open.len() > 1 { s.parts[open[open.len() - 2]].dirty = true }
+                again = true
+            } else { open.truncate(open.len() - 1) }
+        }
+        at = if again { s.parts[open[open.len() - 1]].first } else { s.sets[at].next }
+    }
+    s.nodes = move open
+    for r in mut s.reads {
+        let x = s.sets[s.set_at[fd.input(r.op, r.slot.to_u64())]]
+        r.kind = x.kind
+        r.range = x.range
+        r.left_stable = x.left_stable
+        r.right_stable = x.right_stable
+        if r.kind == r.limit_kind { limit(mut r.range, r.limit) }
+    }
+}
+/// `determineIterationReset`: the count a loop's head starts with when the loop is entered again.
+priv fn Widener.reset_count(w: Widener, count: i32) -> i32 {
+    match w { .Full(wide, _) => if count >= wide { wide } else { 0 }, .None(freeze) => if count >= freeze { freeze } else { count } }
+}
+/// Intersect with a range, or become it if that gives two ranges.
+@inline
+priv fn limit(mut r: num.CircleRange, by: num.CircleRange) { if !r.intersect(by) { r = by } }
+
+/// The set of an input, cut down by equation `eq` if that is for this input. Then `eq` moves on.
+priv fn Solver.reaching(s: Solver, fd: ir.Fd, at: u32, slot: u64, mut eq: u32) -> num.CircleRange {
+    let x = s.sets[at]
+    let r = s.sets[s.set_at[fd.input(fd.vars[x.vn].def, slot)]].range
+    if eq != ir.NONE && s.equations[eq].slot == slot.to_i32() && s.equations[eq].kind == x.kind {
+        limit(mut r, s.equations[eq].range)
+        eq = s.equations[eq].next
+    }
+    r
+}
+/// `ValueSet::iterate`: work out a set from those of its inputs. True if it changed.
+priv fn Solver.iterate(mut s: Solver, fd: ir.Fd, at: u32, w: Widener) -> bool {
+    let x = s.sets[at]
+    if !fd.vars[x.vn].is_written() || x.range.is_full() { return false }
+    if w is .None(freeze) && x.count >= freeze { return false }
+    let op = fd.vars[x.vn].def
+    if x.count == 0 {
+        match s.kind_of(fd, x, op) { .Some(k) => { s.sets[at].kind = k; x.kind = k }, .None => { s.set_full(fd, at); return true } }
+    }
+    x.count += 1
+    s.sets[at].count = x.count
+    let res = num.CircleRange {}
+    let eq = x.equations
+    if x.code == ir.opc.MULTIEQUAL {
+        for i in 0..x.params.to_u64() {
+            let r = s.reaching(fd, at, i, mut eq)
+            // If the union is not one range, take the smallest one that holds all of the input's set.
+            if !res.unite(r) && res.contain_both(s.sets[s.set_at[fd.input(op, i)]].range, MAX_STEP) { break }
+        }
+        if !res.unite(x.range) { let _ = res.contain_both(x.range, MAX_STEP) }
+        if !x.range.empty && !res.empty {
+            s.sets[at].left_stable = x.range.left == res.left
+            s.sets[at].right_stable = x.range.right == res.right
+        }
+    } else {
+        if x.params < 1 || x.params > 3 { return false }
+        let a = s.sets[s.set_at[fd.input(op, 0)]]
+        let left = a.left_stable
+        let right = a.right_stable
+        let size = fd.vars[a.vn].size
+        let out = fd.vars[x.vn].size
+        let r = s.reaching(fd, at, 0, mut eq)
+        let known = true
+        if x.params == 1 { known = res.push1(x.code, r, size, out) }
+        else {
+            let b = s.sets[s.set_at[fd.input(op, 1)]]
+            left = left && b.left_stable
+            right = right && b.right_stable
+            let q = s.reaching(fd, at, 1, mut eq)
+            if x.params == 2 { known = res.push2(x.code, r, q, size, out, MAX_STEP) }
+            else { known = res.push3(x.code, r, q, s.sets[s.set_at[fd.input(op, 2)]].range, size, out, MAX_STEP) }
+        }
+        if !known { s.set_full(fd, at); return true }
+        s.sets[at].left_stable = left
+        s.sets[at].right_stable = right
+    }
+    if res.same(x.range) { return false }
+    if x.part == ir.NONE { s.sets[at].range = res } else { if !s.widen(at, res, w) { s.set_full(fd, at) } }
+    true
+}
+/// `computeTypeCode`: whether the result is plain or an offset, or `None` if inputs of both kinds are mixed in a way that
+/// makes neither.
+priv fn Solver.kind_of(s: Solver, fd: ir.Fd, x: ValueSet, op: u32) -> Option<i32> {
+    let n: u32 = 0
+    let last: i32 = 0
+    for i in 0..x.params.to_u64() {
+        let k = s.sets[s.set_at[fd.input(op, i)]].kind
+        if k != 0 { n += 1; last = k }
+    }
+    if n == 0 { return .Some(0) }
+    let c = x.code
+    if c == ir.opc.PTRSUB || c == ir.opc.PTRADD || c == ir.opc.INT_ADD || c == ir.opc.INT_SUB { return if n == 1 { .Some(last) } else { .None } }
+    if c == ir.opc.CAST || c == ir.opc.COPY || c == ir.opc.INDIRECT || c == ir.opc.MULTIEQUAL { .Some(last) } else { .None }
+}
+/// `getLandMark`: any equation of the right kind, whatever it is for.
+priv fn Solver.landmark(s: Solver, x: ValueSet) -> Option<num.CircleRange> {
+    let e = x.equations
+    while e != ir.NONE {
+        if s.equations[e].kind == x.kind { return .Some(s.equations[e].range) }
+        e = s.equations[e].next
+    }
+    .None
+}
+/// `doWidening`: store the new range of a loop's head, maybe a larger one. False if it should hold everything.
+priv fn Solver.widen(mut s: Solver, at: u32, now: num.CircleRange, w: Widener) -> bool {
+    let x = s.sets[at]
+    let .Full(wide, full) = w else { s.sets[at].range = now; return true }
+    if x.count != wide {
+        if x.count > wide && x.count >= full { return false }
+        s.sets[at].range = now
+        return true
+    }
+    let .Some(mark) = s.landmark(x) else { return false }
+    let left = x.range.left == now.left
+    let r = now
+    if !mark.covers(r) {
+        let _ = mark.invert()
+        if !mark.covers(r) { return false }
+    }
+    r.widen(mark, left)
+    s.sets[at].range = r
+    true
+}

@@ -1,0 +1,138 @@
+namespace heritage
+
+// The small actions around heritage: `constbase`, `normalizesetup`, `segmentize`, `spacebase`, and what `start` does for
+// heritage. Ported from coreaction.cc and funcdata.cc.
+
+/// `ActionConstbase`: registers the processor specification gives a value at the start of the function.
+pub fn constbase(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    if fd.blocks[fd.flow].parts.len() == 0 { return 0 }
+    let bb = block_at(fd, 0)
+    // `getInjectUponEntry`
+    if fd.proto.model != ir.NONE && env.arch.models[fd.proto.model].upon_entry >= 0 {
+        fd.live_inject(env, env.arch.models[fd.proto.model].upon_entry, fd.get_start(bb), bb, fd.begin_op(bb))?
+    }
+    let tracked = env.arch.tracked.at(fd.addr.to_proto())
+    for i in 0..tracked.len() {
+        let t = tracked[i]
+        let op = fd.new_op(1, fd.get_start(bb))
+        let _ = fd.new_varnode_out(t.at.size, ir.addr_of(t.at.addr()), op)?
+        let vn = fd.new_constant(t.at.size, t.val)
+        fd.op_set_opcode(op, ir.opc.COPY)
+        fd.op_set_input(op, vn, 0)?
+        fd.op_insert_begin(op, bb)
+    }
+    0
+}
+
+/// `ActionNormalizeSetup`: forget what is known about the prototype.
+pub fn normalize_setup(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    // `clearInput`: parameters that are symbols of the function's scope go with them.
+    let s = fd.syms.local_scope()
+    if fd.store.kind is .Symbols && s != ir.NONE { fd.syms.clear_category(fd.base, s, symbols.cat.PARAMETER) }
+    fd.proto.clear_inputs()
+    fd.proto.flags &= ~proto.MODEL_LOCK
+    fd.proto.lock_output(false)
+    fd.note_symbols()
+    0
+}
+
+/// Whether a user operation puts a segment and an offset together.
+@inline
+priv fn is_segment(env: ir.Env, i: u64) -> bool { i < env.arch.userops.len() && env.arch.userops[i].kind is .Segment }
+/// `ActionSegmentize`: turn the user operations that make a segmented pointer into SEGMENTOPs, once. `done` is `localcount`.
+pub fn segmentize(mut fd: ir.Fd, env: ir.Env, mut done: i32) -> i32 fails { ir.Lowlevel } {
+    // Only the first run can do anything, and that comes after the first pass of heritage.
+    if done > 0 || fd.heritage.pass > 1 || env.arch.segments.len() == 0 { return 0 }
+    let i: u64 = 0
+    while i < env.arch.userops.len() && !is_segment(env, i) { i += 1 }
+    if i == env.arch.userops.len() { return 0 }
+    done = 1
+    let count: i32 = 0
+    // The original has them in a list by space, with one for each.
+    for s in 0..fd.spaces.len().to_u32() {
+        for i in 0..env.arch.userops.len() {
+            if !is_segment(env, i) || env.arch.userops[i].space != s { continue }
+            let u = env.arch.userops[i]
+            let next = fd.begin_op_code(ir.opc.CALLOTHER)
+            while next != ir.NONE {
+                let op = next
+                next = fd.next_op_code(op)
+                if fd.ops[op].is_dead() || !fd.vars[fd.input(op, 0)].equals(fd, i) { continue }
+                // `SegmentOp::unify`
+                if fd.num_input(op) != 3 { fail ir.Lowlevel { why: "Segment op in wrong form at ${fd.show_addr(fd.op_addr(op))}" } }
+                let base = ir.NONE
+                let inner = fd.input(op, 1)
+                if u.base_size != 0 {
+                    base = fd.input(op, 1)
+                    inner = fd.input(op, 2)
+                    if fd.vars[base].is_constant() { base = fd.new_constant(u.base_size.to_u32(), fd.vars[base].off(fd)) }
+                }
+                if fd.vars[inner].is_constant() { inner = fd.new_constant(u.inner_size.to_u32(), fd.vars[inner].off(fd)) }
+                if u.base_size == 0 { base = fd.new_constant(4, 0) }
+                fd.op_set_opcode(op, ir.opc.SEGMENTOP)
+                let space = fd.new_varnode_space(s)
+                fd.op_set_input(op, space, 0)?
+                fd.op_set_input(op, base, 1)?
+                fd.op_set_input(op, inner, 2)?
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// `ActionSpacebase`: mark the registers that point into another space, above all the stack pointer, and give the input one
+/// What `spacebase` does for a varnode in the place of a base register.
+priv fn mark_base(mut fd: ir.Fd, vn: u32, ty: u32) fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_free() { return }
+    if v.is_spacebase() { if v.def != ir.NONE && fd.ops[v.def].code == ir.opc.INT_ADD { fd.split_uses(vn)? }; return }
+    fd.set_flags(vn, ir.vf.SPACEBASE)
+    if v.is_input() { let _ = fd.update_type_lock(vn, ty, true, true) }
+}
+/// its type. A sum that was marked before and still has several readers gets a copy for each.
+pub fn spacebase(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    let mine = fd.syms.local_scope()
+    let scope = if mine == ir.NONE { 0 } else { fd.syms.scope(fd.base, mine).id }
+    let found = fd.lend()
+    for s in 0..fd.spaces.len() {
+        for i in 0..fd.spaces[s].bases.len() {
+            let p = fd.spaces[s].bases[i]
+            let whole = fd.types.spacebase(s.to_u32(), scope)
+            let ty = fd.types.pointer(p.size.to_i32(), whole, fd.spaces[s].word_size)
+            let at = ir.Addr { space: p.space, offset: p.offset }
+            if fd.list_place(p.size, at, mut found) {
+                let k: u64 = 0
+                while k < found.len() {
+                    let made = fd.num_vars()
+                    let vn = found[k]
+                    k += 1
+                    mark_base(mut fd, vn, ty)?
+                    // The original has gone on to the next one already. So it meets copies made here only if they come after that.
+                    for x in made..fd.num_vars() { if fd.vars[x].size == p.size && fd.vars[x].at(fd) == at { fd.add_in_place(mut found, k, x) } }
+                }
+                continue
+            }
+            let it = fd.begin_loc_size(p.size, at)
+            // Copies made here are met as well, as in the original: they come before the end of the range.
+            while it != ir.NONE && fd.vars[it].size == p.size && fd.vars[it].is_at(fd, at) {
+                let vn = it
+                it = fd.next_loc(it)
+                mark_base(mut fd, vn, ty)?
+            }
+        }
+    }
+    fd.give_back(move found)
+    0
+}
+
+/// `buildInfoList` and `applyDeadCodeDelay`: what `start` does for heritage once the flow is known.
+pub fn start_heritage(mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if fd.heritage.info.len() == 0 {
+        for s in fd.spaces {
+            let on = (s.flags & ir.sf.HERITAGED) != 0
+            fd.heritage.info.push(ir.SpaceInfo { on, delay: s.delay, dead_delay: s.dead_delay, placeholders: on && s.kind == ir.sk.SPACEBASE })
+        }
+    }
+    for i in 0..fd.overrides.delays.len() { let d = fd.overrides.delays[i]; if d >= 0 { fd.set_dead_code_delay(i.to_u32(), d)? } }
+}

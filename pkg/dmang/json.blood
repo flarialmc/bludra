@@ -1,0 +1,492 @@
+namespace dmang
+
+// Structured output: a name's path, and everything about it as JSON.
+
+const TAGS: [str; 6] = ["class ", "struct ", "union ", "coclass ", "cointerface ", "enum "]
+
+/// Remove type tags and pointer keywords from a printed name, as Ghidra does for its symbol tree.
+/// It does this to text, so it can touch more than types; one entry of its table is also wrong.
+priv fn strip_tags(t: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let cut: u64 = 0
+        if c == '<' || c == '(' || c == '`' || c == ',' {
+            for k in 0..TAGS.len() {
+                if t[i + 1..].starts_with(TAGS[k]) {
+                    // "`class " becomes a comma in the original.
+                    out.push_byte(if c == '`' && k == 0 { ',' } else { c })
+                    cut = TAGS[k].len() + 1
+                    break
+                }
+            }
+        } else if c == ' ' {
+            if t[i..].starts_with(" __ptr64") { cut = 8 } else if t[i..].starts_with(" __restrict") { cut = 11 }
+        } else if c == '_' && t[i..].starts_with("__unaligned ") { cut = 12 }
+        if cut == 0 { out.push_byte(c); cut = 1 }
+        i += cut
+    }
+}
+
+/// Collects a path's parts, outermost first, one after another in `text`.
+struct Parts { text: std.bytes.Bytes, ends: Vec<u64> }
+
+priv fn Pen.path_of(mut p: Pen, s: Symbol, name: u32, object: u32, scope: List, simple: bool, mut parts: Parts) fails { Fault } {
+    if p.depth == 0 { fail .TooDeep }
+    p.depth -= 1
+    let i = scope.count
+    while i > 0 {
+        i -= 1
+        let n = s.items[scope.first + i]
+        let t = p.open()
+        match s.names[n] {
+            .Nested { object: inner, .. } if simple => { p.object_path(s, inner, simple, mut parts)?; p.close(move t); continue }
+            .Anonymous(_) => {
+                let was = p.style
+                p.style.anonymous_ids = true
+                p.put_name(s, n, mut t)?
+                p.style = was
+                parts.text.push_bytes(t.view())
+            }
+            _ => { p.put_name(s, n, mut t)?; strip_tags(cut(t.view()), mut parts.text) }
+        }
+        parts.ends.push(parts.text.len())
+        p.close(move t)
+    }
+    let t = p.open()
+    if object == NONE { p.put_name(s, name, mut t)? } else if s.objects[object].hash.len != 0 { p.put_object(s, object, mut t)? } else { p.put_object_name(s, s.objects[object], mut t)? }
+    strip_tags(cut(t.view()), mut parts.text)
+    parts.ends.push(parts.text.len())
+    p.close(move t)
+    p.depth += 1
+}
+
+priv fn cut(t: [u8]) -> [u8] { t[0..std.bytes.find_byte(t, 0, t.len(), 0)] }
+
+priv fn Pen.object_path(mut p: Pen, s: Symbol, object: u32, simple: bool, mut parts: Parts) fails { Fault } {
+    let o = object
+    if s.objects[o].embedded && s.names[s.objects[o].path.name] is .Embedded(inner) { o = inner }
+    p.path_of(s, NONE, o, s.objects[o].path.scope, simple, mut parts)?
+}
+
+/// The name as Ghidra files it: namespaces outermost first, then the name itself. Empty if the name
+/// has none, as for `int`. `simple` replaces a function used as a scope with that function's own path.
+pub fn Symbol.path(mut s: Symbol, simple: bool, style: Style) -> Vec<str> fails { Fault } {
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.refill(s.options)
+    pen.style = style
+    let parts = Parts { text: std.bytes.Bytes.new(), ends: [] }
+    let r = try pen.root_path(s, simple, mut parts)
+    s.pen = move pen
+    if r is .Err(e) { fail e }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for k in 0..parts.ends.len() {
+        out.push(parts.text.to_str_range(from, parts.ends[k]) catch { std.Malformed { .. } => fail .NotUtf8 })
+        from = parts.ends[k]
+        // Ghidra takes an outermost part with this name to be its own root.
+        if out.len() == 1 && k + 1 < parts.ends.len() && is_global(out[0]) { out.clear() }
+    }
+    move out
+}
+
+priv fn is_global(t: [u8]) -> bool {
+    if t.len() != 6 { return false }
+    for i in 0u64..6 { if t[i] | 32 != b"global"[i] { return false } }
+    true
+}
+
+priv fn Pen.root_path(mut p: Pen, s: Symbol, simple: bool, mut parts: Parts) fails { Fault } {
+    match s.root {
+        .Object(o) | .CodeView(o) => p.object_path(s, o, simple, mut parts)?,
+        .Type(type) => {
+            let t = type
+            while s.types[t] is .Wrap(mod) { t = s.mods[mod].to }
+            if s.types[t] is .Named { path, .. } { p.path_of(s, path.name, NONE, path.scope, simple, mut parts)? }
+        }
+        _ => {}
+    }
+}
+
+// JSON.
+
+/// Writes objects without white space. `flat` keeps to what the original's classes can tell, so that
+/// the two can be compared: back references become their text, and template values are text only.
+struct Json { out: std.bytes.Bytes, flat: bool, comma: bool }
+
+priv fn Json.key(mut j: Json, k: str) {
+    if j.comma { j.out.push_byte(',') }
+    j.comma = true
+    j.out.push_byte('"')
+    j.out.push_str(k)
+    j.out.push_str("\":")
+}
+
+/// Before each entry of a list.
+priv fn Json.next(mut j: Json) { if j.comma { j.out.push_byte(',') }; j.comma = true }
+
+priv fn Json.open(mut j: Json, c: u8) { j.out.push_byte(c); j.comma = false }
+
+priv fn Json.shut(mut j: Json, c: u8) { j.out.push_byte(c); j.comma = true }
+
+priv fn Json.string(mut j: Json, t: [u8]) {
+    j.out.push_byte('"')
+    for c in t {
+        if c == '"' || c == '\\' { j.out.push_byte('\\'); j.out.push_byte(c) } else if c < 32 { j.out.push_str("\\u00"); j.out.push_hex(c.to_u64(), 2, .Lower) } else { j.out.push_byte(c) }
+    }
+    j.out.push_byte('"')
+}
+
+priv fn Json.pair(mut j: Json, k: str, t: [u8]) { j.key(k); j.string(t) }
+
+priv fn Json.flag(mut j: Json, k: str, on: bool) { if on { j.key(k); j.out.push_str("true") } }
+
+/// Every step costs work, so repeated back references cannot make the output grow without limit.
+priv fn Pen.step(mut p: Pen, j: Json) fails { Fault } {
+    if p.depth == 0 { fail .TooDeep }
+    if p.work < 64 || j.out.len() > p.max_output * 4 { fail .TooLarge }
+    p.work -= 64
+}
+
+/// Which part of a name to print into a field.
+@derive(Copy)
+enum What { Name { name: u32 }, ObjectName { object: u32 }, Object { object: u32 }, Type { type: u32 }, Base { base: u32 }, Value { value: u32 } }
+
+/// Print one part under the default style and write it as a string.
+priv fn Pen.json_text(mut p: Pen, s: Symbol, w: What, mut j: Json) fails { Fault } {
+    let t = p.open()
+    match w {
+        .Name(name) => p.put_name(s, name, mut t)?,
+        .ObjectName(object) => p.put_object_name(s, s.objects[object], mut t)?,
+        .Object(object) => p.put_object(s, object, mut t)?,
+        .Type(type) => p.put_type(s, type, true, mut t)?,
+        .Base(base) => p.put_base_name(s, s.bases[base], mut t)?,
+        .Value(value) => p.put_value(s, s.values[value], mut t)?,
+    }
+    // The original keeps these two uncut.
+    j.string(if w is .Value(_) | .Base(_) { t.view() } else { cut(t.view()) })
+    p.close(move t)
+}
+
+priv fn Pen.json_nums(mut p: Pen, s: Symbol, nums: List, mut j: Json) fails { Fault } {
+    let t = p.open()
+    p.app_nums(s, nums, mut t)?
+    j.out.push_byte('[')
+    j.out.push_bytes(t.view())
+    j.out.push_byte(']')
+    p.close(move t)
+}
+
+priv fn Pen.json_name(mut p: Pen, s: Symbol, n: u32, mut j: Json) fails { Fault } {
+    p.step(j)?
+    match s.names[n] {
+        .Plain(text) => j.string(s.slice(text)),
+        .Ref(to) => {
+            match s.names[to] {
+                .Plain(text) | .Anonymous(text) => { j.string(s.slice(text)); return }
+                .Guard { text, .. } => { j.string(s.slice(text)); return }
+                _ => {}
+            }
+            if j.flat { p.json_text(s, .Name(n), mut j)?; return }
+            p.depth -= 1
+            p.json_name(s, to, mut j)?
+            p.depth += 1
+        }
+        .Guard { .. } => { j.open('{'); j.key("guard"); p.json_text(s, .Name(n), mut j)?; j.shut('}') }
+        .Template { base, args } => {
+            p.depth -= 1
+            j.open('{')
+            j.key("template")
+            p.json_name(s, base, mut j)?
+            j.comma = true
+            j.key("args")
+            p.json_types(s, args, mut j)?
+            j.shut('}')
+            p.depth += 1
+        }
+        .Special { group, code, sub, named, of } => {
+            j.open('{')
+            j.key("special")
+            p.json_text(s, .Name(n), mut j)?
+            if !j.flat {
+                j.key("code")
+                let c = std.bytes.Bytes.new()
+                for i in 0..group { let _ = i; c.push_byte('_') }
+                if code != 0 { c.push_byte(code) }
+                if sub != 0 { c.push_byte(sub) }
+                j.string(c)
+                p.depth -= 1
+                if of != NONE {
+                    if (group == 0 && code == 'B') || (group == 1 && sub == '0') { j.key("type"); p.json_type(s, of, mut j)? }
+                    if group == 1 && sub == '1' { j.key("numbers"); p.json_nums(s, List { first: of, count: 4 }, mut j)? }
+                    if group == 1 && code == 'P' || named || (group == 2 && code == 'K') { j.key("name"); p.json_name(s, of, mut j)? }
+                    if group == 2 && !named && (code == 'E' || code == 'F') { j.key("object"); p.json_object(s, of, mut j)? }
+                    if group == 1 && code == 'C' {
+                        let l = s.literals[of]
+                        j.key("length")
+                        j.out.push_u64(l.length.to_u64())
+                        j.flag("wide", l.kind == '1')
+                        j.flag("bad_crc", !l.crc_ok)
+                    }
+                }
+                p.depth += 1
+            }
+            j.shut('}')
+        }
+        .Embedded(object) => { j.open('{'); j.key("object"); p.json_object(s, object, mut j)?; j.shut('}') }
+        .Anonymous(text) => { j.open('{'); j.pair("anonymous", s.slice(text)); j.shut('}') }
+        .Interface(name) => { p.depth -= 1; j.open('{'); j.key("interface"); p.json_name(s, name, mut j)?; j.shut('}'); p.depth += 1 }
+        .Nested { object, text } => {
+            j.open('{')
+            j.key("nested")
+            p.json_object(s, object, mut j)?
+            j.pair("mangled", s.slice(text))
+            j.shut('}')
+        }
+        .Block(num) => {
+            j.open('{')
+            j.key("block")
+            p.json_nums(s, List { first: num, count: 1 }, mut j)?
+            j.shut('}')
+        }
+        .Group(scope) => { j.open('{'); j.key("group"); p.json_scope(s, scope, mut j)?; j.shut('}') }
+    }
+    j.comma = true
+}
+
+/// Scopes, outermost first.
+priv fn Pen.json_scope(mut p: Pen, s: Symbol, scope: List, mut j: Json) fails { Fault } {
+    p.step(j)?
+    p.depth -= 1
+    j.open('[')
+    let i = scope.count
+    while i > 0 { i -= 1; j.next(); p.json_name(s, s.items[scope.first + i], mut j)? }
+    j.shut(']')
+    p.depth += 1
+}
+
+priv fn Pen.json_path(mut p: Pen, s: Symbol, path: Path, mut j: Json) fails { Fault } {
+    j.key("name")
+    p.json_name(s, path.name, mut j)?
+    j.comma = true
+    if path.scope.count > 0 { j.key("scope"); p.json_scope(s, path.scope, mut j)? }
+}
+
+priv fn Pen.json_types(mut p: Pen, s: Symbol, args: List, mut j: Json) fails { Fault } {
+    j.open('[')
+    for i in 0..args.count { j.next(); p.json_type(s, s.items[args.first + i], mut j)? }
+    j.shut(']')
+}
+
+priv fn Pen.json_type(mut p: Pen, s: Symbol, index: u32, mut j: Json) fails { Fault } {
+    p.step(j)?
+    p.depth -= 1
+    if s.type_at(index) is .Function(func) { p.json_func(s, func, mut j)?; p.depth += 1; return }
+    j.open('{')
+    match s.type_at(index) {
+        .Basic { kind, sign } => {
+            j.pair("type", basic_name(kind))
+            if !(sign is .Plain) { j.pair("sign", if sign is .Signed { "signed" } else { "unsigned" }) }
+        }
+        .Named { tag, base, path } => {
+            j.pair("type", if tag is .Enum { "enum" } else { tag_name(tag, 0) })
+            p.json_path(s, path, mut j)?
+            if tag is .Enum { j.pair("holds", enum_base_name(base)) }
+        }
+        .Custom { path, bare } => { j.pair("type", if bare { "bare" } else { "custom" }); p.json_path(s, path, mut j)? }
+        .Array { bounds, of } => {
+            j.pair("type", "array")
+            j.key("bounds")
+            p.json_nums(s, bounds, mut j)?
+            j.key("of")
+            p.json_type(s, of, mut j)?
+        }
+        .W64(of) => { j.pair("type", "__w64"); j.key("of"); p.json_type(s, of, mut j)? }
+        .Param(_) => { j.pair("type", "value"); j.key("text"); p.json_text(s, .Type(index), mut j)? }
+        .Value(value) => {
+            j.pair("type", "value")
+            j.key("text")
+            p.json_text(s, .Value(value), mut j)?
+            if !j.flat {
+                let v = s.values[value]
+                j.key("code")
+                j.string([v.code])
+                if v.object != NONE { j.key("object"); p.json_object(s, v.object, mut j)? }
+                if v.nums.count > 0 { j.key("numbers"); p.json_nums(s, v.nums, mut j)? }
+                if v.type != NONE { j.key("of"); p.json_type(s, v.type, mut j)? }
+            }
+        }
+        .Wrap(mod) => {
+            let m = s.mods[mod]
+            j.pair("type", match m.kind {
+                .Question => "plain",
+                .Pointer => "pointer",
+                .Reference => "reference",
+                .Rvalue => "rvalue reference",
+                .Array => "unbounded array",
+                .Function => "function type",
+                .Direct => "direct",
+                .Data => "data",
+            })
+            j.flag("const", m.is_const)
+            j.flag("volatile", m.is_volatile)
+            j.key("refers")
+            p.json_cv(s, m.cv, mut j)?
+            j.key("to")
+            p.json_type(s, m.to, mut j)?
+        }
+        .External(object) => { j.pair("type", "external"); j.key("text"); p.json_text(s, .Object(object), mut j)? }
+        _ => {}
+    }
+    j.shut('}')
+    p.depth += 1
+}
+
+priv fn Pen.json_cv(mut p: Pen, s: Symbol, index: u32, mut j: Json) fails { Fault } {
+    p.step(j)?
+    p.depth -= 1
+    let c = s.cvs[index]
+    j.open('{')
+    j.flag("const", c.is_const)
+    j.flag("volatile", c.is_volatile)
+    j.flag("ptr64", c.ptr64)
+    j.flag("unaligned", c.unaligned)
+    j.flag("restrict", c.restrict)
+    j.flag("lvalue", c.lvalue)
+    j.flag("rvalue", c.rvalue)
+    j.flag("function", c.function)
+    j.flag("data", c.data)
+    j.flag("gc", c.gc)
+    j.flag("pin", c.pin)
+    j.flag("property", c.property)
+    if c.cli_array { j.key("rank"); j.out.push_i64(c.rank.to_i64()) }
+    if c.member { j.key("class"); j.open('{'); p.json_path(s, c.class, mut j)?; j.shut('}') }
+    if c.this_cv != NONE { j.key("this"); p.json_cv(s, c.this_cv, mut j)? }
+    p.json_base(s, c.base, mut j)?
+    j.shut('}')
+    p.depth += 1
+}
+
+priv fn Pen.json_base(mut p: Pen, s: Symbol, base: u32, mut j: Json) fails { Fault } {
+    if base == NONE { return }
+    j.key("based")
+    if s.bases[base] is .Pointer { j.out.push_str("null") } else { p.json_text(s, .Base(base), mut j)? }
+}
+
+priv fn Pen.json_func(mut p: Pen, s: Symbol, index: u32, mut j: Json) fails { Fault } {
+    p.step(j)?
+    p.depth -= 1
+    let f = s.funcs[index]
+    j.open('{')
+    j.pair("convention", convention_name(f.convention))
+    j.flag("exported", (f.convention - 'A') % 2 == 1)
+    j.flag("conversion", f.conversion)
+    if f.this_cv != NONE { j.key("this"); p.json_cv(s, f.this_cv, mut j)? }
+    if f.has_return { j.key("returns"); p.json_type(s, f.returns, mut j)? }
+    if f.has_args { j.key("args"); p.json_types(s, f.args, mut j)? }
+    match f.throws {
+        .Nothing => { j.key("noexcept"); j.out.push_str("true") }
+        .Types(args) => { j.key("throws"); p.json_types(s, args, mut j)? }
+        _ => {}
+    }
+    p.json_base(s, f.base, mut j)?
+    j.shut('}')
+    p.depth += 1
+}
+
+priv fn Pen.json_object(mut p: Pen, s: Symbol, index: u32, mut j: Json) fails { Fault } {
+    p.step(j)?
+    p.depth -= 1
+    let o = s.objects[index]
+    j.open('{')
+    if o.hash.len != 0 { j.pair("hash", s.slice(o.hash)) } else {
+        p.json_path(s, o.path, mut j)?
+        if o.info != NONE { p.json_info(s, s.infos[o.info], mut j)? }
+    }
+    j.shut('}')
+    p.depth += 1
+}
+
+priv fn Pen.json_info(mut p: Pen, s: Symbol, i: Info, mut j: Json) fails { Fault } {
+    j.pair("kind", match i.kind {
+        .Data => "data",
+        .Guard => "guard",
+        .VfTable => "vftable",
+        .VbTable => "vbtable",
+        .TypeDescriptor => "rtti type descriptor",
+        .BaseDescriptor => "rtti base class descriptor",
+        .BaseArray => "rtti base class array",
+        .Hierarchy => "rtti class hierarchy",
+        .Locator => "rtti object locator",
+        .Bare => "bare",
+        .Function => "function",
+        .Method => "method",
+        .VCall => "vcall",
+        .Adjustor => "adjustor",
+        .Vtordisp => "vtordisp",
+        .VtordispEx => "vtordispex",
+    })
+    if !j.flat { j.key("code"); j.string([i.code]) }
+    match i.access { .Unstated => {}, .Private => j.pair("access", "private"), .Protected => j.pair("access", "protected"), .Public => j.pair("access", "public") }
+    match i.storage { .Unstated => {}, .Static => j.pair("storage", "static"), .Virtual => j.pair("storage", "virtual") }
+    j.flag("thunk", i.thunk)
+    j.flag("extern_c", i.extern_c)
+    j.flag("near", i.reach == 1)
+    j.flag("far", i.reach == 2)
+    if i.special != 0 { j.key("special"); j.string([i.special]) }
+    if i.nums.count > 0 { j.key("numbers"); p.json_nums(s, i.nums, mut j)? }
+    if i.kind is .VfTable | .VbTable | .Locator {
+        j.flag("closed", i.closed)
+        j.key("bases")
+        j.open('[')
+        for k in 0..i.bases.count { j.next(); if s.names[s.items[i.bases.first + k]] is .Group(scope) { p.json_scope(s, scope, mut j)? } }
+        j.shut(']')
+    }
+    if i.type != NONE { j.key("value"); p.json_type(s, i.type, mut j)? }
+    if i.cv != NONE { j.key("cv"); p.json_cv(s, i.cv, mut j)? }
+    if i.func != NONE { j.key("signature"); p.json_func(s, i.func, mut j)? }
+    if i.kind is .VCall && !j.flat { j.key("model"); j.string([i.model]) }
+}
+
+priv fn Pen.json_root(mut p: Pen, s: Symbol, mut j: Json) fails { Fault } {
+    match s.root {
+        .Nothing => fail .Bad,
+        .Type(type) => p.json_type(s, type, mut j)?,
+        .Object(object) => p.json_object(s, object, mut j)?,
+        .CodeView(object) => { j.open('{'); j.key("codeview"); p.json_object(s, object, mut j)?; j.shut('}') }
+        .Template(name) => p.json_name(s, name, mut j)?,
+        .C { text, convention, bytes } => {
+            j.open('{')
+            j.pair("c", s.slice(text))
+            if convention < 4 { j.pair("convention", match convention { 0 => "__cdecl", 1 => "__stdcall", 2 => "__fastcall", _ => "__vectorcall" }) }
+            j.key("bytes")
+            j.out.push_i64(bytes.to_i64())
+            j.shut('}')
+        }
+        .Reserved { kind, text, type, objects } => {
+            j.open('{')
+            j.pair("reserved", if kind is .Unknown { "" } else if kind is .Bracket { "Bracket" } else { reserved_name(kind) })
+            if !(kind is .TryBlocks | .UnwindTable | .Handler) { j.pair("text", s.slice(text)) }
+            if type != NONE { j.key("type"); p.json_type(s, type, mut j)? }
+            if objects.count > 0 {
+                j.key("objects")
+                j.open('[')
+                for i in 0..objects.count { j.next(); p.json_object(s, s.items[objects.first + i], mut j)? }
+                j.shut(']')
+            }
+            j.shut('}')
+        }
+    }
+}
+
+/// Append everything the name says as one line of JSON. `flat` leaves out what Ghidra's own classes
+/// cannot tell; use it only to compare with them. On failure `out` is as it was.
+pub fn Symbol.json(mut s: Symbol, flat: bool, mut out: std.bytes.Bytes) fails { Fault } {
+    let pen = std.mem.replace(mut s.pen, Pen.new())
+    pen.refill(s.options)
+    let j = Json { out: std.bytes.Bytes.new(), flat, comma: false }
+    let r = try pen.json_root(s, mut j)
+    s.pen = move pen
+    if r is .Err(e) { fail e }
+    out.push_bytes(j.out)
+}

@@ -1,0 +1,181 @@
+namespace structure
+
+// The last touches before printing. Ported from ActionFinalStructure in blockaction.cc, `finalizePrinting` in block.cc and
+// `Funcdata::moveRespectingCover`.
+
+/// Order everything for output, settle `for` loops and cases, and turn gotos into breaks. `ActionFinalStructure`.
+pub fn final_structure(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let graph = fd.structure
+    w.moved.clear()
+    w.settle(mut fd)
+    let closed = w.continues && fd.jumps.len() > 0 && close_switches(mut fd, graph, false)
+    fd.order_blocks(graph)
+    // Each of these does something only to some kinds of blocks.
+    let made = w.made(fd)? | if closed { SWITCHES } else { 0 }
+    if w.continues && w.joins && (made & (GOTOS | OTHERS)) != 0 { join_tests(mut fd, graph) }
+    if (made & (WHILES | SWITCHES)) != 0 { finalize(mut fd, graph, mut w)? }
+    if (made & (GOTOS | SWITCHES)) != 0 {
+        if w.continues { settle_gotos(mut fd, graph, Scope {}) } else { fd.scope_break(graph, -1, -1) }
+        fd.mark_unstructured(graph)
+        fd.settle_labels()
+    }
+    if (made & (WHILES | LOOPS)) != 0 { fd.mark_label_bump_up(graph, false) }
+    0
+}
+/// `finalizePrinting`: a block's parts, then itself.
+priv fn finalize(mut fd: ir.Fd, bl: u32, mut w: Work) fails { ir.Lowlevel } {
+    for i in 0..fd.blocks[bl].parts.len() { let p = fd.blocks[bl].parts[i]; finalize(mut fd, p, mut w)? }
+    let kind = fd.blocks[bl].kind
+    if kind is .WhileDo { finalize_for(mut fd, bl, mut w) }
+    if kind is .Switch { finalize_switch(mut fd, bl)? }
+}
+
+// ---- Loops
+
+/// The statement that gives a loop variable its value by one way in, moved to the end of its block, or `NONE`. `testTerminal`.
+priv fn terminal(mut fd: ir.Fd, bl: u32, slot: u64, mut w: Work) -> u32 {
+    let merge = fd.get_loop_def(bl)
+    let vn = fd.input(merge, slot)
+    if !fd.vars[vn].is_written() { return ir.NONE }
+    let last = fd.vars[vn].def
+    let op = last
+    if fd.ops[last].code == ir.opc.COPY && fd.ops[last].not_printed() {
+        vn = fd.input(last, 0)
+        if !fd.vars[vn].is_written() { return ir.NONE }
+        op = fd.vars[vn].def
+        if fd.ops[op].block != fd.blocks[fd.ops[merge].block].get_in(slot) { return ir.NONE }
+    }
+    if !fd.vars[vn].is_explicit() || fd.ops[op].not_printed() { return ir.NONE }
+    let end = fd.last_op(fd.ops[last].block)
+    if fd.ops[end].is_branch() { end = fd.previous_op(end) }
+    if move_respecting_cover(mut fd, last, end, mut w) { op } else { ir.NONE }
+}
+/// Whether the variable `merge` makes is an input of the statement at `op`. `testIterateForm`. The original goes depth first;
+/// only whether the variable is there counts, so any order does.
+priv fn reads_variable(fd: ir.Fd, merge: u32, op: u32, mut w: Work) -> bool {
+    let high = fd.high(fd.ops[merge].out)
+    w.list.clear()
+    w.list.push(op)
+    while w.list.try_pop() is .Some(at) {
+        for vn in fd.inputs_of(at) {
+            let v = fd.vars[vn]
+            if v.is_annotation() { continue }
+            if fd.high(vn) == high { return true }
+            if !v.is_explicit() && v.is_written() { w.list.push(v.def) }
+        }
+    }
+    false
+}
+priv fn finalize_for(mut fd: ir.Fd, bl: u32, mut w: Work) {
+    let step = fd.get_iterate_op(bl)
+    if step == ir.NONE { return }
+    let init = fd.get_initialize_op(bl)
+    let merge = fd.get_loop_def(bl)
+    let slot = fd.blocks[fd.ops[step].block].get_out_rev_index(0)
+    step = terminal(mut fd, bl, slot.to_u64(), mut w)
+    if step == ir.NONE || !reads_variable(fd, merge, step, mut w) { fd.set_for_loop(bl, init, ir.NONE); return }
+    if init == ir.NONE {
+        let head = fd.ops[merge].block
+        let _ = fd.find_initializer(bl, head, slot)
+        init = fd.get_initialize_op(bl)
+    }
+    if init != ir.NONE { init = terminal(mut fd, bl, (1 - slot).to_u64(), mut w) }
+    fd.set_for_loop(bl, init, step)
+    fd.op_mark_non_printing(step)
+    if init != ir.NONE { fd.op_mark_non_printing(init) }
+}
+/// Collect the HighVariables an expression reads, and tell whether a call or a LOAD is in it. `HighVariable::markExpression`.
+priv fn expression_highs(fd: ir.Fd, root: u32, mut highs: Vec<u32>, mut stack: Vec<u32>) -> bool {
+    highs.clear()
+    stack.clear()
+    highs.push(fd.high(root))
+    stack.push(root)
+    let special = false
+    while stack.try_pop() is .Some(vn) {
+        if !fd.vars[vn].is_written() { continue }
+        let op = fd.vars[vn].def
+        if fd.ops[op].is_call() || fd.ops[op].code == ir.opc.LOAD { special = true }
+        for x in fd.inputs_of(op) {
+            let v = fd.vars[x]
+            if v.is_annotation() { continue }
+            if v.is_explicit() { highs.push(fd.high(x)) } else { stack.push(x) }
+        }
+    }
+    special
+}
+/// Move an op past others up to `last` in its block, if nothing in its expression notices. True if it is there now.
+pub fn move_respecting_cover(mut fd: ir.Fd, op: u32, last: u32, mut w: Work) -> bool {
+    if op == last { return true }
+    if fd.ops[op].is_call() { return false }
+    let before = ir.NONE
+    if fd.ops[op].code == ir.opc.CAST {
+        let vn = fd.input(op, 0)
+        if !fd.vars[vn].is_explicit() {
+            // Part of an expression: the op it converts comes along.
+            before = fd.vars[vn].def
+            if !fd.vars[vn].is_written() || fd.ops[before].is_call() || fd.previous_op(op) != before { return false }
+        }
+    }
+    let root = fd.ops[op].out
+    let special = expression_highs(fd, root, mut w.list, mut w.list2)
+    let at = op
+    while at != last {
+        at = fd.next_op(at)
+        let code = fd.ops[at].code
+        if (code != ir.opc.COPY && code != ir.opc.CAST) || fd.input(at, 0) == root { return false }
+        let out = fd.ops[at].out
+        if w.list.contains(fd.high(out)) || (special && fd.vars[out].is_addr_tied()) { return false }
+    }
+    w.moved.push(fd.ops[op].block)
+    fd.op_uninsert(op)
+    fd.op_insert_after(op, last)
+    if before != ir.NONE {
+        fd.op_uninsert(before)
+        fd.op_insert_after(before, last)
+    }
+    true
+}
+
+// ---- Switches
+
+/// Label the cases and put them in order, each case that is fallen into after the one before it. `BlockSwitch::finalizePrinting`.
+priv fn finalize_switch(mut fd: ir.Fd, bl: u32) fails { ir.Lowlevel } {
+    if fd.blocks[bl].cases.len() == 0 { return }
+    let cases = fd.take_cases(bl)
+    let r = try sort_cases(fd, bl, mut cases)
+    fd.set_cases(bl, move cases)
+    r?
+}
+priv fn sort_cases(fd: ir.Fd, bl: u32, mut cases: Vec<ir.Case>) fails { ir.Lowlevel } {
+    let jump = fd.blocks[bl].extra[0].to_u64()
+    let from = fd.ops[fd.jumps[jump].op].block
+    for i in 0..cases.len() {
+        let j = cases[i].chain
+        while j != -1 && cases[j.to_u64()].depth == 0 { cases[j.to_u64()].depth = -1; j = cases[j.to_u64()].chain }
+    }
+    for i in 0..cases.len() {
+        let basic = cases[i].basic
+        let k = fd.blocks[basic].get_in_index(from)
+        if k == ir.NONE { fail ir.Lowlevel { why: "Requested block, not in jumptable" } }
+        let label = first_label(fd, jump, fd.blocks[basic].get_in_rev_index(k.to_u64()))
+        if label is .None { cases[i].label = 0 }
+        if label is .Some(value) && cases[i].depth == 0 {
+            cases[i].label = value
+            let depth: i32 = 1
+            let j = cases[i].chain
+            while j != -1 && cases[j.to_u64()].depth <= 0 {
+                cases[j.to_u64()].depth = depth
+                cases[j.to_u64()].label = value
+                depth += 1
+                j = cases[j.to_u64()].chain
+            }
+        }
+    }
+    // Stable, as in the original.
+    for i in 1..cases.len() {
+        let c = cases[i]
+        let k = i
+        while k > 0 && (c.label < cases[k - 1].label || (c.label == cases[k - 1].label && c.depth < cases[k - 1].depth)) { cases[k] = cases[k - 1]; k -= 1 }
+        cases[k] = c
+    }
+}

@@ -1,0 +1,186 @@
+namespace image
+
+// A program file as an Env sees it, without reading it: the kernel brings in the pages that somebody looks at.
+//
+// Blood has a file mapping, `std.ReadMap`, and images are read through it. It must be closed exactly once, so nothing that is copied
+// or kept in a list may hold one, and an Env is. Here the file is therefore laid over the inside of an ordinary `Vec<u8>` with
+// `mmap(MAP_FIXED | MAP_PRIVATE)`. That is what `read` does to a buffer, only later: afterwards the bytes are the file's, writing
+// to them changes nobody else's, and freeing the Vec gives the pages back. It is sound as long as
+//   - the pages replaced are all inside the Vec and none of them is beyond the end of the file, which `lay_over` sees to;
+//   - freeing the Vec gives its pages back to the system instead of keeping them for other data, which would then lie in the file.
+//     The C library does so for every block above 32 MB, so the Vec is always bigger than that; what is not used costs nothing;
+//   - nobody cuts off the file meanwhile, as with every mapping.
+// Where this is not possible the file is read.
+
+/// The one call that does it. A program's `main` hands it out: `provide { image.Pages } { ... }`.
+@target(os: "linux")
+pub extern service Pages {
+    /// `mmap` with its first two arguments taken from a slice, which gets the bytes of the file.
+    fn map_over(mut at: [u8], prot: i32, flags: i32, fd: i32, offset: i64) -> i64 = "mmap";
+}
+priv const READ_WRITE: i32 = 3
+priv const PRIVATE_FIXED: i32 = 0x12
+/// The largest page of any Linux this runs on.
+priv const PAGE: u64 = 0x1_0000
+
+/// More than any block that the C library would take from its heap.
+priv const OWN_BLOCK: u64 = 64 << 20
+
+/// Replace the pages inside `to`, from the first page boundary on, by `size` bytes of a file, and say where they start. The kernel
+/// refuses an address that is no page boundary, which is how the boundary is found; memory for big blocks starts 16 bytes after one.
+/// It replaces whole pages, so the last one may go past `size`, and is 0 there.
+priv fn lay_over(mut to: [u8], fd: i32, size: u64) -> Option<u64> needs { Pages } {
+    if std.os.target() is .Linux {
+        for k in 0..PAGE / 16 {
+            let at = if k == 0 { 4080u64 } else { (k - 1) * 16 }
+            if at + size + PAGE > to.len() { continue }
+            if Pages.map_over(mut to[at..at + size], READ_WRITE, PRIVATE_FIXED, fd, 0) != -1 { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// The bytes of a file: `len` of them from `at` in `data`. All of `data` behind them is 0, at least `spare` bytes of it.
+pub struct File { pub data: Vec<u8>, pub at: u64, pub len: u64 }
+
+pub fn File.open(path: str, spare: u64) -> File needs { std.sys.Fs, Pages } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let len = std.sys.Fs.stat_fd(fd)?.len
+    if len > 0 && std.sys.Fs.native_fd(fd).is_some() {
+        let data: Vec<u8> = Vec.filled(std.num.max(len + spare + 3 * PAGE, OWN_BLOCK), 0)
+        if lay_over(mut data.view_of_mut(), fd.borrow().raw_fd(), len) is .Some(at) { return File { data: move data, at, len } }
+    }
+    let data = std.sys.Fs.read(path)?
+    let n = data.len()
+    for _ in 0..spare { data.push(0) }
+    File { data: move data, at: 0, len: n }
+}
+
+/// A 64-bit Windows program. Its bytes are in `Env.memory`.
+pub struct Program {
+    pub base: u64
+    /// Where the file's bytes start in `Env.memory.data`.
+    pub at: u64
+    pub len: u64
+    /// The exception table: where it is in `Env.memory.data`, and how many entries it has, in order of address.
+    pub table: u64 = 0
+    pub entries: u64 = 0
+    /// Address of each section in the program, bytes in the file, where in `Env.memory.data`.
+    sections: Vec<(u64, u64, u64)> = []
+}
+
+priv const NOT_WRITABLE: u32 = 0x8000_0000
+
+@inline
+priv fn word(d: [u8], at: u64) -> u32 { if at < d.len() && d.len() - at >= 4 { std.bytes.load_u32_le(d, at) } else { 0 } }
+
+/// Give an Env the bytes of a program and what its header says about them: which memory cannot change, and a global scope that owns
+/// what the compiler specification calls global. Replaces what the Env had before. Costs the same for a program of any size.
+pub fn Program.open(mut env: ir.Env, path: str) -> Program needs { std.sys.Fs, Pages } fails { ir.BadEnv } {
+    // Room for what is 0 in memory and not in the file: as much as the largest section lacks.
+    let f = File.open(path, 0) catch { std.sys.IoError { .. } => fail ir.BadEnv { why: "cannot read $path" } }
+    let d = f.data.view_of()[f.at..f.at + f.len]
+    let m = pe.Image.parse(d) catch { pe.Bad { why } => fail ir.BadEnv { why } }
+    let spare: u64 = 0
+    for s in m.sections { if s.vsize > s.raw_size { spare = std.num.max(spare, s.vsize - s.raw_size) } }
+    if spare > 0x4000_0000 { fail ir.BadEnv { why: "a section is too big" } }
+    // Everything below adds 32-bit numbers to it.
+    if m.base > 0xffff_fff0_0000_0000 { fail ir.BadEnv { why: "the program is at the end of memory" } }
+    if spare > 0 { f = File.open(path, spare) catch { std.sys.IoError { .. } => fail ir.BadEnv { why: "cannot read $path" } } }
+    let header = f.data.view_of()[f.at..f.at + f.len]
+    let nt = word(header, 60).to_u64()
+    let table = nt + 24 + (word(header, nt + 20) & 0xffff).to_u64()
+    let p = Program { base: m.base, at: f.at, len: f.len }
+    if m.functions > 0 { p.table = f.at + m.pdata; p.entries = m.functions }
+
+    let code = env.arch.machine.code
+    let t = symbols.Table.new(false)
+    let none = symbols.Table.new(false)
+    let _ = try t.add_scope(none, 0, "", ir.NONE, .Nobody)
+    let owned = symbols.Ranges.new()
+    for x in env.arch.global.list { owned.insert(x.space, x.first, x.last) }
+    t.set_ranges(none, 0, owned)
+
+    env.memory.zones.clear()
+    env.memory.padded = true
+    let order: Vec<u64> = [i for i in 0..m.sections.len()]
+    order.sort_by { a, b => m.sections[a].rva.cmp(m.sections[b].rva) }
+    let zeros = f.data.len() - spare
+    let end: u64 = 0
+    for i in order {
+        let s = m.sections[i]
+        // Sections of a sound program do not overlap. Of two that do, the first keeps its bytes.
+        if s.rva < end { continue }
+        let here = if s.raw >= f.len { 0 } else { std.num.min(s.raw_size, f.len - s.raw) }
+        let all = std.num.max(s.vsize, s.raw_size)
+        if here > 0 { env.memory.zones.push(ir.Zone { space: code, first: m.base + s.rva, len: here, at: f.at + s.raw }); p.sections.push((s.rva, here, f.at + s.raw)) }
+        if s.vsize > s.raw_size && here == s.raw_size { env.memory.zones.push(ir.Zone { space: code, first: m.base + s.rva + here, len: s.vsize - here, at: zeros }) }
+        end = s.rva + all
+        if s.vsize > 0 && word(header, table + 40 * i + 36) & NOT_WRITABLE == 0 { t.set_property(none, env.arch.machine, ir.vf.READONLY, proto.Range { space: code, first: m.base + s.rva, last: m.base + s.rva + s.vsize - 1 }, true) }
+    }
+    // Windows fills in the table of imported addresses when it loads the program.
+    let iat = nt + 24 + 112 + 8 * 12
+    let size = word(header, iat + 4).to_u64()
+    if word(header, nt + 24 + 108) > 12 && size > 0 {
+        let first = m.base + word(header, iat).to_u64()
+        t.set_property(none, env.arch.machine, ir.vf.READONLY, proto.Range { space: code, first, last: first + size - 1 }, false)
+    }
+    t.seal()
+    env.symbols = move t
+    env.memory.data = std.mem.take(mut f.data)
+    move p
+}
+
+/// Entry `i` of the exception table: first address, the one after the last, and where its unwind data is, all from `base`.
+@inline
+pub fn Program.entry(p: Program, env: ir.Env, i: u64) -> (u32, u32, u32) {
+    let d = env.memory.data.view_of()[p.table + 12 * i..p.table + 12 * i + 12]
+    (std.bytes.load_u32_le(d, 0), std.bytes.load_u32_le(d, 4), std.bytes.load_u32_le(d, 8))
+}
+priv fn Program.file_word(p: Program, env: ir.Env, rva: u32) -> u32 {
+    for (first, len, at) in p.sections { if rva.to_u64() >= first && rva.to_u64() - first < len { return word(env.memory.data.view_of()[at..at + len], rva.to_u64() - first) } }
+    0
+}
+/// The entry that covers an address, or `.None`. Nothing is read but the entries on the way to it.
+pub fn Program.entry_of(p: Program, env: ir.Env, address: u64) -> Option<u64> {
+    if address < p.base || address - p.base > 0xffff_ffff { return .None }
+    let rva = (address - p.base).to_u32()
+    // The table of a big program has thousands of pages, and each one looked at may have to come from the disk. Functions are spread
+    // evenly enough to guess where one is; every other step halves what is left, in case they are not.
+    let lo: u64 = 0
+    let hi = p.entries
+    let below: u64 = 0
+    let above: u64 = p.len
+    let step: u64 = 0
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if hi - lo > 256 && step & 1 == 0 && above > below && rva.to_u64() >= below {
+            let part = std.num.min(rva.to_u64() - below, above - below)
+            mid = lo + std.num.min(part * (hi - lo) / (above - below), hi - lo - 1)
+        }
+        let v = p.entry(env, mid).0
+        if v <= rva { lo = mid + 1; below = v.to_u64() } else { hi = mid; above = v.to_u64() }
+        step += 1
+    }
+    if lo == 0 || rva >= p.entry(env, lo - 1).1 { .None } else { .Some(lo - 1) }
+}
+/// Does the entry continue another function's code? Then this gives the start of what it continues.
+priv fn Program.continues(p: Program, env: ir.Env, unwind: u32) -> Option<u32> {
+    if unwind & 1 != 0 { return .Some(p.file_word(env, unwind & ~1u32)) }
+    let head = p.file_word(env, unwind)
+    if (head >> 3) & 4 == 0 { return .None }
+    let codes = (((head >> 16) & 255) + 1) & ~1u32
+    .Some(p.file_word(env, unwind.wrapping_add(4 + 2 * codes)))
+}
+/// The start of the function that the code at an address belongs to, or `.None` if the exception table does not have it.
+pub fn Program.function_of(p: Program, env: ir.Env, address: u64) -> Option<u64> {
+    let .Some(i) = p.entry_of(env, address) else { return .None }
+    let e = p.entry(env, i)
+    for _ in 0..32 {
+        let .Some(first) = p.continues(env, e.2) else { return .Some(p.base + e.0.to_u64()) }
+        let .Some(k) = p.entry_of(env, p.base + first.to_u64()) else { return .None }
+        e = p.entry(env, k)
+    }
+    .None
+}

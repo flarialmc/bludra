@@ -1,0 +1,599 @@
+namespace wide
+
+// Big registers that are used as a row of smaller values: split them all along their way. Ported from LaneDivide in subflow.cc
+// and ActionLaneDivide in coreaction.cc.
+
+/// A varnode still to be followed: its first PlanVar, and which lanes of the description it has.
+@derive(Copy)
+struct LaneWork { v: u32 = ir.NONE, count: i32 = 0, skip: i32 = 0 }
+
+@derive(Default)
+struct LaneFlow {
+    d: Lanes
+    work: Vec<LaneWork> = []
+    /// A SUBPIECE smaller than a lane may end the trace.
+    downcast: bool = false
+    /// `Better.whole_lanes`: two lanes may be read as one value.
+    pairs: bool = false
+    /// The ops that read two lanes as one value, with the lower lane.
+    joined: Vec<(u32, u32)> = []
+    /// `Better.wide_moves` or `whole_lanes`.
+    careful: bool = false
+    sets: Vec<u32> = []
+    /// Varnodes of the registers, in order, and for each register where they begin and end.
+    found: Vec<u32> = []
+    range: Vec<(u32, u32)> = []
+}
+
+/// `setReplacement`.
+priv fn LaneFlow.reach(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, vn: u32, count: i32, skip: i32) -> u32 {
+    let v = fd.v(vn)
+    if v.is_mark() { return p.get_split(mut fd, vn, s.d, count, skip) }
+    if v.is_constant() { return p.new_split(mut fd, vn, s.d, count, skip) }
+    // A temporary that nothing has set. The original makes free lanes of it, and fails if one is read twice.
+    if s.careful && v.is_input() && fd.space_kind(v.space) == ir.sk.INTERNAL { return ir.NONE }
+    if v.is_type_lock() {
+        let m = fd.now.types.at(fd.ty(vn)).meta
+        // Neither a plain type nor a structure.
+        if m > types.TYPE_ARRAY || m == types.TYPE_STRUCT || m == types.TYPE_UNION { return ir.NONE }
+    }
+    fd.set_mark(vn)
+    let i = p.new_split(mut fd, vn, s.d, count, skip)
+    if !v.is_free() { s.work.push(LaneWork { v: i, count, skip }) }
+    i
+}
+/// An op with one input in place of `op`.
+priv fn lane_op(mut p: Plan, code: u8, op: u32, from: u32, to: u32) {
+    let n = p.replace_op(1, code, op)
+    p.set_output(n, to)
+    p.set_input(n, from, 0)
+}
+/// A COPY of 0 into a lane.
+priv fn lane_zero(mut p: Plan, op: u32, to: u32, size: i32) {
+    let zero = p.new_constant(size, 0)
+    lane_op(mut p, ir.opc.COPY, op, zero, to)
+}
+/// One input of a PIECE, or that of an INT_ZEXT, as lanes of `to` on.
+priv fn LaneFlow.part(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, vn: u32, to: u32, count: i32, skip: i32) -> bool {
+    let from = if count == 1 { p.get_existing(mut fd, vn) } else { s.reach(mut p, mut fd, vn, count, skip) }
+    if from == ir.NONE { return false }
+    for i in 0..count { lane_op(mut p, ir.opc.COPY, op, from + i.to_u32(), to + i.to_u32()) }
+    true
+}
+/// `buildPiece`.
+priv fn LaneFlow.piece(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, out: u32, count: i32, skip: i32) -> bool {
+    let hi = fd.arg(op, 0)
+    let lo = fd.arg(op, 1)
+    let size = fd.v(lo).size.to_i32()
+    let .Some((high, high_at)) = s.d.restrict(skip, size, fd.v(hi).size.to_i32()) else { return false }
+    let .Some((low, low_at)) = s.d.restrict(skip, 0, size) else { return false }
+    s.part(mut p, mut fd, op, hi, out + (count - high).to_u32(), high, high_at) && s.part(mut p, mut fd, op, lo, out, low, low_at)
+}
+/// `buildMultiequal`.
+priv fn LaneFlow.multi(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, out: u32, count: i32, skip: i32) -> bool {
+    let n = fd.o(op).num_input()
+    s.sets.clear()
+    for i in 0..n {
+        let v = s.reach(mut p, mut fd, fd.arg(op, i), count, skip)
+        if v == ir.NONE { return false }
+        s.sets.push(v)
+    }
+    for i in 0..count.to_u32() {
+        let x = p.replace_op(n, ir.opc.MULTIEQUAL, op)
+        p.set_output(x, out + i)
+        for j in 0..n { p.set_input(x, s.sets[j] + i, j) }
+    }
+    true
+}
+/// The pointer to a lane `at` bytes further on.
+priv fn lane_pointer(mut p: Plan, access: u32, base: u32, size: i32, at: i32) -> u32 {
+    if at == 0 { return base }
+    let out = p.new_unique(size)
+    let add = p.new_op(2, ir.opc.INT_ADD, access)
+    p.set_output(add, out)
+    p.set_input(add, base, 0)
+    p.set_input(add, p.new_constant(size, at.to_u64()), 1)
+    out
+}
+/// `buildStore` and `buildLoad`: an access for each lane, in order of address. `values` are written, or read into.
+priv fn LaneFlow.access(s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, values: u32, count: i32, skip: i32, store: bool) -> bool {
+    let space = fd.v(fd.arg(op, 0))
+    let ptr = fd.arg(op, 1)
+    if fd.v(ptr).is_free() && !fd.v(ptr).is_constant() { return false }
+    let base = p.get_existing(mut fd, ptr)
+    let size = fd.v(ptr).size.to_i32()
+    let big = fd.is_big_endian(space.off(fd.plain()).to_u32())
+    let at: i32 = 0
+    for k in 0..count {
+        let i = if big { count - 1 - k } else { k }
+        let x = p.replace_op(if store { 3 } else { 2 }, if store { ir.opc.STORE } else { ir.opc.LOAD }, op)
+        let from = lane_pointer(mut p, x, base, size, at)
+        p.set_input(x, p.new_constant(space.size.to_i32(), space.off(fd.plain())), 0)
+        p.set_input(x, from, 1)
+        if store { p.set_input(x, values + i.to_u32(), 2) } else { p.set_output(x, values + i.to_u32()) }
+        at += s.d.bytes(skip + i)
+    }
+    true
+}
+/// `buildRightShift` and `buildLeftShift`, by whole lanes.
+priv fn LaneFlow.shift(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, out: u32, count: i32, skip: i32, to_left: bool) -> bool {
+    let c = fd.v(fd.arg(op, 1))
+    let bits = c.off(fd.plain()).to_i32()
+    if !c.is_constant() || bits & 7 != 0 { return false }
+    let start = s.d.boundary((bits / 8).wrapping_add(s.d.start(skip)))
+    if start < 0 { return false }
+    let by = start - skip
+    // A shift past the end of the value; the original then writes in front of its lanes.
+    if by > count || by < 0 { return false }
+    for i in 0..count - by { if s.d.bytes(start + i) != s.d.bytes(skip + i) { return false } }
+    let from = s.reach(mut p, mut fd, fd.arg(op, 0), count, skip)
+    if from == ir.NONE { return false }
+    // The sizes of the lanes with 0 are looked up without `skip` in the original.
+    if to_left { for i in 0..by { lane_zero(mut p, op, out + i.to_u32(), s.d.bytes(i)) } }
+    for i in 0..count - by { lane_op(mut p, ir.opc.COPY, op, from + (if to_left { i } else { i + by }).to_u32(), out + (if to_left { i + by } else { i }).to_u32()) }
+    if !to_left { for i in count - by..count { lane_zero(mut p, op, out + i.to_u32(), s.d.bytes(i)) } }
+    true
+}
+/// `buildZext`.
+priv fn LaneFlow.zext(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, op: u32, out: u32, count: i32, skip: i32) -> bool {
+    let vn = fd.arg(op, 0)
+    let n: i32 = 0
+    if !fd.v(vn).is_value(fd.plain(), 0) {
+        let .Some((lanes, at)) = s.d.restrict(skip, 0, fd.v(vn).size.to_i32()) else { return false }
+        n = lanes
+        if !s.part(mut p, mut fd, op, vn, out, n, at) { return false }
+    }
+    for i in n..count { lane_zero(mut p, op, out + i.to_u32(), s.d.bytes(skip + i)) }
+    true
+}
+
+/// `traceForward`.
+priv fn LaneFlow.forward(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, x: LaneWork) -> bool {
+    let vn = p.vars[x.v].vn
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.o(op)
+        if o.out != ir.NONE && fd.v(o.out).is_mark() { continue }
+        match o.code {
+            ir.opc.SUBPIECE => {
+                let from = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+                let size = fd.v(o.out).size.to_i32()
+                if s.d.restrict(x.skip, from, size) is .Some((lanes, at)) {
+                    // More than the value has: the original then reads behind its lanes.
+                    if at < x.skip || at - x.skip + lanes > x.count { return false }
+                    if lanes == 1 { p.set_input(p.change_op(1, ir.opc.COPY, op), x.v + (at - x.skip).to_u32(), 0) }
+                    else if lanes == 2 && s.pairs {
+                        // Who takes two lanes gets them put together: that is not a reason to leave all others with pieces of a whole.
+                        // At the end of the trace, because until then it can still come to the output, and split that.
+                        s.joined.push((op, x.v + (at - x.skip).to_u32()))
+                    }
+                    else { if s.reach(mut p, mut fd, o.out, lanes, at) == ir.NONE { return false } }
+                    continue
+                }
+                if s.pairs {
+                    // A part within a lane is cut out of the lane.
+                    let first = s.d.start(x.skip).wrapping_add(from)
+                    let lane = x.skip
+                    while lane < x.skip + x.count && first >= s.d.start(lane) + s.d.bytes(lane) { lane += 1 }
+                    if from < 0 || lane >= x.skip + x.count || first + size > s.d.start(lane) + s.d.bytes(lane) { return false }
+                    let n = p.change_op(2, ir.opc.SUBPIECE, op)
+                    p.set_input(n, x.v + (lane - x.skip).to_u32(), 0)
+                    p.set_input(n, p.new_constant(4, (first - s.d.start(lane)).to_u64()), 1)
+                    continue
+                }
+                if !s.downcast { return false }
+                // The start of a lane. The original forgets `skip` when it looks for the lane, and takes it off afterwards,
+                // which can lead in front of its lanes; what it then does is chance.
+                let lane = s.d.boundary(from)
+                if lane < 0 || lane >= s.d.count() || s.d.bytes(lane) <= size || lane < x.skip || lane - x.skip >= x.count { return false }
+                let n = p.change_op(2, ir.opc.SUBPIECE, op)
+                p.set_input(n, x.v + (lane - x.skip).to_u32(), 0)
+                p.set_input(n, p.new_constant(4, 0), 1)
+            }
+            ir.opc.PIECE => {
+                let from = if fd.arg(op, 0) == vn { fd.v(fd.arg(op, 1)).size.to_i32() } else { 0 }
+                let .Some((lanes, at)) = s.d.extend(x.skip, from, fd.v(o.out).size.to_i32()) else { return false }
+                if s.reach(mut p, mut fd, o.out, lanes, at) == ir.NONE { return false }
+            }
+            // The ops themselves are planned when the trace comes back to them.
+            ir.opc.COPY | ir.opc.INT_NEGATE | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR | ir.opc.MULTIEQUAL | ir.opc.INDIRECT => {
+                if s.reach(mut p, mut fd, o.out, x.count, x.skip) == ir.NONE { return false }
+            }
+            ir.opc.INT_RIGHT => {
+                if !fd.v(fd.arg(op, 1)).is_constant() || s.reach(mut p, mut fd, o.out, x.count, x.skip) == ir.NONE { return false }
+            }
+            ir.opc.STORE => {
+                if fd.arg(op, 2) != vn { return false }
+                let v = s.reach(mut p, mut fd, vn, x.count, x.skip)
+                if v == ir.NONE || !s.access(mut p, mut fd, op, v, x.count, x.skip, true) { return false }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+/// `traceBackward`.
+priv fn LaneFlow.backward(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, x: LaneWork) -> bool {
+    let op = fd.v(p.vars[x.v].vn).def
+    if op == ir.NONE { return true }
+    let c = fd.o(op).code
+    let n = x.count.to_u32()
+    match c {
+        ir.opc.INT_NEGATE | ir.opc.COPY => {
+            let from = s.reach(mut p, mut fd, fd.arg(op, 0), x.count, x.skip)
+            if from == ir.NONE { return false }
+            for i in 0..n { lane_op(mut p, c, op, from + i, x.v + i) }
+            true
+        }
+        ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR => {
+            let a = s.reach(mut p, mut fd, fd.arg(op, 0), x.count, x.skip)
+            if a == ir.NONE { return false }
+            let b = s.reach(mut p, mut fd, fd.arg(op, 1), x.count, x.skip)
+            if b == ir.NONE { return false }
+            for i in 0..n {
+                let y = p.replace_op(2, c, op)
+                p.set_output(y, x.v + i)
+                p.set_input(y, a + i, 0)
+                p.set_input(y, b + i, 1)
+            }
+            true
+        }
+        ir.opc.MULTIEQUAL => s.multi(mut p, mut fd, op, x.v, x.count, x.skip),
+        ir.opc.INDIRECT => {
+            let from = s.reach(mut p, mut fd, fd.arg(op, 0), x.count, x.skip)
+            if from == ir.NONE { return false }
+            for i in 0..n {
+                let y = p.replace_op(2, c, op)
+                p.set_output(y, x.v + i)
+                p.set_input(y, from + i, 0)
+                p.set_input(y, p.new_iop(fd, fd.arg(op, 1)), 1)
+                p.inherit_indirect(fd, y, op)
+            }
+            true
+        }
+        ir.opc.SUBPIECE => {
+            let whole = fd.arg(op, 0)
+            let .Some((lanes, at)) = s.d.extend(x.skip, fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32(), fd.v(whole).size.to_i32()) else { return false }
+            if at > x.skip || x.skip - at + x.count > lanes { return false }
+            let from = s.reach(mut p, mut fd, whole, lanes, at)
+            if from == ir.NONE { return false }
+            for i in 0..n { lane_op(mut p, ir.opc.COPY, op, from + (x.skip - at).to_u32() + i, x.v + i) }
+            true
+        }
+        ir.opc.PIECE => s.piece(mut p, mut fd, op, x.v, x.count, x.skip),
+        ir.opc.LOAD => s.access(mut p, mut fd, op, x.v, x.count, x.skip, false),
+        ir.opc.INT_RIGHT => s.shift(mut p, mut fd, op, x.v, x.count, x.skip, false),
+        ir.opc.INT_LEFT => s.shift(mut p, mut fd, op, x.v, x.count, x.skip, true),
+        ir.opc.INT_ZEXT => s.zext(mut p, mut fd, op, x.v, x.count, x.skip),
+        _ => false,
+    }
+}
+/// The constructor of LaneDivide and `doTrace`: whether `root` and all it touches can be split.
+priv fn LaneFlow.trace(mut s: LaneFlow, mut p: Plan, mut fd: ir.Traced, root: u32) -> bool {
+    p.start(false)
+    s.work.clear()
+    s.joined.clear()
+    let _ = s.reach(mut p, mut fd, root, s.d.count(), 0)
+    // For a free varnode the original leaves the mark.
+    if s.work.len() == 0 { return false }
+    let good = true
+    while good && s.work.len() > 0 {
+        let x = s.work[s.work.len() - 1]
+        s.work.truncate(s.work.len() - 1)
+        good = s.backward(mut p, mut fd, x) && s.forward(mut p, mut fd, x)
+    }
+    if good { for j in s.joined {
+        // Split as well: its lanes are planned already.
+        if fd.v(fd.o(j.0).out).is_mark() { continue }
+        let n = p.change_op(2, ir.opc.PIECE, j.0)
+        p.set_input(n, j.1 + 1, 0)
+        p.set_input(n, j.1, 1)
+    } }
+    p.clear_marks(mut fd)
+    good
+}
+
+/// `collectLaneSizes`: sizes of lanes that the ops at a varnode suggest, as bits.
+priv fn suggested(fd: ir.Traced, vn: u32, allowed: u32, whole: bool, quiet: bool) -> u32 {
+    if whole { return wanted(fd, vn, allowed, quiet) }
+    let sizes: u32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code == ir.opc.SUBPIECE { sizes |= size_bit(fd.v(fd.o(op).out).size) }
+    }
+    if fd.def_code(vn) == ir.opc.PIECE {
+        let op = fd.v(vn).def
+        let a = fd.v(fd.arg(op, 0)).size
+        let b = fd.v(fd.arg(op, 1)).size
+        sizes |= size_bit(if b < a { b } else { a })
+    }
+    sizes & allowed
+}
+/// The same for `Better.whole_lanes`, where nothing else splits a value later: also from parts that are no lane but begin and end where lanes
+/// do. Two constants side by side are not a reason to split.
+priv fn wanted(fd: ir.Traced, vn: u32, allowed: u32, quiet: bool) -> u32 {
+    let sizes: u32 = 0
+    // Lanes of 1 and 2 bytes, how many parts want them, and whether 8 bytes would do for all of them.
+    let small: u32 = 0
+    let few: u32 = 0
+    let within = true
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.SUBPIECE { continue }
+        let size = fd.v(fd.o(op).out).size
+        let from = fd.v(fd.arg(op, 1)).off(fd.plain()).to_u32()
+        let lane = common_lane(size | from)
+        if lane & 0b110 == 0 { sizes |= lane; continue }
+        // What stays when a byte is written: 15 bytes from the second on. That is no lane.
+        if size > 2 { continue }
+        small |= lane
+        few += 1
+        if (from & 7) + size > 8 { within = false }
+    }
+    // Who reads a flag at the start of a copied object is no reason to copy it byte by byte.
+    sizes |= if small == 0 || few > 2 { small } else if within { size_bit(8) } else { 0 }
+    if fd.def_code(vn) == ir.opc.PIECE {
+        let op = fd.v(vn).def
+        let a = fd.v(fd.arg(op, 0))
+        let b = fd.v(fd.arg(op, 1))
+        if !a.is_constant() || !b.is_constant() {
+            let lane = common_lane(a.size | b.size)
+            // Without INDIRECTs fewer versions of a place hang together, and no other one stands in the way of cutting this one.
+            if !(quiet && lane & 0b110 != 0 && (stays(fd, vn, fd.arg(op, 0)) || stays(fd, vn, fd.arg(op, 1)))) { sizes |= lane }
+        }
+    }
+    sizes & allowed
+}
+/// Whether `part` is what stays of an older version of the place of `vn`: some bytes of an object are written, and that is no reason to copy it byte by byte.
+priv fn stays(fd: ir.Traced, vn: u32, part: u32) -> bool {
+    if fd.def_code(part) != ir.opc.SUBPIECE { return false }
+    let old = fd.v(fd.arg(fd.v(part).def, 0))
+    old.size == fd.v(vn).size && old.is_same_place(fd.plain(), fd.v(vn))
+}
+/// The bit for the biggest lane, up to 8 bytes, of which all of these are multiples.
+@inline
+priv fn common_lane(sizes: u32) -> u32 { let n = sizes & 0u32.wrapping_sub(sizes); size_bit(if n > 8 || n == 0 { 8 } else { n }) }
+@inline
+priv fn size_bit(size: u32) -> u32 { 1u32 << (size & 31) }
+/// The same with `Better.whole_lanes`. It can run again, after places in memory have been cut, and later varnodes count too.
+priv fn divide_wanted(mut fd: ir.Traced, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.lane_flow.careful = true
+    if fd.now.laned.len() == 0 { return 0 }
+    w.lane_flow.gather(fd)
+    spread_constants(mut fd, mut w)?
+    let count = split_stored(mut fd, env, mut w)?
+    // A second time only what failed, if something else has been split since.
+    let last: i32 = -1
+    let round: i32 = 0
+    while round < 3 && count != last {
+        last = count
+        round += 1
+        let failed: u64 = 0
+        for i in 0..w.lane_flow.found.len() {
+            let vn = w.lane_flow.found[i]
+            let v = fd.now.vars[vn]
+            // It may have gone with another one.
+            if !v.is_live() || fd.no_descend(vn) && !is_kept_write(fd, env, vn) { continue }
+            let k = lane_register(fd, v)
+            if k == ir.NONE { continue }
+            let r = fd.now.laned[k]
+            if wanted(fd, vn, r.mask, env.options.better.quiet_calls) == 0 { continue }
+            if split_lanes(mut fd, env, mut w, vn, r.whole, r.mask, 0, true)? { count += 1; continue }
+            w.lane_flow.found[failed] = vn
+            failed += 1
+        }
+        w.lane_flow.found.truncate(failed)
+        if failed == 0 { break }
+    }
+    count
+}
+/// Whether a varnode is a write to the stack that nothing reads but a called function. Without `quiet_calls` an INDIRECT is its reader.
+priv fn is_kept_write(fd: ir.Traced, env: ir.Env, vn: u32) -> bool {
+    let v = fd.v(vn)
+    // unrecorded: what kind a space is does not depend on a value
+    env.options.better.quiet_calls && v.is_addr_force() && v.is_written() && !fd.o(v.def).is_marker() && fd.now.space_kind(v.space) == ir.sk.SPACEBASE
+}
+/// The varnodes of the registers that have lanes, in order of their numbers. Not by location: that order is only made when somebody asks for it, and
+/// right after the stack has come into the graph it is the dearest thing to ask for.
+priv fn LaneFlow.gather(mut s: LaneFlow, fd: ir.Traced) {
+    s.found.clear()
+    let least: u32 = ir.NONE
+    for r in fd.now.laned { least = std.num.min(least, r.place.size) }
+    let vars = fd.now.vars.view_of()
+    let space = fd.now.laned[0].place.space
+    let one = true
+    for r in fd.now.laned { if r.place.space != space { one = false } }
+    for i in 0..vars.len() {
+        if vars[i].size < least || one && vars[i].space != space { continue }
+        if lane_register(fd, vars[i]) != ir.NONE { s.found.push(i.to_u32()) }
+    }
+}
+/// Which of `laned`, which is sorted, a varnode belongs to, or `NONE`.
+priv fn lane_register(fd: ir.Traced, v: ir.Var) -> u32 {
+    let at = v.off(fd.plain())
+    let lo: u32 = 0
+    let hi = fd.now.laned.len().to_u32()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = fd.now.laned[mid].place
+        if p.space == v.space && p.offset == at && p.size == v.size { return mid }
+        if p.space < v.space || p.space == v.space && (p.offset < at || p.offset == at && p.size > v.size) { lo = mid + 1 } else { hi = mid }
+    }
+    ir.NONE
+}
+/// `processVarnode`: split one varnode with one of the likely sizes, the smallest that works.
+priv fn split_lanes(mut fd: ir.Traced, env: ir.Env, mut w: Work, vn: u32, whole: i32, allowed: u32, mode: i32, better: bool) -> bool fails { ir.Lowlevel } {
+    let sizes: u32 = 0
+    if mode < 2 { sizes = suggested(fd, vn, allowed, better, env.options.better.quiet_calls) } else {
+        let pointer = fd.now.types.sizes.pointer
+        let has4 = allowed & 0x10
+        let has8 = allowed & 0x100
+        sizes = if pointer == 4 && has4 != 0 { has4 } else { if has8 != 0 { has8 } else { has4 } }
+    }
+    w.lane_flow.downcast = mode > 0
+    w.lane_flow.pairs = better
+    while sizes != 0 {
+        let size = sizes.trailing_zeros().to_i32()
+        sizes &= sizes - 1
+        w.lane_flow.d.even(whole, size)
+        if w.lane_flow.trace(mut w.plan, mut fd, vn) {
+            w.plan.keep_effects = better || env.options.better.keeps_moves()
+            let r = try w.plan.apply(mut fd, env)
+            w.plan.keep_effects = false
+            r?
+            return true
+        }
+    }
+    false
+}
+/// The varnodes of register `k` that somebody reads.
+priv fn LaneFlow.collect(mut s: LaneFlow, mut fd: ir.Traced, k: u64) {
+    let r = fd.now.laned[k].place
+    let addr = ir.Addr { space: r.space, offset: r.offset }
+    let first = s.found.len().to_u32()
+    let vn = fd.begin_loc_size(r.size, addr)
+    while vn != ir.NONE && fd.now.vars[vn].is_at(fd.plain(), addr) && fd.now.vars[vn].size == r.size {
+        if !fd.no_descend(vn) { s.found.push(vn) }
+        vn = fd.next_loc(vn)
+    }
+    s.range[k] = (first, s.found.len().to_u32())
+}
+/// The value of `size` bytes from byte `from` on of a wide constant, if `vn` is one: a number that is extended, or two side by side.
+priv fn constant_part(fd: ir.Traced, vn: u32, from: u32, size: u32) -> Option<u64> {
+    let c = fd.def_code(vn)
+    if size > 8 || c != ir.opc.INT_ZEXT && c != ir.opc.PIECE { return .None }
+    let op = fd.v(vn).def
+    let low = fd.v(fd.arg(op, if c == ir.opc.PIECE { 1 } else { 0 }))
+    if !low.is_constant() || low.size > 8 { return .None }
+    let high: u64 = 0
+    if c == ir.opc.PIECE {
+        let h = fd.v(fd.arg(op, 0))
+        if !h.is_constant() || low.size != 8 || h.size != 8 { return .None }
+        high = h.off(fd.plain())
+    }
+    if from + size <= low.size { return .Some((low.off(fd.plain()) >> (8 * from).to_u64()) & num.mask(size)) }
+    // From both.
+    if from < low.size { return .Some(((low.off(fd.plain()) >> (8 * from).to_u64()) | (high << (8 * (low.size - from)).to_u64())) & num.mask(size)) }
+    let at = from - low.size
+    .Some(if at >= 8 { 0 } else { (high >> (8 * at).to_u64()) & num.mask(size) })
+}
+/// Give every reader of a wide constant one of its own, and readers of a part that part. Otherwise all places that a register with 0 is
+/// written to would have to be split alike.
+priv fn spread_constants(mut fd: ir.Traced, mut w: Work) fails { ir.Lowlevel } {
+    let list = std.mem.take(mut w.a)
+    errdefer w.a = move list
+    list.clear()
+    for vn in w.lane_flow.found { if constant_part(fd, vn, 0, 4) is .Some(_) { list.push(vn) } }
+    while list.try_pop() is .Some(vn) {
+        let make = fd.v(vn).def
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.o(op)
+            if o.code == ir.opc.SUBPIECE {
+                if constant_part(fd, vn, fd.v(fd.arg(op, 1)).off(fd.plain()).to_u32(), fd.v(o.out).size) is .Some(x) {
+                    let c = fd.new_constant(fd.v(o.out).size, x)
+                    fd.op_remove_input(op, 1)
+                    fd.op_set_input(op, c, 0)?
+                    fd.op_set_opcode(op, ir.opc.COPY)
+                    continue
+                }
+                // The lower part of a wider register, as `xmm0` of `zmm0`: a number that is extended there too.
+                let n = fd.v(o.out).size
+                let from = fd.v(fd.arg(op, 1)).off(fd.plain()).to_u32()
+                if n <= 8 { continue }
+                if constant_part(fd, vn, from, 8) is .Some(x) {
+                    let zero = true
+                    let k: u32 = 8
+                    while k < n { if !(constant_part(fd, vn, from + k, if n - k < 8 { n - k } else { 8 }) is .Some(0)) { zero = false }; k += 8 }
+                    if !zero { continue }
+                    fd.op_remove_input(op, 1)
+                    fd.op_set_input(op, fd.new_constant(8, x), 0)?
+                    fd.op_set_opcode(op, ir.opc.INT_ZEXT)
+                    list.push(o.out)
+                }
+                continue
+            }
+            if o.is_marker() || o.code == ir.opc.COPY && fd.v(o.out).is_addr_tied() && fd.lone_descend(vn) != ir.NONE || o.code != ir.opc.STORE && o.code != ir.opc.COPY || fd.lone_descend(vn) != ir.NONE && o.code == ir.opc.STORE { continue }
+            let slot = fd.get_slot(op, vn)
+            let n = fd.num_input(make)
+            let now = fd.new_op(n, fd.op_addr(op))
+            fd.op_set_opcode(now, fd.o(make).code)
+            for i in 0..n { let c = fd.v(fd.arg(make, i)); fd.op_set_input(now, fd.same_constant(c), i)? }
+            let out = fd.new_unique_out(fd.v(vn).size, now)?
+            fd.op_insert_before(now, op)
+            fd.op_set_input(op, out, slot)?
+            if o.code == ir.opc.COPY && fd.lone_descend(o.out) == ir.NONE && !fd.v(o.out).is_addr_tied() { list.push(o.out) }
+        }
+    }
+    w.a = move list
+}
+/// Split what is stored if it is put together from parts: such values can be in temporaries, which are no registers with lanes.
+priv fn split_stored(mut fd: ir.Traced, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let op = fd.begin_op_code(ir.opc.STORE)
+    while op != ir.NONE {
+        let now = op
+        op = fd.next_op_code(op)
+        if fd.now.ops[now].is_dead() { continue }
+        let vn = fd.arg(now, 2)
+        if fd.v(vn).size != 16 || fd.def_code(vn) != ir.opc.PIECE { continue }
+        if split_lanes(mut fd, env, mut w, vn, 16, 0x110, 0, true)? { count += 1 }
+    }
+    count
+}
+/// ActionLaneDivide: go through the big registers that were met, and split those that can be.
+pub fn lane_divide(mut fd: ir.Traced, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if env.options.better.whole_lanes { return divide_wanted(mut fd, env, mut w)? }
+    // `setLanedRegGenerated`: no more are noted.
+    w.lane_flow.careful = env.options.better.keeps_wide()
+    fd.now.min_laned = 1000000
+    let n = fd.now.laned.len()
+    if n == 0 { return 0 }
+    let count: i32 = 0
+    // The original looks for the varnodes of a register again after every split. If no lane is as big as a register, a split
+    // makes none of them and gives none a reader, so one search does. That is so on every processor that Ghidra knows.
+    let lanes: u32 = 0
+    for l in fd.now.laned { lanes |= l.mask }
+    let once = true
+    for l in fd.now.laned { if l.place.size < 32 && lanes & size_bit(l.place.size) != 0 { once = false } }
+    w.lane_flow.found.clear()
+    w.lane_flow.range.clear()
+    for k in 0..n { w.lane_flow.range.push((0, 0)); if once { w.lane_flow.collect(mut fd, k) } }
+    for mode in 0i32..3 {
+        let all = true
+        for k in 0..n {
+            let r = fd.now.laned[k]
+            if !once { w.lane_flow.found.clear(); w.lane_flow.collect(mut fd, k) }
+            // Whether the last varnode was split; the others do not count.
+            let done = true
+            // One before this could not be split, and has to be tried again after the next split.
+            let failed = false
+            let i = w.lane_flow.range[k].0
+            while i < w.lane_flow.range[k].1 {
+                let vn = w.lane_flow.found[i]
+                i += 1
+                let v = fd.now.vars[vn]
+                // It may have gone with another one.
+                if v.size != r.place.size || v.off(fd.plain()) != r.place.offset || v.space != r.place.space || fd.no_descend(vn) { continue }
+                done = split_lanes(mut fd, env, mut w, vn, r.whole, r.mask, mode, false)?
+                if !done { failed = true; continue }
+                count += 1
+                if !once { w.lane_flow.found.clear(); w.lane_flow.collect(mut fd, k) } else { if !failed { continue } }
+                failed = false
+                i = w.lane_flow.range[k].0
+            }
+            if !done { all = false }
+        }
+        if all { break }
+    }
+    fd.now.laned.clear()
+    count
+}

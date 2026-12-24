@@ -1,0 +1,425 @@
+namespace script
+
+// The console commands that Ghidra's test files use. Ported from ifacedecomp.cc; what a command needs of its line comes in the same
+// order. Others are refused.
+
+/// Carry out one line. Its result is in `out`, `log` and `failed`.
+pub fn Session.command(mut s: Session, text: str) {
+    let l = Line.new(text)
+    match l.command() {
+        .Nothing => return,
+        .Invalid => { s.log.push("ERROR: Invalid command"); return }
+        .Incomplete => { s.log.push("ERROR: Incomplete command"); return }
+        .Command(name) => {
+            let low = false
+            let said = try { s.perform(name, mut l)?; "" } catch {
+                Bad { why } => "Execution error: $why: $text",
+                symbols.Bad { why } => "Function ERROR: $why: $text",
+                proto.Bad { why } => "Low-level ERROR: $why: $text",
+                types.Bad { why } => "Parse ERROR: $why: $text",
+                ir.Lowlevel { why } => { low = true; "Low-level ERROR: $why: $text" }
+            }
+            if said.is_empty() { return }
+            s.failed = true
+            s.log.push(move said)
+            if low { s.abort() }
+        }
+    }
+}
+
+priv fn Session.address(s: Session, mut l: Line) -> (proto.Addr, i32) fails { types.Bad } {
+    let p = types.read_machaddr(s.d.fd.now.types.arch(), l.text, mut l.at)?
+    (proto.Addr { space: p.space, offset: p.offset }, p.size.to_i32())
+}
+/// A type and a name as C has them, from the rest of the line.
+priv fn Session.declaration(mut s: Session, mut l: Line) -> (u32, str) fails { types.Bad } {
+    l.blank()
+    let text = l.rest()
+    let c = proto.Conventions { arch: s.env.arch, work: std.mem.replace(mut s.d.fd.now.storage, proto.Work.empty(proto.Joins.new())) }
+    let r = try types.parse_type(mut s.d.fd.now.types, mut c, text)
+    s.d.fd.now.storage = std.mem.replace(mut c.work, proto.Work.empty(proto.Joins.new()))
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+priv fn Session.convention(s: Session, x: types.Pieces) -> proto.Pieces fails { Bad } {
+    let model = if x.model.is_empty() { s.env.arch.default_model } else { s.env.arch.model(x.model) }
+    if model == ir.NONE { fail Bad { why: "Unknown prototype model: ${x.model}" } }
+    proto.Pieces { model, name: x.name.clone(), out: x.out, ins: x.types.clone(), names: x.names.clone(), varargs: x.varargs }
+}
+/// Code addresses where parameters of the current function hold.
+priv fn Session.entry_point(s: Session) -> proto.Addr {
+    let a = s.d.fd.now.addr
+    proto.Addr { space: a.space, offset: s.env.arch.machine.spaces[a.space].wrap(a.offset.wrapping_sub(1)) }
+}
+/// A function by its qualified name.
+priv fn Session.named_function(mut s: Session, name: str) -> u32 fails { Bad } {
+    let (scope, from) = s.d.fd.now.syms.scope_of_name(s.d.fd.now.base, name, ir.NONE, "::")
+    if scope == ir.NONE { fail Bad { why: "Bad namespace: $name" } }
+    let y = s.d.fd.now.syms.query_function_named(s.d.fd.now.base, scope, name[from..])
+    if y == ir.NONE { fail Bad { why: "Unknown function name: $name" } }
+    s.function_of(y)?
+}
+/// Change the prototype of a function that need not be the current one.
+priv fn Session.amend(mut s: Session, i: u32, flag: u32, on: bool) {
+    let back = s.current
+    s.focus(i)
+    if on { s.d.fd.now.proto.flags |= flag } else { s.d.fd.now.proto.flags = s.d.fd.now.proto.flags & ~flag }
+    s.focus(back)
+}
+/// `readSymbol`: the only symbol with this name that the current function sees.
+priv fn Session.variable(s: Session, name: str) -> u32 fails { Bad } {
+    let base = s.d.fd.now.base
+    let from = if s.current == ir.NONE { ir.NONE } else { s.d.fd.now.syms.local_scope() }
+    let (scope, at) = s.d.fd.now.syms.scope_of_name(base, name, from, "::")
+    if scope == ir.NONE { fail Bad { why: "Bad namespace for symbol: $name" } }
+    let y = s.d.fd.now.syms.query_name(base, scope, name[at..])
+    if y == ir.NONE { fail Bad { why: "No symbol named: $name" } }
+    let next = s.d.fd.now.syms.next_by_name(base, y)
+    if next != ir.NONE && s.d.fd.now.syms.name(base, next) == name[at..] { fail Bad { why: "More than one symbol named: $name" } }
+    y
+}
+/// Before a user changes a symbol: parameters are locked, and one that shares its place is found by a hash from now on.
+priv fn Session.claim(mut s: Session, y: u32) fails { ir.Lowlevel } {
+    if s.current == ir.NONE { return }
+    if s.d.fd.now.syms.symbol(s.d.fd.now.base, y).category == symbols.cat.PARAMETER {
+        let scope = s.d.fd.now.syms.local_scope()
+        s.d.fd.now.syms.lock_inputs(s.d.fd.now.base, s.d.fd.now.types, scope, mut s.d.fd.now.proto, true)
+    }
+    locals.remap_conflict(mut s.d.fd.now, s.env, mut s.d.passes.locals, y)?
+}
+priv const LOCKED: u32 = symbols.flag.NAMELOCK | symbols.flag.TYPELOCK
+
+priv fn Session.perform(mut s: Session, name: str, mut l: Line) fails { Bad, symbols.Bad, proto.Bad, types.Bad, ir.Lowlevel } {
+    match name {
+        "quit" => { l.blank(); if !l.ended() { fail Bad { why: "Too many parameters to quit" } }; s.done = true }
+        "load function" => { let i = s.named_function(l.word())?; s.focus(i); s.load_code()? }
+        "decompile" => s.decompile()?,
+        "print C" => {
+            let _ = s.here()?
+            s.d.printer.function(s.d.fd.now, s.env)?
+            s.out.push_bytes(s.d.printer.text())
+        }
+        "print raw" => { let _ = s.here()?; print_raw(s.d.fd.now, s.env, mut s.out)? }
+        "parse line" => s.parse_line(mut l)?,
+        "map address" => s.map_address(mut l)?,
+        "map function" => s.map_function(mut l)?,
+        "map hash" => {
+            let _ = s.here()?
+            let at = s.address(mut l)?.0
+            let hash = l.hex()
+            let (ty, named) = s.declaration(mut l)?
+            let scope = s.d.fd.now.syms.local_scope()
+            let y = s.d.fd.now.syms.add_dynamic(s.d.fd.now.base, s.env.arch, s.d.fd.now.types, scope, named, ty, at, hash)?
+            s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, LOCKED)
+        }
+        "map param" => {
+            let _ = s.here()?
+            let i = l.integer() ?? 0
+            let at = s.address(mut l)?.0
+            let (ty, named) = s.declaration(mut l)?
+            let scope = s.d.fd.now.syms.local_scope()
+            let _ = s.d.fd.now.syms.set_input(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, s.d.fd.now.types, scope, s.entry_point(), i.to_u32(), named, proto.Place { at, ty, flags: proto.TYPE_LOCK | proto.NAME_LOCK })?
+            s.d.fd.now.refresh_params()
+        }
+        "map return" => {
+            let _ = s.here()?
+            let at = s.address(mut l)?.0
+            let (ty, _) = s.declaration(mut l)?
+            s.d.fd.now.proto.set_output(s.d.fd.now.types, proto.Place { at, ty, flags: proto.TYPE_LOCK })
+        }
+        "map label" => {
+            let label = l.word()
+            if label.is_empty() { fail Bad { why: "Need label name and address" } }
+            let at = s.address(mut l)?.0
+            let scope = if s.current == ir.NONE { s.d.fd.now.syms.global_scope() } else { s.d.fd.now.syms.local_scope() }
+            let y = s.d.fd.now.syms.add_label(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, mut s.d.fd.now.types, scope, at, label)?
+            s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, LOCKED)
+        }
+        "map convert" => {
+            let _ = s.here()?
+            let format = match l.word() { "hex" => symbols.show.HEX, "dec" => symbols.show.DEC, "bin" => symbols.show.BIN, "oct" => symbols.show.OCT, "char" => symbols.show.CHAR, _ => fail Bad { why: "Bad convert format" } }
+            let value = l.hex()
+            let at = s.address(mut l)?.0
+            let hash = l.hex()
+            let scope = s.d.fd.now.syms.local_scope()
+            let _ = s.d.fd.now.syms.add_equate(s.d.fd.now.base, s.env.arch, mut s.d.fd.now.types, scope, "", format, value, at, hash)?
+        }
+        "map unionfacet" => {
+            let _ = s.here()?
+            let union_name = l.word()
+            let ty = s.d.fd.now.types.find(union_name, 0)
+            if ty == ir.NONE || s.d.fd.now.types.at(ty).meta != types.TYPE_UNION { fail Bad { why: "Bad union data-type: $union_name" } }
+            let field = (l.integer() ?? -2).to_i32()
+            if field < -1 || field >= s.d.fd.now.types.at(ty).fields.len().to_i32() { fail Bad { why: "Bad field index" } }
+            let at = s.address(mut l)?.0
+            let hash = l.hex()
+            let scope = s.d.fd.now.syms.local_scope()
+            let named = "unionfacet${field + 1}_${ir.hex_of(at.offset)}"
+            let y = s.d.fd.now.syms.add_union_facet(s.d.fd.now.base, s.env.arch, s.d.fd.now.types, scope, named, ty, field, at, hash)?
+            s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, LOCKED)
+        }
+        "option" => s.option(mut l)?,
+        "override flow" => {
+            let _ = s.here()?
+            let at = s.address(mut l)?.0
+            let kind = l.word()
+            s.turn(at, kind, proto.Addr {})?
+        }
+        "override destination" => {
+            let _ = s.here()?
+            let at = s.address(mut l)?.0
+            let kind = l.word()
+            let to = s.address(mut l)?.0
+            s.turn(at, kind, to)?
+        }
+        "override prototype" => s.override_prototype(mut l)?,
+        "comment instruction" => {
+            let _ = s.here()?
+            let at = s.address(mut l)?.0
+            l.blank()
+            let comment = l.rest()
+            let _ = s.d.fd.now.add_comment(s.d.printer.options.body_comments, ir.addr_of(at), comment)
+        }
+        "set context" => {
+            let variable = l.word()
+            let value = l.integer() ?? { fail Bad { why: "Missing context value" } }
+            l.blank()
+            if l.ended() { fail Bad { why: "a default for a context variable is not supported" } }
+            let from = s.address(mut l)?.0
+            let to = s.address(mut l)?.0
+            if to == from || to.before(from) { fail Bad { why: "Bad address range" } }
+            s.env.arch.set_context(variable, from, to, value.to_u32())?
+        }
+        "set track" => {
+            let register = l.word()
+            let value = l.integer() ?? { fail Bad { why: "Missing context value" } }
+            l.blank()
+            let at = s.env.arch.machine.register(register)?
+            if l.ended() { s.env.arch.tracked.start.push(proto.Tracked { at, val: value.to_u64() }); return }
+            let from = s.address(mut l)?.0
+            let to = s.address(mut l)?.0
+            if to == from || to.before(from) { fail Bad { why: "Bad address range" } }
+            let i = s.env.arch.tracked.split(from)
+            let end = s.env.arch.tracked.split(to)
+            for k in i + 1..end { let _ = k; let _ = try s.env.arch.tracked.points.remove(i + 1) }
+            let list = s.env.arch.tracked.start.clone()
+            list.push(proto.Tracked { at, val: value.to_u64() })
+            s.env.arch.tracked.points[i].1 = move list
+        }
+        "volatile" => {
+            let (at, size) = s.address(mut l)?
+            if size == 0 { fail Bad { why: "Must specify a size" } }
+            s.d.fd.now.syms.set_property(s.d.fd.now.base, s.env.arch.machine, symbols.flag.VOLATIL, proto.Range { space: at.space, first: at.offset, last: at.offset + (size - 1).to_u64() }, true)
+        }
+        "pointer setting" => s.pointer_setting(mut l)?,
+        "fixup apply" => {
+            let fixup = l.word()
+            let function = l.word()
+            let id = s.env.arch.inject_named(.CallFixup, fixup)
+            if id < 0 { fail Bad { why: "Unknown fixup: $fixup" } }
+            let i = s.named_function(function)?
+            let back = s.current
+            s.focus(i)
+            s.d.fd.now.proto.set_inject(id)
+            s.focus(back)
+        }
+        "type varnode" => s.type_varnode(mut l)?,
+        "force varnode" => s.force_format(mut l)?,
+        "force datatype" => {
+            let named = l.word()
+            let ty = s.d.fd.now.types.find(named, 0)
+            if ty == ir.NONE { fail Bad { why: "Unknown data-type: $named" } }
+            let f = format_of(l.word())?
+            s.d.fd.now.types.set_format(ty, f)
+        }
+        "rename" => {
+            let old = l.word()
+            let new = l.word()
+            if old.is_empty() || new.is_empty() { fail Bad { why: "Missing new name" } }
+            let y = s.variable(old)?
+            s.claim(y)?
+            s.d.fd.now.syms.rename(s.d.fd.now.base, y, new)
+            s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, LOCKED)
+            s.d.fd.now.refresh_params()
+        }
+        "retype" => {
+            let old = l.word()
+            if old.is_empty() { fail Bad { why: "Must specify name of symbol" } }
+            let (ty, new) = s.declaration(mut l)?
+            let y = s.variable(old)?
+            s.claim(y)?
+            s.d.fd.now.syms.retype(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, s.d.fd.now.types, y, ty)?
+            s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, symbols.flag.TYPELOCK)
+            if new.len() > 0 && new != old { s.d.fd.now.syms.rename(s.d.fd.now.base, y, new); s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, symbols.flag.NAMELOCK) }
+            s.d.fd.now.refresh_params()
+        }
+        _ => fail Bad { why: "the command `$name` is not supported" },
+    }
+}
+/// `Datatype::encodeIntegerFormat`
+priv fn format_of(name: str) -> u32 fails { Bad } {
+    match name { "hex" => 1, "dec" => 2, "oct" => 3, "bin" => 4, "char" => 5, _ => fail Bad { why: "Unrecognized integer format: $name" } }
+}
+
+priv fn Session.parse_line(mut s: Session, mut l: Line) fails { Bad, types.Bad } {
+    l.blank()
+    if l.ended() { fail Bad { why: "No input" } }
+    let text = l.rest()
+    let c = proto.Conventions { arch: s.env.arch, work: std.mem.replace(mut s.d.fd.now.storage, proto.Work.empty(proto.Joins.new())) }
+    let r = try types.parse_c(mut s.d.fd.now.types, mut c, text)
+    s.d.fd.now.storage = std.mem.replace(mut c.work, proto.Work.empty(proto.Joins.new()))
+    let pieces: Option<types.Pieces> = match move r { .Ok(x) => x, .Err(e) => fail e }
+    let .Some(x) = pieces else { return }
+    // `Architecture::setPrototype`
+    let i = s.named_function(x.name)?
+    let p = s.convention(x)?
+    let back = s.current
+    s.focus(i)
+    let scope = s.d.fd.now.syms.local_scope()
+    let using = s.entry_point()
+    let said = try { s.d.fd.now.syms.set_pieces(s.d.fd.now.base, s.env.arch, mut s.d.fd.now.storage, mut s.d.fd.now.types, scope, using, mut s.d.fd.now.proto, p)?; "" } catch { symbols.Bad { why } => why.clone(), proto.Bad { why } => why.clone() }
+    s.d.fd.now.refresh_params()
+    s.d.fd.now.set_effects(s.env)
+    s.focus(back)
+    if said.len() > 0 { fail Bad { why: move said } }
+}
+priv fn Session.map_address(mut s: Session, mut l: Line) fails { symbols.Bad, types.Bad } {
+    let at = s.address(mut l)?.0
+    let (ty, name) = s.declaration(mut l)?
+    if s.current != ir.NONE {
+        let scope = s.d.fd.now.syms.local_scope()
+        let e = s.d.fd.now.syms.add_symbol(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, s.d.fd.now.types, scope, name, ty, at, proto.Addr {})?
+        let y = s.d.fd.now.syms.entry(s.d.fd.now.base, e).symbol
+        s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, LOCKED)
+        return
+    }
+    let bits = LOCKED | s.d.fd.now.syms.property(s.d.fd.now.base, at)
+    let (scope, from) = s.d.fd.now.syms.scope_for_name(s.d.fd.now.base, name, ir.NONE, "::")?
+    let e = s.d.fd.now.syms.add_symbol(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, s.d.fd.now.types, scope, name[from..], ty, at, proto.Addr {})?
+    let x = s.d.fd.now.syms.entry(s.d.fd.now.base, e).to_owned()
+    s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, x.symbol, bits)
+    // A namespace owns the places of its variables.
+    if s.d.fd.now.syms.scope(s.d.fd.now.base, scope).parent != ir.NONE { s.d.fd.now.syms.add_range(s.d.fd.now.base, scope, x.space, x.offset, x.end()) }
+}
+priv fn Session.map_function(mut s: Session, mut l: Line) fails { Bad, symbols.Bad, types.Bad } {
+    let at = s.address(mut l)?.0
+    let name = l.word()
+    if name.is_empty() { name = "func_${s.d.fd.now.show_addr(ir.addr_of(at))}" }
+    let (scope, _) = s.d.fd.now.syms.scope_for_name(s.d.fd.now.base, name, ir.NONE, "::")?
+    // With its whole name, as in the original.
+    let y = s.d.fd.now.syms.add_function(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, mut s.d.fd.now.types, scope, at, name)?
+    let i = s.function_of(y)?
+    s.focus(i)
+    if l.word() == "nocode" { s.d.fd.now.flags |= ir.ff.NO_CODE }
+}
+priv fn on_or_off(p: str) -> bool fails { Bad } { match p { "" | "on" => true, "off" => false, _ => fail Bad { why: "Must specify toggle value, on/off" } } }
+priv fn Session.option(mut s: Session, mut l: Line) fails { Bad } {
+    let name = l.word()
+    let p1 = l.word()
+    let p2 = l.word()
+    match name {
+        "readonly" => { if p1.is_empty() { fail Bad { why: "Read-only option must be set \"on\" or \"off\"" } }; s.env.options.readonlypropagate = on_or_off(p1)? }
+        "inline" => { let i = s.named_function(p1)?; s.amend(i, proto.IS_INLINE, p2.is_empty() || p2 == "true") }
+        "noreturn" => { let i = s.named_function(p1)?; s.amend(i, proto.NO_RETURN, p2.is_empty() || p2 == "true") }
+        "integerformat" => {
+            let hex = p1.starts_with("hex")
+            let dec = p1.starts_with("dec")
+            if !hex && !dec && !p1.starts_with("best") { fail Bad { why: "Unknown integer format option: $p1" } }
+            s.d.printer.options.force_hex = hex
+            s.d.printer.options.force_dec = dec
+        }
+        _ => fail Bad { why: "the option `$name` is not supported" },
+    }
+}
+/// `insertFlowOverride` and `insertDestinationOverride`
+priv fn Session.turn(mut s: Session, at: proto.Addr, name: str, to: proto.Addr) fails { Bad } {
+    let moves = to.space != ir.NONE
+    let kind: ir.FlowKind = match name {
+        "branch" if !moves => .Branch, "call" if !moves => .Call, "callreturn" if !moves => .CallReturn, "return" if !moves => .Return,
+        "callother_call" if moves => .CallotherCall, "callother_branch" if moves => .CallotherBranch, "call_call" if moves => .CallCall,
+        _ => fail Bad { why: "Unknown flow override name: $name" },
+    }
+    let x = ir.FlowOverride { at: ir.addr_of(at), kind, to: ir.addr_of(to) }
+    let i: u64 = 0
+    while i < s.d.fd.now.overrides.flow.len() && s.d.fd.now.overrides.flow[i].at.lt(x.at) { i += 1 }
+    if i < s.d.fd.now.overrides.flow.len() && s.d.fd.now.overrides.flow[i].at == x.at { s.d.fd.now.overrides.flow[i] = x } else { let _ = try s.d.fd.now.overrides.flow.insert(i, x) }
+}
+priv fn Session.override_prototype(mut s: Session, mut l: Line) fails { Bad, proto.Bad, types.Bad, ir.Lowlevel } {
+    let _ = s.here()?
+    let at = ir.addr_of(s.address(mut l)?.0)
+    let found = false
+    for q in s.d.fd.now.calls { if q.op != ir.NONE && s.d.fd.now.op_addr(q.op) == at { found = true } }
+    if !found { fail Bad { why: "No call is made at this address" } }
+    l.blank()
+    let text = l.rest()
+    let c = proto.Conventions { arch: s.env.arch, work: std.mem.replace(mut s.d.fd.now.storage, proto.Work.empty(proto.Joins.new())) }
+    let r = try types.parse_protopieces(mut s.d.fd.now.types, mut c, text)
+    s.d.fd.now.storage = std.mem.replace(mut c.work, proto.Work.empty(proto.Joins.new()))
+    let x: types.Pieces = match move r { .Ok(x) => x, .Err(e) => fail e }
+    let p = s.convention(x)?
+    let f = proto.Func.new(s.env.arch, mut s.d.fd.now.types, p.model)
+    f.set_pieces(s.env.arch, mut s.d.fd.now.types, mut s.d.fd.now.storage, p)?
+    s.d.fd.now.overrides.put_proto(at, f, ir.Store { kind: .Internal })
+    // `Funcdata::clear`, which leaves the warnings.
+    let comments = std.mem.take(mut s.d.fd.now.comments)
+    let r = try s.d.fd.now.clear_analysis(s.env)
+    s.d.fd.now.comments = move comments
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+}
+priv fn Session.pointer_setting(mut s: Session, mut l: Line) fails { Bad, types.Bad } {
+    let name = l.word()
+    let base = l.word()
+    let setting = l.word()
+    if setting != "offset" { fail Bad { why: "the pointer setting `$setting` is not supported" } }
+    let off = l.integer() ?? -1
+    if off <= 0 { fail Bad { why: "Missing offset" } }
+    let parent = s.d.fd.now.types.find(base, 0)
+    if parent == ir.NONE || s.d.fd.now.types.at(parent).meta != types.TYPE_STRUCT { fail Bad { why: "Base-type must be a structure" } }
+    // `TypePointerRel::getPtrToFromParent`
+    let to = parent
+    let left = off
+    loop {
+        let x = s.d.fd.now.types.sub_type(to, left)
+        to = x.ty
+        left = x.off
+        if left == 0 || to == types.NONE { break }
+    }
+    if to == types.NONE { to = s.d.fd.now.types.base(1, types.TYPE_UNKNOWN) }
+    let space = s.env.arch.machine.spaces[s.env.arch.machine.data]
+    let _ = s.d.fd.now.types.pointer_relative_named(space.addr_size.to_i32(), parent, to, space.word_size, off.to_i32(), name)?
+}
+priv fn Session.type_varnode(mut s: Session, mut l: Line) fails { Bad, symbols.Bad, types.Bad, ir.Lowlevel } {
+    let _ = s.here()?
+    let v = types.read_varnode(s.d.fd.now.types.arch(), l.text, mut l.at)?
+    let (ty, name) = s.declaration(mut l)?
+    s.d.fd.now.clear_analysis(s.env)?
+    let at = proto.Addr { space: v.at.space, offset: v.at.offset }
+    let pc = proto.Addr { space: v.pc.space, offset: v.pc.offset }
+    let mine = s.d.fd.now.syms.local_scope()
+    let scope = s.d.fd.now.syms.discover_scope(s.d.fd.now.base, mine, at, v.at.size.to_i32())
+    if scope == ir.NONE { scope = mine }
+    let e = s.d.fd.now.syms.add_symbol(s.d.fd.now.base, s.env.arch, s.d.fd.now.storage.joins, s.d.fd.now.types, scope, name, ty, at, pc)?
+    let y = s.d.fd.now.syms.entry(s.d.fd.now.base, e).symbol
+    s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, symbols.flag.TYPELOCK)
+    s.d.fd.now.syms.set_isolated(s.d.fd.now.base, s.d.fd.now.types, y, true)
+    if name.len() > 0 { s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, symbols.flag.NAMELOCK) }
+    s.out.push_str("Successfully added ${s.d.fd.now.syms.name(s.d.fd.now.base, y)} to scope ${s.d.fd.now.syms.full_name(s.d.fd.now.base, scope, "::")}\n")
+}
+/// Print one constant in another base: `force varnode`.
+priv fn Session.force_format(mut s: Session, mut l: Line) fails { Bad, types.Bad, ir.Lowlevel } {
+    let _ = s.here()?
+    let v = types.read_varnode(s.d.fd.now.types.arch(), l.text, mut l.at)?
+    if v.at.space != 0 { fail Bad { why: "Can only force format on a constant" } }
+    if v.time == ir.NONE { fail Bad { why: "Missing p-code sequence number" } }
+    let op = s.d.fd.now.find_op(ir.Addr { space: v.pc.space, offset: v.pc.offset }, v.time)
+    let vn = ir.NONE
+    if op != ir.NONE { for i in 0..s.d.fd.now.ops[op].num_input() { let x = s.d.fd.now.input(op, i); if vn == ir.NONE && s.d.fd.now.vars[x].is_constant() && s.d.fd.now.vars[x].off(s.d.fd.now) == v.at.offset { vn = x } } }
+    if vn == ir.NONE { fail Bad { why: "Requested varnode does not exist" } }
+    let meta = s.d.fd.now.types.at(s.d.fd.now.ty(vn)).meta
+    if meta != types.TYPE_INT && meta != types.TYPE_UINT && meta != types.TYPE_UNKNOWN { fail Bad { why: "Can only force format on integer type constant" } }
+    locals.build_dynamic_symbol(mut s.d.fd.now, s.env, mut s.d.passes.locals, vn)?
+    let y = s.d.fd.now.high_symbol(s.d.fd.now.high(vn))?
+    if y == ir.NONE { fail Bad { why: "Unable to create symbol" } }
+    let f = format_of(l.word())?
+    s.d.fd.now.syms.set_format(s.d.fd.now.base, y, f)
+    s.d.fd.now.syms.set_attribute(s.d.fd.now.base, s.d.fd.now.types, y, symbols.flag.TYPELOCK)
+}

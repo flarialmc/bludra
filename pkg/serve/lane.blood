@@ -1,0 +1,321 @@
+namespace serve
+
+// Questions are answered in processes of their own, one question at a time in each. A mistake in the software that breaks one, or one
+// that never ends, costs that question and nothing else: the process is ended and another one started. All of them see the same pages of
+// the programs, so many cost no more memory than one.
+//
+// Front and worker speak over the worker's standard input and output, in pieces of a length and that many bytes:
+//   to the worker:   P and the programs there are now, or Q and a question
+//   from the worker: a status, whether the answer is JSON, the number of the question, and the answer
+// Every question has a number that its answer repeats: whatever goes wrong, nobody gets the answer to the question of somebody else.
+
+/// Numbers and texts one behind the other.
+fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+
+struct Taker { d: Vec<u8>, at: u64, bad: bool, asked: u32 = 0 }
+fn Taker.number(mut t: Taker) -> u64 { if t.at + 8 > t.d.len() { t.bad = true; return 0 }; t.at += 8; std.bytes.load_u64_le(t.d, t.at - 8) }
+fn Taker.text(mut t: Taker) -> str {
+    if t.at + 4 > t.d.len() { t.bad = true; return "" }
+    let n = std.bytes.load_u32_le(t.d, t.at).to_u64()
+    if n > t.d.len() - t.at - 4 { t.bad = true; return "" }
+    t.at += 4 + n
+    std.text.from_utf8_lossy(t.d.view_of()[t.at - n..t.at])
+}
+/// How many of something follow. Each has four bytes at least.
+fn Taker.count(mut t: Taker) -> u64 { let n = t.number(); if n > t.d.len() / 4 { t.bad = true; 0 } else { n } }
+
+fn Question.pack(q: Question, seconds: u64, width: u64, mut b: std.bytes.Bytes) {
+    b.push_byte('Q')
+    b.push_u64_le(seconds)
+    b.push_u64_le(width)
+    b.push_u64_le(q.most)
+    b.push_u64_le(if q.json { 1 } else { 0 })
+    put_text(mut b, q.programs)
+    b.push_u64_le(q.argv.len())
+    for s in q.argv { put_text(mut b, s) }
+    b.push_u64_le(q.each.len())
+    for s in q.each { put_text(mut b, s) }
+}
+
+fn Taker.question(mut t: Taker) -> (Question, u64, u64) {
+    let seconds = t.number()
+    let width = t.number()
+    let q = Question { argv: [], programs: "", each: [], json: false, most: t.number() }
+    q.json = t.number() != 0
+    q.programs = t.text()
+    for _ in 0..t.count() { q.argv.push(t.text()) }
+    for _ in 0..t.count() { q.each.push(t.text()) }
+    (move q, seconds, width)
+}
+
+/// The next piece from the front: its length, the number of the question, and so many bytes. `None` when the front is gone.
+fn next_frame(mut rx: std.bytes.Bytes) -> Option<Taker> needs { std.sys.Stdio } {
+    while rx.len() < 8 || rx.len() - 8 < std.bytes.load_u32_le(rx, 0).to_u64() { if (std.sys.Stdio.read_in(mut rx) ?? 0) == 0 { return .None } }
+    let n = std.bytes.load_u32_le(rx, 0).to_u64()
+    if n == 0 { return .None }
+    let t = Taker { d: [], at: 1, bad: false, asked: std.bytes.load_u32_le(rx, 4) }
+    t.d.push_bytes(rx.view_of()[8..8 + n])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(rx.view_of()[8 + n..])
+    rx = move rest
+    .Some(move t)
+}
+
+/// `news` is for the front itself: where the names of programs are now.
+fn send_answer(r: Reply, news: [u8], asked: u32) -> bool needs { std.sys.Stdio } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(r.body.len().to_u32())
+    head.push_u32_le(r.status.to_u32() | (if r.kind == JSON { 0x10000 } else { 0 }))
+    head.push_u32_le(news.len().to_u32())
+    head.push_u32_le(asked)
+    head.push_bytes(news)
+    (try std.sys.Stdio.write_out(head)).is_ok() && (try std.sys.Stdio.write_out(r.body)).is_ok()
+}
+
+/// The worker's process: answer what comes until nothing comes any more. With `dear` it gives way to those that only look things up.
+pub fn work(sla: [sleigh.Sla], dear: bool) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Sys } {
+    if dear { give_way(10) }
+    // When memory runs out, a worker goes and not the front or the desk.
+    let _ = go_early(200)
+    // Not to live on without the front, also not in a question that never ends.
+    let _ = Sys.prctl(1, 9)
+    let g = Generation.none()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let .Some(t) = next_frame(mut rx) else { return }
+        if t.d[0] == 'P' { g = g.known(mut t); continue }
+        let (q, seconds, width) = t.question()
+        let r = if g.stale { Reply.of(MOVED, TEXT, b"") } else if t.bad { Reply.wrong(500, "a question came to its worker damaged") } else { provide { Narrow(std.num.clamp(width, 1, 256)) } { answer(q, g, sla, std.perf.now_ns() + seconds * 1_000_000_000) } }
+        if r.body.len() > (if q.is_list() { LARGEST_LIST } else { LARGEST }) { r = Reply.wrong(400, "the answer has over ${MOST / 1_000_000} million characters. Ask for less at once") }
+        if !send_answer(r, b"", t.asked) { return }
+    }
+}
+
+/// As many threads for one question as it may have.
+layer Narrow(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+/// The front's side of a worker. It is started when there is something to ask.
+/// `args` are the words that make this program one. `program` is the file to start, this program itself if it is empty. Only from the
+/// `desk` news is taken: it names files that all others open. `heard` is whether the last answer came from the process, or from the server
+/// itself because the process had none. `spent` is the time in ms that caged processes took which said `MOVED`.
+pub struct Worker { program: str, args: Vec<str>, desk: bool, caged: bool, heard: bool, child: Option<std.sys.IoChild>, generation: u64, epoch: u64, rx: std.bytes.Bytes, born: u64, asked: u32 = 0, spent: u64 = 0, told: bool = false, list: bool = false }
+
+pub fn Worker.new(args: Vec<str>) -> Worker { Worker { program: "", args: args.clone(), desk: false, caged: false, heard: false, child: .None, generation: 0, epoch: 0, rx: std.bytes.Bytes.new(), born: 0 } }
+fn Worker.of_desk(args: Vec<str>) -> Worker { let w = Worker.new(args); w.desk = true; w }
+/// For one script: it gets no environment, and nothing that it says reaches the server's log.
+/// `seconds` is how long a script may take.
+fn Worker.of_cage(seconds: u64) -> Worker { let w = Worker.new(["cage", "${seconds + 5}"]); w.caged = true; w }
+
+fn begin(program: str, args: Vec<str>, env: Vec<str>, caged: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let me = if program.is_empty() { std.sys.Process.self_path()? } else { program.clone() }
+    std.sys.spawn_io(std.sys.Command { program: me, args: args.clone(), cwd: "", env: .Some(if caged { [] } else { env.clone() }), stdout: .Capture, stderr: if caged { .Null } else { .Inherit }, timeout_ns: 0 }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: if caged { .Null } else { .Inherit }, own_group: true, reset_sigpipe: true })?
+}
+
+/// It holds a process, so nothing may be left lying about: whatever was there is ended.
+fn Worker.keep(mut w: Worker, move c: std.sys.IoChild) needs { std.sys.Process } { if std.mem.replace(mut w.child, .Some(move c)) is .Some(old) { old.abort() } }
+
+fn Worker.stop(mut w: Worker) needs { std.sys.Process } { if std.mem.take(mut w.child) is .Some(c) { c.abort() }; w.rx.clear() }
+
+/// Let it come to its end.
+pub fn Worker.close(move w: Worker) needs { std.sys.Process } { let Worker { child, .. } = move w; if move child is .Some(c) { c.close_stdin(); let _ = try c.close_exit() } }
+
+fn frame(b: [u8], asked: u32) -> std.bytes.Bytes { let f = std.bytes.Bytes.with_capacity(b.len() + 8); f.push_u32_le(b.len().to_u32()); f.push_u32_le(asked); f.push_bytes(b); f }
+
+/// Tell it which programs there are, if that has changed. False if it is gone.
+fn Worker.tell(mut w: Worker, h: Hall, g: Generation) -> bool needs { std.sys.Process } {
+    let (now, epoch) = h.now_known()
+    // A server without programs has number 0, as has a process that was told nothing yet.
+    if w.told && w.generation == g.number && w.epoch == epoch { return true }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('P')
+    g.pack(now, mut b)
+    let .Some(c) = std.mem.take(mut w.child) else { return false }
+    let ok = (try c.write_all(frame(b, 0))).is_ok()
+    w.keep(move c)
+    w.generation = g.number
+    w.epoch = epoch
+    w.told = ok
+    ok
+}
+
+/// See that there is a process.
+fn Worker.start(mut w: Worker, h: Hall) -> bool needs { std.sys.Process } {
+    if w.child is .Some(_) { return true }
+    w.told = false
+    w.rx.clear()
+    let new_ = try begin(w.program, w.args, h.env, w.caged)
+    match move new_ { .Ok(c) => { w.keep(move c); w.born += 1; true }, .Err(e) => { h.note_failure("cannot start a worker: ${e.kind.message()}"); false } }
+}
+
+/// While it has nothing to do, it gets ready, and lets go of programs that are no longer there.
+pub fn Worker.idle(mut w: Worker, h: Hall) needs { std.sys.Process } {
+    if !w.start(h) { return }
+    let g = h.enter()
+    let ok = std.sync.Shared.with(g, { x => w.tell(h, x) })
+    leave(move g)
+    if !ok { w.stop() }
+}
+
+/// Ask a question. Whatever happens in the worker, there is an answer in time.
+fn Worker.ask(mut w: Worker, h: Hall, q: Question, seconds: u64, width: u64) -> Reply needs { std.sys.Process, std.sys.Stdio } {
+    h.wait_for_names()
+    let b = std.bytes.Bytes.new()
+    q.pack(seconds, width, mut b)
+    w.list = q.is_list()
+    w.put(h, b, seconds, "${std.text.join(q.argv, " ")} ${std.text.join(q.each, " ")} program=${q.programs}")
+}
+
+/// The same for the desk, which has to know who asks.
+const BROKE: str = "this question broke the process that answered it, which is a mistake in the server. It is written down; other questions are not affected"
+
+/// Ask the desk. Nobody has to hear that it was ended while they only read: they are answered by the next one. Of something written it is
+/// not known whether it is on disk, if the answer never came.
+fn Worker.ask_desk(mut w: Worker, h: Hall, q: Question, who: str, agent: bool) -> Reply needs { std.sys.Process, std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('W')
+    put_text(mut b, who)
+    b.push_u64_le(if agent { 1 } else { 0 })
+    let c = std.bytes.Bytes.new()
+    q.pack(30, 1, mut c)
+    b.push_bytes(c.view_of()[1..])
+    let about = "${std.text.join(q.argv, " ")} program=${q.programs} by $who"
+    let r = w.put(h, b, 30, about)
+    if r.status != 500 || !(r.body.to_str() ?? "").contains(BROKE) { return r }
+    if !is_writing(q.argv) { return w.put(h, b, 30, about) }
+    Reply.wrong(500, "the process that writes ended before it had answered. Look with history whether yours is there, and write it again if not. $BROKE")
+}
+
+/// Run a script, in a process that has never seen another one and never will. Gives its answer and the processor time it took in ms.
+fn Worker.run_script(mut w: Worker, h: Hall, q: Question, seconds: u64) -> (Reply, u64) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    w.stop()
+    h.wait_for_names()
+    let b = std.bytes.Bytes.new()
+    b.push_byte('S')
+    b.push_u64_le(seconds)
+    put_text(mut b, q.programs)
+    put_text(mut b, q.script)
+    let began = std.perf.now_ns()
+    w.spent = 0
+    let r = w.put(h, b, seconds, "a script of ${q.script.len()} characters")
+    let took = 0u64
+    if w.child is .Some(c) { took = w.spent + processor_ms(std.sys.Fs.read_text("/proc/${c.pid()}/stat") ?? "") } else { took = (std.perf.now_ns() - began) / 1_000_000 }
+    w.stop()
+    // Never told from the words: whoever has the process can say anything.
+    if !w.heard && r.status != 500 { return (r, took) }
+    if !w.heard { return (Reply.wrong(500, "the process of this script was ended: it did what no script may do, or needed too much. Nothing else is affected"), took) }
+    (script_reply(r.status, r.body) ?? Reply.wrong(500, "the process of this script answered what no script answers. Nothing else is affected"), took)
+}
+
+/// Processor time from `/proc/PID/stat`, in ms: fields 14 and 15, counted behind the name, which can have anything in it.
+fn processor_ms(stat: str) -> u64 {
+    let d: [u8] = stat
+    let k = d.len()
+    while k > 0 && d[k - 1] != ')' { k -= 1 }
+    let w = stat[k..].trim().split(" ")
+    if w.len() < 13 { return 0 }
+    ((std.num.parse_u64(w[11]) ?? 0) + (std.num.parse_u64(w[12]) ?? 0)) * 10
+}
+
+/// See that the desk has laid down what is known about every program there is. False if it cannot.
+pub fn Worker.open_desk(mut w: Worker, h: Hall) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let r = w.put(h, "N", 120, "opening the desk")
+    if r.status == 200 { return true }
+    h.note_failure(std.text.from_utf8_lossy(r.body).trim())
+    h.no_names()
+    false
+}
+
+/// Let the desk do what it has left for when nobody asks.
+pub fn Worker.let_judge(mut w: Worker, h: Hall) needs { std.sys.Process, std.sys.Stdio } { let _ = w.put(h, "J", 30, "judging claims") }
+
+fn Worker.put(mut w: Worker, h: Hall, b: [u8], seconds: u64, about: str) -> Reply needs { std.sys.Process, std.sys.Stdio } {
+    let until = std.perf.now_ns() + (seconds + 2) * 1_000_000_000
+    w.heard = false
+    // One that ended while it had nothing to do is not this question's fault. It never had the whole of it, so asking again is safe also
+    // where something is written.
+    let round: u64 = 0
+    let moved: u64 = 0
+    while round < 2 {
+        let began = std.perf.now_ns()
+        if !w.start(h) { return Reply.wrong(503, "the server cannot start the process that answers. Ask again in a moment") }
+        let g = h.enter()
+        let told = std.sync.Shared.with(g, { x => w.tell(h, x) })
+        leave(move g)
+        let sent = told
+        w.asked = w.asked.wrapping_add(1)
+        w.rx.clear()
+        if sent { if std.mem.take(mut w.child) is .Some(c) { sent = (try c.write_all(frame(b, w.asked))).is_ok(); w.keep(move c) } }
+        let why = if sent { w.listen(until) } else { "gone" }
+        if why.is_empty() && std.bytes.load_u32_le(w.rx, 4) & 0xffff == MOVED.to_u32() {
+            // It could not open the names that it was told of. By now there are others. Whoever is in the cage cannot open any: begin again.
+            moved += 1
+            if moved == 20 { return Reply.wrong(503, "names are changing faster than they can be read. Ask again in a moment") }
+            w.told = false
+            if w.caged { w.stop(); w.spent += (std.perf.now_ns() - began) / 1_000_000 }
+            continue
+        }
+        if why.is_empty() {
+            let n = std.bytes.load_u32_le(w.rx, 0).to_u64()
+            let s = std.bytes.load_u32_le(w.rx, 4)
+            let m = std.bytes.load_u32_le(w.rx, 8).to_u64()
+            if m > 0 { h.hear_news(w.rx.view_of()[HEAD..HEAD + m]) }
+            // `listen` has seen that only the desk has any, and that nothing follows the answer.
+            let r = Reply.of((s & 0xffff).to_u16(), if s >> 16 != 0 { JSON } else { TEXT }, w.rx.view_of()[HEAD + m..HEAD + m + n])
+            // Memory of a very long answer is given back.
+            if w.rx.len() > 1 << 20 { w.rx = std.bytes.Bytes.new() } else { w.rx.clear() }
+            w.heard = true
+            return r
+        }
+        w.stop()
+        if why == "gone" && round == 0 { round = 1; continue }
+        std.sys.Stdio.eprintln("gbd: a worker $why: $about")
+        h.break_one()
+        return if why == "took too long" { Reply.wrong(504, "this took more than $seconds seconds and was stopped. Ask for less") } else { Reply.wrong(500, BROKE) }
+    }
+    Reply.wrong(503, "the process that answers ended twice. Ask again in a moment")
+}
+
+/// What a worker says instead of answering when the names that it was told of have made place for others.
+const MOVED: u16 = 599
+
+/// What stands before an answer: its length, its status, the length of the news, and the number of the question.
+const HEAD: u64 = 16
+
+/// The largest answer of a worker, with a line of its own for each program in it. `work` sees to it, and the front does not rely on that.
+const LARGEST: u64 = MOST + 65_536
+/// News are a few paths.
+const MOST_NEWS: u64 = 1 << 20
+
+/// What has come so far: a whole answer, the beginning of one, or what no worker says. At most `most` bytes, `news` of them about names, to question `asked`.
+enum Heard { Whole, Part, Wrong }
+fn judge(rx: std.bytes.Bytes, most: u64, news: u64, asked: u32) -> Heard {
+    if rx.len() < HEAD { return .Part }
+    let n = std.bytes.load_u32_le(rx, 0).to_u64()
+    let m = std.bytes.load_u32_le(rx, 8).to_u64()
+    let status = std.bytes.load_u32_le(rx, 4) & 0xffff
+    if n > most || m > news || rx.len() - HEAD > n + m || std.bytes.load_u32_le(rx, 12) != asked || status < 200 || status > 599 { return .Wrong }
+    if rx.len() - HEAD == n + m { .Whole } else { .Part }
+}
+
+/// Wait for a whole answer. Empty if there is one, or what went wrong. What a worker says about itself is not believed: a question may have
+/// brought it under somebody's control. So its lengths have limits, only the desk has news, and there is nothing behind an answer that
+/// could be taken for the next one.
+fn Worker.listen(mut w: Worker, until: u64) -> str needs { std.sys.Process } {
+    let .Some(c) = std.mem.take(mut w.child) else { return "gone" }
+    let why = ""
+    loop {
+        match judge(w.rx, if w.caged { MOST_SCRIPT } else if w.list { LARGEST_LIST } else { LARGEST }, if w.desk { MOST_NEWS } else { 0 }, w.asked) { .Whole => break, .Wrong => { why = "said what no worker says"; break }, .Part => {} }
+        let now = std.perf.now_ns()
+        if now >= until { why = "took too long"; break }
+        let got = try c.read_stdout_within(mut w.rx, until - now)
+        match got {
+            .Ok(n) => if n == 0 { why = "broke"; break }
+            .Err(e) => { why = if e.kind is .TimedOut { "took too long" } else { "broke" }; break }
+        }
+    }
+    w.keep(move c)
+    why
+}

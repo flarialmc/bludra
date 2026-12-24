@@ -1,0 +1,324 @@
+namespace decomp
+
+// From an address to C. One Decompiler for each thread; it keeps its memory from function to function.
+//
+//   let d = decomp.Decompiler.new(env)
+//   d.run(env, 0x14000d6a0)?      // or fails with the text of the original's error
+//   d.text()                      // the C, until the next call
+
+/// Works on the copies of a function that jump tables are searched in, and has the watcher for all functions.
+pub struct Stage<W> { passes: Passes, partly: ir.Traced, pub watch: W, looked: Vec<(ir.Addr, u32)> = [], recording: bool = false, unsure: bool = false }
+impl<W: ir.Watch> flow.Simplify for Stage<W> {
+    fn simplify(mut s: Self, mut fd: ir.Fd, env: ir.Env) -> Option<str> {
+        fd.recording = s.recording
+        fd.looked.clear()
+        let r = try s.partial(mut fd, env)
+        if fd.unsure { s.unsure = true }
+        s.looked.append_copy(fd.looked)
+        match r { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) }
+    }
+}
+/// The action group `jumptable` on a partial function. It has its ops already, so `start` follows no flow and cannot come back here.
+/// A restart that is asked for is not made.
+priv fn Stage.partial<W: ir.Watch>(mut s: Stage<W>, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    s.passes.reset(mut fd, JUMPTABLE)
+    s.passes.answer = env.options.better != ir.Better {}
+    fd.roomy = env.options.better.long_blocks
+    fd.improved = env.options.better != ir.Better {}
+    s.watch.step(fd, env, "begin", ir.NONE, ir.NONE, 0)
+    let nothing = flow.NoPipeline {}
+    let n = did(flow.start(mut fd, env, mut s.passes.flow, mut nothing)?, mut s.watch, fd, env, "start")
+    // The pools want it with their record.
+    s.partly.swap(mut fd)
+    let r = try s.passes.universal(JUMPTABLE, mut s.partly, env, mut s.watch)
+    s.partly.swap(mut fd)
+    match r { .Ok(k) => n += k, .Err(e) => fail e }
+    did(n, mut s.watch, fd, env, "universal")
+}
+
+pub struct Decompiler<W> {
+    /// The function worked on last, with everything known about it.
+    /// Rules get it as it is, with the record of what they read; everybody else takes `fd.now`.
+    pub fd: ir.Traced
+    /// `printer.options` has what C should look like.
+    pub printer: print.Printer
+    root: Root
+    pub passes: Passes
+    pub stage: Stage<W>
+    /// How often the last function was started again because something came to light too late.
+    pub restarts: i32 = 0
+    /// Leave types out. `run` does it by itself with `ir.Better.whole` for a function that fails; set it for one that broke or took too long.
+    pub untyped: bool = false
+    /// Read only so many instructions, if it is not 0, and end with a remark: the last resort for a function that needs too much memory or time. Needs
+    /// `ir.Better.whole`.
+    pub most_instructions: u32 = 0
+    /// Read only what is code of this function for sure, as `analyze` does by itself where Ghidra gives up: a jump to another function is a call, tables end where
+    /// they are proven to. For a function that does not come to an end, before it is cut short: the C is complete. Needs `ir.Better.whole` and `ir.Env.facts`.
+    pub strict: bool = false
+    /// `Fd.most_held` for the functions from now on. One that gets larger fails, and the reason begins with `ir.TOO_LARGE`. 0 is no limit.
+    pub most_held: u64 = 0
+    /// How many functions were read strictly because Ghidra gives them up, since this was made.
+    pub given_up: u64 = 0
+    /// How many functions were done again without lean mode, since this was made. See `Fd.sure`.
+    pub repeated: u64 = 0
+    /// Instructions and other bytes read before the last restart.
+    code: Vec<(ir.Addr, u32)> = []
+    reads: Vec<(ir.Addr, u32)> = []
+    /// With `better.checked_names`: what was missing with names in the last function, or ""; and what it did without and with them.
+    pub vanished: str = ""
+    plain: idioms.Doings = idioms.Doings {}
+    named: idioms.Doings = idioms.Doings {}
+}
+
+/// For one thread. `env` is the program, which all threads share; pass the same one to `run`.
+pub fn Decompiler.new(env: ir.Env) -> Decompiler<ir.Nobody> {
+    let d = Decompiler.watched(env, .Decompile, ir.Nobody.default())
+    d.lean(true)
+    d.passes.close = .Big
+    move d
+}
+/// The same with another root action, with every object that the original makes (see `lean`), and with somebody who is told of every step; it is `stage.watch` afterwards.
+pub fn Decompiler.watched<W: ir.Watch>(env: ir.Env, root: Root, move watch: W) -> Decompiler<W> {
+    let d = Decompiler { fd: ir.Traced.new(ir.Fd.over(env)), printer: print.Printer.new(), root, passes: Passes.new(), stage: Stage { passes: Passes.new(), partly: ir.Traced.new(ir.Fd.new()), watch: move watch } }
+    // `d.passes.flow.slices` stays off: a slice can give another jump table than the whole copy. See docs/status/flow.md.
+    move d
+}
+
+/// Go on with another program, or the same one with other names and types, in the memory that is there. Pass that Env from now on.
+/// Its symbols and types are copied, so an Env for this should hold few.
+pub fn Decompiler.move_to<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env) { d.fd.now.move_to(env) }
+
+/// Decompile the function at an address of the program and print it. Fails with the text of the original's LowlevelError.
+/// The result depends on the program and the address only, never on what was done before.
+pub fn Decompiler.run<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env, at: u64) fails { ir.Lowlevel } {
+    d.printer.out.out.clear()
+    if env.options.better.checked_names && env.options.better.any_idiom() { return d.run_checked(env, at)? }
+    let r = try d.run_once(env, at)
+    if r is .Err(e) {
+        let why = e.why.clone()
+        // Not in the original: most errors come from types, and C without them is better than none.
+        if !env.options.better.whole || d.untyped || !(d.root is .Decompile) { fail ir.Lowlevel { why } }
+        d.untyped = true
+        d.printer.out.out.clear()
+        let again = try d.run_once(env, at)
+        d.untyped = false
+        if again is .Err(_) { d.printer.out.out.clear(); fail ir.Lowlevel { why } }
+    }
+}
+priv fn Decompiler.run_once<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env, at: u64) fails { ir.Lowlevel } {
+    d.begin(env, at)?
+    if d.untyped { d.fd.now.warning_header("Types are left out, because an error stops the function with them") }
+    d.analyze(env)?
+    d.printer.function(d.fd.now, env)?
+}
+/// `run` with and without the names of pkg/idioms. If something that the function does is missing with them, `vanished` says what, and the C is that without.
+priv fn Decompiler.run_checked<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env, at: u64) fails { ir.Lowlevel } {
+    d.vanished.clear()
+    d.passes.idioms.off = true
+    let first = try { d.begin(env, at)?; d.analyze(env)? }
+    d.plain.of(d.fd.now, env, false)
+    d.passes.idioms.off = false
+    if first is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    d.begin(env, at)?
+    let second = try d.analyze(env)
+    d.named.of(d.fd.now, env, true)
+    d.vanished = if second is .Err(e) { "with names: ${e.why}" } else { d.passes.idioms.vanished(d.plain, d.named) }
+    if d.vanished.len() > 0 {
+        d.passes.idioms.off = true
+        let third = try { d.begin(env, at)?; d.analyze(env)? }
+        d.passes.idioms.off = false
+        if third is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    }
+    d.printer.function(d.fd.now, env)?
+}
+/// The C of the last function. Empty after a failure before printing.
+pub fn Decompiler.text<W: ir.Watch>(d: Decompiler<W>) -> [u8] { d.printer.text() }
+
+/// The first part of `run`: an empty function at an address, named as the program does, or `FUN_` and its address. Whoever wants to say
+/// more about the function changes `fd` after this.
+pub fn Decompiler.begin<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env, at: u64) fails { ir.Lowlevel } {
+    d.fd.now.reset()
+    d.fd.now.roomy = env.options.better.long_blocks
+    d.fd.now.most_held = d.most_held
+    d.fd.now.improved = env.options.better != ir.Better {}
+    d.passes.flow.most = d.most_instructions
+    d.passes.infer.shown.forget_all()
+    d.printer.shown_ops.forget_all()
+    // Values in several registers that the function before it had would change the numbers of this one's, and their order.
+    d.fd.now.storage.joins.reset(env.arch.joins)
+    d.stage.looked.clear()
+    d.printer.looked.clear()
+    d.printer.asked.clear()
+    d.code.clear()
+    d.reads.clear()
+    // What a function before this one read after its flow was followed is no evidence about this one, and would stop it from being shared.
+    d.passes.flow.tools.reads.clear()
+    begin_function(mut d.fd.now, env, ir.Addr { space: env.arch.machine.code, offset: at })?
+}
+/// The second part: all passes.
+pub fn Decompiler.analyze<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env) fails { ir.Lowlevel } {
+    d.passes.flow.strict = d.strict
+    let r = try d.analyze_as_needed(env)
+    if r is .Err(e) && e.why == flow.GIVES_UP {
+        d.given_up += 1
+        // Once more, reading only what is code of this function for sure. What the caller has said about it stays.
+        d.keep_reads()
+        d.passes.parts.forget(mut d.fd.now)
+        d.passes.idioms.forget(mut d.fd.now)
+        d.fd.now.clear_analysis(env)?
+        d.fd.now.heritage.info.clear()
+        d.passes.flow.strict = true
+        r = try d.analyze_as_needed(env)
+        d.passes.flow.strict = false
+    }
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    // The printer gets the list of statements that `setcasts` made. Where one was moved after that, it walks the block.
+    if d.passes.flow.throws.on { d.passes.infer.shown.forget_all() }
+    for bl in d.passes.structure.moved { d.passes.infer.shown.forget(bl) }
+    if d.passes.mode is .Checked && !d.passes.infer.shown.is_right(d.fd.now) { fail ir.Lowlevel { why: "The list of statements is not right" } }
+    std.mem.swap(mut d.printer.shown_ops, mut d.passes.infer.shown)
+    d.passes.infer.shown.forget_all()
+}
+priv fn Decompiler.analyze_as_needed<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env) fails { ir.Lowlevel } {
+    if !d.passes.is_lean() { return d.analyze_once(env)? }
+    let delays: Vec<i32> = []
+    delays.append_copy(d.fd.now.overrides.delays)
+    let stages = d.fd.now.overrides.multistage.len()
+    d.stage.unsure = false
+    let r = try d.analyze_once(env)
+    if d.fd.now.unsure || d.stage.unsure {
+        // Once more, with every object. What the caller has said about the function stays.
+        d.repeated += 1
+        d.keep_reads()
+        d.passes.parts.forget(mut d.fd.now)
+        d.passes.idioms.forget(mut d.fd.now)
+        d.fd.now.clear_analysis(env)?
+        d.fd.now.heritage.info.clear()
+        d.fd.now.overrides.delays = move delays
+        d.fd.now.overrides.multistage.truncate(stages)
+        d.stage.unsure = false
+        d.lean(false)
+        r = try d.analyze_once(env)
+        d.lean(true)
+    }
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+}
+/// `ActionRestartGroup::apply`.
+priv fn Decompiler.analyze_once<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env) fails { ir.Lowlevel } {
+    match d.root {
+        .Decompile => if d.untyped { d.analyze_with(UNTYPED, env)? } else { d.analyze_with(DECOMPILE, env)? }
+        .Jumptable => d.analyze_with(JUMPTABLE, env)?
+        .Normalize => d.analyze_with(NORMALIZE, env)?
+        .Paramid => d.analyze_with(PARAMID, env)?
+        .Register => d.analyze_with(REGISTER, env)?
+        .Firstpass => d.analyze_with(FIRSTPASS, env)?
+    }
+}
+priv fn Decompiler.analyze_with<W: ir.Watch>(mut d: Decompiler<W>, t: Tree, env: ir.Env) fails { ir.Lowlevel } {
+    d.passes.reset(mut d.fd.now, t)
+    // Jump tables are looked for in a slice of the function (`flow.Work.slices`); checking mode takes the whole copy as well.
+    d.passes.flow.compare = d.passes.mode is .Checked
+    d.passes.answer = env.options.better != ir.Better {}
+    d.stage.watch.step(d.fd.now, env, "begin", ir.NONE, ir.NONE, 0)
+    let n: i32 = 0
+    d.restarts = 0
+    loop {
+        n += did(flow.start(mut d.fd.now, env, mut d.passes.flow, mut d.stage)?, mut d.stage.watch, d.fd.now, env, "start")
+        // Going on without a table would leave globals in the function's own scope that a second attempt sees.
+        if d.stage.unsure { fail ir.Lowlevel { why: "lean: a jump table has to be looked for again" } }
+        if d.passes.flow.compare && d.passes.flow.slice.wrong > 0 { d.passes.flow.slice.wrong = 0; fail ir.Lowlevel { why: "flow: a slice of the function gives another jump table than all of it" } }
+        n += d.passes.universal(t, mut d.fd, env, mut d.stage.watch)?
+        if (d.fd.now.flags & ir.ff.RESTART_PENDING) == 0 { break }
+        d.restarts += 1
+        d.keep_reads()
+        if d.restarts > MAX_RESTARTS { d.fd.now.warning_header("Exceeded maximum restarts with more pending"); break }
+        d.passes.parts.forget(mut d.fd.now)
+        d.passes.idioms.forget(mut d.fd.now)
+        d.fd.now.clear_analysis(env)?
+        d.passes.reset(mut d.fd.now, t)
+    }
+    let _ = did(n, mut d.stage.watch, d.fd.now, env, "universal")
+}
+priv const MAX_RESTARTS: i32 = 1
+
+/// Leave out what the first dead code pass would remove (`true`), or make every object that the original makes, for comparing states.
+/// The C is the same. On after `new`, off after `watched`, because who watches wants to see what the original does. See docs/status/lean.md.
+pub fn Decompiler.lean<W: ir.Watch>(mut d: Decompiler<W>, on: bool) {
+    d.passes.lean(on)
+    d.stage.passes.lean(on)
+}
+/// Note from now on what `pkg/share` has to know: marks in the C (`printer.marks()`), and which bytes of the program were read.
+pub fn Decompiler.record<W: ir.Watch>(mut d: Decompiler<W>, on: bool) {
+    d.fd.now.recording = on
+    d.stage.recording = on
+    d.printer.out.marking = on
+    d.passes.flow.record = on
+    d.stage.passes.flow.record = on
+}
+priv fn Decompiler.keep_reads<W: ir.Watch>(mut d: Decompiler<W>) {
+    d.code.append_copy(d.passes.flow.code)
+    d.reads.append_copy(d.passes.flow.reads)
+    // What `switchnorm` read, after `start` had put its lists away.
+    d.reads.append_copy(d.passes.flow.tools.reads)
+}
+/// Where the last function's instructions were read, 16 bytes at each, and all other bytes: address and size, with repeats, in no
+/// order. To be asked once after `run`.
+pub fn Decompiler.evidence<W: ir.Watch>(mut d: Decompiler<W>, mut code: Vec<(ir.Addr, u32)>, mut reads: Vec<(ir.Addr, u32)>) {
+    d.keep_reads()
+    code.clear()
+    reads.clear()
+    code.append_copy(d.code)
+    reads.append_copy(d.reads)
+    reads.append_copy(d.fd.now.looked)
+    reads.append_copy(d.stage.looked)
+    reads.append_copy(d.printer.looked)
+}
+
+/// Note from now on what a function asks about the program's symbols.
+pub fn Decompiler.note_questions<W: ir.Watch>(mut d: Decompiler<W>, on: bool) { d.fd.now.asked.turn(on); d.printer.asked.turn(on) }
+/// What the last function asked, also if it failed: places and names, each once or twice, whether anything was there or not. With what its
+/// partial copies for jump tables and inlined functions asked, and what it asked before it was started again. False if there was no room
+/// for all of it: `run` again, then there is.
+pub fn Decompiler.asked<W: ir.Watch>(d: Decompiler<W>, mut places: Vec<symbols.AskedPlace>, mut names: Vec<symbols.AskedName>) -> bool {
+    places.clear()
+    names.clear()
+    let a = d.fd.now.asked.list(mut places, mut names)
+    let b = d.printer.asked.list(mut places, mut names)
+    a && b
+}
+
+/// The constructor of Funcdata, for a function symbol in the program's global scope.
+priv fn begin_function(mut fd: ir.Fd, env: ir.Env, at: ir.Addr) fails { ir.Lowlevel } {
+    let r = try {
+        let top = fd.base.global_scope()
+        let y = fd.syms.query_function(fd.base, top, at.to_proto())
+        if y == ir.NONE {
+            fd.name.push("FUN_")
+            push_hex(mut fd.name, at.offset)
+            y = fd.syms.add_function(fd.base, env.arch, fd.storage.joins, mut fd.types, top, at.to_proto(), fd.name)?
+        } else { fd.name.push(fd.syms.name(fd.base, y)) }
+        let id = fd.syms.symbol(fd.base, y).id
+        fd.addr = at
+        fd.unique_next = FIRST_TEMPORARY
+        fd.store.kind = .Symbols
+        fd.store.scope = id
+        fd.proto.reset(env.arch, mut fd.types, env.arch.default_model)
+        let _ = fd.syms.add_local_scope(fd.base, id, fd.name, fd.syms.symbol(fd.base, y).scope, env.arch.machine.stack)?
+    }
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+    fd.reset_local_window(env)
+    fd.set_effects(env)
+}
+/// Where the decompiler's own temporaries start: `Translate::ANALYSIS`.
+priv const FIRST_TEMPORARY: u32 = 0x1000_0000
+priv fn push_hex(mut s: str, v: u64) {
+    let sh: u64 = 60
+    while sh > 0 && v >> sh == 0 { sh -= 4 }
+    loop {
+        let x = (v >> sh) & 15
+        s.push(HEX[x])
+        if sh == 0 { return }
+        sh -= 4
+    }
+}
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]

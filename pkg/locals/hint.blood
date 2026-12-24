@@ -1,0 +1,307 @@
+namespace locals
+
+// What is known about a stretch of the stack, and how two such hints become one. Ported from RangeHint in varmap.cc.
+
+/// Bits of `Hint.flags`: the type is locked; only constants are copied there; the reference is to the end of an array.
+const LOCKED: u32 = 1
+const CONSTANT: u32 = 2
+const BACKFILL: u32 = 4
+
+/// Ghidra's RangeType, in its order: something of a known size, an array of unknown length, the end of the stack.
+@derive(Copy, Eq)
+@repr(u8)
+enum Shape { Fixed, Open, End }
+priv fn rank(s: Shape) -> u32 { match s { .Fixed => 0, .Open => 1, .End => 2 } }
+
+/// Ghidra's RangeHint. `at` is the offset as a signed number, which decides the order.
+@derive(Copy, Eq)
+struct Hint {
+    start: u64 = 0
+    at: i64 = 0
+    /// Of one element, and its type.
+    size: i32 = 0
+    ty: u32 = ir.NONE
+    flags: u32 = 0
+    shape: Shape = .Fixed
+    /// For an array, the greatest index it surely has, or -1.
+    top: i32 = -1
+}
+
+@inline
+priv fn Hint.is_locked(h: Hint) -> bool { h.flags & LOCKED != 0 }
+@inline
+priv fn step(f: types.Factory, ty: u32) -> i64 { f.at(ty).align_size.to_i64() }
+
+/// `isConstAbsorbable`: `b` is only a constant copied into the array or variable `a`.
+@overflow(wrap)
+priv fn Hint.takes_constant(a: Hint, b: Hint, f: types.Factory) -> bool {
+    if b.flags & CONSTANT == 0 || b.is_locked() || b.size < a.size { return false }
+    let m = f.at(a.ty).meta
+    if m != types.TYPE_INT && m != types.TYPE_UINT && m != types.TYPE_BOOL && m != types.TYPE_FLOAT { return false }
+    let n = f.at(b.ty).meta
+    if n != types.TYPE_UNKNOWN && n != types.TYPE_INT && n != types.TYPE_UINT { return false }
+    b.at <= a.at + (if a.top > 0 { a.top * f.at(a.ty).align_size } else { a.size }).to_i64()
+}
+
+priv fn is_unknown_array(f: types.Factory, ty: u32) -> bool { f.at(ty).meta == types.TYPE_ARRAY && f.at(f.at(ty).elem).meta == types.TYPE_UNKNOWN }
+
+/// `reconcile`: whether the smaller type can lie inside the bigger one where the two meet.
+@overflow(wrap)
+fn Hint.agrees(x: Hint, y: Hint, f: types.Factory) -> bool {
+    let swap = step(f, x.ty) < step(f, y.ty)
+    let a = if swap { y } else { x }
+    let b = if swap { x } else { y }
+    if b.is_locked() { return false }
+    let small = step(f, b.ty)
+    let off = (b.at - a.at) % step(f, a.ty)
+    if off < 0 { off += step(f, a.ty) }
+    let sub = a.ty
+    while sub != ir.NONE && step(f, sub) > small { let s = f.sub_type(sub, off); sub = s.ty; off = s.off }
+    if sub != ir.NONE && step(f, sub) == small { return true }
+    // The sizes do not match. Some types are not worth protecting.
+    if b.shape is .Open && b.takes_constant(a, f) { return true }
+    let m = f.at(a.ty).meta
+    if m != types.TYPE_STRUCT && m != types.TYPE_UNION && !is_unknown_array(f, a.ty) { return false }
+    let n = f.at(b.ty).meta
+    n == types.TYPE_UNKNOWN || n == types.TYPE_INT || n == types.TYPE_UINT || is_unknown_array(f, b.ty)
+}
+
+/// `contain`, for hints that meet, `a` starting no later than `b`.
+@inline
+@overflow(wrap)
+priv fn Hint.holds(a: Hint, b: Hint) -> bool { a.at == b.at || b.at + b.size.to_i64() - 1 <= a.at + a.size.to_i64() - 1 }
+
+/// `preferred`: whether the type of `a` is the better one.
+fn Hint.is_better(a: Hint, b: Hint, agree: bool, mut f: types.Factory) -> bool {
+    if a.start != b.start { return true }
+    if b.is_locked() { if !a.is_locked() { return false } } else { if a.is_locked() { return true } }
+    let open_a = a.shape is .Open
+    let open_b = b.shape is .Open
+    if open_a && !open_b {
+        if !agree { return false }
+        if a.takes_constant(b, f) { return true }
+    } else { if open_b && !open_a {
+        if !agree { return true }
+        if b.takes_constant(a, f) { return false }
+    } else { if a.shape is .Fixed && b.shape is .Fixed && a.size != b.size && !agree { return a.size > b.size } } }
+    f.prefer(a.ty, b.ty) < 0
+}
+
+/// `absorb`: take over what `b` says about an array. The type stays.
+@overflow(wrap)
+priv fn Hint.absorb(mut a: Hint, b: Hint, f: types.Factory) {
+    let wide = step(f, a.ty)
+    if b.shape is .Open {
+        if wide == step(f, b.ty) {
+            a.shape = .Open
+            if b.top >= 0 { a.raise(b.top + ((b.at - a.at) / wide).to_i32()) }
+        } else { if a.start == b.start {
+            let m = f.at(a.ty).meta
+            if m != types.TYPE_STRUCT && m != types.TYPE_UNION { a.shape = .Open }
+        } }
+    } else { if b.flags & CONSTANT != 0 && a.shape is .Open {
+        let reach = b.at - a.at + b.size.to_i64()
+        if reach > a.size.to_i64() { a.raise((reach / wide).to_i32()) }
+    } }
+    if a.flags & CONSTANT != 0 && b.flags & CONSTANT == 0 { a.flags ^= CONSTANT }
+}
+@inline
+priv fn Hint.raise(mut a: Hint, top: i32) { if a.top < top { a.top = top } }
+
+/// `backfillToPoint`: move the start back by whole elements, as close to `point` as they go.
+@overflow(wrap)
+priv fn Hint.move_back(mut a: Hint, point: i64, f: types.Factory) {
+    let wide = step(f, a.ty)
+    let n = (a.at - point) / wide * wide
+    a.at -= n
+    a.start -= n.to_u64()
+}
+/// `attemptBackfill`: whether `b` needs no place of its own after `a`.
+@overflow(wrap)
+priv fn Hint.fill_back(a: Hint, mut b: Hint, f: types.Factory) -> bool {
+    let end = a.at + a.size.to_i64()
+    if b.at < end { return true }
+    if !(a.shape is .Open) { b.move_back(end, f); return false }
+    // Of two in a row the second is thrown out.
+    if a.flags & BACKFILL != 0 { return true }
+    // The original means half way back and passes the distance for the place. Nothing sees it: `b` is dropped.
+    b.move_back((b.at - end) / 2, f)
+    true
+}
+/// `backfillOpen`: start up to `most` elements earlier, if that is still in the range.
+@overflow(wrap)
+fn Hint.fill_open(mut a: Hint, r: proto.Range, most: i32, f: types.Factory) {
+    if a.start < r.first { return }
+    let wide = step(f, a.ty).to_u64()
+    let n = (a.start - r.first) / wide
+    if n > most.to_u64() { n = most.to_u64() }
+    let to = a.start - n * wide
+    if to < r.first || to > r.last { return }
+    a.start = to
+    a.at -= (n * wide).to_i64()
+}
+
+/// The type of an array of both, or `NONE` if they differ too much.
+priv fn common(f: types.Factory, a: u32, b: u32) -> u32 {
+    if a == b { return a }
+    let x = a
+    let y = b
+    while f.at(x).meta == types.TYPE_PTR && f.at(y).meta == types.TYPE_PTR { x = f.at(x).elem; y = f.at(y).elem }
+    let m = f.at(x).meta
+    let n = f.at(y).meta
+    if m == types.TYPE_UNKNOWN { return b }
+    if n == types.TYPE_UNKNOWN || (m == types.TYPE_INT && n == types.TYPE_UINT) || (m == types.TYPE_UINT && n == types.TYPE_INT) || x == y { a } else { ir.NONE }
+}
+/// `attemptJoin`: whether `b`, which starts after `a` ends, is another element of the array `a`.
+@overflow(wrap)
+fn Hint.join(mut a: Hint, mut b: Hint, f: types.Factory) -> bool {
+    if b.flags & BACKFILL != 0 && a.fill_back(mut b, f) { return true }
+    if !(a.shape is .Open) || b.shape is .End { return false }
+    if a.takes_constant(b, f) { a.absorb(b, f); return true }
+    let wide = step(f, a.ty)
+    if a.top < 0 || wide != step(f, b.ty) { return false }
+    let ty = common(f, a.ty, b.ty)
+    if ty == ir.NONE || a.is_locked() || b.is_locked() { return false }
+    let off = b.at - a.at
+    if off % wide != 0 || off / wide > a.top.to_i64() { return false }
+    a.ty = ty
+    a.absorb(b, f)
+    true
+}
+
+/// `merge`: make `a` the union of two hints that meet, `a` starting no later. The original's result, whether the two could not be
+/// reconciled, is always false, so this has none.
+@overflow(wrap)
+fn Hint.merge(mut a: Hint, b: Hint, mut f: types.Factory) fails { ir.Lowlevel } {
+    if b.shape is .End { fail ir.Lowlevel { why: "RangeHint overlaps endpoint" } }
+    let agree = false
+    // Which type to take: 0 that of `a`, 1 that of `b`, 2 an unknown one.
+    let take: u32 = if a.is_locked() { 0 } else { 2 }
+    if a.holds(b) {
+        agree = a.agrees(b, f)
+        take = if !agree && a.start != b.start { 2 } else { if a.is_better(b, agree, mut f) { 0 } else { 1 } }
+    }
+    if !agree && a.is_locked() {
+        if b.is_locked() { fail ir.Lowlevel { why: "Overlapping forced variable types : ${f.at(a.ty).name}   ${f.at(b.ty).name}" } }
+        if a.start != b.start { return }
+    }
+    if take == 0 { a.absorb(b, f); return }
+    if take == 1 {
+        let old = a
+        a = Hint { start: old.start, at: old.at, ..b }
+        a.absorb(old, f)
+        return
+    }
+    let end = (b.at - a.at).to_i32() + b.size
+    if end > a.size { a.size = end }
+    a.shape = .Fixed
+    if a.size != 1 && a.size != 2 && a.size != 4 && a.size != 8 { a.size = 1; a.shape = .Open }
+    a.ty = f.base(a.size, types.TYPE_UNKNOWN)
+    a.flags = 0
+    a.top = -1
+}
+
+/// Not in the original, where one access that fits no member of a structure, such as a move of 16 bytes over two of 8, turns all of it into single
+/// bytes. Whether `a` is a structure in which `b` lies completely, so that only this access is spelled as a part of it.
+fn Hint.keeps_structure(a: Hint, b: Hint, f: types.Factory) -> bool {
+    let m = f.at(a.ty).meta
+    (m == types.TYPE_STRUCT || m == types.TYPE_UNION) && a.start != b.start && !(b.shape is .End) && !b.is_locked() && a.holds(b) && !a.agrees(b, f)
+}
+
+/// Not in the original, which makes an array of single bytes of two hints whose union is no plain number, and ends it where the next hint begins:
+/// 16 bytes of text with a write of 8 at the sixth would become 6. A place of a vector is as long as that, and a number of 9 bytes, which only stands
+/// for a part of one, is no better type for it.
+fn Hint.keep_size(mut a: Hint, sure: i32, mut f: types.Factory) {
+    if a.size >= sure || a.is_locked() || sure != 12 && sure != 16 && sure != 32 { return }
+    let m = f.at(a.ty).meta
+    let bytes = a.size == 1 && a.shape is .Open && m == types.TYPE_UNKNOWN
+    let part = a.size > 8 && (m == types.TYPE_UNKNOWN || m == types.TYPE_INT || m == types.TYPE_UINT)
+    if !bytes && !part { return }
+    a.size = sure
+    a.ty = f.base(sure, types.TYPE_UNKNOWN)
+}
+
+/// Not in the original: where a structure is cut short by what lies behind it, single bytes are left that are no more than one value. As an array it would
+/// always be true, so that `if (x)` is gone from the C, and nothing could be assigned to it.
+fn Hint.be_value(mut a: Hint, mut f: types.Factory) {
+    let n = a.size
+    if n != 2 && n != 4 && n != 8 || a.is_locked() || f.at(a.ty).size != 1 || f.at(a.ty).meta != types.TYPE_UNKNOWN || a.at % n.to_i64() != 0 { return }
+    a.ty = f.base(n, types.TYPE_UNKNOWN)
+    a.shape = .Fixed
+    a.top = -1
+}
+
+/// `compare`: negative, zero or positive. Types do not count.
+@inline
+fn Hint.compare(a: Hint, b: Hint) -> i32 {
+    if a.at != b.at { return if a.at < b.at { -1 } else { 1 } }
+    if a.size != b.size { return if a.size < b.size { -1 } else { 1 } }
+    if a.shape != b.shape { return if rank(a.shape) < rank(b.shape) { -1 } else { 1 } }
+    if a.flags != b.flags { return if a.flags < b.flags { -1 } else { 1 } }
+    if a.top != b.top { return if a.top < b.top { -1 } else { 1 } }
+    0
+}
+
+/// Put hints in order. Equal ones stay as they came, as with `std::stable_sort`.
+fn sort_hints(mut v: Vec<Hint>, mut spare: Vec<Hint>, mut keys: Vec<(u64, u32)>) {
+    let n = v.len()
+    if n <= 16 {
+        for i in 1..n {
+            if v[i - 1].compare(v[i]) <= 0 { continue }
+            let x = v[i]
+            let j = i
+            while j > 0 && v[j - 1].compare(x) > 0 { v[j] = v[j - 1]; j -= 1 }
+            v[j] = x
+        }
+        return
+    }
+    let sorted = true
+    for i in 1..n { if v[i].at < v[i - 1].at { sorted = false; break } }
+    if !sorted {
+        // By offset first, with small keys, because a hint is big.
+        keys.clear()
+        for i in 0..n { keys.push((v[i].at.to_u64() ^ 0x8000_0000_0000_0000, i.to_u32())) }
+        keys.sort()
+        spare.clear()
+        for k in keys { spare.push(v[k.1]) }
+        std.mem.swap(mut v, mut spare)
+    }
+    // Then those at one offset. There are few, or many that are the same.
+    for i in 1..n {
+        if v[i].at != v[i - 1].at || v[i - 1].compare(v[i]) <= 0 { continue }
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1].at == x.at && v[j - 1].compare(x) > 0 { v[j] = v[j - 1]; j -= 1 }
+        v[j] = x
+    }
+}
+
+/// `reconcileDatatypes`: of hints with the same start, size and flags all get the best type, and equal ones become one. True if
+/// two types rank the same: the first counts then.
+fn settle_types(mut v: Vec<Hint>, mut f: types.Factory) -> bool {
+    let n = v.len()
+    if n == 0 { return false }
+    let tie = false
+    // `v[..kept]` is what stays, `v[first..kept]` the group.
+    let kept: u64 = 1
+    let first: u64 = 0
+    let head = v[0]
+    let best = head.ty
+    for i in 1..n {
+        let x = v[i]
+        if x.start == head.start && x.size == head.size && x.flags == head.flags {
+            if x.ty != best { let r = f.prefer(x.ty, best); if r == 0 { tie = true }; if r < 0 { best = x.ty } }
+            if x.compare(v[kept - 1]) != 0 { v[kept] = x; kept += 1 }
+            continue
+        }
+        for k in first..kept { v[k].ty = best }
+        head = x
+        best = x.ty
+        first = kept
+        v[kept] = x
+        kept += 1
+    }
+    for k in first..kept { v[k].ty = best }
+    v.truncate(kept)
+    tie
+}

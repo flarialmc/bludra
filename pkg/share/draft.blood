@@ -1,0 +1,373 @@
+namespace share
+
+// Turns the C of one function into a template for all functions with the same key.
+
+/// Bytes of the program the decompiler read while it worked, other than the function's instructions.
+@derive(Copy)
+pub struct Read { pub rva: u32, pub size: u32 }
+
+@derive(Copy, Eq)
+pub enum MarkKind {
+    /// The hexadecimal digits of an address: in a label, in the name of an unnamed variable or function, in a warning.
+    Address
+    /// The hexadecimal digits of a constant, without `0x`.
+    Hex
+    /// A constant printed in decimal.
+    Decimal
+    /// The program's own name for the symbol at the address `value`. It may also be an address that the code or bytes read spell out;
+    /// whoever has names for such addresses must have them in `env`.
+    Name
+}
+
+/// A piece of the C that is an address or a number, as the printer knows it. Constants below `SMALL` may be left out.
+///
+/// A constant that has a number in the function's `Trail` always gets a mark, over its whole spelling: minus, 0x and quotes, but not the
+/// `U` or `L` behind it. `broken` says that the line, from one forced end to the next, was longer than the page.
+@derive(Copy)
+pub struct Mark { pub at: u32, pub len: u32, pub value: u64, pub kind: MarkKind, pub number: u32 = 0, pub form: num.Form = num.Form {}, pub broken: bool = false }
+
+/// Numbers below this are not checked.
+pub const SMALL: u64 = 0x10000
+
+/// Why a function's C can only be reused at the same address.
+@derive(Copy, Eq, std.Show)
+pub enum Verdict {
+    Shared
+    /// It calculates with addresses.
+    Arithmetic
+    /// A number comes neither from the code, nor from bytes read, nor from an address.
+    Number
+    /// An address belongs to none of the function's references, or could be two different things.
+    Address
+    /// Bytes were read from a place that belongs to no reference.
+    Read
+    /// Ghidra found instructions that `Scan` did not.
+    Code
+    /// What was recorded about its immediates does not fit together.
+    Trail
+}
+
+fn Verdict.or(a: Verdict, b: Verdict) -> Verdict { if a is .Shared { b } else { a } }
+
+const WINDOW_LOW: u32 = 0x1000
+const WINDOW_HIGH: u32 = 0xf000
+
+/// A place relative to a reference, or to the function when `of` is `NONE`.
+@derive(Copy)
+struct Place { of: u32, delta: u32 }
+
+/// In place of a size in a layout: not bytes, but code at a fixed address.
+const CODE_AT: u64 = 0xffffffffffffffff
+
+const FULL: u8 = 0
+const LOW: u8 = 1
+const NAME: u8 = 2
+const NUMBER: u8 = 3
+
+/// Reusable working memory for one thread, and the result of the last `learn`.
+pub struct Draft {
+    /// What the decompiler read: for each stretch, its place and size.
+    layout: Vec<u64>
+    holes: Vec<u64>
+    sorted: Vec<u64>
+    // The set of all four consecutive bytes in the code and in what was read.
+    keys: Vec<u32>
+    stamps: Vec<u32>
+    stamp: u32 = 0
+    code: Vec<u8>
+    /// Which single bytes the code has.
+    bytes: [u64; 4] = [0, 0, 0, 0]
+}
+
+pub fn Draft.new() -> Draft { Draft { layout: [], holes: [], sorted: [], keys: [], stamps: [], code: [] } }
+
+@overflow(wrap)
+fn Draft.add(mut t: Draft, d: [u8]) {
+    let mask = t.keys.len() - 1
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        let v = std.bytes.load_u32_le(d, i)
+        let at = ((v * 0x9e3779b1) >> 7).to_u64() & mask
+        while t.stamps[at] == t.stamp && t.keys[at] != v { at = (at + 1) & mask }
+        t.stamps[at] = t.stamp
+        t.keys[at] = v
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn Draft.has(t: Draft, v: u32) -> bool {
+    let mask = t.keys.len() - 1
+    let at = ((v * 0x9e3779b1) >> 7).to_u64() & mask
+    while t.stamps[at] == t.stamp { if t.keys[at] == v { return true }; at = (at + 1) & mask }
+    false
+}
+
+/// Whether `v` is written in the code or in the bytes read, as it is.
+fn Draft.literal(t: Draft, v: u64) -> bool {
+    let lo = v.to_u32()
+    if !t.has(lo) { return false }
+    let hi = (v >> 32).to_u32()
+    hi == 0 || (hi == 0xffffffff && lo >= 0x80000000) || t.has(hi)
+}
+
+/// Whether a constant follows from the code alone: written there, or one off, or negated, or a mask.
+@overflow(wrap)
+fn Draft.explained(t: Draft, v: u64) -> bool {
+    if v < SMALL || (v ^ (v >> 1)).popcount() <= 3 { return true }
+    let m: u64 = if v >> 32 == 0 { 0xffffffff } else { 0xffffffffffffffff }
+    t.literal(v) || t.literal((v - 1) & m) || t.literal((v + 1) & m) || t.literal((0 - v) & m) || t.literal(~v & m) || t.literal((1 - v) & m)
+}
+
+/// Whether an address so far from a reference can come from adding constants of the code to it. A distance that is written nowhere
+/// means something else was done, such as replacing the low byte.
+fn Draft.reached(t: Draft, s: Scan, q: Place) -> bool {
+    if q.delta == 0 || s.block_of(s.at(pack(q))) != NONE { return true }
+    if q.delta.wrapping_add(128) < 256 { let b = q.delta.to_u8(); return (t.bytes[b >> 6] >> (b & 63)) & 1 != 0 }
+    t.has(q.delta)
+}
+
+/// A place at a distance from a reference may belong to another one, unless the distances between them are fixed. A loose key does not fix
+/// those of addresses that are only taken, so today's rules have to. True if `Tracer` has something against it.
+fn Path.leans(mut t: Path, s: Scan, q: Place, arithmetic: bool, why: u32) -> bool {
+    if q.delta == 0 || !s.keyed || t.ruled || s.block_of(s.at(pack(q))) != NONE { return false }
+    if for r in s.refs { if r.uses & ~(CALL | ADDRESS) == 0 && r.uses & ADDRESS != 0 { break false } } else { true } { return false }
+    t.rule(s, why)
+    arithmetic
+}
+
+/// The place of an address: in the function's code, or near one reference. Distances below `NEAR` are part of the key, so it does
+/// not matter which of several near references is taken.
+fn place(s: Scan, rva: u32) -> Option<Place> {
+    let b = s.block_of(rva)
+    if b != NONE {
+        let a = s.blocks[b].anchor
+        return .Some(Place { of: a, delta: rva.wrapping_sub(if a == NONE { s.blocks[0].rva } else { s.refs[a].rva }) })
+    }
+    let best: Option<Place> = .None
+    let dist: u32 = 0xffffffff
+    for i in 0..s.refs.len() {
+        let r = s.refs[i]
+        let away = rva.wrapping_sub(r.rva)
+        let back = r.rva.wrapping_sub(rva)
+        let n = std.num.min(away, back)
+        // A function only called has no place in the key but its order.
+        if r.uses & ~CALL == 0 && n != 0 { continue }
+        if (away < WINDOW_HIGH || back < WINDOW_LOW) && n < dist { dist = n; best = .Some(Place { of: i.to_u32(), delta: away }) }
+    }
+    best
+}
+
+/// Whether all of `c` was walked, apart from padding between two blocks.
+fn Scan.covers(s: Scan, c: Read) -> bool {
+    let at = c.rva
+    let end = c.rva + c.size
+    while at < end {
+        let b = s.block_of(at)
+        if b != NONE { at = s.blocks[b].rva + s.blocks[b].size; continue }
+        let next = NONE
+        for x in s.blocks { if x.rva > at { next = std.num.min(next, x.rva) } }
+        if next - at >= 16 || next >= end { return false }
+        at = next
+    }
+    true
+}
+
+@inline
+fn pack(q: Place) -> u64 { (q.of.to_u64() << 32) | q.delta.to_u64() }
+
+/// The address of a place in another function.
+@inline
+fn Scan.at(s: Scan, w: u64) -> u32 {
+    let of = (w >> 32).to_u32()
+    (if of == NONE { s.blocks[0].rva } else { s.refs[of].rva }).wrapping_add(w.to_u32())
+}
+
+/// Make a template from the C of the function `s` last walked. When the answer is not `.Shared` the C is still good for the same
+/// function at the same address: see `Store.keep`.
+///
+/// `code` has the stretches of instructions Ghidra decoded. `arithmetic` says whether it calculated with addresses.
+pub fn Draft.learn(mut t: Draft, s: Scan, p: Program, d: [u8], marks: [Mark], code: [Read], reads: [Read], arithmetic: bool, skip: u32) -> Verdict {
+    // Every immediate is part of the key.
+    let path = Path.new()
+    t.learn_path(s, p, d, marks, code, reads, arithmetic, Trail { values: [], asks: [] }, "", mut path, skip)
+}
+
+/// As `learn`, for functions that have a loose key in common. `path` becomes what their immediates have to answer. `text` is the C. A trail that does
+/// not fit together is not used: then every immediate is pinned, as without one. `path.lost_at` says what was wrong with it.
+pub fn Draft.learn_loose(mut t: Draft, s: Scan, p: Program, d: [u8], marks: [Mark], code: [Read], reads: [Read], arithmetic: bool, trail: Trail, text: [u8], mut path: Path, skip: u32) -> Verdict {
+    let v = t.learn_watched(s, p, d, marks, code, reads, arithmetic, trail, text, mut path, skip)
+    if !(v is .Trail) { return v }
+    let why = path.lost_at
+    let v = t.learn_watched(s, p, d, marks, code, reads, arithmetic, Trail { values: [], asks: [] }, text, mut path, skip)
+    path.lost_at = why
+    v
+}
+
+fn Draft.learn_watched(mut t: Draft, s: Scan, p: Program, d: [u8], marks: [Mark], code: [Read], reads: [Read], arithmetic: bool, trail: Trail, text: [u8], mut path: Path, skip: u32) -> Verdict {
+    if (try path.of(s, trail, p)).is_err() { return .Trail }
+    // A number that may stand nowhere else keeps its immediate.
+    if trail.whole { for m in marks {
+        if !path.is_free(m.number) { continue }
+        if m.form.base is .Fixed { if (try path.pin(s, trail, m.number)).is_err() { return .Trail } }
+        if m.form.base is .Place { if (try path.see(s, trail, p, m.number)).is_err() { return .Trail } }
+    } }
+    // Every place was watched: nobody has to guess what was done with it.
+    t.learn_path(s, p, d, marks, code, reads, arithmetic && path.ruled, trail, text, mut path, skip)
+}
+
+fn Draft.learn_path(mut t: Draft, s: Scan, p: Program, d: [u8], marks: [Mark], code: [Read], reads: [Read], arithmetic: bool, trail: Trail, text: [u8], mut path: Path, skip: u32) -> Verdict {
+    t.layout.clear()
+    t.holes.clear()
+    // The first reason found.
+    let bad: Verdict = if arithmetic && skip & NO_ARITHMETIC == 0 { .Arithmetic } else { .Shared }
+    // Stretches of bytes read, joined where they touch and belong to the same reference.
+    t.sorted.clear()
+    let bytes = s.code.len()
+    // Of ARM64 a word can have a number of 8 bytes.
+    if p.words { bytes *= 2 }
+    for r in reads { t.sorted.push((r.rva.to_u64() << 32) | r.size.to_u64()); bytes += r.size.to_u64() }
+    sort(mut t.sorted)
+    t.empty(bytes)
+    // Free immediates explain nothing: a number that only they have was worked out behind the recorder's back.
+    let own = std.mem.take(mut t.code)
+    if p.words { s.numbers(mut own) } else { path.pinned_code(s, trail, mut own) }
+    t.add(own)
+    t.bytes = [0, 0, 0, 0]
+    for b in own { t.bytes[b >> 6] = t.bytes[b >> 6] | (1u64 << (b & 63)) }
+    t.code = move own
+    let end: u64 = 0
+    for x in 0..t.sorted.len() {
+        let w = t.sorted[x]
+        let rva = (w >> 32).to_u32()
+        let size = w & 0xffffffff
+        let zi = p.zone(rva)
+        if zi == NONE || !stored(p.zones[zi], d, rva, size.to_u32()) { bad = bad.or(.Read); continue }
+        let from = p.zones[zi].at + (rva - p.zones[zi].first).to_u64()
+        let .Some(q) = place(s, rva) else { bad = bad.or(.Read); continue }
+        // Distances in a table differ from function to function, so they explain no number.
+        if !(size == 4 && s.leads_inside(s.anchor_of(pack(q)), std.bytes.load_u32_le(d, from))) { t.add(d[from..from + size]) }
+        if path.leans(s, q, arithmetic, FAR_READ) { bad = bad.or(.Arithmetic) }
+        let touches = t.layout.len() > 0 && rva.to_u64() <= end
+        if !touches && !t.reached(s, q) { bad = bad.or(.Read) }
+        let n = t.layout.len()
+        if n > 0 && rva.to_u64() <= end && t.layout[n - 2] >> 32 == q.of.to_u64() {
+            let start = s.at(t.layout[n - 2]).to_u64()
+            t.layout[n - 1] = std.num.max(t.layout[n - 1], rva.to_u64() + size - start)
+            end = start + t.layout[n - 1]
+        } else {
+            t.layout.push(pack(q))
+            t.layout.push(size)
+            end = rva.to_u64() + size
+        }
+    }
+    // Code only reached through a pointer read from the program is at the same address in every function with this template: the
+    // pointer is among the bytes read. Where it lies between the function's own blocks still matters.
+    for c in code {
+        if s.covers(c) { continue }
+        if t.literal(p.base + c.rva.to_u64()) && s.block_of(c.rva + c.size - 1) == NONE { t.layout.push(c.rva.to_u64()); t.layout.push(CODE_AT) } else { bad = bad.or(.Code) }
+    }
+    if skip & NO_READS != 0 { t.layout.clear() }
+    let top = p.base + p.end().to_u64()
+    for whole in marks {
+        let m = whole
+        if path.is_free(m.number) && !(m.form.base is .Place) {
+            let .Ok(own) = try path.define(s, trail, m.number) else { path.lost_at += 100; return .Trail }
+            // The printer's text has to be what filling in would write.
+            path.spelled.clear()
+            num.spell(mut path.spelled, path.values[own], m.form)
+            if path.values[own] != m.value { path.lost_at = 201; return .Trail }
+            if m.at.to_u64() + m.len.to_u64() > text.len() || path.spelled.view_of() != text[m.at..m.at + m.len] { path.lost_at = 202; return .Trail }
+            let h = number_words(m.at, m.len, own, m.form, m.broken)
+            t.holes.push(h.0)
+            t.holes.push(h.1)
+            continue
+        }
+        if m.number != 0 {
+            // Its value is certain, or one of an address that the rules decide on: a number like any other, whose mark has the digits alone.
+            if m.len == 0 { continue }
+            let .Some(x) = digits_of(text, m) else { if m.number.to_u64() < path.placed.len() && path.placed[m.number] { bad = bad.or(.Number) }; continue }
+            m = x
+        }
+        let inside = m.value >= p.base && m.value < top
+        // A page is no reference, so another function may have another one there.
+        if p.words && inside && s.pages.contains((m.value - p.base).to_u32()) { bad = bad.or(.Address) }
+        if !(m.kind is .Address || m.kind is .Name) && m.value < SMALL { continue }
+        if inside {
+            let q = place(s, (m.value - p.base).to_u32())
+            // `fill` has the names of references and of the function, not of what lies near them. What was read is the same everywhere.
+            if m.kind is .Name && !(q is .Some(x) && x.delta == 0) { if !t.literal(m.value) { bad = bad.or(.Address) }; continue }
+            let known = !(m.kind is .Name) && t.literal(m.value)
+            if q is .Some(q) { if path.leans(s, q, arithmetic, FAR_NAME) { bad = bad.or(.Arithmetic) } }
+            // In decimal it would not look like most addresses. When it is written somewhere too, it could be either.
+            if q is .Some(q) { if known || m.kind is .Decimal || !t.reached(s, q) { bad = bad.or(.Address) }; t.hole(m, q, if m.kind is .Name { NAME } else { FULL }) } else if !t.literal(m.value) { bad = bad.or(.Address) }
+            continue
+        }
+        if m.kind is .Address || m.kind is .Name { bad = bad.or(.Address); continue }
+        // The low half of an address: only of a reference itself, or a place in the function.
+        if m.value >> 32 == 0 {
+            let rva = m.value.to_u32().wrapping_sub(p.base.to_u32())
+            if rva < p.end() {
+                if place(s, rva) is .Some(q) {
+                    if q.delta == 0 || s.block_of(rva) != NONE {
+                        if t.literal(m.value) || m.kind is .Decimal { bad = bad.or(.Address) }
+                        t.hole(m, q, LOW)
+                        continue
+                    }
+                }
+            }
+        }
+        if !t.explained(m.value) && skip & NO_NUMBERS == 0 { bad = bad.or(.Number) }
+    }
+    t.in_order()
+    bad
+}
+
+/// Marks that were added later stand behind the others; filling in goes from front to back.
+fn Draft.in_order(mut t: Draft) {
+    let i: u64 = 2
+    while i < t.holes.len() && t.holes[i - 2] <= t.holes[i] { i += 2 }
+    if i >= t.holes.len() { return }
+    let all: Vec<(u64, u64)> = Vec.with_capacity(t.holes.len() / 2)
+    i = 0
+    while i < t.holes.len() { all.push((t.holes[i], t.holes[i + 1])); i += 2 }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    t.holes.clear()
+    for x in all { t.holes.push(x.0); t.holes.push(x.1) }
+}
+
+/// The mark of the digits in a mark that covers a whole spelling. None for a character.
+fn digits_of(text: [u8], m: Mark) -> Option<Mark> {
+    let i = m.at.to_u64()
+    let end = i + m.len.to_u64()
+    if end > text.len() { return .None }
+    if text[i] == '-' { i += 1 }
+    let hex = i + 2 < end && text[i] == '0' && text[i + 1] == 'x'
+    if hex { i += 2 }
+    let v: u64 = 0
+    for k in i..end {
+        let c = text[k]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { return .None }
+        v = v.wrapping_mul(if hex { 16 } else { 10 }).wrapping_add(d)
+    }
+    if i == end { return .None }
+    .Some(Mark { at: i.to_u32(), len: (end - i).to_u32(), value: v, kind: if hex { .Hex } else { .Decimal } })
+}
+
+fn Draft.hole(mut t: Draft, m: Mark, q: Place, style: u8) {
+    t.holes.push((m.at.to_u64() << 32) | (m.len.to_u64() << 8) | style.to_u64())
+    t.holes.push(pack(q))
+}
+
+/// Empty the set and make room for `n` entries.
+fn Draft.empty(mut t: Draft, n: u64) {
+    let want: u64 = 1024
+    while want < n * 2 { want *= 2 }
+    if t.stamp == 0xffffffff || t.keys.len() < want {
+        t.keys.clear()
+        t.stamps.clear()
+        for i in 0..std.num.max(want, t.keys.len()) { let _ = i; t.keys.push(0); t.stamps.push(0) }
+        t.stamp = 0
+    }
+    t.stamp += 1
+}

@@ -1,0 +1,315 @@
+namespace share
+
+// Templates by key, for all threads at once. Nothing is ever moved or removed, so readers take no lock.
+//
+// Everything is in one array of words that is filled from the front. A record is its key (2 words), its length and its contents:
+//   a layout: pairs of place and size, the bytes the decompiler read. It is filed under the function's key and a number from 0
+//   a template: text length, number of holes, 2 words for each hole, the text
+// A template is filed under the function's key mixed with a hash of the bytes its layout names, so that functions which differ
+// only in such bytes, like the text of a message, find theirs at once.
+
+pub struct Store {
+    // Pairs: the first half of a key, then where its record is. A reader that sees the first without the second has missed it.
+    slots: Vec<Atomic<u64>>
+    words: Vec<Atomic<u64>>
+    next: Atomic<u64>
+    used: Atomic<u64>
+}
+
+/// Functions with one key whose C read different places, at most.
+const LAYOUTS: u64 = 8
+const MAGIC: u64 = 0x3165726168736267
+const HEAD: u64 = 3
+
+/// Room for `words` times 8 bytes of templates and `slots` (a power of two) records. It never grows: a full store keeps what it has.
+pub fn Store.new(slots: u64, words: u64) -> Store {
+    Store { slots: std.Vec.zeroed_atomic_u64(slots * 2), words: std.Vec.zeroed_atomic_u64(words), next: Atomic.new(1), used: Atomic.new(0) }
+}
+
+/// Forget everything.
+pub fn Store.clear(mut st: Store) {
+    let slots: [Atomic<u64>] = st.slots
+    for i in 0..slots.len() { slots[i].store(0, .Relaxed) }
+    for i in 0..std.num.min(st.next.load(.Relaxed), st.words.len()) { st.set(i, 0) }
+    st.next.store(1, .Relaxed)
+    st.used.store(0, .Relaxed)
+}
+/// Whether less than half of the room is left.
+pub fn Store.is_half_full(st: Store) -> bool { st.next.load(.Relaxed) * 2 > st.words.len() || st.used.load(.Relaxed) * 16 > st.slots.len() * 3 }
+
+/// Bytes of templates kept.
+pub fn Store.size(st: Store) -> u64 { std.num.min(st.next.load(.Relaxed), st.words.len()) * 8 }
+
+@inline
+fn Store.word(st: Store, i: u64) -> u64 { let w: [Atomic<u64>] = st.words; w[i].load(.Relaxed) }
+
+/// Where the contents of the record `k` start, 0 if there is none.
+fn Store.find(st: Store, k: Key) -> u64 {
+    let slots: [Atomic<u64>] = st.slots
+    let mask = slots.len() / 2 - 1
+    let i = k.a & mask
+    loop {
+        let tag = slots[i * 2].load(.Acquire)
+        if tag == 0 { return 0 }
+        if tag == k.a {
+            let at = slots[i * 2 + 1].load(.Acquire)
+            if at != 0 && st.word(at + 1) == k.b { return at + HEAD }
+        }
+        i = (i + 1) & mask
+    }
+}
+
+/// Take room for a record of `n` words. 0 if there is none.
+fn Store.take(st: Store, k: Key, n: u64) -> u64 {
+    let size = n + HEAD
+    // The first check keeps `next` from running away once the store is full.
+    if st.next.load(.Relaxed) + size > st.words.len() || st.used.load(.Relaxed) * 8 > st.slots.len() * 3 { return 0 }
+    let at = st.next.fetch_add(size, .Relaxed)
+    if at + size > st.words.len() { return 0 }
+    st.set(at, k.a)
+    st.set(at + 1, k.b)
+    st.set(at + 2, n)
+    at
+}
+
+@inline
+fn Store.set(st: Store, i: u64, v: u64) { let w: [Atomic<u64>] = st.words; w[i].store(v, .Relaxed) }
+
+/// Let others see the finished record at `at`. If another thread was first with the same key, its record stays.
+fn Store.publish(st: Store, k: Key, at: u64) {
+    let slots: [Atomic<u64>] = st.slots
+    let mask = slots.len() / 2 - 1
+    let i = k.a & mask
+    loop {
+        let tag = slots[i * 2].load(.Acquire)
+        if tag == 0 {
+            let r = slots[i * 2].compare_exchange(0, k.a, .AcqRel, .Acquire)
+            if r.1 {
+                let _ = st.used.fetch_add(1, .Relaxed)
+                slots[i * 2 + 1].store(at, .Release)
+                return
+            }
+            tag = r.0
+        }
+        if tag == k.a { return }
+        i = (i + 1) & mask
+    }
+}
+
+/// A key for something that belongs to `k`.
+pub fn Key.with(k: Key, a: u64, b: u64) -> Key { Hash {}.word(k.a).word(k.b).word(a).word(b).key() }
+
+/// A hash of the bytes a layout names, in this function's program. `None` if some are not in the file.
+fn Store.contents(st: Store, layout: u64, s: Scan, p: Program, d: [u8]) -> Option<Key> {
+    let h = Hash {}
+    let n = st.word(layout - 1)
+    let i: u64 = 0
+    while i < n {
+        let size = st.word(layout + i + 1)
+        if size == CODE_AT {
+            let fixed = st.word(layout + i).to_u32()
+            for b in s.blocks { h = h.word(if b.rva < fixed { 1 } else { 2 }) }
+            i += 2
+            continue
+        }
+        let rva = s.at(st.word(layout + i))
+        let zi = p.zone(rva)
+        if zi == NONE { return .None }
+        let z = p.zones[zi]
+        if !stored(z, d, rva, size.to_u32()) { return .None }
+        let from = z.at + (rva - z.first).to_u64()
+        h = s.stretch(p, h, rva, s.anchor_of(st.word(layout + i)), d[from..from + size]).word(z.props.to_u64())
+        i += 2
+    }
+    .Some(h.key())
+}
+
+/// The C of the function `s` last walked, if a function with the same key was kept. `out` is replaced.
+///
+/// `names` has the name of each of `s.refs` and then of the function itself; it is only read if the C has names in it.
+pub fn Store.fetch(st: Store, s: Scan, p: Program, d: [u8], k: Key, names: [str], mut out: std.bytes.Bytes) -> bool {
+    for i in 0..LAYOUTS {
+        let l = st.find(k.with(i, 0))
+        if l == 0 { break }
+        if st.contents(l, s, p, d) is .Some(c) {
+            let t = st.find(k.with(c.a, c.b))
+            if t != 0 { return st.fill(t, s, p, names, mut out) }
+        }
+    }
+    let t = st.find(s.exact_key(k))
+    t != 0 && st.fill(t, s, p, names, mut out)
+}
+
+/// `fetch` for a loose key: also for functions whose immediates are others.
+pub fn Store.fetch_loose(st: Store, mut t: Path, s: Scan, p: Program, d: [u8], k: Key, names: [str], mut out: std.bytes.Bytes) -> bool {
+    for i in 0..LAYOUTS {
+        let l = st.find(k.with(i, 0))
+        if l == 0 { break }
+        let .Some(c) = st.contents(l, s, p, d) else { continue }
+        let leaf = st.climb(k.with(c.a, c.b), s, p, mut t)
+        if leaf == 0 { continue }
+        let form: u64 = 0
+        while leaf != 0 {
+            let holes = std.mem.take(mut t.holes)
+            st.open(leaf, mut holes, mut out)
+            let ok = t.fill(s, holes, p, names, mut out)
+            t.holes = move holes
+            if ok { return true }
+            form += 1
+            leaf = st.another(t, form)
+        }
+        return false
+    }
+    let x = st.find(s.exact_key(k))
+    x != 0 && st.fill(x, s, p, names, mut out)
+}
+/// The holes and the text of a record.
+fn Store.open(st: Store, t: u64, mut holes: Vec<u64>, mut out: std.bytes.Bytes) {
+    let len = st.word(t)
+    let count = st.word(t + 1) * 2
+    holes.clear()
+    for i in 0..count { holes.push(st.word(t + 2 + i)) }
+    let n = (len + 7) / 8
+    out.resize(n * 8, 0)
+    for i in 0..n { out.put_u64_le(i * 8, st.word(t + 2 + count + i)) }
+    out.truncate(len)
+}
+/// Copy a template's text and write this function's addresses into it. False if one would not have the same length.
+fn Store.fill(st: Store, t: u64, s: Scan, p: Program, names: [str], mut out: std.bytes.Bytes) -> bool {
+    let len = st.word(t)
+    let holes = st.word(t + 1)
+    let from = t + 2 + holes * 2
+    let n = (len + 7) / 8
+    out.resize(n * 8, 0)
+    for i in 0..n { out.put_u64_le(i * 8, st.word(from + i)) }
+    for i in 0..holes {
+        let h = st.word(t + 2 + i * 2)
+        let q = st.word(t + 3 + i * 2)
+        let at = h >> 32
+        let size = (h >> 8) & 0xffffff
+        let style = h.to_u8()
+        if style == NAME {
+            let of = q >> 32
+            let name: view str = names[if of == NONE.to_u64() { s.refs.len() } else { of }]
+            if name.len() != size { return false }
+            for j in 0..size { out.set(at + j, name.byte(j)) }
+            continue
+        }
+        let v = p.base + s.at(q).to_u64()
+        if !plain(p.base, s.at(q)) { return false }
+        if style == LOW { v = v & 0xffffffff }
+        // No more digits than there is room for, and as many when the first is not a zero.
+        if size < 16 && v >> (size * 4) != 0 { return false }
+        if v >> (size * 4 - 4) == 0 && out.byte(at) != '0' { return false }
+        let j = size
+        while j > 0 { j -= 1; out.set(at + j, DIGITS[v & 15]); v = v >> 4 }
+    }
+    out.truncate(len)
+    true
+}
+
+const DIGITS: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// Keep C for other functions with the key `k`, or with a `verdict` other than `.Shared`, only for this function at this address.
+/// `t` is the draft that `Draft.learn` filled for the same text. False if the store is full.
+pub fn Store.keep(st: Store, t: Draft, s: Scan, p: Program, d: [u8], k: Key, verdict: Verdict, text: [u8]) -> bool {
+    if !(verdict is .Shared) { return st.keep_text(s.exact_key(k), [], text) }
+    let .Some(c) = st.file(t, s, p, d, k) else { return false }
+    st.keep_text(k.with(c.a, c.b), t.holes, text)
+}
+/// `keep` for a loose key, after `Draft.learn_loose`.
+pub fn Store.keep_loose(st: Store, t: Draft, mut path: Path, s: Scan, p: Program, d: [u8], k: Key, verdict: Verdict, text: [u8]) -> bool {
+    if !(verdict is .Shared) { return st.keep_text(s.exact_key(k), [], text) }
+    let .Some(c) = st.file(t, s, p, d, k) else { return false }
+    let leaf: Vec<u64> = Vec.with_capacity(2 + t.holes.len() + (text.len() + 7) / 8)
+    template_words(t.holes, text, mut leaf)
+    st.plant(k.with(c.a, c.b), mut path, leaf)
+}
+/// Text length, number of holes, 2 words for each hole, the text.
+fn template_words(holes: [u64], text: [u8], mut out: Vec<u64>) {
+    out.push(text.len())
+    out.push(holes.len() / 2)
+    for h in holes { out.push(h) }
+    let whole = text.len() / 8
+    for i in 0..whole { out.push(std.bytes.load_u64_le(text, i * 8)) }
+    if whole * 8 < text.len() {
+        let v: u64 = 0
+        for i in whole * 8..text.len() { v = v | (text[i].to_u64() << (8 * (i & 7))) }
+        out.push(v)
+    }
+}
+/// Keep the draft's layout, and give the hash of the bytes that it names here.
+fn Store.file(st: Store, t: Draft, s: Scan, p: Program, d: [u8], k: Key) -> Option<Key> {
+    for i in 0..LAYOUTS {
+        let lk = k.with(i, 0)
+        let l = st.find(lk)
+        if l == 0 {
+            l = st.take(lk, t.layout.len())
+            if l == 0 { return .None }
+            for j in 0..t.layout.len() { st.set(l + HEAD + j, t.layout[j]) }
+            st.publish(lk, l)
+            l = st.find(lk)
+        }
+        if l == 0 { return .None }
+        let same = st.word(l - 1) == t.layout.len()
+        for j in 0..t.layout.len() { if same && st.word(l + j) != t.layout[j] { same = false } }
+        if !same { continue }
+        return st.contents(l, s, p, d)
+    }
+    .None
+}
+
+fn Store.keep_text(st: Store, k: Key, holes: [u64], text: [u8]) -> bool {
+    if st.find(k) != 0 { return true }
+    let words: Vec<u64> = Vec.with_capacity(2 + holes.len() + (text.len() + 7) / 8)
+    template_words(holes, text, mut words)
+    let at = st.take(k, words.len())
+    if at == 0 { return false }
+    for i in 0..words.len() { st.set(at + HEAD + i, words[i]) }
+    st.publish(k, at)
+    true
+}
+
+/// The bytes are not a store saved by this version for the same `config`.
+pub struct BadStore { pub why: str }
+
+/// Append the whole store to `out`. No other thread may be adding to it.
+pub fn Store.save(st: Store, config: u64, mut out: std.bytes.Bytes) {
+    let n = st.next.load(.Acquire)
+    if n > st.words.len() { n = st.end() }
+    let h = Hash {}
+    out.push_u64_le(MAGIC)
+    out.push_u64_le(config)
+    out.push_u64_le(n)
+    for i in 1..n { let v = st.word(i); h = h.word(v); out.push_u64_le(v) }
+    out.push_u64_le(h.key().a)
+}
+
+/// The end of the last whole record, for a store that ran full.
+fn Store.end(st: Store) -> u64 {
+    let at: u64 = 1
+    while at + HEAD <= st.words.len() && st.word(at) != 0 && st.word(at + 2) <= st.words.len() - at - HEAD { at += HEAD + st.word(at + 2) }
+    at
+}
+
+/// Add everything in saved bytes to this empty store. Records that do not fit are left out.
+pub fn Store.load(st: Store, config: u64, d: [u8]) fails { BadStore } {
+    if d.len() < 32 || d.len() % 8 != 0 || std.bytes.load_u64_le(d, 0) != MAGIC { fail BadStore { why: "not a store" } }
+    if std.bytes.load_u64_le(d, 8) != config { fail BadStore { why: "made by another version or with other options" } }
+    let n = std.bytes.load_u64_le(d, 16)
+    if n == 0 || n != (d.len() - 32) / 8 + 1 { fail BadStore { why: "truncated" } }
+    let h = Hash {}
+    for i in 1..n { h = h.word(std.bytes.load_u64_le(d, 16 + i * 8)) }
+    if h.key().a != std.bytes.load_u64_le(d, d.len() - 8) { fail BadStore { why: "damaged" } }
+    let at: u64 = 1
+    while at + HEAD <= n {
+        let k = Key { a: std.bytes.load_u64_le(d, 16 + at * 8), b: std.bytes.load_u64_le(d, 24 + at * 8) }
+        let size = std.bytes.load_u64_le(d, 32 + at * 8)
+        if k.a == 0 || size > n - at - HEAD { fail BadStore { why: "damaged" } }
+        let to = st.take(k, size)
+        if to == 0 { return }
+        for i in 0..size { st.set(to + HEAD + i, std.bytes.load_u64_le(d, 16 + (at + HEAD + i) * 8)) }
+        st.publish(k, to)
+        at += HEAD + size
+    }
+}

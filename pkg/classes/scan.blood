@@ -1,0 +1,220 @@
+namespace classes
+
+// Which functions are worth translating. Code names a place in the program by its distance from the next instruction, so four bytes that
+// lead to an interesting place are found by looking at all of them; decoding then tells which were an instruction. Nothing is
+// missed by this: code that puts an address into a register in another way has a base relocation.
+
+/// One bit for each cell of 8 bytes of the program.
+struct Cells { bits: Vec<u64> }
+fn Cells.new(m: Image) -> Cells {
+    let top: u32 = 0
+    for s in m.sections { top = std.num.max(top, s.rva + std.num.max(s.raw_size, 1)) }
+    Cells { bits: Vec.filled((top.to_u64() >> 9) + 1, 0) }
+}
+@inline
+fn Cells.has(c: Cells, rva: u32) -> bool {
+    let w = (rva >> 9).to_u64()
+    rva & 7 == 0 && w < c.bits.len() && c.bits[w] >> ((rva >> 3) & 63) & 1 != 0
+}
+@inline
+fn Cells.set(mut c: Cells, rva: u32) {
+    let w = (rva >> 9).to_u64()
+    if w < c.bits.len() { c.bits[w] = c.bits[w] | (1 << ((rva >> 3) & 63).to_u64()) }
+}
+
+/// Cells of constant data that hold an address of code, but for those that guarded calls go through.
+fn code_cells(m: Image, d: [u8]) -> Cells {
+    let c = Cells.new(m)
+    for p in m.pointers {
+        if p == m.guard_check || p == m.guard_dispatch { continue }
+        if m.is_constant(p) && m.is_code(m.pointer(d, p)) { c.set(p) }
+    }
+    move c
+}
+/// Those, and constant cells that hold the address of one: pieces of an object that is copied as a whole.
+fn cells_to_look_for(m: Image, d: [u8], code: Cells) -> Cells {
+    let c = Cells { bits: code.bits.clone() }
+    for p in m.pointers { if m.is_constant(p) && code.has(m.relative(m.read64(d, p))) { c.set(p) } }
+    move c
+}
+
+/// Where the instructions end that may name a cell of `want`: the address behind the four bytes.
+fn sites_of_cells(m: Image, d: [u8], want: Cells) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in m.sections {
+        if !s.code || s.raw_size < 6 { continue }
+        let b = d[s.raw..s.raw + s.raw_size.to_u64()]
+        let n = b.len() - 4
+        for i in 1..=n {
+            // The byte before says that a distance from here follows.
+            if b[i - 1] & 0xc7 != 5 { continue }
+            let next = s.rva.wrapping_add(i.to_u32()).wrapping_add(4)
+            if want.has(next.wrapping_add(std.bytes.load_u32_le(b, i))) { out.push(next) }
+        }
+    }
+    // Addresses in the code itself.
+    for p in m.pointers { if m.is_code(p) && want.has(m.relative(m.read64(d, p))) { out.push(p + 8) } }
+    out.sort()
+    move out
+}
+
+/// The sites of direct calls and jumps to the functions of a sorted list: the address behind the instruction, and the function.
+fn sites_of_calls(m: Image, d: [u8], targets: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if targets.is_empty() { return move out }
+    // Functions often start at a multiple of 16, but need not. One bit for 16 bytes decides nearly all.
+    let near = Cells.new(m)
+    for t in targets { near.set((t >> 4) << 3) }
+    for s in m.sections {
+        if !s.code || s.raw_size < 6 { continue }
+        let b = d[s.raw..s.raw + s.raw_size.to_u64()]
+        let n = b.len() - 4
+        for i in 1..=n {
+            if b[i - 1] & 0xfe != 0xe8 { continue }
+            let next = s.rva.wrapping_add(i.to_u32()).wrapping_add(4)
+            let t = next.wrapping_add(std.bytes.load_u32_le(b, i))
+            if near.has((t >> 4) << 3) && position(targets, t) != NONE { out.push((next, t)) }
+        }
+    }
+    move out
+}
+
+@inline
+priv fn Image.byte(m: Image, d: [u8], rva: u32) -> u8 { if m.offset(rva, 1) is .Some(at) { d[at] } else { 0 } }
+
+/// The function that has the byte before `site`: from the exception table, or a leaf function between two of its entries, which starts
+/// where the program takes its address or behind padding. `end` is a limit, not always where the function ends.
+pub fn Image.bounds(m: Image, d: [u8], site: u32) -> (u32, u32) {
+    let at = site - 1
+    let i = m.function_of(at)
+    if i != NONE { let f = m.functions[i]; return (f.first, f.end) }
+    let k = m.section_of(at)
+    if k == NONE { return (at, at) }
+    let s = m.sections[k]
+    let low = s.rva
+    let high = s.rva + s.raw_size
+    let lo: u64 = 0
+    let hi = m.functions.len()
+    while lo < hi { let mid = (lo + hi) / 2; if m.functions[mid].first <= at { lo = mid + 1 } else { hi = mid } }
+    if lo > 0 { low = std.num.max(low, m.functions[lo - 1].end) }
+    if lo < m.functions.len() { high = std.num.min(high, m.functions[lo].first) }
+    let first = low
+    let g = last_not_above(m.guards, at)
+    if g != NONE { first = std.num.max(first, m.guards[g]) }
+    if g == NONE { if m.guards.len() > 0 { high = std.num.min(high, m.guards[0]) } } else if g.to_u64() + 1 < m.guards.len() { high = std.num.min(high, m.guards[g + 1]) }
+    let t = at & ~15
+    while t > first {
+        if d[s.raw + (t - s.rva).to_u64() - 1] == 0xcc { first = t; break }
+        t -= 16
+    }
+    // Skip padding at the start of a gap.
+    while first < at && d[s.raw + (first - s.rva).to_u64()] == 0xcc { first += 1 }
+    (first, high)
+}
+
+/// Translate every function that has one of these sites, each once and in address order, but for those in `done`, sorted.
+fn Walk.functions_at(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], sites: [u32], done: [u32]) { let _ = w.functions_from(sla, m, d, sites, done, 0) }
+/// The same, going on where another stretch of sites ended. Where this one ends.
+fn Walk.functions_from(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], sites: [u32], done: [u32], from: u32) -> u32 {
+    let end = from
+    for s in sites {
+        if s <= end { continue }
+        let f = m.bounds(d, s)
+        let first = f.0
+        // Nothing need stand between two leaf functions: then the next begins where the last ends.
+        if m.function_at(first) != NONE { end = f.1 } else { first = std.num.max(first, end) }
+        loop {
+            while first < s && m.byte(d, first) == 0xcc { first += 1 }
+            if first >= s { break }
+            if position(done, first) == NONE {
+                let n = w.bodies.len()
+                w.body(sla, m, d, first, f.1)
+                if w.bodies.len() == n { break }
+                end = std.num.max(end, w.bodies[n].end)
+            } else { end = std.num.max(end, first + 1) }
+            if end >= s || end >= f.1 { break }
+            first = end
+        }
+    }
+    end
+}
+/// Translate what names a cell that holds an address of code. How many places looked like it.
+pub fn Walk.first_round(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8]) -> u64 { let j = Job.cells(m, d); w.gather(sla, m, d, j, []); j.sites.len() }
+
+/// Functions to translate, cut into stretches that have nothing to do with each other, so that several threads can do it:
+///
+///     let p = j.parts.map(k => w.part(sla, m, d, j, k))      // any Walk, in any order
+///     w.gather(sla, m, d, j, p)                              // what `functions_at` gives; stretches that are not there are done here
+pub struct Job {
+    sites: Vec<u32> = []
+    done: Vec<u32> = []
+    /// Whether to see which of the sites name a cell.
+    named: bool = false
+    /// Positions in `sites`.
+    pub parts: Vec<(u64, u64)> = []
+}
+/// What was found in a stretch. Calls are numbered from its own first.
+pub struct Part { bodies: Vec<Body>, stores: Vec<Store>, calls: Vec<Call>, named: Vec<u32>, instructions: u64, end: u32, site: u64 }
+
+/// Sites in a stretch.
+const STRETCH: u64 = 1000
+fn Job.of(m: Image, d: [u8], move sites: Vec<u32>, move done: Vec<u32>, named: bool) -> Job {
+    let j = Job { sites: move sites, done: move done, named }
+    let from: u64 = 0
+    let k = STRETCH
+    while k < j.sites.len() {
+        // Only before a function of the exception table that starts behind everything before is it known where to begin.
+        let first = m.bounds(d, j.sites[k]).0
+        if j.sites[k - 1] > first || m.function_at(first) == NONE { k += 1; continue }
+        j.parts.push((from, k))
+        from = k
+        k += STRETCH
+    }
+    if from < j.sites.len() { j.parts.push((from, j.sites.len())) }
+    move j
+}
+fn Job.cells(m: Image, d: [u8]) -> Job { let code = code_cells(m, d); Job.of(m, d, sites_of_cells(m, d, cells_to_look_for(m, d, code)), [], true) }
+
+pub fn Walk.part(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], j: Job, k: u64) -> Part {
+    let old = Part { bodies: std.mem.take(mut w.bodies), stores: std.mem.take(mut w.stores), calls: std.mem.take(mut w.calls), named: std.mem.take(mut w.named), instructions: w.instructions, end: 0, site: 0 }
+    w.instructions = 0
+    let end = w.stretch(sla, m, d, j, k, 0, j.parts[k].0)
+    let p = Part { bodies: std.mem.take(mut w.bodies), stores: std.mem.take(mut w.stores), calls: std.mem.take(mut w.calls), named: std.mem.take(mut w.named), instructions: w.instructions, end, site: w.site }
+    let Part { bodies, stores, calls, named, instructions, .. } = move old
+    w.bodies = move bodies
+    w.stores = move stores
+    w.calls = move calls
+    w.named = move named
+    w.instructions = instructions
+    move p
+}
+priv fn Walk.stretch(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], j: Job, k: u64, from: u32, site: u64) -> u32 {
+    if j.named && w.sites.len() != j.sites.len() { w.sites = j.sites.clone() }
+    if !j.named { w.sites.clear() }
+    w.site = site
+    let r = j.parts[k]
+    w.functions_from(sla, m, d, j.sites.view_of()[r.0..r.1], j.done, from)
+}
+pub fn Walk.gather(mut w: Walk, sla: sleigh.Sla, m: Image, d: [u8], j: Job, parts: [Part]) {
+    let end: u32 = 0
+    let site: u64 = 0
+    for k in 0..j.parts.len() {
+        let first = j.parts[k].0
+        // One that begins inside what was translated before it was not translated as it would be in one go.
+        if k >= parts.len() || end >= j.sites[first] || site > first { end = w.stretch(sla, m, d, j, k, end, std.num.max(site, first)); site = w.site; continue }
+        let p = parts[k]
+        let stores = w.stores.len().to_u32()
+        let calls = w.calls.len().to_u32()
+        for b in p.bodies { w.bodies.push(Body { stores: b.stores + stores, calls: b.calls + calls, gives: b.gives.later(calls), ..b }) }
+        for s in p.stores { w.stores.push(Store { to: s.to.later(calls), ..s }) }
+        for c in p.calls { w.calls.push(Call { a: c.a.later(calls), b: c.b.later(calls), c: c.c.later(calls), ..c }) }
+        for n in p.named { w.named.push(n) }
+        w.instructions += p.instructions
+        end = std.num.max(end, p.end)
+        site = p.site
+    }
+    w.sites.clear()
+}
+/// The same value where all calls have a higher number.
+@inline
+priv fn Val.later(v: Val, calls: u32) -> Val { if v.kind is .Result { Val { base: v.base + calls, ..v } } else { v } }

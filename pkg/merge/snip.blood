@@ -1,0 +1,314 @@
+namespace merge
+
+// Cutting values short. When varnodes that must be one variable are alive at the same time, a COPY takes the value into a
+// temporary early, and the later reads use that. Ported from merge.cc.
+
+// ---- COPYs
+
+/// A COPY of `vn` into a new temporary, not in a block yet. `reader` is the op whose read is cut. `allocateCopyTrim`.
+fn trim_copy(mut fd: ir.Fd, vn: u32, addr: ir.Addr, reader: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(1, addr)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    let ty = fd.ty(vn)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+        let field: i32 = -1
+        if fd.vars[vn].is_written() { field = expr.inherit_union_choice(mut fd, ty, op, -1, fd.vars[vn].def, -1) }
+        else if expr.get_union_choice(fd, ty, reader, fd.get_slot(reader, vn).to_i32()) is .Some(c) { field = c.field }
+        expr.force_union_choice(mut fd, ty, field, op, 0)
+    }
+    let out = fd.new_unique_typed(fd.vars[vn].size, ty)
+    fd.op_set_output(op, out)?
+    fd.op_set_input(op, vn, 0)?
+    fd.merge.copy_trims.push(op)
+    op
+}
+/// Cut the output of an op, so that the varnode comes from a COPY after it. `trimOpOutput`.
+fn Work.trim_output(mut w: Work, mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    w.quick.moved = true
+    let after = if fd.ops[op].code == ir.opc.INDIRECT { cause_of(fd, op) } else { op }
+    let vn = fd.ops[op].out
+    let ty = fd.ty(vn)
+    let copy = fd.new_op(1, fd.op_addr(op))
+    fd.op_set_opcode(copy, ir.opc.COPY)
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+        let field = expr.inherit_union_choice(mut fd, ty, copy, -1, op, -1)
+        expr.force_union_choice(mut fd, ty, field, copy, 0)
+        if fd.types.at(ty).meta == types.TYPE_PARTIALUNION { ty = fd.def_type(vn) }
+    }
+    let temp = fd.new_unique_typed(fd.vars[vn].size, ty)
+    fd.op_set_output(op, temp)?
+    fd.op_set_output(copy, vn)?
+    fd.op_set_input(copy, temp, 0)?
+    fd.op_insert_after(copy, after)
+}
+/// Let an op read a COPY of one input, made just before it or at the end of the block it comes from. `trimOpInput`.
+fn Work.trim_input(w: Work, mut fd: ir.Fd, op: u32, slot: u64) fails { ir.Lowlevel } {
+    let _ = w
+    let phi = fd.ops[op].code == ir.opc.MULTIEQUAL
+    let from = if phi { fd.blocks[fd.ops[op].block].get_in(slot) } else { NONE }
+    let addr = if phi { fd.get_stop(from) } else { fd.op_addr(op) }
+    let copy = trim_copy(mut fd, fd.input(op, slot), addr, op)?
+    fd.op_set_input(op, fd.ops[copy].out, slot)?
+    if phi { fd.op_insert_end(copy, from) } else { fd.op_insert_before(copy, op) }
+}
+/// The op whose side effect an INDIRECT stands for.
+@inline
+fn cause_of(fd: ir.Fd, op: u32) -> u32 { fd.vars[fd.input(op, 1)].off(fd).to_u32() }
+/// Let these ops read a COPY of `vn` made right after it. `snipReads`.
+fn snip_reads(mut fd: ir.Fd, vn: u32, ops: Vec<u32>) fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    let bl = if v.is_input() { fd.blocks[fd.flow].parts[0] } else { fd.ops[v.def].block }
+    let copy = trim_copy(mut fd, vn, if v.is_input() { fd.get_start(bl) } else { fd.op_addr(v.def) }, ops[0])?
+    if v.is_input() { fd.op_insert_begin(copy, bl) } else { fd.op_insert_after(copy, if fd.ops[v.def].code == ir.opc.INDIRECT { cause_of(fd, v.def) } else { v.def }) }
+    for op in ops { fd.op_set_input(op, fd.ops[copy].out, fd.get_slot(op, vn))? }
+}
+
+/// Reads of `h`, or of another piece of the same variable, by `op` and by the INDIRECTs right before it. `collectInputs`.
+priv fn collect_reads(fd: ir.Fd, h: u32, op: u32, mut out: Vec<(u32, u32)>) {
+    let p = fd.highs[h].piece
+    let group = if p == NONE { NONE } else { fd.merge.pieces[p].group }
+    let at = op
+    loop {
+        for i in 0..fd.num_input(at) {
+            let vn = fd.input(at, i)
+            if fd.vars[vn].is_annotation() { continue }
+            let x = fd.high(vn)
+            let q = fd.highs[x].piece
+            if x == h || (q != NONE && fd.merge.pieces[q].group == group) { out.push((at, i.to_u32())) }
+        }
+        at = fd.previous_op(at)
+        if at == NONE || fd.ops[at].code != ir.opc.INDIRECT { return }
+    }
+}
+/// The op that an INDIRECT stands for reads the INDIRECT's own variable: let it read a COPY. True if there was such a read.
+/// `snipOutputInterference`.
+fn Work.snip_interference(mut w: Work, mut fd: ir.Fd, indirect: u32) -> bool fails { ir.Lowlevel } {
+    w.reads.clear()
+    collect_reads(fd, fd.high(fd.ops[indirect].out), cause_of(fd, indirect), mut w.reads)
+    if w.reads.len() == 0 { return false }
+    // The original sorts by the address of the variables. Here they come in the order in which they are first read.
+    w.more.clear()
+    for r in w.reads { let h = fd.high(fd.input(r.0, r.1.to_u64())); if !w.more.contains(h) { w.more.push(h) } }
+    let more = w.more.view_of()
+    proto.sort_exact(mut w.reads, { a, b => place_in(more, fd.high(fd.input(a.0, a.1.to_u64()))) < place_in(more, fd.high(fd.input(b.0, b.1.to_u64()))) })
+    let now = NONE
+    let copy = NONE
+    for r in w.reads {
+        let slot = r.1.to_u64()
+        let vn = fd.input(r.0, slot)
+        if fd.high(vn) != now {
+            copy = trim_copy(mut fd, vn, fd.op_addr(r.0), r.0)?
+            fd.op_insert_before(copy, r.0)
+            now = fd.high(vn)
+        }
+        fd.op_set_input(r.0, fd.ops[copy].out, slot)?
+    }
+    true
+}
+priv fn place_in(list: [u32], h: u32) -> u64 { let i: u64 = 0; while list[i] != h { i += 1 }; i }
+
+// ---- Storage with several versions
+
+/// Cut every read of the varnodes in `list`, whose storage overlaps, that crosses the making of another one with a different value.
+/// `unifyAddress`. Afterwards `life` has the covers of those that were left alone.
+fn Work.unify(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    w.sort_versions(mut fd)
+    w.lives.clear()
+    w.life.clear()
+    let k: u64 = 0
+    for i in 0..w.list.len() {
+        while w.classes[k].to <= i.to_u32() { k += 1 }
+        let from = w.lives.len()
+        w.life.push(if w.cut_reads(mut fd, w.list[i], k, i)? { (NONE, 0) } else { (from.to_u32(), (w.lives.len() - from).to_u32()) })
+    }
+}
+/// Sort varnodes with the same storage by the place that makes them, and find how far storages reach.
+priv fn Work.sort_versions(mut w: Work, mut fd: ir.Fd) {
+    w.versions.clear()
+    w.classes.clear()
+    let reach: u64 = 0
+    let i: u64 = 0
+    while i < w.list.len() {
+        let v = fd.vars[w.list[i]]
+        let from = i
+        let sorted = true
+        let x = v
+        loop {
+            let now = Version { block: if x.def == NONE { 0 } else { fd.op_block_index(x.def) }, place: place_of(fd, x.def), vn: w.list[i] }
+            if i > from && now.before(w.versions[i - 1]) { sorted = false }
+            w.versions.push(now)
+            i += 1
+            if i == w.list.len() { break }
+            x = fd.vars[w.list[i]]
+            if !x.has_offset_of(fd, v) || x.size != v.size { break }
+        }
+        let last = v.off(fd).wrapping_add((v.size - 1).to_u64())
+        if last > reach { reach = last }
+        w.classes.push(Class { offset: v.off(fd), last, reach, from: from.to_u32(), to: i.to_u32(), sorted, plain: w.ready && w.is_plain(mut fd, from, i) })
+        if !sorted { std.slice.sort_unstable_by(mut w.versions[from..i]) { a, b => if a.block != b.block { a.block.cmp(b.block) } else { a.place.cmp(b.place) } } }
+    }
+}
+/// Whether of these versions of one place only those marked as moved can be crossed by another of them. See places.blood in `ir`.
+priv fn Work.is_plain(mut w: Work, mut fd: ir.Fd, from: u64, to: u64) -> bool {
+    let list = w.list.view_of()[from..to]
+    w.more.clear()
+    if !fd.is_place_known(fd.vars[list[0]].at(fd)) || !fd.are_plain_versions(list, mut w.more) { return false }
+    // The input of an INDIRECT changed: if its value has to be there when the call begins, that may be in the way of what the call reads.
+    for vn in w.more {
+        let def = fd.vars[vn].def
+        if def == NONE || fd.ops[def].code != ir.opc.INDIRECT || !fd.vars[vn].is_addr_force() { continue }
+        let cause = cause_of(fd, def)
+        for i in 0..fd.num_input(cause) { let x = fd.input(cause, i); if x != NONE && fd.vars[x].is_same_place(fd, fd.vars[vn]) { fd.set_read_moved(x) } }
+    }
+    true
+}
+@inline
+priv fn Version.before(a: Version, b: Version) -> bool { a.block < b.block || (a.block == b.block && a.place < b.place) }
+/// Where the output of an op is made, within its block. For `NONE`, an input, the start.
+@inline
+priv fn place_of(fd: ir.Fd, def: u32) -> u32 { if def == NONE { 0 } else { fd.cover_index(def) } }
+
+/// The life of a varnode that is read only later in the block that makes it, or not at all: most of them.
+priv fn short_life(fd: ir.Fd, vn: u32) -> Option<Part> {
+    let v = fd.vars[vn]
+    if v.def == NONE { return .None }
+    let bl = fd.ops[v.def].block
+    let from = fd.cover_index(v.def)
+    let out = Part { block: fd.blocks[bl].index, start: v.def, stop: v.def, from, to: from }
+    let it = v.readers.first
+    while it != NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.block != bl || o.code == ir.opc.MULTIEQUAL || (o.out != NONE && fd.vars[o.out].is_implied()) { return .None }
+        let at = fd.cover_index(op)
+        if at < from { return .None }
+        if at > out.to { out.to = at; out.stop = op }
+    }
+    .Some(out)
+}
+/// `eliminateIntersect` for the varnode at `i` in `list`, of class `k`: true if reads were cut. If not, its cover is at the end of `lives`.
+priv fn Work.cut_reads(mut w: Work, mut fd: ir.Fd, vn: u32, k: u64, i: u64) -> bool fails { ir.Lowlevel } {
+    let from = w.lives.len()
+    // Where to begin looking for versions of the same storage.
+    let near: u64 = 0
+    // The whole life holds the path to each read. So a version made outside it crosses none of them, and one made where `vn` is made or
+    // read counts as it would for the read. This saves following each path, of which there can be many and long ones.
+    let short: Option<Part> = if w.plain { .None } else { short_life(fd, vn) }
+    if short is .Some(p) {
+        w.lives.push(p)
+        if w.classes[k].sorted { near = i - w.classes[k].from.to_u64(); while near > 0 && w.versions[w.classes[k].from.to_u64() + near - 1].place == p.from { near -= 1 } }
+    } else {
+        w.part.clear()
+        fd.cover_of(vn, mut w.part)
+        for p in w.part { w.lives.push(part_of(fd, p)) }
+    }
+    let r = fd.vars[vn].readers
+    if r.first == NONE || ((!w.plain || r.first == r.last) && !w.is_crossed(fd, vn, if r.first == r.last { fd.reader(r.first) } else { NONE }, k, from, near)?) { return false }
+    w.more.clear()
+    if r.first == r.last { w.more.push(fd.reader(r.first)) } else {
+        let it = r.first
+        while it != NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            w.lives.truncate(from)
+            w.part.clear()
+            fd.cover_begin(vn)
+            fd.cover_add_read(op, vn)
+            fd.cover_end(mut w.part)
+            for p in w.part { w.lives.push(part_of(fd, p)) }
+            if w.is_crossed(fd, vn, op, k, from, 0)? { w.more.push(op) }
+        }
+    }
+    w.lives.truncate(from)
+    if w.more.len() == 0 {
+        w.part.clear()
+        fd.cover_of(vn, mut w.part)
+        for p in w.part { w.lives.push(part_of(fd, p)) }
+        return false
+    }
+    let numbers = fd.renumbered
+    snip_reads(mut fd, vn, w.more)?
+    if fd.renumbered != numbers { w.refresh_places(fd) }
+    true
+}
+/// Putting a COPY in a block can give its ops new numbers. Then those that were noted are wrong, though their order is not.
+priv fn Work.refresh_places(mut w: Work, fd: ir.Fd) {
+    let block = fd.op_block_index(fd.merge.copy_trims[fd.merge.copy_trims.len() - 1])
+    for i in 0..w.versions.len() { if w.versions[i].block == block { w.versions[i].place = place_of(fd, fd.vars[w.versions[i].vn].def) } }
+    for i in 0..w.lives.len() { let p = w.lives[i]; if p.block == block { w.lives[i] = part_of(fd, ir.CoverBlock { block, start: p.start, stop: p.stop }) } }
+}
+/// Whether another version is made in the life of `vn` up to its read by `op`, the last of `lives` from `from` on, that keeps the two from
+/// being one variable. If `op` is `NONE`, that is its whole life, and the answer is yes when it might be for one of the reads.
+priv fn Work.is_crossed(w: Work, fd: ir.Fd, vn: u32, op: u32, k: u64, from: u64, near: u64) -> bool fails { ir.Lowlevel } {
+    let c = w.classes[k]
+    // Heritage put its reads where no other version of the place is in the way.
+    let own = c.plain && !fd.is_read_moved(vn)
+    let i = k + 1
+    while i > 0 && w.classes[i - 1].reach >= c.offset {
+        i -= 1
+        if i == k && own { continue }
+        if w.classes[i].last >= c.offset && w.is_crossed_by(fd, vn, op, w.classes[i], from, if i == k { near } else { 0 }) { return true }
+    }
+    i = k + 1
+    while i < w.classes.len() && w.classes[i].offset <= c.last {
+        if w.is_crossed_by(fd, vn, op, w.classes[i], from, 0) { return true }
+        i += 1
+    }
+    if w.check || w.prove { for n in from..w.lives.len() { for x in w.versions { if x.block == w.lives[n].block && counts(fd, vn, op, x, w.lives[n]) { fail oops("merge: a crossing was missed") } } } }
+    false
+}
+priv fn Work.is_crossed_by(w: Work, fd: ir.Fd, vn: u32, op: u32, c: Class, from: u64, near: u64) -> bool {
+    let all = w.versions.view_of()[c.from.to_u64()..c.to.to_u64()]
+    let lo = near
+    for n in from..w.lives.len() {
+        let p = w.lives[n]
+        // Parts come in order of blocks, and so do versions. A part that goes round starts with the block.
+        let first = Version { block: p.block, place: if p.from <= p.to { p.from } else { 0 } }
+        lo = skip_versions(all, lo, first)
+        let at = lo
+        while at < all.len() && all[at].block == p.block && (p.from > p.to || all[at].place <= p.to) {
+            if all[at].vn != vn && p.holds(all[at].place) && counts(fd, vn, op, all[at], p) { return true }
+            at += 1
+        }
+    }
+    false
+}
+/// The first version from `from` on that is not before `x`. Takes the fewer steps the nearer it is.
+priv fn skip_versions(all: [Version], from: u64, x: Version) -> u64 {
+    let step: u64 = 1
+    let lo = from
+    if lo == all.len() || !all[lo].before(x) { return lo }
+    while lo + step < all.len() && all[lo + step].before(x) { lo += step; step *= 2 }
+    let hi = if lo + step < all.len() { lo + step } else { all.len() }
+    while lo < hi { let mid = (lo + hi) / 2; if all[mid].before(x) { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// Whether making version `other` in part `p` of the life of `vn`, up to the read by `op`, gives the storage another value too early.
+priv fn counts(fd: ir.Fd, vn: u32, op: u32, other: Version, p: Part) -> bool {
+    if other.vn == vn || !p.holds(other.place) { return false }
+    let v = fd.vars[vn]
+    let x = fd.vars[other.vn]
+    let overlap = fd.characterize_overlap(vn, other.vn)
+    if overlap == 0 { return false }
+    let edge = p.edge(other.place)
+    // Most versions are made where this one is read, by an INDIRECT or by the op itself. That is no conflict, unless the read is by a
+    // call, and the other one is a value that must be in place when the call begins.
+    if edge == 1 && (!x.is_addr_force() || !x.is_written() || fd.ops[x.def].code != ir.opc.INDIRECT) { return false }
+    let off = v.off(fd).wrapping_sub(x.off(fd)).to_i32()
+    if edge == 1 {
+        let cause = cause_of(fd, x.def)
+        if op == NONE { if fd.get_slot(cause, vn) == fd.num_input(cause) { return false } } else if cause != op { return false }
+    }
+    if overlap == 1 && fd.partial_copy_shadow(vn, other.vn, off) { return false }
+    if edge == 0 { return true }
+    if edge == 2 {
+        // Both are made at the same place. One of two inputs counts: the original decides by their address in memory, and here
+        // the older one does not.
+        if x.def == NONE { return v.def == NONE && vn > other.vn }
+        return v.def == NONE || fd.ops[x.def].order >= fd.ops[v.def].order
+    }
+    if op == NONE { return true }
+    let before = fd.input(x.def, 0)
+    if overlap != 1 { !fd.copy_shadow(vn, before) } else { !fd.partial_copy_shadow(vn, before, off) }
+}

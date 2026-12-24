@@ -1,0 +1,215 @@
+namespace calls
+
+// Arguments that Ghidra loses: improvement 1 of docs/QUALITY.md, `ir.Options.better.arguments`. Not Ghidra's.
+
+/// A value as another one plus a number, through copies.
+priv fn base_of(fd: ir.Fd, vn: u32) -> (u32, u64) {
+    let v = vn
+    let sum: u64 = 0
+    // Enough for what compilers make; a loop of copies cannot be, as MULTIEQUALs are not followed.
+    for i in 0..16u32 {
+        let _ = i
+        let def = fd.vars[v].def
+        if def == ir.NONE { break }
+        match fd.ops[def].code {
+            ir.opc.COPY | ir.opc.CAST => v = fd.input(def, 0),
+            ir.opc.INT_ADD | ir.opc.PTRSUB => {
+                let c = fd.vars[fd.input(def, 1)]
+                if !c.is_constant() { break }
+                sum = sum.wrapping_add(c.off(fd))
+                v = fd.input(def, 0)
+            }
+            _ => break,
+        }
+    }
+    (v, sum)
+}
+/// The address that a value was read from, or `NONE`.
+priv fn read_from(fd: ir.Fd, vn: u32) -> u32 {
+    let def = fd.vars[vn].def
+    if def == ir.NONE || fd.ops[def].code != ir.opc.LOAD { ir.NONE } else { fd.input(def, 1) }
+}
+/// Whether an indirect call goes to `[[vn] + n]`: to an entry of the table that the object at `vn` begins with, and `vn` is in the first
+/// register for arguments. Then it is the object that the call is made on, whatever else reads it.
+fn is_object_of(fd: ir.Fd, env: ir.Env, k: u32, vn: u32, t: proto.Trial) -> bool {
+    let op = fd.calls[k].op
+    if fd.ops[op].code != ir.opc.CALLIND || t.size != 8 || fd.calls[k].proto.model == ir.NONE { return false }
+    if env.arch.models[fd.calls[k].proto.model].input.register_slot(env.arch.machine, t.at, t.size) != 0 { return false }
+    let target = base_of(fd, fd.input(op, 0))
+    if target.1 != 0 { return false }
+    let entry = read_from(fd, target.0)
+    if entry == ir.NONE { return false }
+    let table = base_of(fd, base_of(fd, entry).0)
+    let object = read_from(fd, table.0)
+    object != ir.NONE && base_of(fd, object) == base_of(fd, vn)
+}
+/// Whether the result of an op that reads one value twice is the same whatever the value is: `x ^ x`, `x - x`, and the flags of these.
+@inline
+fn is_no_use(fd: ir.Fd, op: u32) -> bool {
+    match fd.ops[op].code {
+        ir.opc.INT_XOR | ir.opc.INT_SUB | ir.opc.INT_LESS | ir.opc.INT_SLESS | ir.opc.INT_SBORROW | ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL | ir.opc.INT_LESSEQUAL | ir.opc.INT_SLESSEQUAL => is_same(fd, fd.input(op, 0), fd.input(op, 1)),
+        _ => false,
+    }
+}
+/// `xor ecx,ecx` reads the lower half of RCX twice, and heritage makes a varnode of its own for each.
+priv fn is_same(fd: ir.Fd, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let (x, y) = (fd.vars[a].def, fd.vars[b].def)
+    x != ir.NONE && y != ir.NONE && fd.ops[x].code == ir.opc.SUBPIECE && fd.ops[y].code == ir.opc.SUBPIECE && fd.input(x, 0) == fd.input(y, 0) && fd.vars[a].size == fd.vars[b].size && fd.vars[fd.input(x, 1)].off(fd) == fd.vars[fd.input(y, 1)].off(fd)
+}
+
+/// Which argument registers the function that a direct call goes to reads: a word of pkg/program/takes.blood. 0 if nothing is known.
+fn taken_by(fd: ir.Fd, env: ir.Env, k: u32) -> u32 {
+    // The words are about the registers of x86-64.
+    if env.facts.words { return 0 }
+    // Of a call through a pointer, or to a function with a varying number of arguments, what its own registers show.
+    if env.options.better.signatures && (fd.ops[fd.calls[k].op].code == ir.opc.CALLIND || fd.calls[k].proto.has(proto.DOTDOTDOT)) {
+        let w = site_of(fd, env, fd.calls[k].op)
+        if w != 0 || fd.ops[fd.calls[k].op].code == ir.opc.CALLIND { return if w & sign.WHOLE != 0 { 0 } else { w.to_u32() } }
+    }
+    if !env.options.better.arguments || env.facts.takes.is_empty() || fd.ops[fd.calls[k].op].code != ir.opc.CALL || fd.calls[k].entry.space != env.arch.machine.code { return 0 }
+    let i = env.facts.function_at(fd.calls[k].entry.offset)
+    if i == ir.NONE || i >= env.facts.takes.len() { 0 } else { env.facts.takes[i] }
+}
+/// An input for each register that the called function reads. Heritage only makes them for registers that this function mentions, and one
+/// that just passes an argument on does not.
+fn link_taken(mut fd: ir.Fd, env: ir.Env, k: u32) fails { ir.Lowlevel } {
+    let w = taken_by(fd, env, k)
+    // Of a call through a pointer also what may be an argument, in general registers: if the function only uses CL behind the call, RCX would be
+    // cut into that and the rest, and the call would get the byte.
+    if env.options.better.signatures && fd.ops[fd.calls[k].op].code == ir.opc.CALLIND { w |= (w >> 8) & 15 }
+    if w & 0xff == 0 { return }
+    let model = fd.calls[k].proto.model
+    for i in 0..8u32 {
+        if (w >> i) & 1 == 0 { continue }
+        let at = env.arch.models[model].input.register_of(i.to_i32())
+        if !at.valid() || env.arch.machine.big { continue }
+        // Floating-point numbers are passed in 4 or 8 bytes.
+        let size: u32 = 1 << ((w >> (16 + 2 * i)) & 3)
+        if i > 3 && size < 4 { size = 4 }
+        let op = fd.calls[k].op
+        fd.calls[k].input.register(env.arch.machine, at, size.to_i32())
+        let vn = fd.new_varnode(size, ir.addr_of(at))?
+        fd.op_insert_input(op, vn, fd.num_input(op))?
+    }
+}
+/// What is known about a trial of a direct call.
+@derive(Copy, Eq)
+enum Told { Nothing, Taken, Unread }
+fn told_of(env: ir.Env, model: u32, w: u32, t: proto.Trial) -> Told {
+    if w == 0 { return .Nothing }
+    let i = env.arch.models[model].input.register_slot(env.arch.machine, t.at, t.size)
+    if i < 0 { return .Nothing }
+    if (w >> i.to_u32()) & 1 != 0 { return .Taken }
+    if (w >> (i.to_u32() + 8)) & 1 != 0 { .Nothing } else { .Unread }
+}
+fn is_vector(env: ir.Env, model: u32, t: proto.Trial) -> bool { env.arch.models[model].input.register_slot(env.arch.machine, t.at, t.size) > 3 }
+/// Whether the called function reads a register for a later argument. Then this one is an argument too, one that nobody sets because the
+/// called function does not look at it. Ruling it out would rule out all behind it.
+fn comes_before_taken(env: ir.Env, model: u32, w: u32, t: proto.Trial) -> bool {
+    if w == 0 { return false }
+    let i = env.arch.models[model].input.register_slot(env.arch.machine, t.at, t.size)
+    i >= 0 && i < 4 && ((w | (w >> 4)) & 15) >> (i.to_u32() + 1) != 0
+}
+/// Whether a value is what an earlier call has left in the register, whichever way flow came. Then the called function reading it is no
+/// reason to show it: it reads it only on a path that this call does not take, or it is not used there.
+fn is_left_over(fd: ir.Fd, vn: u32) -> bool { let budget: u32 = 64; left_over(fd, vn, mut budget) }
+priv fn left_over(fd: ir.Fd, vn: u32, mut budget: u32) -> bool {
+    let v = vn
+    while budget > 0 {
+        budget -= 1
+        let def = fd.vars[v].def
+        if def == ir.NONE { return false }
+        match fd.ops[def].code {
+            ir.opc.INDIRECT => { if fd.ops[def].is_indirect_creation() { return fd.vars[fd.input(def, 0)].is_indirect_zero() }; v = fd.input(def, 0) }
+            ir.opc.COPY | ir.opc.SUBPIECE => v = fd.input(def, 0),
+            // The low part is what counts.
+            ir.opc.PIECE => v = fd.input(def, 1),
+            ir.opc.MULTIEQUAL => { for i in 0..fd.num_input(def) { if !left_over(fd, fd.input(def, i), mut budget) { return false } }; return true }
+            _ => return false,
+        }
+    }
+    false
+}
+/// Whether a value is the address of the stub of Control Flow Guard, kept in a register for several calls: no argument.
+fn is_guard(fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    if !env.options.better.guarded_calls && !env.options.better.arguments || env.facts.dispatch[0] == 0 { return false }
+    let v = base_of(fd, vn)
+    let x = fd.vars[v.0]
+    if v.1 != 0 || x.equals(fd, 0) || !x.is_constant() && x.space != env.arch.machine.code { return false }
+    for g in env.facts.dispatch { if g == x.off(fd) { return true } }
+    false
+}
+
+/// Whether a value is the cookie that guards the stack: it is only read to be compared, right before the function ends with a jump to another.
+fn is_cookie(fd: ir.Fd, env: ir.Env, vn: u32) -> bool {
+    let v = base_of(fd, vn)
+    let x = fd.vars[v.0]
+    env.facts.cookie != 0 && v.1 == 0 && x.space == env.arch.machine.code && x.equals(fd, env.facts.cookie)
+}
+
+/// Whether a value that is put into a register right before a call is used for nothing else but to decide where flow goes: `if (p) f(p);`.
+/// For Ghidra any branch is another use, and the argument is lost. It is a guess, so the C says so, and only indirect calls get it: the called
+/// function of a direct one can be asked. How often it is right where that is known: docs/status/correct.md.
+fn is_only_tested(mut w: Work, mut fd: ir.Fd, env: ir.Env, model: u32, vn: u32, op: u32, mut t: proto.Trial) -> bool fails { ir.Lowlevel } {
+    if is_vector(env, model, t) || fd.vars[vn].size < 4 || !is_on_the_way(fd, vn, op) || is_cookie(fd, env, vn) { return false }
+    // Notes are about walks for which a branch is a use.
+    let epoch = w.ancestors.epoch
+    w.ancestors.epoch = 0
+    w.ancestors.tests = true
+    let r = try w.ancestors.is_for(mut fd, env.options.trim_recurse_max, vn, op, mut t, 0, 0)
+    w.ancestors.tests = false
+    w.ancestors.epoch = epoch
+    r?
+}
+/// Whether the register is written in the block of the call or in one of three before it to which it is the only way on: right before the
+/// call, but for branches that lead away from it. What was written further back is mostly there for something else.
+fn is_on_the_way(fd: ir.Fd, vn: u32, op: u32) -> bool {
+    let def = fd.vars[vn].def
+    if def == ir.NONE { return false }
+    let code = fd.ops[def].code
+    if code == ir.opc.MULTIEQUAL || code == ir.opc.INDIRECT { return false }
+    let b = fd.ops[op].block
+    for i in 0..4u32 {
+        if fd.ops[def].block == b { return true }
+        if i == 3 || fd.blocks[b].size_in() != 1 { return false }
+        let from = fd.blocks[b].get_in(0)
+        if is_zero_after(fd, vn, from, b) { return false }
+        b = from
+    }
+    false
+}
+/// Whether block `from` goes on to `to` only if the value is 0: `if (p == 0) f();`. Then it is no argument, or not worth showing.
+priv fn is_zero_after(fd: ir.Fd, vn: u32, from: u32, to: u32) -> bool {
+    let last = fd.blocks[from].ops.last
+    if last == ir.NONE || fd.ops[last].code != ir.opc.CBRANCH || fd.blocks[from].size_out() != 2 { return false }
+    // Whether the condition is true on this way. The way out for true is the second.
+    let holds = (fd.blocks[from].get_out(1) == to) != fd.ops[last].is_boolean_flip()
+    let c = fd.input(last, 1)
+    for i in 0..8u32 {
+        let _ = i
+        let def = fd.vars[c].def
+        if def == ir.NONE { return false }
+        match fd.ops[def].code {
+            ir.opc.COPY => c = fd.input(def, 0),
+            ir.opc.BOOL_NEGATE => { holds = !holds; c = fd.input(def, 0) }
+            ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => {
+                let zero = fd.vars[fd.input(def, 1)]
+                if !zero.is_constant() || !zero.equals(fd, 0) { return false }
+                let x = fd.input(def, 0)
+                // `test x,x`
+                let and = fd.vars[x].def
+                if and != ir.NONE && fd.ops[and].code == ir.opc.INT_AND && fd.input(and, 0) == fd.input(and, 1) { x = fd.input(and, 0) }
+                return holds == (fd.ops[def].code == ir.opc.INT_EQUAL) && base_of(fd, x) == base_of(fd, vn)
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+fn note_tested(mut fd: ir.Fd, env: ir.Env, k: u32, t: proto.Trial) {
+    let i = env.arch.models[fd.calls[k].proto.model].input.register_slot(env.arch.machine, t.at, t.size)
+    fd.calls[k].tested = fd.calls[k].tested | (1 << (i & 31).to_u32())
+    let at = fd.op_addr(fd.calls[k].op)
+    fd.warning("Argument ${(i & 3) + 1} of this call is taken for one, though the value is also tested", at)
+}

@@ -1,0 +1,427 @@
+/// The program: its arguments, the loop, and what the state wants done outside of it.
+///
+///     desk                          the window
+///     desk --shot FILE.png ...      one picture without a window; --do "open 0x140001000; find uVar"
+namespace desk
+
+pub const HOST: str = "localhost:8446"
+
+/// Of a function of 2 MB the first part has to do for now: all of it is 13 MB of text.
+const ASM_LINES: u64 = 20_000
+
+struct Args { host: str, folder: str = "", shot: str = "", steps: str = "", w: f32 = 0.0, h: f32 = 0.0, light: bool = false, offline: bool = false, times: bool = false, ask: Vec<str> = [], marks: Vec<str> = [], wrong: str = "" }
+
+fn read_args(args: [str]) -> Args {
+    let a = Args { host: HOST }
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let two = true
+        match args[i] {
+            "--host" => a.host = next
+            "--cache" => a.folder = next
+            "--shot" => a.shot = next
+            "--do" => a.steps = next
+            "--size" => { let p = next.split("x"); if p.len() == 2 { a.w = (std.num.parse_u64(p[0]) ?? 0).to_f32(); a.h = (std.num.parse_u64(p[1]) ?? 0).to_f32() } }
+            "--ask" => a.ask.push(next)
+            "--marks" => a.marks.push(next)
+            "--light" => { a.light = true; two = false }
+            "--offline" => { a.offline = true; two = false }
+            "--times" => { a.times = true; two = false }
+            _ => { a.wrong = args[i].clone(); two = false }
+        }
+        i += if two { 2u64 } else { 1u64 }
+    }
+    a
+}
+
+const HELP: str = "desk [--host NAME:PORT] [--cache FOLDER] [--light] [--offline] [--times]\ndesk --shot FILE.png [--size 1280x820] [--do \"STEP; STEP\"]\n"
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, Bell, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let a = read_args(std.os.args().view_of())
+        if a.wrong != "" { std.sys.Stdio.eprintln("desk: `${a.wrong}` is not known.\n${HELP}"); return 2u8 }
+        if a.marks.len() > 0 { for f in a.marks { if kept(f) is .Some(b) { let t0 = std.sys.Clock.now(); let said_ = compare_with_marks(b.view_of()); std.sys.Stdio.eprintln("${f} ${(std.sys.Clock.now() - t0) / 1000} us\n${said_}${match kept("${f}.asm") { .Some(m) => check_pairs(b.view_of(), m.view_of()), .None => "" }}") } }; return 0u8 }
+        if a.ask.len() > 0 { return ask_by_hand(a) }
+        window(a)
+    }
+}
+
+/// `--ask PATH`: asks over one connection and prints the times. For tests by hand.
+fn ask_by_hand(a: Args) -> u8 needs { std.sys.Host, http.HostLookup } {
+    let w = wire(a.host)
+    for path in a.ask {
+        let done: Vec<Reply> = []
+        w.waiting.push(Ask { id: 1, path: path.clone(), sent: std.sys.Clock.now() })
+        while !w.idle() { w.step(50, mut done) }
+        for r in done { std.sys.Stdio.eprintln("${r.status} ${r.body.len()} bytes ${r.ms} ms ${r.problem}") }
+    }
+    w.close()
+    0u8
+}
+
+/// What a question was about, until its answer comes.
+enum About { Asm { program: u32, at: u64 }, Functions { program: u32, all: Vec<u64> }, Uses { program: u32, at: u64 }, Programs, Health, Marks }
+struct Pending { id: u64, about: About }
+
+struct Hands { folder: str, settings: str, offline: bool, marks: bool = false, pending: Vec<Pending> = [], next: u64 = 1, asked_at: u64 = 0 }
+
+fn window(a: Args) -> u8 needs { std.sys.Host, http.HostLookup, ui.WindowHost, Bell, std.tasks.Tasks } {
+    let begun = std.sys.Clock.now()
+    let folder = if a.folder != "" { a.folder.clone() } else { cache_folder() }
+    make_folder(folder)
+    let hands = Hands { folder: folder.clone(), settings: if a.folder != "" { a.folder.clone() } else { settings_folder() }, offline: a.offline }
+    let s = App {}
+    s.set = read_settings(kept("${hands.settings}/settings") ?? [])
+    if a.light { s.set.dark = false }
+    if a.shot != "" { s.set.w = 1280.0; s.set.h = 820.0; s.set.dark = !a.light }
+    if a.w > 0.0 { s.set.w = a.w; s.set.h = a.h }
+    s.w = s.set.w
+    s.h = s.set.h
+    s.now = begun
+    s.alone = a.offline
+    if std.os.target() is .MacOs && (a.shot == "" || a.steps.contains("buttons")) { s.buttons = 74.0 }
+    if kept("${folder}/programs") is .Some(b) { s.programs_came(b.view_of()) }
+
+    let mode: ui.SurfaceMode = if a.shot != "" { .Headless { scale: .Retina2x } } else { .Standard { min_w_pt: 640.0, min_h_pt: 360.0 } }
+    let theme: ui.tokens.Theme = if s.set.dark { .Dark } else { .Light }
+    let sh = ui.Window.open(s.w, s.h, "Bedrock", theme, mode)
+    if !sh.is_open() { std.sys.Stdio.eprintln("desk: no window can be opened here"); return 1u8 }
+    defer sh.close()
+    bind_code_face(mut sh)
+    s.cell = measure(sh, s.set.size)
+    let scene = ui.Scene.open<Msg>(512, s.w, s.h)
+    scene.prefer(.Instant)
+    if a.times { std.sys.Stdio.eprintln("window open after ${micros(begun)} us") }
+
+    let mail: Shared<Mutex<Mail>> = Shared.new_mutex<Mail>(Mail {})
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let lists = std.sync.Channel.unbounded<Wanted>()
+    let win = sh.host_handle()
+    let code: u8 = 0u8
+    scope {
+        let one = fork { talk(a.host, asks, mail.share(), win) }
+        let two = fork { collect(if a.offline { "" } else { a.host.clone() }, folder, lists, mail.share(), win) }
+        if a.shot != "" { code = picture(a, mut s, mut hands, mut sh, mut scene, asks, lists, mail) }
+        else { loop_(a, mut s, mut hands, mut sh, mut scene, asks, lists, mail, begun) }
+        Shared.with_mutex(mail, { mut m => m.stop = true })
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    Shared.release_mutex(move mail)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move lists)
+    scene.close()
+    code
+}
+
+fn micros(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000 }
+
+/// The first monospace face that is there, but none that draws `!=` as one sign where that cannot be
+/// turned off (Linux and Windows have no choice of features). Without one the window's own is used.
+fn bind_code_face(mut sh: ui.Window) needs { ui.WindowHost } {
+    let names: [str; 7] = ["SF Mono", "Cascadia Mono", "Menlo", "Consolas", "DejaVu Sans Mono", "Liberation Mono", "JetBrains Mono"]
+    for n in names {
+        if !sh.font(CODE, n, 0u8) { continue }
+        if sh.font_features(CODE, "-liga,-calt") || n != "JetBrains Mono" { return }
+    }
+}
+
+fn measure(sh: ui.Window, size: f32) -> f32 needs { ui.WindowHost } {
+    let w = sh.measure_text("MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM", size, CODE, "") / 40.0
+    if w > 2.0 && w < 60.0 { w } else { size * 0.6 }
+}
+
+fn loop_(a: Args, mut s: App, mut hands: Hands, mut sh: ui.Window, mut scene: ui.Scene<Msg>, asks: std.sync.Channel<Ask>, lists: std.sync.Channel<Wanted>, mail: Shared<Mutex<Mail>>, begun: u64)
+    needs { std.sys.Host, ui.WindowHost } {
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let frames: u64 = 0
+    let size = s.set.size
+    let dark = s.set.dark
+    let open = true
+    while open {
+        s.now = std.sys.Clock.now()
+        if take_mail(mut s, mut hands, mail, asks) { scene.invalidate() }
+        // What was on the disk is here now, behind the frame that the key or the click has made: so there is another one.
+        if serve(mut s, mut hands, sh, asks, lists) { scene.invalidate() }
+        if s.set.size != size { size = s.set.size; s.cell = measure(sh, size); scene.invalidate() }
+        if s.set.dark != dark { dark = s.set.dark; let _ = sh.set_theme(if dark { .Dark } else { .Light }); scene.invalidate() }
+        // Something on the screen depends on the time: a note that goes, a word that says that it takes longer.
+        let timed = s.now < s.note_until + 200_000_000 || s.waits()
+        if timed { scene.invalidate() }
+        let t0 = std.sys.Clock.now()
+        let kind = scene.step_host(s, mut sh)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            frames += 1
+            if a.times { std.sys.Stdio.eprintln("frame ${frames} ${micros(t0)} us, ${micros(begun)} us after the start") }
+        }
+        if scene.rect_of(ui.key("root")) is .Some(r) { if r.w > 0.0 && (r.w != s.w || r.h != s.h) { s.w = r.w; s.h = r.h; s.set.w = r.w; s.set.h = r.h; s.wants.push(.Settings); scene.invalidate() } }
+        let wait: u64 = if timed { 40 } else if s.wants.len() > 0 { 0 } else { 400 }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
+            sh.poll_inputs(wait, mut into, mut scene, mut s, text)
+        }
+        beat(mut s, mut hands, asks)
+    }
+    keep("${hands.settings}/settings", settings_text(s.set))
+}
+
+/// Asks now and then whether the server is there: rarely while it is, more often while it is not.
+fn beat(mut s: App, mut hands: Hands, asks: std.sync.Channel<Ask>) needs { std.sys.Clock } {
+    if hands.offline { return }
+    let now = std.sys.Clock.now()
+    let pause: u64 = if s.online { 25_000_000_000 } else { 4_000_000_000 }
+    if hands.asked_at != 0 && now < hands.asked_at + pause { return }
+    for p in hands.pending { if p.about is .Health { return } }
+    hands.question("/health", .Health, asks)
+    hands.asked_at = now
+}
+
+fn Hands.question(mut h: Hands, path: str, move about: About, asks: std.sync.Channel<Ask>) {
+    h.pending.push(Pending { id: h.next, about: move about })
+    let _ = asks.send(Ask { id: h.next, path: path.clone() })
+    h.next += 1
+}
+
+/// Asks for everything about some functions at once. For those that are here from the disk it says which state
+/// that is, and gets a word back instead of the C if it is still the same.
+fn Hands.functions(mut h: Hands, s: App, program: u32, all: [u64], asks: std.sync.Channel<Ask>) {
+    let at = ""
+    let have = ""
+    for a in all {
+        if at != "" { at.push(","); have.push(",") }
+        at.push("0x${hex(a)}")
+        if s.doc_of(program, a) is .Some(k) { have.push(path_text(s.docs[k].c.stamp)) }
+    }
+    h.question("/v1/function?program=${path_text(s.program_id(program))}&parts=c,callers,callees,comments,state${if h.marks { ",marks" } else { "" }}&at=${at}&have=${have}", .Functions { program, all: all.to_vec() }, asks)
+}
+
+fn text_file(s: App, folder: str, program: u32, at: u64, form: Form) -> str {
+    let p = s.programs[program.to_u64()]
+    "${folder}/${file_name(p.id)}-${file_name(p.state)}/${hex(at)}.${if form == .C { "json" } else { "asm" }}"
+}
+
+/// Does what the state wants: the disk at once, questions to the thread that has the connection.
+fn serve(mut s: App, mut hands: Hands, sh: ui.Window, asks: std.sync.Channel<Ask>, lists: std.sync.Channel<Wanted>) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let some = s.wants.len() > 0
+    // What comes from the disk may want something in turn.
+    let rounds: u64 = 0
+    let batch: Vec<u64> = []
+    let batch_of: u32 = 0u32
+    while s.wants.len() > 0 && rounds < 4 {
+        rounds += 1
+        for w in move std.mem.take(mut s.wants) {
+            match w {
+                .Text { program, at, form, ahead } => {
+                    if program.to_u64() >= s.programs.len() { continue }
+                    let here = kept(text_file(s, hands.folder, program, at, form))
+                    let found = here is .Some(_)
+                    if move here is .Some(b) { s.text_came(program, at, form, move b, false) }
+                    if found && ahead { continue }
+                    if hands.offline { s.text_failed(program, at, form, "it is not kept here, and there is no connection"); continue }
+                    if form == .Asm { hands.question("/v1/asm?at=0x${hex(at)}&program=${path_text(s.programs[program.to_u64()].id)}&limit=${ASM_LINES}&max=4000000", .Asm { program, at }, asks) }
+                    // What somebody waits for goes alone, and is not held up by what is only fetched ahead.
+                    else if !ahead { hands.functions(s, program, [at], asks) }
+                    else { batch.push(at); batch_of = program; if batch.len() == 10 { hands.functions(s, program, batch.view_of(), asks); batch.clear() } }
+                }
+                .Uses { program, at } => {
+                    if hands.offline { s.uses_stage = .Failed; s.uses_problem = "There is no connection"; continue }
+                    hands.question("/v1/refs?at=0x${hex(at)}&program=${path_text(s.program_id(program))}&limit=500", .Uses { program, at }, asks)
+                }
+                .Programs => if !hands.offline { hands.question("/v1/programs?json", .Programs, asks) }
+                .List { program } => {
+                    let p = s.programs[program.to_u64()].clone()
+                    let _ = lists.send(Wanted { program: p.id, state: p.state, base: p.base })
+                }
+                .Copy { text } => { let _ = sh.clipboard_write(text) }
+                .Settings => { make_folder(hands.settings); keep("${hands.settings}/settings", settings_text(s.set)) }
+            }
+        }
+    }
+    if batch.len() > 0 { hands.functions(s, batch_of, batch.view_of(), asks) }
+    some
+}
+
+/// The server's own words about a question that it refused: `gb: WHAT IS WRONG. ...`
+fn refusal(status: u16, body: [u8]) -> str {
+    let t = std.text.from_utf8_slice(body) ?? ""
+    for line in t.lines() { if line.starts_with("gb: ") { let out: Vec<u8> = []; let b: [u8] = line[4..line.len()]; clean(b, mut out); return cut(std.text.from_utf8_slice(out.view_of()) ?? "", 2400.0, 13.0, false) } }
+    "the server says ${status}"
+}
+
+fn said_about(r: Reply) -> str { if r.status == 0 { r.problem.clone() } else { refusal(r.status, r.body.view_of()) } }
+
+fn store(s: App, hands: Hands, program: u32, at: u64, form: Form, body: Vec<u8>) needs { std.sys.Fs } {
+    let file = text_file(s, hands.folder, program, at, form)
+    make_folder(file[0..file.len() - hex(at).len() - (if form == .C { 6u64 } else { 5u64 })])
+    keep(file, body)
+}
+
+/// Takes what the threads have brought. True if there was anything.
+fn take_mail(mut s: App, mut hands: Hands, mail: Shared<Mutex<Mail>>, asks: std.sync.Channel<Ask>) -> bool needs { std.sys.Fs } {
+    let replies: Vec<Reply> = []
+    let lists: Vec<Index> = []
+    let busy = ""
+    Shared.with_mutex(mail, { mut m => replies = std.mem.take(mut m.replies); lists = std.mem.take(mut m.lists); busy = m.busy.clone() })
+    let some = replies.len() > 0 || lists.len() > 0 || busy != s.busy
+    s.busy = move busy
+    for x in move lists { s.list_came(move x) }
+    for r in move replies {
+        let at: Option<u64> = .None
+        for i in 0..hands.pending.len() { if hands.pending[i].id == r.id { at = .Some(i) } }
+        let .Some(i) = at else { continue }
+        let p = hands.pending.remove(i) ?? continue
+        if r.status == 0 {
+            // One question may fail by itself; the connection is gone if the next one fails too, which `beat` asks.
+            if p.about is .Health || !s.online { s.online = false; s.problem = r.problem.clone() } else { hands.asked_at = 0 }
+        } else { s.connected(if p.about is .Health { r.ms } else { 0 }) }
+        match p.about {
+            .Health => {}
+            // A server that has no marks refuses the whole question. So it is asked once for them alone, about no function.
+            .Marks => hands.marks = r.status == 200
+            .Programs => if r.status == 200 {
+                hands.question("/v1/function?at=0x1000&parts=marks", .Marks, asks)
+                keep("${hands.folder}/programs", r.body); s.programs_came(r.body.view_of()) }
+            .Uses { program, at } => if r.status == 200 { s.uses_came(program, at, r.body.view_of()) } else { s.uses_asked.retain { a => a != at }; if s.uses_at == at { s.uses_stage = .Failed; s.uses_problem = if r.status == 0 { r.problem.clone() } else { refusal(r.status, r.body.view_of()) } } }
+            .Asm { program, at } => {
+                if r.status == 200 { store(s, hands, program, at, .Asm, r.body); s.text_came(program, at, .Asm, move r.body, true) }
+                else { s.text_failed(program, at, .Asm, said_about(r)) }
+            }
+            .Functions { program, all } => {
+                if r.status != 200 { let why = said_about(r); for at in all { s.text_failed(program, at, .C, why) }; continue }
+                let body = r.body.view_of()
+                let from: u64 = 0
+                while from < body.len() {
+                    let e = std.bytes.find_byte(body, from, body.len(), '\n')
+                    let line: Vec<u8> = []
+                    line.push_bytes(body[from..e])
+                    from = e + 1
+                    let .Some(a) = read_answer(line.view_of()) else { continue }
+                    if a.again {
+                        if all.len() > 1 { hands.functions(s, program, [a.asked], asks) } else { s.text_failed(program, a.asked, .C, "it is too large for one answer") }
+                        continue
+                    }
+                    if !a.same && a.error == "" { store(s, hands, program, a.address, .C, line) }
+                    let _ = s.answer_came(program, a.asked, a, move line)
+                }
+            }
+        }
+    }
+    some
+}
+
+// Settings: a line for each, `size 13`
+
+fn read_settings(b: [u8]) -> Settings {
+    let x = Settings {}
+    for line in (std.text.from_utf8_slice(b) ?? "").lines() {
+        let p = line.split(" ")
+        if p.len() != 2 { continue }
+        let v = (std.num.parse_f64(p[1]) ?? continue).to_f32()
+        match p[0] {
+            "dark" => x.dark = v != 0.0
+            "size" => x.size = limit(v, 9.0, 28.0)
+            "side" => x.side = v != 0.0
+            "side_width" => x.side_w = limit(v, 200.0, 900.0)
+            "fold" => x.fold = v != 0.0
+            "both" => x.both = v != 0.0
+            "width" => x.w = limit(v, 640.0, 8000.0)
+            "height" => x.h = limit(v, 360.0, 5000.0)
+            _ => {}
+        }
+    }
+    x
+}
+
+fn settings_text(x: Settings) -> Vec<u8> {
+    let t = "dark ${if x.dark { 1 } else { 0u64 }}\nsize ${x.size.to_u64()}\nside ${if x.side { 1 } else { 0u64 }}\nside_width ${x.side_w.to_u64()}\nfold ${if x.fold { 1 } else { 0u64 }}\nboth ${if x.both { 1 } else { 0u64 }}\nwidth ${x.w.to_u64()}\nheight ${x.h.to_u64()}\n"
+    let out: Vec<u8> = []
+    out.push_str(t)
+    out
+}
+
+// A picture without a window
+
+/// `open 0x140001000`, `find text`, `query text`, `palette text`, `uses`, `keys`, `programs`, `asm`, `line 20`, `zoom 2`, `tab`, `fold`, `wait 500`
+fn step_of(mut s: App, step: str, mut cmds: ui.Cmds<Msg>) -> u64 {
+    let t = step.trim()
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) != ' ' { n += 1 }
+    let word = t[0..n]
+    let rest: str = if n < t.len() { t[n + 1..t.len()].clone() } else { "" }
+    let b: [u8] = rest
+    match word {
+        "open" => if read_address(b) is .Some((at, _)) { let p = s.program; s.open(p, at) }
+        "query" => s.on_message(.Query(rest.clone()), mut cmds)
+        "strings" => s.on_message(.Pick(.Texts), mut cmds)
+        "named" => s.on_message(.Pick(.Named), mut cmds)
+        "palette" => { s.on_message(.Open(.Everything), mut cmds); s.on_message(.Ask(rest.clone()), mut cmds) }
+        "find" => { s.on_message(.Find, mut cmds); s.on_message(.FindText(rest.clone()), mut cmds) }
+        "uses" => s.on_message(.Uses, mut cmds)
+        "enter" => s.on_message(.OpenRow, mut cmds)
+        "go" => s.on_message(.PanelGo, mut cmds)
+        "keys" => s.on_message(.Open(.Keys), mut cmds)
+        "programs" => s.on_message(.Open(.Programs), mut cmds)
+        "asm" => s.on_message(.Flip, mut cmds)
+        "both" => s.on_message(.Show { form: .C, both: true }, mut cmds)
+        "fold" => s.on_message(.Fold, mut cmds)
+        "tab" => { s.tabs.push(Tab {}); s.tab = s.tabs.len() - 1 }
+        "zoom" => s.on_message(.Zoom((std.num.parse_i64(rest) ?? 0)), mut cmds)
+        "side" => s.on_message(.Side, mut cmds)
+        "line" => s.caret_to((std.num.parse_u64(rest) ?? 1).to_u32() - 1u32, 4u32, true)
+        "column" => { if s.place() is .Some(p) { s.caret_to(p.line, (std.num.parse_u64(rest) ?? 0).to_u32(), false) } }
+        "select" => { if s.place() is .Some(p) { s.anchor = .Some((p.line, p.col)); s.caret_to(p.line + (std.num.parse_u64(rest) ?? 1).to_u32(), 12u32, false) } }
+        "hover" => { let p = rest.split(" "); if p.len() == 2 { s.rest_on((std.num.parse_f64(p[0]) ?? 0.0).to_f32(), (std.num.parse_f64(p[1]) ?? 0.0).to_f32()); if s.hover is .Some(h) { s.hover = .Some(Hover { since: 0, ..h }) } } }
+        "follow" => s.on_message(.Key { key: .Enter, shift: false }, mut cmds)
+        "wait" => return std.num.parse_u64(rest) ?? 0
+        _ => {}
+    }
+    0
+}
+
+fn picture(a: Args, mut s: App, mut hands: Hands, mut sh: ui.Window, mut scene: ui.Scene<Msg>, asks: std.sync.Channel<Ask>, lists: std.sync.Channel<Wanted>, mail: Shared<Mutex<Mail>>) -> u8
+    needs { std.sys.Host, ui.WindowHost } {
+    settle(mut s, mut hands, sh, asks, lists, mail, 6000)
+    for step in a.steps.split(";") {
+        let cmds = ui.Cmds.new<Msg>()
+        let t0 = std.sys.Clock.now()
+        let wait = step_of(mut s, step, mut cmds)
+        s.cell = measure(sh, s.set.size)
+        if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+        settle(mut s, mut hands, sh, asks, lists, mail, 6000)
+        let t1 = std.sys.Clock.now()
+        scene.invalidate()
+        let kind = scene.step_host(s, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        if a.times { std.sys.Stdio.eprintln("${step.trim()}: ${(t1 - t0) / 1000} us until it was there, ${micros(t1)} us to draw") }
+    }
+    s.now = std.sys.Clock.now()
+    if s.note_until > 0 && s.note == "" { s.note_until = 0 }
+    // Twice: widths of texts that were not known before are measured behind the first frame.
+    for i in 0u64..2 {
+        scene.invalidate()
+        let kind = scene.step_host(s, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    if sh.screenshot(a.shot) { 0u8 } else { std.sys.Stdio.eprintln("desk: ${a.shot} cannot be written"); 1u8 }
+}
+
+/// Goes on until nothing is waited for, `most` ms at most.
+fn settle(mut s: App, mut hands: Hands, sh: ui.Window, asks: std.sync.Channel<Ask>, lists: std.sync.Channel<Wanted>, mail: Shared<Mutex<Mail>>, most: u64) needs { std.sys.Host, ui.WindowHost } {
+    let from = std.sys.Clock.now()
+    let begun = false
+    loop {
+        s.now = std.sys.Clock.now()
+        if !hands.offline && !begun { beat(mut s, mut hands, asks); begun = true }
+        let _ = take_mail(mut s, mut hands, mail, asks)
+        let _ = serve(mut s, mut hands, sh, asks, lists)
+        let waiting = hands.pending.len() > 0 || s.wants.len() > 0 || (s.programs.len() > 0 && s.list_of(s.program) is .None && !(hands.offline && s.now > from + 1_500_000_000))
+        if !waiting || s.now > from + most * 1_000_000 { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}

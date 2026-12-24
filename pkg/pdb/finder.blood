@@ -1,0 +1,154 @@
+namespace pdb
+
+// What stands at an address in as few words as lists of names and keys of equal functions need, without making types for it. One for each
+// thread. `Layer` finds its names with it too, so a list and the C say the same.
+
+/// What a PDB says about an address.
+@derive(Default)
+pub struct Said {
+    /// Where the thing begins: before the address that was asked for if that lies inside of a variable.
+    pub start: u32 = 0
+    pub kind: u8 = NOTHING
+    /// With its scopes, as a person reads it.
+    pub name: str = ""
+    /// The record of a function's type or of a variable's, or 0.
+    pub record: u32 = 0
+    pub no_return: bool = false
+}
+/// Equal only for two places that are treated alike in the C, but for where they are.
+pub fn Said.number(s: Said, rva: u32) -> u64 {
+    if s.kind == NOTHING { return 0 }
+    let h = std.hash.xxh64(s.name, s.kind.to_u64() | (if s.no_return { 256 } else { 0 }))
+    std.hash.mix64(h ^ (s.record.to_u64() << 32) ^ rva.wrapping_sub(s.start).to_u64()) | 1
+}
+
+pub struct Finder {
+    better: bool = true
+    reader: Reader = Reader.new()
+    names: dmang.Symbol = dmang.Symbol.new(dmang.Options {})
+    /// What is at addresses with many names, but only with those names that can be shown.
+    crowded: Map<u32, About> = Map.new()
+}
+pub fn Finder.new(better: bool) -> Finder { let f = Finder { better }; if !better { f.reader.longest = 2000 }; f }
+
+/// What is at `rva`, or in the variable around it, for whose size `t` is used.
+pub fn Finder.at(mut f: Finder, p: Pdb, d: [u8], mut t: Types, rva: u32) -> Said fails { Bad } {
+    let a = f.about(p, d, rva)?
+    let start = rva
+    if a.is_empty() { if p.data_around(d, mut t, rva)? is .Some(x) { start = x; a = f.about(p, d, x)? } }
+    f.said(p, d, start, mut a)?
+}
+/// What is exactly at `rva`: for a list of all names.
+pub fn Finder.exactly(mut f: Finder, p: Pdb, d: [u8], rva: u32) -> Said fails { Bad } { let a = f.about(p, d, rva)?; f.said(p, d, rva, mut a)? }
+
+/// A number for everything that is laid over a function itself: equal only if two functions with the same code get the same.
+pub fn Finder.own_number(mut f: Finder, p: Pdb, d: [u8], rva: u32) -> u64 fails { Bad } {
+    let a = f.about(p, d, rva)?
+    let place = a.symbol
+    let own = a.thunk_of == 0 && place.module != 0
+    let h = f.said(p, d, rva, mut a)?.number(rva)
+    if h == 0 || !own { return h }
+    let b = p.body(d, place)?
+    h = std.hash.mix64(h ^ b.frame.to_u64() ^ (b.saved.to_u64() << 32) ^ b.flags.to_u64())
+    for v in b.variables {
+        h = std.hash.mix64(h ^ std.hash.xxh64(v.name, v.ty.to_u64()) ^ (v.inlined.to_u64() << 2) ^ (if v.parameter { 1 } else { 0 }) ^ (if v.hidden { 2 } else { 0 }))
+        for x in v.gaps { h = std.hash.mix64(h ^ x.0.to_u64() ^ (x.1.to_u64() << 20) ^ (x.2.to_u64() << 40)) }
+        for x in v.homes {
+            let from = (p.rva(d, x.range.section, x.range.offset) ?? 0).wrapping_sub(rva)
+            h = std.hash.mix64(h ^ x.offset.to_u64() ^ (x.register.to_u64() << 40) ^ (x.kind.to_u64() << 16))
+            h = std.hash.mix64(h ^ from.to_u64() ^ (x.range.size.to_u64() << 32) ^ (if x.is_part { (1 + x.part.to_u64()) << 48 } else { 0 }))
+        }
+    }
+    h | 1
+}
+
+/// `Reader.about`, remembered where it takes long.
+fn Finder.about(mut f: Finder, p: Pdb, d: [u8], rva: u32) -> About fails { Bad } {
+    if f.crowded.get_view(rva) is .Some(x) { return x.to_owned() }
+    let a = f.reader.about(p, d, rva, [])?
+    if a.names.len() <= MANY { return move a }
+    let show = a.names[a.primary].text.clone()
+    let best = ""
+    let mangled = ""
+    for x in a.names { if !x.text.starts_with("?") { if x.text.len() > best.len() && !x.text.starts_with("__imp_") { best = x.text.clone() } } else if mangled.len() == 0 { mangled = x.text.clone() } }
+    a.names = [Name { text: move show }, Name { text: move best }, Name { text: move mangled }]
+    a.primary = 0
+    a.places = Map.new()
+    f.crowded.insert(rva, a.clone())
+    move a
+}
+fn About.is_empty(a: About) -> bool { !a.is_function && a.data_type == 0 && a.names.is_empty() }
+
+/// The same in few words. `a` becomes what a jump leads to.
+fn Finder.said(mut f: Finder, p: Pdb, d: [u8], rva: u32, mut a: About) -> Said fails { Bad } {
+    let x = Said { start: rva }
+    if a.is_function {
+        // A jump to another function goes by that one's name.
+        let n: u32 = 0
+        let first = f.readable(a)
+        while a.thunk_of != 0 && n < 8 { let next = f.about(p, d, a.thunk_of)?; if next.names.is_empty() { break }; a = move next; n += 1 }
+        x.name = if a.names.is_empty() { first } else { f.readable(a) }
+        if x.name.len() == 0 { return move x }
+        x.kind = FUNCTION
+        // An assembler knows no arguments and writes `void ()` for every function, `memcpy` and `fmod` as well: that is no prototype.
+        if f.better && a.type_index != 0 && a.symbol.module != 0 && p.is_assembler(d, a.symbol.module)? && p.takes_nothing(d, a.type_index)? { a.type_index = 0 }
+        x.record = a.type_index
+        x.no_return = a.no_return
+        return move x
+    }
+    let name = f.readable(a)
+    // The decompiler shows a text better than its made-up name says it.
+    if name.len() == 0 || (f.better && (a.name().starts_with("??_C@") || name.starts_with("`string'"))) { return move x }
+    x.kind = DATA
+    x.name = move name
+    x.record = a.data_type
+    x
+}
+
+/// The name to show. Ghidra shows the compiler's own, `?sink@@3HC`, for data that has a public symbol; `sink` says as much.
+fn Finder.readable(mut f: Finder, a: About) -> str {
+    let name = a.name()
+    if f.better && name.starts_with("?") {
+        // The compiler writes the MD5 of names that are too long. Nothing else is known of them; so it is said, as a word of C.
+        if name.len() == 36 && name.starts_with("??@") && name.ends_with("@") { let hash: str = name[3..35].clone(); if a.names.len() < 2 { return "hashed_name_$hash" } }
+        let best = ""
+        for x in a.names { if x.text.len() > best.len() && !x.text.starts_with("?") && !x.text.starts_with("__imp_") { best = x.text.clone() } }
+        if best.len() > 0 { return best }
+        let read: Option<Vec<str>> = try { f.names.parse(name)?; f.names.path(true, dmang.Style {})? }
+        let parts = read ?? []
+        if parts.len() > 0 {
+            // `vftable'{for `Base'} and the like.
+            let k = parts.len() - 1
+            parts[k] = clean_name(parts[k].replace("{for ", "_for_").replace("{", "_").replace("}", "").replace("`", "").replace("'", ""))
+            return std.text.join(parts, "::")
+        }
+    }
+    name
+}
+
+/// A module that Microsoft's assembler has made. It says so in one of its first records.
+fn Pdb.is_assembler(p: Pdb, d: [u8], module: u32) -> bool fails { Bad } {
+    let (s, end) = p.symbols_of(module)
+    let near = Near {}
+    let buf = std.bytes.Bytes.new()
+    let at: u32 = 4
+    for _ in 0..8 {
+        if at >= end { break }
+        let r = p.msf.symbol(d, s, at, end, mut near, mut buf)?
+        let kind = u16_at(r, 0)?
+        if kind == S_COMPILE2 || kind == S_COMPILE3 { return u32_at(r, 2)? & 255 == MASM }
+        at += r.len().to_u32() + 2
+    }
+    false
+}
+priv const MASM: u32 = 3
+/// The type of a function without arguments and without a result.
+fn Pdb.takes_nothing(p: Pdb, d: [u8], record: u32) -> bool fails { Bad } {
+    if is_simple(record) { return false }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, record, mut buf)?
+    if u16_at(r, 0)? != LF_PROCEDURE { return false }
+    let s = read_signature(r)?
+    s.count == 0 && s.result == VOID
+}
+priv const VOID: u32 = 3

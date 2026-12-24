@@ -1,0 +1,228 @@
+namespace serve
+
+// The cage as another user. The filter of the kernel is one wall; if it ever has a hole, whoever gets through should find nothing: no log of names, no tokens, no server
+// to send signals to. The server has no right to become somebody else, so systemd starts the process: one for each connection to a socket that only the
+// server may open, as a user of its own that sees no file of ours (docs/DEPLOY.md, The cage). What it needs, the server opens and hands over: the kernel
+// passes open files through such a socket.
+//
+//   to the cage:   F, how many programs, for each its id, its hash and which files follow, and how many matches; with it the open files. Then S and the script.
+//   from the cage: as from every worker
+//
+// If a socket is given and nobody answers there, no script is run. It is never run as the user of the server instead.
+
+const SOL_SOCKET: u32 = 1
+const SCM_RIGHTS: u32 = 1
+/// The kernel takes no more in one message.
+const MOST_FILES: u64 = 250
+
+/// Where the first byte of `d` is. `d` may not be empty.
+fn address(d: [u8]) -> u64 needs { Sys } { Sys.place(d, d[0].to_u32().to_i32(), d.len()) }
+
+const NO_ROOM: i32 = 11
+const INTERRUPTED: i32 = 4
+
+/// A socket to whoever listens at `path`, which never waits by itself. An empty result if nobody is there, or if they did not take the connection until then:
+/// a queue that is full is no answer either.
+fn reach(path: str, until: u64, mut poll: std.sys.Poller) -> Option<std.os.Fd> needs { std.sys.Poll, std.sys.Net, Sys } {
+    if path.len() > 100 { return .None }
+    let a: Vec<u8> = Vec.filled(110, 0)
+    a[0] = 1
+    let p: [u8] = path
+    for i in 0..p.len() { a[2 + i] = p[i] }
+    let raw = Sys.socket(1, 1 | 0x800 | 0x80000, 0)
+    if raw < 0 { return .None }
+    let fd = std.os.from_raw(raw)
+    loop {
+        let code = try { let _ = Sys.connect(raw, a, 110)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return .Some(move fd) }
+        if (code != NO_ROOM && code != INTERRUPTED) || std.perf.now_ns() >= until { let _ = try std.sys.Net.close(move fd); return .None }
+        rest(mut poll, 20_000_000)
+    }
+}
+/// Wait without keeping anybody else from working.
+fn rest(mut poll: std.sys.Poller, ns: u64) needs { std.sys.Poll } { let none: Vec<std.sys.PollEvent> = []; let _ = try std.sys.Poll.wait(mut poll, mut none, .Some(ns)) }
+
+/// Send bytes, with open files if there are any: how many were taken. `None` if the other end is gone. Whoever has no room takes 0.
+/// The compiler sees no reader of `c` and `v` but `address`, which is asked again at the end.
+fn send_with(fd: i32, d: [u8], files: Vec<i32>) -> Option<u64> needs { Sys } {
+    let c = std.bytes.Bytes.new()
+    c.push_u64_le(16 + files.len() * 4)
+    c.push_u32_le(SOL_SOCKET)
+    c.push_u32_le(SCM_RIGHTS)
+    for f in files { c.push_u32_le(f.to_u32()) }
+    while c.len() % 8 != 0 { c.push_byte(0) }
+    let v = std.bytes.Bytes.new()
+    v.push_u64_le(address(d))
+    v.push_u64_le(d.len())
+    let m = std.bytes.Bytes.new()
+    let some = !files.is_empty()
+    for x in [0u64, 0, address(v), 1, if some { address(c) } else { 0 }, if some { c.len() } else { 0 }, 0] { m.push_u64_le(x) }
+    // Neither a signal nor a wait.
+    let r: Option<u64> = try { .Some(Sys.sendmsg(fd, m, 0x4000 | 0x40)?.to_u64()) } catch { std.os.Errno { code } => if code == NO_ROOM || code == INTERRUPTED { .Some(0) } else { .None } }
+    // They are used until here.
+    if address(v) == 0 || address(c) == 0 || address(d) == 0 { return .None }
+    r
+}
+
+/// Take bytes with the files that came with them.
+fn receive_with(fd: i32) -> (std.bytes.Bytes, Vec<i32>) needs { Sys } {
+    let d: Vec<u8> = Vec.filled(65_536, 1)
+    let c: Vec<u8> = Vec.filled(24 + MOST_FILES * 4, 1)
+    let v: Vec<u8> = Vec.filled(16, 1)
+    v.put_u64_le(0, address(d))
+    v.put_u64_le(8, d.len())
+    let m: Vec<u8> = Vec.filled(56, 0)
+    m[0] = 1
+    let at = address(m)
+    for x in [(0u64, 0u64), (8, 0), (16, address(v)), (24, 1), (32, address(c)), (40, c.len()), (48, 0)] { m.put_u64_le(x.0, x.1) }
+    let _ = Sys.stir(mut d, 0, 0) + Sys.stir(mut c, 0, 0) + Sys.stir(mut v, 0, 0)
+    let n = Sys.recvmsg(fd, mut m, 0)
+    let _ = Sys.stir(mut d, 0, 0) + Sys.stir(mut c, 0, 0) + Sys.stir(mut v, 0, 0)
+    let out = std.bytes.Bytes.new()
+    let files: Vec<i32> = []
+    if n <= 0 || at == 0 { return (move out, move files) }
+    out.push_bytes(d.view_of()[0..std.num.min(n.to_u64(), d.len())])
+    let size = at64(m, 40)
+    if size >= 16 && size <= c.len() && std.bytes.load_u32_le(c, 8) == SOL_SOCKET && std.bytes.load_u32_le(c, 12) == SCM_RIGHTS { let k: u64 = 16; while k + 4 <= std.num.min(at64(c, 0), size) { files.push(std.bytes.load_u32_le(c, k).to_i32()); k += 4 } }
+    (move out, move files)
+}
+
+/// What a program has besides its executable and its index.
+const HAS_TEXT: u64 = 1
+const HAS_MARKS: u64 = 2
+const HAS_NAMES: u64 = 4
+const HAS_FIELDS: u64 = 8
+
+/// The files of a generation, opened, and what says which is which. `None` if one is not there: names that have made place for others.
+fn Generation.hand_over(g: Generation, now: Map<u64, str>) -> Option<(std.bytes.Bytes, Vec<i32>)> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('F')
+    let bad: Vec<str> = [p.id.clone() for p in g.programs if !against(now.lookup(p.hash) ?? "", p.id).is_empty()]
+    b.push_u64_le(g.programs.len() - bad.len())
+    let paths: Vec<str> = []
+    for p in g.programs {
+        if bad.contains(p.id) { continue }
+        let laid = (now.lookup(p.hash) ?? "").split("\n")
+        let names = laid[0].clone()
+        let fields = if laid.len() > 2 { laid[2].clone() } else { "" }
+        put_text(mut b, p.id)
+        b.push_u64_le(p.hash)
+        b.push_u64_le((if p.has_text { HAS_TEXT } else { 0 }) | (if p.has_marks { HAS_MARKS } else { 0 }) | (if names.is_empty() { 0 } else { HAS_NAMES }) | (if fields.is_empty() { 0 } else { HAS_FIELDS }))
+        paths.push("${p.at}/program.exe")
+        paths.push("${p.at}/index")
+        if p.has_text { paths.push("${p.at}/text") }
+        if p.has_marks { paths.push("${p.at}/marks") }
+        if !names.is_empty() { paths.push(names) }
+        if !fields.is_empty() { paths.push(fields) }
+    }
+    b.push_u64_le(g.matches.len())
+    for m in g.matches { paths.push(m.at.clone()) }
+    let files: Vec<i32> = []
+    let ok = paths.len() <= MOST_FILES
+    if ok { for x in paths { let f: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(x, .Read); match move f { .Ok(fd) => files.push(std.os.into_raw(move fd)), .Err(_) => { ok = false; break } } } }
+    if ok { return .Some((move b, move files)) }
+    close_all(files)
+    .None
+}
+fn close_all(files: Vec<i32>) needs { std.sys.Fs } { for f in files { std.sys.Fs.close_quiet(move std.os.from_raw(f)) } }
+
+/// Run a script in the cage behind the socket at `path`. The time is that on the clock: whose process it is, only systemd knows.
+fn run_far(h: Hall, path: str, q: Question, seconds: u64) -> (Reply, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, Sys } {
+    h.wait_for_names()
+    let began = std.perf.now_ns()
+    let none = "no script is run here, because the cage for them is not there. Tell whoever runs the server: docs/DEPLOY.md, The cage"
+    for _ in 0..5 {
+        let (now, _) = h.now_known()
+        let g = h.enter()
+        let made = std.sync.Shared.with(g, { x => x.hand_over(now) })
+        leave(move g)
+        let .Some(both) = move made else { continue }
+        let (b, files) = move both
+        let r = far_answer(path, b, files, q, seconds)
+        close_all(files)
+        let ms = (std.perf.now_ns() - began) / 1_000_000
+        match move r {
+            .Ok(x) => return (script_reply(x.0, x.1) ?? Reply.wrong(500, "the process of this script answered what no script answers. Nothing else is affected"), ms)
+            .Err(why) => {
+                if why == "gone" { std.sys.Stdio.eprintln("gbd: nobody runs scripts at $path"); h.break_one(); return (Reply.wrong(503, none), ms) }
+                h.break_one()
+                return if why == "took too long" { (Reply.wrong(504, "this took more than $seconds seconds and was stopped"), ms) } else { (Reply.wrong(500, "the process of this script was ended: it did what no script may do, or needed too much. Nothing else is affected"), ms) }
+            }
+        }
+    }
+    (Reply.wrong(503, "names are changing faster than they can be read. Ask again in a moment"), (std.perf.now_ns() - began) / 1_000_000)
+}
+
+/// Everything together, from connecting to the last byte, has `seconds` and two more: whoever is at the other end may say nothing at any point.
+fn far_answer(path: str, b: [u8], files: Vec<i32>, q: Question, seconds: u64) -> Result<(u16, Vec<u8>), str> needs { std.sys.Net, std.sys.Poll, Sys } {
+    let until = std.perf.now_ns() + (seconds + 2) * 1_000_000_000
+    let .Ok(poll) = (try std.sys.Poll.open()) else { return .Err("broke") }
+    let .Some(s) = reach(path, until, mut poll) else { let _ = try std.sys.Poll.close(mut poll); return .Err("gone") }
+    let raw = s.borrow().raw_fd()
+    let x = std.bytes.Bytes.new()
+    x.push_byte('S')
+    x.push_u64_le(seconds)
+    put_text(mut x, q.programs)
+    put_text(mut x, q.script)
+    let all = frame(b, 0)
+    all.push_bytes(frame(x, 1))
+    let at: u64 = 0
+    let ok = true
+    while ok && at < all.len() {
+        match send_with(raw, all.view_of()[at..], if at == 0 { files } else { [] }) { .None => ok = false, .Some(k) => { at += k; if k == 0 { if std.perf.now_ns() >= until { break }; rest(mut poll, 5_000_000) } } }
+    }
+    ok = ok && (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+    let rx = std.bytes.Bytes.new()
+    let why = if !ok { "gone" } else if at < all.len() { "took too long" } else { "" }
+    while why.is_empty() {
+        let state = judge(rx, MOST_SCRIPT, 0, 1)
+        if state is .Whole { break }
+        if state is .Wrong { why = "said what no worker says"; break }
+        let now = std.perf.now_ns()
+        if now >= until { why = "took too long"; break }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(until - now))
+        if waited is .Err(e) { if again(e) { continue }; why = "broke"; break }
+        if events.is_empty() { continue }
+        let got = try std.sys.Net.recv_upto(s, mut rx, READ_AT_ONCE)
+        match got { .Ok(n) => if n == 0 { why = if rx.is_empty() { "broke" } else { "said what no worker says" } }, .Err(e) => if !again(e) { why = "broke" } }
+    }
+    // With it the process loses its reader; systemd ends it a little later if it does not end itself.
+    let _ = try std.sys.Poll.close(mut poll)
+    let _ = try std.sys.Net.close(move s)
+    if !why.is_empty() { return .Err(why.clone()) }
+    .Ok(((std.bytes.load_u32_le(rx, 4) & 0xffff).to_u16(), rx.view_of()[HEAD..].to_vec()))
+}
+
+/// The process at the other end: the socket is its standard input and output.
+pub fn work_in_far_cage(seconds: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Sys, guest.Cage } {
+    let _ = Sys.nice(15)
+    let (rx, raw) = receive_with(0)
+    let files: Vec<FileMap> = []
+    for i in 0..raw.len() {
+        let fd = std.os.from_raw(raw[i])
+        let m: Result<FileMap, std.sys.IoError> = try map_fd(fd, READ_ONLY)
+        if m is .Ok(x) { if x.len > 4 && x.bytes()[0..4] == [0x7fu8, 'E', 'L', 'F'] { m = try map_fd(fd, READ_WRITE); if m is .Ok(y) { relocated(mut y) } } }
+        std.sys.Fs.close_quiet(move fd)
+        files.push(match move m { .Ok(x) => move x, .Err(_) => return })
+    }
+    let .Some(t) = next_frame(mut rx) else { return }
+    if t.d[0] != 'F' { return }
+    let g = Generation.none()
+    g.number = 1
+    files.reverse()
+    for _ in 0..t.count() {
+        let id = t.text()
+        let hash = t.number()
+        let has = t.number()
+        let l = Loaded { id, at: "", sign: 0, functions: 0, exe: files.try_pop() ?? FileMap.none(), index: files.try_pop() ?? FileMap.none(), code: FileMap.none(), text: FileMap.none(), marks: FileMap.none(), lines: FileMap.none(), hash, sha: "", now: FileMap.none(), now_at: "", old: FileMap.none(), old_at: "", fields: FileMap.none(), fields_at: "", has_code: has & HAS_TEXT != 0, has_text: has & HAS_TEXT != 0, has_lines: false, has_marks: has & HAS_MARKS != 0, held: false, strays: [], notes: [] }
+        if l.has_text { l.text = files.try_pop() ?? FileMap.none() }
+        if l.has_marks { l.marks = files.try_pop() ?? FileMap.none() }
+        if has & HAS_NAMES != 0 { l.now = files.try_pop() ?? FileMap.none() }
+        if has & HAS_FIELDS != 0 { l.fields = files.try_pop() ?? FileMap.none() }
+        g.programs.push(move l)
+    }
+    for _ in 0..t.count() { let f = files.try_pop() ?? FileMap.none(); if (try twin.stamps_of(f.bytes())) is .Ok(s) { g.matches.push(Matched { at: "", sign: 0, a: s.0.a, b: s.1.a, file: move f }) } }
+    if t.bad { return }
+    run_caged(g, mut rx, seconds)
+}

@@ -1,0 +1,764 @@
+namespace infer
+
+// Finding the type of every value. Ported from ActionInferTypes and ActionStartTypes in coreaction.cc.
+//
+// The original gives each varnode the type that the ops around it suggest, and then, for one varnode after the other by
+// location, passes its type on through every pair of slots of every op around it, as far as it goes. Nearly all of that
+// changes nothing. Here one pass over the ops finds the varnodes whose type can go anywhere at all, and only those get their
+// turn. An edge that carried nothing cannot do so later either, unless the type at its start changes, because types only
+// ever become more specific; and when a type changes, its varnode passes it on at once.
+
+/// Memory that is kept between runs and functions.
+@derive(Default)
+pub struct Work {
+    /// The statements of each block, from `set_casts` on.
+    pub shown: ir.Shown = ir.Shown {}
+    unions: expr.UnionWork
+    steps: Vec<Step> = []
+    walk: Vec<(u64, u64)> = []
+    /// Varnodes by location, and all ops that exist. Numbers are never used again, so most belong to nothing: go by these.
+    order: Vec<u32> = []
+    code: Vec<u32> = []
+    /// By varnode, all that the loop reads which passes types on.
+    hot: Vec<Hot> = []
+    /// Where types go from a varnode, in the order the original tries: see `ways_from`. Made when it is first needed, and kept until
+    /// something around it changes.
+    ways: Vec<u32> = []
+    /// Varnodes whose type at the start is not the one they have.
+    touched: Vec<u32> = []
+    /// Places that the stack pointer led to already, with the type found there, and the varnodes at one.
+    been: Vec<(u64, u32)> = []
+    there: Vec<u32> = []
+    /// What a new type at a varnode has to be noted for.
+    mode: Mode = Mode.Plain
+    /// Inputs that got a type from a hint in this round.
+    hinted: Vec<u32> = []
+    /// A type that stands for one of several fields has come up: the round has to begin again, with `choices`, until the function is done.
+    open: bool = false
+    /// Choices between fields are made in the original's order, and more than once they depend on those made before. So `ways` leads to every
+    /// op, and a varnode with such a type goes through all slots of each at every turn. All others leave out what does nothing, as always.
+    choices: bool = false
+    last_call: u64 = 0
+    /// The type that comes out when these types are asked for, by size and `asks`, and which entries are filled.
+    blend: Vec<u32> = []
+    blended: Vec<u32> = []
+    /// Whether one type is better than another, as `(a << 32 | b) << 1 | answer`, at a place that both decide. Types are below 2^31.
+    ranks: [u64; 64] = [0; 64]
+    orders: [u64; 64] = [0; 64]
+    /// Facts about types, 0 where not asked yet, and which were.
+    kinds: Vec<u8> = []
+    kinds_known: Vec<u32> = []
+    /// Rounds after the first only do again what changed. Always so with `check`; `false` is for tests, and for looking for a fault.
+    pub short: bool = true
+    /// Work in full as well whenever less is done, and fail if it finds anything else.
+    pub check: bool = false
+    /// How many rounds were not done in full, how many were, and how many of those with choices between fields. Whoever compares should
+    /// look at these: once nearly all cases went one way, and the comparison said nothing about the rest.
+    pub short_rounds: u64 = 0
+    pub full_rounds: u64 = 0
+    pub choice_rounds: u64 = 0
+    /// Of the turns that were in doubt in short rounds, how many were seen to be the same, and how many were done again.
+    pub same_turns: u64 = 0
+    pub redone_turns: u64 = 0
+    past: Past = Past {}
+}
+
+/// `Plain` is the original's way of working. `Full` notes the history in `past`, `Redo` changes it. In `Ask` nothing changes: what would be given
+/// is in `past.passes`.
+@derive(Copy, Eq)
+enum Mode { Plain, Full, Redo, Ask }
+
+/// What the loop reads of a varnode: its type so far; the last turn that asked for its type, twice, plus one if it changed it; where
+/// its part of `ways` starts; bits as below; and which types the ops around it ask for. That is nothing for unknown bytes, which
+/// any other type beats.
+@derive(Copy)
+struct Hot { ty: u32 = ir.NONE, seen: u32 = 0, ways: u32 = ir.NONE, gate: u8 = NOTE, asks: u8 = 0 }
+
+/// What is known of a varnode for the next round. Only filled for varnodes that exist.
+@derive(Copy)
+struct Cell {
+    /// The type it starts with; its newest event, from which `next` leads to older ones; the events of its turn, linked by `mate`.
+    local: u32 = ir.NONE
+    newest: u32 = ir.NONE
+    turn: u32 = ir.NONE
+    /// The op that wrote it when it got its place among the turns; see `writer_of`.
+    writer: u32 = ir.NONE
+    /// Bits as in replay.blood.
+    marks: u32 = 0
+    /// How many it gave its type to in its own turn, and why that turn may be different now, a place in `Past.doubts`.
+    kids: u32 = 0
+    doubts: u32 = ir.NONE
+}
+
+// Bits of `gate`: why no type may come in, and the state of the varnode's turn.
+const NOTE: u8 = 1
+const LOCKED: u8 = 2
+/// Nothing from below.
+const STOPS: u8 = 4
+const BASE: u8 = 8
+/// It is being worked on.
+const BUSY: u8 = 16
+/// It has something to pass on when its turn comes.
+const DUE: u8 = 32
+
+// Bits of `asks`: an op gives or wants a plain type of this kind, or something that has to be looked up.
+priv const UNKNOWN: u8 = 1
+priv const INT: u8 = 2
+priv const UINT: u8 = 4
+priv const BOOL: u8 = 8
+priv const FLOAT: u8 = 16
+/// An integer that is not a character.
+priv const COUNT: u8 = 32
+priv const SPECIAL: u8 = 64
+priv const KINDS: u64 = 64
+priv const SIZES: u64 = 33
+
+/// ActionStartTypes: from now on types are worked out.
+pub fn start_types(mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    if fd.flags & ir.ff.TYPERECOVERY_START != 0 { return 0 }
+    fd.flags |= ir.ff.TYPERECOVERY_START
+    1
+}
+
+/// Room for every varnode. What earlier functions left stays until it is written over.
+fn Work.make_room(mut w: Work, vars: u32) {
+    let n = vars.to_u64()
+    while w.past.cells.len() < n { w.add_cell() }
+    w.past.count = n
+    w.steps.clear()
+    w.walk.clear()
+    w.touched.clear()
+}
+fn Work.add_cell(mut w: Work) {
+    w.past.cells.push(Cell {})
+    w.past.parts.push(Part {})
+    w.hot.push(Hot {})
+}
+/// A varnode of which nothing is known.
+@inline(always)
+fn Work.clear_cell(mut w: Work, vn: u32) {
+    w.past.cells[vn] = Cell {}
+    w.hot[vn] = Hot {}
+}
+/// Make a list `n` long, with the same value everywhere.
+fn set_all<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    v.truncate(n)
+    for i in 0..v.len() { v[i] = x.clone() }
+    while v.len() < n { v.push(x.clone()) }
+}
+@inline(always)
+fn gate_of(fd: ir.Fd, vn: u32) -> u8 {
+    let f = fd.vars[vn].flags
+    // Most have none of these.
+    if (f & (ir.vf.ANNOTATION | ir.vf.TYPELOCK | ir.vf.SPACEBASE)) | (fd.var_more[vn].addl & ir.va.STOP_UPPROPAGATION) == 0 { return 0 }
+    (if f & ir.vf.ANNOTATION != 0 { NOTE } else { 0u8 }) | (if f & ir.vf.TYPELOCK != 0 { LOCKED } else { 0u8 }) | (if f & ir.vf.SPACEBASE != 0 { BASE } else { 0u8 })
+        | (if fd.var_more[vn].addl & ir.va.STOP_UPPROPAGATION != 0 { STOPS } else { 0u8 })
+}
+
+/// ActionInferTypes. `rounds` is its `localcount`. Keep `w` for all rounds of a function: rounds after the first do only what
+/// has changed.
+pub fn infer_types(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32) -> i32 fails { ir.Lowlevel } {
+    let first = fd.is_first_look(ir.on.TYPES)
+    // Another function: what was found in the last one counts no longer, above all that it had to be done the plain way.
+    if first { w.forget_all() }
+    if !begin(mut fd, mut w, mut rounds) { return 0 }
+    if first || !w.goes_on(fd.changed(ir.on.TYPES)) { full_round(mut fd, env, mut w, mut rounds)? } else {
+        let vars = std.mem.take(mut w.past.vars)
+        let ops = std.mem.take(mut w.past.ops)
+        fd.take_changes(ir.on.TYPES, mut vars, mut ops)
+        let r = try short_round(mut fd, env, mut w, mut rounds, vars, ops)
+        w.past.vars = move vars
+        w.past.ops = move ops
+        r?
+    }
+    fd.drop_changes(ir.on.TYPES)
+    0
+}
+/// Is a round that starts from the last one possible, and less work than one in full?
+@inline
+priv fn Work.goes_on(w: Work, changed: u64) -> bool { (w.short || w.check) && w.past.ready && (w.check || changed * 3 <= w.order.len() + w.code.len()) }
+/// Before another function: forget the last one. `infer_types` sees for itself that the function is new when no round was done.
+pub fn Work.forget_all(mut w: Work) { w.past.ready = false; w.open = false; w.choices = false }
+
+/// For tests: a round in full, and one given what changed since the last.
+pub fn infer_types_first(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32) -> i32 fails { ir.Lowlevel } {
+    w.forget_all()
+    if begin(mut fd, mut w, mut rounds) { full_round(mut fd, env, mut w, mut rounds)? }
+    0
+}
+pub fn infer_types_again(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32, vars: Vec<u32>, ops: Vec<u32>) -> i32 fails { ir.Lowlevel } {
+    if !begin(mut fd, mut w, mut rounds) { return 0 }
+    if !w.goes_on(vars.len() + ops.len()) { full_round(mut fd, env, mut w, mut rounds)? } else { short_round(mut fd, env, mut w, mut rounds, vars, ops)? }
+    0
+}
+
+fn full_round(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32) fails { ir.Lowlevel } {
+    if !w.open && !w.choices { w.settle_all(mut fd, env)? }
+    w.full_rounds += 1
+    // Until now nothing else has happened than happens in the original too.
+    if w.open || w.choices {
+        w.open = false
+        w.choices = true
+        w.choice_rounds += 1
+        if w.check { w.settle_choices(mut fd, env)? } else { w.settle_all(mut fd, env)? }
+    }
+    let changed = false
+    for vn in w.touched { if fd.update_type(vn, w.hot[vn].ty) { changed = true } }
+    for e in w.past.events { if fd.update_type(e.vn, w.hot[e.vn].ty) { changed = true } }
+    if changed { rounds += 1 }
+}
+/// All of a full round but writing the types back.
+fn Work.settle_all(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    w.mode = .Full
+    w.forget()
+    w.make_room(fd.num_vars())
+    // Numbers that belong to nothing keep what an earlier function left there. Nobody looks, but `check_news`.
+    if w.check { for vn in 0..fd.num_vars() { if !fd.vars[vn].is_live() { w.clear_cell(vn) } } }
+    w.past.begin()
+    fd.loc_order(mut w.order)
+    w.list_ops(fd)
+    w.ask(fd)
+    w.start(mut fd, env)?
+    if w.open { return }
+    w.find_due(fd)
+    for i in 0..w.order.len() {
+        let vn = w.order[i]
+        let g = w.hot[vn].gate
+        if g & (DUE | NOTE) == DUE || w.choices && g & NOTE == 0 && fd.types.chooses(w.hot[vn].ty) { w.past.root = vn; w.past.passes = w.hot[vn].ty; w.past.first_part(vn); spread(mut fd, env, mut w, vn)?; if w.open { return }; w.past.last_part() }
+    }
+    w.past.list_ends(fd)
+    w.been.clear()
+    for i in 0..w.past.ends.len() { w.past.root = END | i.to_u32(); w.past.passes = ir.NONE; w.past.first_part(w.past.root); do_end(mut fd, env, mut w, i)?; if w.open { return }; w.past.last_part() }
+    w.past.remember(mut fd)
+    w.past.ready = true
+}
+/// Has a type with several fields come up for the first time?
+@inline
+fn Work.meet(mut w: Work, fd: ir.Fd, ty: u32) { if !w.choices && fd.types.chooses(ty) { w.open = true } }
+
+// ---- What each op suggests by itself
+
+/// The bit for each metatype from TYPE_FLOAT up.
+priv const BIT: [u8; 6] = [FLOAT, UNKNOWN, BOOL, UINT, INT, UNKNOWN]
+priv const IN_BIT: [u8; 75] = bits_of(expr.META_IN)
+priv const OUT_BIT: [u8; 75] = bits_of(expr.META_OUT)
+priv fn bits_of(meta: [u8; 75]) -> [u8; 75] {
+    let r: [u8; 75] = [0; 75]
+    for i in 0..75u64 { r[i] = BIT[(meta[i] - types.TYPE_FLOAT).to_u64()] }
+    r
+}
+/// Ops for which the opcode does not say it all: CBRANCH to RETURN, shifts, INDIRECT, SEGMENTOP to ZPULL, SPULL.
+@inline(always)
+priv fn is_odd(code: u8) -> bool { (code >= 5 && code <= 10) || (code >= 29 && code <= 31) || code == 61 || (code >= 67 && code <= 71) || code == 74 }
+/// How an op asks: not at all, by its opcode, or in its own way. An INDIRECT is odd only in the op it names, which has no type.
+priv const HOW: [u8; 75] = ways()
+priv fn ways() -> [u8; 75] {
+    let r: [u8; 75] = [0; 75]
+    for i in 0..75u64 { r[i] = if is_odd(i.to_u8()) && i != 61 { 2 } else if expr.META_IN[i] == types.TYPE_UNKNOWN && expr.META_OUT[i] == types.TYPE_UNKNOWN { 0 } else { 1 } }
+    r
+}
+
+priv fn Work.list_ops(mut w: Work, fd: ir.Fd) {
+    w.code.clear()
+    for first in [fd.begin_op_alive(), fd.begin_op_dead()] {
+        let op = first
+        while op != ir.NONE { w.code.push(op); op = fd.next_in_state(op) }
+    }
+}
+/// Note at every varnode which types the ops around it ask for.
+priv fn Work.ask(mut w: Work, fd: ir.Fd) {
+    // With choices even slots are looked at that are places in the code: those are in no list.
+    if w.choices { for vn in 0..fd.num_vars() { w.clear_cell(vn) } } else { for vn in w.order { w.clear_cell(vn) } }
+    for i in 0..w.code.len() {
+        let op = w.code[i]
+        let o = fd.ops[op]
+        if o.out != ir.NONE && (fd.op_more[op].addl & ir.oa.STOP_TYPE_PROPAGATION) != 0 { w.hot[o.out].asks |= SPECIAL }
+        let how = HOW[o.code]
+        if is_looked_through(o.code) && o.out != ir.NONE { w.past.cells[o.out].marks |= FACTOR }
+        if how == 0 { continue }
+        if how == 2 { w.ask_odd(fd, op); continue }
+        let bit = IN_BIT[o.code]
+        if o.out != ir.NONE { w.hot[o.out].asks |= OUT_BIT[o.code] }
+        if o.count <= 3 {
+            for i in 0..o.count { let vn = o.near[i]; if vn != ir.NONE { w.hot[vn].asks |= bit } }
+        } else { for vn in fd.inputs_of(op) { if vn != ir.NONE { w.hot[vn].asks |= bit } } }
+    }
+}
+priv fn Work.ask_odd(mut w: Work, fd: ir.Fd, op: u32) {
+    let o = fd.ops[op]
+    if o.out != ir.NONE { w.hot[o.out].asks |= OUT_BIT[o.code] | odd_out(fd, op, false) }
+    let call = w.find_call(fd, op)
+    if call != ir.NONE && o.out != ir.NONE && expr.fixed_output(fd, call) != ir.NONE { w.hot[o.out].asks |= SPECIAL }
+    for i in 0..o.num_input() { let vn = fd.input(op, i); if vn != ir.NONE { w.hot[vn].asks |= odd_in(fd, op, i, call) } }
+    if o.code == ir.opc.CALLOTHER && o.out != ir.NONE { w.past.list_own(fd, o.out) }
+}
+/// What is known of the call that an op makes: `expr.call_of`, but the search for an indirect one starts where the last ended,
+/// because they come in the same order.
+priv fn Work.find_call(mut w: Work, fd: ir.Fd, op: u32) -> u32 {
+    let code = fd.ops[op].code
+    if code != ir.opc.CALLIND { return if code == ir.opc.CALL { expr.call_of(fd, op, code) } else { ir.NONE } }
+    let n = fd.calls.len()
+    for i in 0..n {
+        let k = (w.last_call + i) % n
+        if fd.calls[k].op == op { w.last_call = k + 1; return k.to_u32() }
+    }
+    ir.NONE
+}
+/// What an odd op gives its output, beside `OUT_BIT`. For a call, only with `calls`.
+priv fn odd_out(fd: ir.Fd, op: u32, calls: bool) -> u8 {
+    if fd.op_stops_type_propagation(op) { return SPECIAL }
+    let o = fd.ops[op]
+    if o.code == ir.opc.CALLOTHER { return if fd.vars[fd.input(op, 0)].off(fd) >= expr.STRING_DATA { SPECIAL } else { 0 } }
+    if o.code == ir.opc.CPOOLREF { return SPECIAL }
+    if !calls || (o.code != ir.opc.CALL && o.code != ir.opc.CALLIND) { return 0 }
+    let call = expr.call_of(fd, op, o.code)
+    if call != ir.NONE && expr.fixed_output(fd, call) != ir.NONE { SPECIAL } else { 0 }
+}
+/// What an odd op wants for input `i`. `call` is what is known of the call it makes.
+priv fn odd_in(fd: ir.Fd, op: u32, i: u64, call: u32) -> u8 {
+    let code = fd.ops[op].code
+    let size = fd.vars[fd.input(op, i)].size
+    match code {
+        5 => if i == 0 { SPECIAL } else { BOOL },
+        6 => UNKNOWN,
+        7 | 8 => if i == 0 { if code == ir.opc.CALL { UNKNOWN } else { SPECIAL } }
+            else if call != ir.NONE && expr.fixed_param(fd, call, i - 1, if code == ir.opc.CALL { size.to_i32() } else { std.i32.MAX }) != ir.NONE { SPECIAL } else { UNKNOWN },
+        9 => if fd.vars[fd.input(op, 0)].off(fd) >= expr.STRING_DATA { SPECIAL } else { UNKNOWN },
+        10 => if i != 0 && fd.types.at(fd.proto.out.ty).size == size.to_i32() { SPECIAL } else { UNKNOWN },
+        29 | 30 | 31 => if i == 0 { IN_BIT[code] } else if size == 1 { COUNT } else { INT },
+        61 => if i == 0 { UNKNOWN } else { SPECIAL },
+        _ => SPECIAL,
+    }
+}
+/// All that the ops around one varnode ask of it.
+fn asks_of(fd: ir.Fd, vn: u32) -> u8 {
+    let v = fd.vars[vn]
+    let r: u8 = 0
+    if v.def != ir.NONE {
+        let code = fd.ops[v.def].code
+        r = OUT_BIT[code] | (if is_odd(code) { odd_out(fd, v.def, true) } else if fd.op_stops_type_propagation(v.def) { SPECIAL } else { 0u8 })
+    }
+    let it = v.readers.first
+    while it != ir.NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        let code = fd.ops[op].code
+        r |= if is_odd(code) { odd_in(fd, op, fd.get_slot(op, vn), if code == ir.opc.CALL || code == ir.opc.CALLIND { expr.call_of(fd, op, code) } else { ir.NONE }) } else { IN_BIT[code] }
+    }
+    r
+}
+
+/// Give every varnode the most specific type asked for. Those that need more than a look into the table, or a type that has to
+/// be made, come last and by location, because the order in which types are made shows.
+priv fn Work.start(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let special = false
+    for i in 0..w.order.len() {
+        let vn = w.order[i]
+        if !w.start_one(fd, vn) { special = true; continue }
+        let ty = w.hot[vn].ty
+        if ty != ir.NONE && ty != fd.var_more[vn].ty { w.touched.push(vn) }
+    }
+    if special { for i in 0..w.order.len() { let vn = w.order[i]; if w.hot[vn].asks & SPECIAL != 0 { w.start_exactly(mut fd, env, vn)?; w.touched.push(vn) } } }
+}
+/// Find a varnode's type in the table. False if that is not enough: then SPECIAL stays set.
+@inline
+fn Work.start_one(mut w: Work, fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if !fd.hints.is_empty() { let m = w.past.cells[vn].marks & ~GLOBAL; w.past.cells[vn].marks = if v.is_persist() { m | GLOBAL } else { m } }
+    if !counts(fd, vn) { w.hot[vn].asks = 0; return true }
+    let e = fd.var_more[vn].symbol
+    let y = if e == ir.NONE { e } else { w.past.list_symbol(fd, vn) }
+    let a = w.hot[vn].asks
+    w.hot[vn].gate = gate_of(fd, vn)
+    w.past.cells[vn].writer = writer_of(fd, vn)
+    if v.is_type_lock() { w.hot[vn].asks = a & ~SPECIAL; w.settle(fd, vn, fd.ty(vn)); return true }
+    let ty = if a & SPECIAL != 0 || y != ir.NONE || (!fd.hints.is_empty() && global_hint(fd, vn) != ir.NONE) { ir.NONE } else { w.mixed(fd, v.size, a) }
+    if ty == ir.NONE { w.hot[vn].asks = a | SPECIAL; return false }
+    w.hot[vn].ty = ty
+    w.past.cells[vn].local = ty
+    true
+}
+fn Work.start_exactly(mut w: Work, mut fd: ir.Fd, env: ir.Env, vn: u32) fails { ir.Lowlevel } {
+    let ty = start_type(mut fd, env, vn)?
+    if fd.stops_up_propagation(vn) { w.hot[vn].gate |= STOPS }
+    w.settle(fd, vn, ty)
+}
+@inline
+priv fn Work.settle(mut w: Work, fd: ir.Fd, vn: u32, ty: u32) {
+    w.hot[vn].ty = ty
+    w.past.cells[vn].local = ty
+    w.meet(fd, ty)
+}
+/// The most specific of the plain types in `asks` for a varnode of `size` bytes, or `NONE` if one of them is not there yet.
+@inline
+priv fn Work.mixed(mut w: Work, fd: ir.Fd, size: u32, asks: u8) -> u32 {
+    if size.to_u64() >= SIZES { return ir.NONE }
+    let at = size.to_u64() * KINDS + asks.to_u64()
+    if at < w.blend.len() && w.blend[at] != ir.NONE { return w.blend[at] }
+    w.mix(fd, size, asks, at)
+}
+priv fn Work.mix(mut w: Work, fd: ir.Fd, size: u32, asks: u8, at: u64) -> u32 {
+    if w.blend.len() == 0 { set_all(mut w.blend, SIZES * KINDS, ir.NONE) }
+    // Unknown bytes always count, and their type has to be there.
+    let best = fd.types.known_base(size.to_i32(), types.TYPE_UNKNOWN)
+    if best == ir.NONE { return best }
+    for k in 1..6u64 {
+        if asks & (1u8 << k.to_u8()) == 0 { continue }
+        let t = if k == 5 { if size == 1 { fd.types.known_no_char() } else { fd.types.known_base(size.to_i32(), types.TYPE_INT) } }
+            else { fd.types.known_base(size.to_i32(), [types.TYPE_UNKNOWN, types.TYPE_INT, types.TYPE_UINT, types.TYPE_BOOL, types.TYPE_FLOAT][k]) }
+        if t == ir.NONE { return t }
+        if fd.types.order(t, best) < 0 { best = t }
+    }
+    w.blend[at] = best
+    w.blended.push(at.to_u32())
+    best
+}
+/// Forget what belongs to a function. The types it made are gone.
+fn Work.forget(mut w: Work) {
+    for at in w.blended { w.blend[at] = ir.NONE }
+    w.blended.clear()
+    w.ways.clear()
+    for ty in w.kinds_known { w.kinds[ty] = 0 }
+    w.kinds_known.clear()
+    w.ranks = [0; 64]
+}
+
+// ---- Which types can go anywhere
+
+// How types pass through an op.
+const NOT: u8 = 0
+/// COPY, MULTIEQUAL
+const SAME: u8 = 1
+const INDIRECT: u8 = 2
+priv const LOAD: u8 = 3
+priv const STORE: u8 = 4
+/// Between the sides of a comparison, and only integers with a sign.
+priv const COMPARE: u8 = 5
+priv const SIGNED: u8 = 6
+priv const ADD: u8 = 7
+/// INT_XOR, INT_AND, INT_OR
+priv const BITS: u8 = 8
+priv const PIECE: u8 = 9
+priv const SUBPIECE: u8 = 10
+/// PTRADD, PTRSUB
+priv const POINTER: u8 = 11
+priv const OTHER: u8 = 12
+const CLASS: [u8; 75] = [
+    NOT, SAME, LOAD, STORE, NOT, NOT, NOT, NOT, NOT, NOT, NOT, COMPARE, COMPARE, SIGNED, SIGNED, COMPARE, COMPARE, NOT, NOT, ADD, NOT, NOT, NOT, NOT, NOT, NOT,
+    BITS, BITS, BITS, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT, NOT,
+    SAME, INDIRECT, PIECE, SUBPIECE, NOT, POINTER, POINTER, OTHER, NOT, OTHER, NOT, NOT, NOT, NOT, NOT,
+]
+/// A type that may pass where numbers do not: a pointer, enum, float or something with components.
+@inline
+priv fn is_rich(t: types.Type) -> bool { t.meta < types.TYPE_BOOL || t.has(types.T_ENUM) || t.meta > types.TYPE_UNKNOWN }
+
+/// Set DUE wherever something can happen at a varnode's turn. It may be set too often, never too rarely.
+priv fn Work.find_due(mut w: Work, fd: ir.Fd) {
+    for i in 0..w.code.len() {
+        let op = w.code[i]
+        let o = fd.ops[op]
+        if o.is_dead() {
+            // It may have lost some of its inputs, or still be linked to all. Few are, so leave them to the turns.
+            for vn in fd.inputs_of(op) { if vn != ir.NONE { w.hot[vn].gate |= DUE } }
+            if o.out != ir.NONE { w.hot[o.out].gate |= DUE }
+            continue
+        }
+        match CLASS[o.code] {
+            1 => for vn in fd.inputs_of(op) { if vn != ir.NONE { w.try_same(fd, vn, o.out); w.try_same(fd, o.out, vn) } },
+            2 => if !o.is_indirect_creation() { let vn = fd.input(op, 0); w.try_same(fd, vn, o.out); w.try_same(fd, o.out, vn) },
+            3 => { if o.out != ir.NONE { w.hot[o.out].gate |= DUE }; w.try_rich(fd, fd.input(op, 1)) }
+            4 => { w.hot[fd.input(op, 2)].gate |= DUE; w.try_rich(fd, fd.input(op, 1)) }
+            5 | 6 => { let a = fd.input(op, 0); let b = fd.input(op, 1); w.try_compare(fd, a, b); w.try_compare(fd, b, a) }
+            7 => {
+                let a = fd.input(op, 0)
+                let b = fd.input(op, 1)
+                w.try_rich(fd, a)
+                w.try_rich(fd, b)
+                if fd.vars[b].is_constant() { w.try_same(fd, a, b); w.try_same(fd, o.out, b) }
+            }
+            0 => {}
+            _ => { for vn in fd.inputs_of(op) { if vn != ir.NONE { w.try_rich(fd, vn) } }; if o.out != ir.NONE { w.try_rich(fd, o.out) } }
+        }
+    }
+}
+/// `from` has something to do if its type is better than that of `to`, or if a new type is made on the way even though it is not
+/// used in the end.
+@inline(always)
+priv fn Work.try_same(mut w: Work, fd: ir.Fd, from: u32, to: u32) {
+    let a = w.hot[from].ty
+    let b = w.hot[to].ty
+    if a == ir.NONE || b == ir.NONE { return }
+    let g = w.hot[from].gate
+    if g & BASE != 0 { w.hot[from].gate = g | DUE; return }
+    if a == b || g & DUE != 0 || fd.types.prefer_order(a, b) >= 0 { return }
+    w.hot[from].gate = g | DUE
+}
+@inline(always)
+priv fn Work.try_compare(mut w: Work, fd: ir.Fd, from: u32, to: u32) {
+    w.try_same(fd, from, to)
+    if w.hot[from].ty != ir.NONE && fd.types.at(w.hot[from].ty).has(types.T_PTRREL) { w.hot[from].gate |= DUE }
+}
+@inline(always)
+priv fn Work.try_rich(mut w: Work, fd: ir.Fd, vn: u32) { let t = w.hot[vn].ty; if t != ir.NONE && is_rich(fd.types.at(t)) { w.hot[vn].gate |= DUE } }
+
+// ---- Passing types on
+
+/// A varnode being worked on, the next of its `ways`, if that is an op the next slot of that to try, and how many got its type.
+@derive(Copy)
+priv struct Walk { vn: u32, at: u32, slot: i32 = -1, kids: u32 = 0 }
+/// On `walk` two of these stand in one word. What is written in parts and read as a whole soon after makes the processor wait.
+@inline(always)
+priv fn Walk.pack(s: Walk) -> (u64, u64) { ((s.vn.to_u64() << 32) | s.at.to_u64(), (s.kids.to_u64() << 32) | (s.slot + 1).to_u64()) }
+@inline(always)
+priv fn unpack(x: (u64, u64)) -> Walk { Walk { vn: (x.0 >> 32).to_u32(), at: (x.0 & 0xffff_ffff).to_u32(), kids: (x.1 >> 32).to_u32(), slot: (x.1 & 0xffff_ffff).to_i32() - 1 } }
+
+// What stands in `ways`: in the upper bits what it is, below a varnode or an op.
+/// The output of a COPY, MULTIEQUAL or INDIRECT, which gets the type as it is.
+priv const DOWN: u32 = 0
+/// The same for an input of one.
+const UP: u32 = 1 << 30
+/// An op that has to be looked at.
+const AT_OP: u32 = 2 << 30
+const DONE: u32 = 3 << 30
+/// With `choices` there are only ops, and this is the one that writes the varnode. It may read it as well, and then it stands there twice.
+const BY_OP: u32 = UP
+const WHICH: u32 = 3 << 30
+
+/// Make the list for a varnode: the ops that read it, in their order, then the one that writes it. What passes no type is left out.
+@inline(never)
+fn Work.ways_from(mut w: Work, fd: ir.Fd, vn: u32) -> u32 {
+    let start = w.ways.len().to_u32()
+    w.hot[vn].ways = start
+    let v = fd.vars[vn]
+    // The stack pointer passes on something else than its own type.
+    let base = v.flags & ir.vf.SPACEBASE != 0
+    if w.choices {
+        let it = v.readers.first
+        while it != ir.NONE { w.ways.push(AT_OP | fd.reads[it].op); it = fd.reads[it].next }
+        if v.def != ir.NONE { w.ways.push(BY_OP | v.def) }
+        w.ways.push(DONE)
+        return start
+    }
+    let it = v.readers.first
+    while it != ir.NONE {
+        let r = fd.reads[it]
+        it = r.next
+        let o = fd.ops[r.op]
+        let class = CLASS[o.code]
+        if class == NOT { continue }
+        if base { w.ways.push(AT_OP | r.op); continue }
+        if class <= INDIRECT {
+            if class == INDIRECT && (o.is_indirect_creation() || o.near[0] != vn) { continue }
+            if o.out != ir.NONE && o.out != vn { w.ways.push(DOWN | o.out) }
+            continue
+        }
+        // The first input of a LOAD or STORE is a space.
+        if (class == LOAD && o.near[1] != vn) || (class == STORE && o.near[0] == vn) { continue }
+        w.ways.push(AT_OP | r.op)
+    }
+    if v.def != ir.NONE {
+        let o = fd.ops[v.def]
+        let class = CLASS[o.code]
+        if class != NOT {
+            if base || class > INDIRECT { w.ways.push(AT_OP | v.def) }
+            else if class == SAME { for x in fd.inputs_of(v.def) { if x != ir.NONE && x != vn { w.ways.push(UP | x) } } }
+            else if !o.is_indirect_creation() && o.near[0] != ir.NONE { w.ways.push(UP | o.near[0]) }
+        }
+    }
+    w.ways.push(DONE)
+    start
+}
+
+/// `propagateOneType`: pass the type of `vn` on as far as it goes. Gives up when a type comes up that stands for one of several
+/// fields; see `Work.open`.
+fn spread(mut fd: ir.Fd, env: ir.Env, mut w: Work, vn: u32) fails { ir.Lowlevel } {
+    if w.mode is .Plain { return spread_plain(mut fd, env, mut w, vn)? }
+    let base = w.walk.len()
+    let s = w.enter(fd, vn)
+    let plain = !w.choices
+    // Before a second round nobody has another type at another time.
+    let now = if w.mode is .Redo { w.past.now } else { 0 }
+    loop {
+        if w.open { w.walk.truncate(base); return }
+        // It may have got a better type since it was last in hand, but does not while it is.
+        let ty = w.hot[s.vn].ty
+        let kind = w.kind(fd, ty)
+        w.past.giver = s.vn
+        let to = ir.NONE
+        loop {
+            if plain { s.at = next_way(w.ways.view_of(), w.hot.view_of(), s.at, ty, now) }
+            let e = w.ways[s.at]
+            if e < AT_OP && plain {
+                s.at += 1
+                if w.give(mut fd, ty, kind, e & ~WHICH, e >= UP) { to = e & ~WHICH; break }
+                continue
+            }
+            if e >= DONE { break }
+            to = at_op(mut fd, env, mut w, s.vn, e, mut s.slot, kind)?
+            if to != ir.NONE { break }
+            s.at += 1
+            s.slot = -1
+        }
+        if to != ir.NONE { s.kids += 1; w.walk.push(s.pack()); s = w.enter(fd, to); continue }
+        w.hot[s.vn].gate &= ~BUSY
+        w.past.leave(s.vn, s.kids, w.mode is .Full)
+        let left = w.walk.len()
+        if left == base { return }
+        s = unpack(w.walk[left - 1])
+        w.walk.truncate(left - 1)
+    }
+}
+@inline(always)
+priv fn Work.enter(mut w: Work, fd: ir.Fd, vn: u32) -> Walk {
+    let h = w.hot[vn]
+    w.hot[vn].gate = (h.gate | BUSY) & ~DUE
+    Walk { vn, at: if h.ways == ir.NONE { w.ways_from(fd, vn) } else { h.ways } }
+}
+/// Go over ways that lead to a varnode and certainly give it nothing: it takes nothing, or has this type already. The first other one.
+@inline(always)
+priv fn next_way(ways: [u32], hot: [Hot], from: u32, ty: u32, now: u32) -> u32 {
+    let at = from.to_u64()
+    while at < ways.len() {
+        let e = ways[at]
+        if e >= AT_OP { break }
+        let h = hot[e & ~WHICH]
+        if !(h.gate & (NOTE | LOCKED) != 0 || h.ty == ty && h.seen >= now) { break }
+        at += 1
+    }
+    at.to_u32()
+}
+/// Give `to` the type `ty` if that is better than its own. `up` is for inputs of an op whose output has the type.
+@inline(always)
+fn Work.give(mut w: Work, mut fd: ir.Fd, ty: u32, kind: u8, to: u32, up: bool) -> bool {
+    if w.is_again() { w.recall(to) }
+    let h = w.hot[to]
+    if h.ty == ty || h.gate & (NOTE | LOCKED) != 0 || (up && h.gate & STOPS != 0) { return false }
+    if (kind & K_BOOL != 0 && w.is_wide(fd, to)) || !w.is_better(mut fd, ty, h.ty) { return false }
+    w.put(to, ty)
+    if h.gate & BUSY == 0 { return true }
+    w.hot[to].gate = h.gate | DUE
+    w.set_late(to)
+    false
+}
+@inline(always)
+fn Work.is_again(w: Work) -> bool { w.mode is .Redo || w.mode is .Ask }
+/// Is `a` better than `b`? There are only a few such questions, and each comes up again and again.
+@inline
+fn Work.is_better(mut w: Work, mut fd: ir.Fd, a: u32, b: u32) -> bool {
+    let key = ((a.to_u64() << 32) | b.to_u64()) << 1
+    let at = (a.wrapping_mul(7) ^ b).to_u64() & 63
+    let known = w.ranks[at]
+    if known | 1 == key | 1 { return known & 1 != 0 }
+    w.find_better(mut fd, a, b, key, at)
+}
+@inline(never)
+priv fn Work.find_better(mut w: Work, mut fd: ir.Fd, a: u32, b: u32, key: u64, at: u64) -> bool {
+    let r = fd.types.prefer(a, b) < 0
+    w.ranks[at] = key | (if r { 1 } else { 0u64 })
+    r
+}
+/// Try the slots of `op` from `slot` on for the type of `vn`, which is next to it. The varnode that got it and has to pass it on, with
+/// `slot` the next to try, or `NONE`.
+@inline(never)
+fn at_op(mut fd: ir.Fd, env: ir.Env, mut w: Work, vn: u32, way: u32, mut slot: i32, kind: u8) -> u32 fails { ir.Lowlevel } {
+    let op = way & ~WHICH
+    let o = fd.ops[op]
+    let class = CLASS[o.code]
+    let inslot = if way < AT_OP || o.out == vn && !w.choices { -1 } else { fd.get_slot(op, vn).to_i32() }
+    let n = o.num_input().to_i32()
+    let base = w.hot[vn].gate & BASE != 0
+    let choose = w.choices && fd.types.chooses(w.hot[vn].ty)
+    if !base && !choose {
+        // The first input of a LOAD or STORE is a space.
+        if inslot == 0 && (class == LOAD || class == STORE) { return ir.NONE }
+        // Which slots can matter: the others cost nothing here, and would do nothing.
+        match class {
+            LOAD => if inslot == 1 { n = 0 } else { slot = std.num.max(slot, 1); n = 2 },
+            STORE => { let to = 3 - inslot; if slot > to { return ir.NONE }; slot = to; n = to + 1 }
+            COMPARE | SIGNED => { if inslot < 0 { return ir.NONE }; let to = 1 - inslot; if slot > to { return ir.NONE }; slot = to; n = to + 1 }
+            ADD => if kind & K_POINTER == 0 || inslot < 0 {
+                if kind & K_NUMBER == 0 || inslot == 1 || slot > 1 || !fd.vars[o.near[1]].is_constant() { return ir.NONE }
+                slot = 1
+                n = 2
+            } else { n = 0 },
+            NOT => return ir.NONE,
+            SAME | INDIRECT => return w.at_same(mut fd, vn, op, inslot, mut slot, kind),
+            _ => if kind & K_RICH == 0 || (class == POINTER && inslot < 0) { return ir.NONE },
+        }
+    }
+    if choose {
+        // The field that this op means is chosen even if nothing passes here.
+        while slot < n {
+            let i = slot
+            slot += 1
+            if i == inslot || (i < 0 && o.out == ir.NONE) { continue }
+            if w.is_again() { w.recall_op(fd, op, i) }
+            if pass(mut fd, env, mut w, op, inslot, i)? { return at_slot(fd, op, i) }
+        }
+        return ir.NONE
+    }
+    while slot < n {
+        let i = slot
+        slot += 1
+        if i == inslot || (i < 0 && o.out == ir.NONE) { continue }
+        let to = at_slot(fd, op, i)
+        if to == ir.NONE { continue }
+        if class == COMPARE && !base {
+            // Across a comparison a pointer into a structure becomes another type, and everything else stays as it is.
+            let ty = w.hot[vn].ty
+            if !fd.types.at(ty).has(types.T_PTRREL) { if w.give(mut fd, ty, kind, to, i >= 0) { return to }; continue }
+        }
+        if w.is_again() { w.recall_op(fd, op, i) }
+        if pass(mut fd, env, mut w, op, inslot, i)? { return to }
+        if w.open { return ir.NONE }
+    }
+    ir.NONE
+}
+
+/// All that `pass` may look at.
+fn Work.recall_op(mut w: Work, fd: ir.Fd, op: u32, slot: i32) {
+    for k in 0..std.num.min(fd.num_input(op), 3) { let x = fd.input(op, k); if x != ir.NONE { w.recall(x) } }
+    let to = at_slot(fd, op, slot)
+    if to != ir.NONE { w.recall(to) }
+}
+/// With `choices`, `at_op` for a COPY, MULTIEQUAL or INDIRECT: what `ways` leads to directly without.
+priv fn Work.at_same(mut w: Work, mut fd: ir.Fd, vn: u32, op: u32, inslot: i32, mut slot: i32, kind: u8) -> u32 {
+    let o = fd.ops[op]
+    let ty = w.hot[vn].ty
+    if o.code == ir.opc.INDIRECT && (o.is_indirect_creation() || inslot > 0) { return ir.NONE }
+    if inslot >= 0 {
+        if slot >= 0 { return ir.NONE }
+        slot = 0
+        return if o.out != ir.NONE && o.out != vn && w.give(mut fd, ty, kind, o.out, false) { o.out } else { ir.NONE }
+    }
+    let n = if o.code == ir.opc.INDIRECT { 1i32 } else { o.num_input().to_i32() }
+    slot = std.num.max(slot, 0)
+    while slot < n {
+        let x = fd.input(op, slot.to_u64())
+        slot += 1
+        if x != ir.NONE && x != vn && w.give(mut fd, ty, kind, x, true) { return x }
+    }
+    ir.NONE
+}
+
+// ---- Facts about types
+
+priv const K_BOOL: u8 = 2
+priv const K_RICH: u8 = 4
+priv const K_POINTER: u8 = 8
+priv const K_NUMBER: u8 = 16
+priv const K_KNOWN: u8 = 128
+@inline
+fn Work.kind(mut w: Work, fd: ir.Fd, ty: u32) -> u8 {
+    if ty < w.kinds.len().to_u32() { let k = w.kinds[ty]; if k != 0 { return k } }
+    w.find_kind(fd, ty)
+}
+priv fn Work.find_kind(mut w: Work, fd: ir.Fd, ty: u32) -> u8 {
+    while w.kinds.len() <= ty { w.kinds.push(0) }
+    let t = fd.types.at(ty)
+    let k = K_KNOWN | (if t.meta == types.TYPE_BOOL { K_BOOL } else { 0u8 }) | (if is_rich(t) { K_RICH } else { 0u8 })
+        | (if t.meta == types.TYPE_PTR { K_POINTER } else { 0u8 }) | (if t.meta == types.TYPE_INT || t.meta == types.TYPE_UINT { K_NUMBER } else { 0u8 })
+    w.kinds[ty] = k
+    w.kinds_known.push(ty)
+    k
+}

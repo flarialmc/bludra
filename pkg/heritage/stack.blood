@@ -1,0 +1,263 @@
+namespace heritage
+
+// Pointers into the stack that are not constant: which LOADs and STOREs use them, and which addresses they can reach. Ported
+// from LoadGuard and the functions of Heritage about guards in heritage.cc.
+
+/// `StackNode::traversals`.
+priv const INDEXED: u32 = 1
+priv const JOINED: u32 = 2
+
+/// `discoverIndexedStackPointers`: follow the stack pointer to LOADs and STOREs through an index. With `check`, also look for
+/// STOREs through pointers that are not linked yet, put them in `free_stores`, and tell whether there are any.
+fn Work.find_indexed(mut w: Work, mut fd: ir.Fd, s: u32, check: bool) -> bool {
+    w.seen.clear()
+    w.path.clear()
+    let unknown = false
+    for i in 0..fd.spaces[s].bases.len() {
+        let p = fd.spaces[s].bases[i]
+        let start = fd.find_input(p.size, ir.Addr { space: p.space, offset: p.offset })
+        if start == ir.NONE { continue }
+        w.path.push(Step { vn: start, edge: fd.begin_descend(start) })
+        while w.path.len() > 0 {
+            let top = w.path.len() - 1
+            let c = w.path[top]
+            if c.edge == ir.NONE { w.path.truncate(top); continue }
+            let op = fd.reader(c.edge)
+            w.path[top].edge = fd.next_descend(c.edge)
+            let out = fd.ops[op].out
+            if out != ir.NONE && fd.vars[out].is_mark() { continue }
+            let next = Step { vn: out, offset: c.offset, seen: c.seen }
+            match fd.ops[op].code {
+                ir.opc.INT_ADD => {
+                    let other = fd.vars[fd.input(op, 1 - fd.get_slot(op, c.vn))]
+                    if other.is_constant() { next.offset = fd.wrap(s, c.offset.wrapping_add(other.off(fd))) } else { next.seen |= INDEXED }
+                }
+                ir.opc.SEGMENTOP => if fd.input(op, 2) != c.vn {
+                    // The original has no `break` for the other case here either.
+                    continue
+                },
+                ir.opc.INDIRECT | ir.opc.COPY => {}
+                ir.opc.MULTIEQUAL => next.seen |= JOINED,
+                ir.opc.LOAD => { if c.seen != 0 { add_guard(mut fd, op, s, c.offset, false) }; continue }
+                ir.opc.STORE => {
+                    if fd.input(op, 1) == c.vn { if c.seen != 0 { add_guard(mut fd, op, s, c.offset, true) } else { fd.op_mark_spacebase_ptr(op) } }
+                    continue
+                }
+                ir.opc.CALLOTHER => { if fd.is_atomic_op(op) && fd.input(op, 1) == c.vn { fd.op_mark_spacebase_ptr(op) }; continue }
+                _ => continue,
+            }
+            next.edge = fd.begin_descend(out)
+            if next.edge != ir.NONE {
+                fd.set_mark(out)
+                w.path.push(next)
+                w.seen.push(out)
+            } else if fd.space_kind(fd.vars[out].space) == ir.sk.SPACEBASE { unknown = true }
+        }
+    }
+    for vn in w.seen { fd.clear_mark(vn) }
+    unknown && check && w.protect_stores(mut fd, s)
+}
+/// `generateLoadGuard` and `generateStoreGuard`.
+priv fn add_guard(mut fd: ir.Fd, op: u32, s: u32, base: u64, store: bool) {
+    if fd.ops[op].uses_spacebase_ptr() { return }
+    let g = ir.StackGuard { op, space: s, base, max: fd.spaces[s].highest }
+    if store { fd.heritage.store_guards.push(g) } else { fd.heritage.load_guards.push(g) }
+    fd.op_mark_spacebase_ptr(op)
+}
+/// `protectFreeStores`.
+priv fn Work.protect_stores(mut w: Work, mut fd: ir.Fd, s: u32) -> bool {
+    let op = fd.begin_op_code(ir.opc.STORE)
+    let any = false
+    while op != ir.NONE {
+        let now = op
+        op = fd.next_op_code(op)
+        if fd.ops[now].is_dead() { continue }
+        let vn = fd.input(now, 1)
+        while fd.vars[vn].is_written() {
+            let def = fd.vars[vn].def
+            if fd.ops[def].code == ir.opc.COPY || (fd.ops[def].code == ir.opc.INT_ADD && fd.vars[fd.input(def, 1)].is_constant()) { vn = fd.input(def, 0) } else { break }
+        }
+        if fd.vars[vn].is_free() && fd.vars[vn].space == s {
+            fd.op_mark_spacebase_ptr(now)
+            w.free_stores.push(now)
+            any = true
+        }
+    }
+    any
+}
+/// `reprocessFreeStores`: now that their pointers are linked, see which of the STOREs can reach the stack, and take away the
+/// INDIRECTs of the others.
+fn Work.recheck_stores(mut w: Work, mut fd: ir.Fd, s: u32) fails { ir.Lowlevel } {
+    for op in w.free_stores { fd.op_clear_spacebase_ptr(op) }
+    let _ = w.find_indexed(mut fd, s, false)
+    for op in w.free_stores {
+        if fd.ops[op].uses_spacebase_ptr() { continue }
+        let at = fd.prev_in_block(op)
+        while at != ir.NONE {
+            if fd.ops[at].code != ir.opc.INDIRECT { break }
+            let by = fd.vars[fd.input(at, 1)]
+            if fd.space_kind(by.space) != ir.sk.IOP || by.off(fd) != op.to_u64() { break }
+            let next = fd.prev_in_block(at)
+            let out = fd.ops[at].out
+            if fd.vars[out].space == s {
+                fd.total_replace(out, fd.input(at, 0))?
+                fd.op_destroy(at)
+            }
+            at = next
+        }
+    }
+}
+
+// ---- What a guarded pointer can reach
+
+/// `establishRange`: from the first few rounds of value set analysis.
+@overflow(wrap)
+fn first_range(mut g: ir.StackGuard, r: num.CircleRange, left_stable: bool, right_stable: bool, highest: u64) {
+    let count = r.size()
+    let size: u64 = 0x1000
+    if r.empty { g.min = g.base } else if r.is_full() || count > 0xff_ffff { g.min = g.base; g.state = 1 } else {
+        g.step = if count == 3 { r.step } else { 0 }
+        g.min = g.base
+        if left_stable { g.min = r.left } else if right_stable {
+            if g.base < r.right { size = r.right - g.base } else {
+                g.min = r.left
+                size = count * r.step.to_i64().to_u64()
+            }
+        }
+    }
+    if g.min > highest { g.min = highest; g.max = highest; return }
+    // For the whole of a 64-bit space this is 0, as in the original.
+    let most = (highest - g.min) + 1
+    if size > most { size = most }
+    g.max = g.min + size - 1
+}
+/// `finalizeRange`: from the whole analysis.
+@overflow(wrap)
+fn last_range(mut g: ir.StackGuard, r: num.CircleRange, highest: u64) {
+    g.state = 1
+    let count = r.size()
+    // These sizes come from the size of an index and say nothing, unless the first look saw steps.
+    if (count == 0x100 || count == 0x1_0000) && g.step == 0 { count = 0 }
+    if count > 1 && count < 0xff_ffff {
+        g.state = 2
+        if count > 2 { g.step = r.step }
+        g.min = r.left
+        g.max = (r.right - 1) & r.mask
+        if g.max < g.min { g.max = highest; g.state = 1 }
+    }
+    if g.min > highest { g.min = highest }
+    if g.max > highest { g.max = highest }
+}
+/// `analyzeNewLoadGuards`.
+fn Work.settle_guards(mut w: Work, mut fd: ir.Fd) {
+    let loads = fd.heritage.load_guards.len()
+    let stores = fd.heritage.store_guards.len()
+    let l = loads
+    let t = stores
+    // The new ones are the last ones. The analysis is asked about them from the last to the first.
+    w.sinks.clear()
+    w.forces.clear()
+    while l > 0 && fd.heritage.load_guards[l - 1].state == 0 { l -= 1; let op = fd.heritage.load_guards[l].op; w.forces.push(op); w.sinks.push(fd.input(op, 1)) }
+    while t > 0 && fd.heritage.store_guards[t - 1].state == 0 { t -= 1; let op = fd.heritage.store_guards[t].op; w.forces.push(op); w.sinks.push(fd.input(op, 1)) }
+    if l == loads && t == stores { return }
+    let stack = ir.NONE
+    for i in 0..fd.spaces.len().to_u32() {
+        if (fd.spaces[i].flags & ir.sf.FORMAL_STACKSPACE) != 0 { if fd.spaces[i].bases.len() > 0 { stack = fd.find_spacebase_input(i) }; break }
+    }
+    w.solver.establish(fd, w.sinks, w.forces, stack, false)
+    w.solver.solve(fd, 10000, expr.WIDEN_NONE)
+    let more = false
+    for i in l..loads {
+        let g = fd.heritage.load_guards[i]
+        let v = w.solver.reads[w.solver.read_of(g.op)]
+        first_range(mut g, v.range, v.left_stable, v.right_stable, fd.spaces[g.space].highest)
+        fd.heritage.load_guards[i] = g
+        if g.state == 0 { more = true }
+    }
+    for i in t..stores {
+        let g = fd.heritage.store_guards[i]
+        let v = w.solver.reads[w.solver.read_of(g.op)]
+        first_range(mut g, v.range, v.left_stable, v.right_stable, fd.spaces[g.space].highest)
+        fd.heritage.store_guards[i] = g
+        fd.op_set_alias_update(g.op)
+        if g.state == 0 { more = true }
+    }
+    if !more { return }
+    w.solver.solve(fd, 10000, expr.WIDEN_FULL)
+    for i in l..loads {
+        let g = fd.heritage.load_guards[i]
+        last_range(mut g, w.solver.reads[w.solver.read_of(g.op)].range, fd.spaces[g.space].highest)
+        fd.heritage.load_guards[i] = g
+    }
+    for i in t..stores {
+        let g = fd.heritage.store_guards[i]
+        last_range(mut g, w.solver.reads[w.solver.read_of(g.op)].range, fd.spaces[g.space].highest)
+        fd.heritage.store_guards[i] = g
+    }
+}
+
+// ---- The COPYs that LOADs were guarded with
+
+/// `findAddressForces`: go up from the COPYs through ops that only pass a value of one address on. `forces` is where that ends.
+/// All ops met are added to the COPYs or to `forces`, and marked.
+priv fn Work.find_forces(mut w: Work, mut fd: ir.Fd) {
+    w.forces.clear()
+    for op in fd.heritage.load_copies { fd.op_set_mark(op) }
+    let pos: u64 = 0
+    while pos < fd.heritage.load_copies.len() {
+        let op = fd.heritage.load_copies[pos]
+        pos += 1
+        let at = fd.vars[fd.ops[op].out].at(fd)
+        w.sinks.clear()
+        for i in 0..fd.num_input(op) { let vn = fd.input(op, i); w.look_up(mut fd, vn, at) }
+        for up in w.sinks { fd.heritage.load_copies.push(up) }
+    }
+}
+/// What `find_forces` does with an input: mark the op that writes it, and add that to `sinks` if it only passes on a value of this place, else
+/// to `forces`.
+fn Work.look_up(mut w: Work, mut fd: ir.Fd, vn: u32, at: ir.Addr) {
+    let v = fd.vars[vn]
+    if !v.is_written() || v.is_addr_force() || fd.ops[v.def].is_mark() { return }
+    let up = v.def
+    fd.op_set_mark(up)
+    let code = fd.ops[up].code
+    let same = false
+    if code == ir.opc.COPY || code == ir.opc.MULTIEQUAL {
+        same = true
+        for j in 0..fd.num_input(up) { if !fd.vars[fd.input(up, j)].is_at(fd, at) { same = false; break } }
+    } else if code == ir.opc.INDIRECT && fd.ops[up].is_indirect_store() { same = fd.vars[fd.input(up, 0)].is_at(fd, at) }
+    if same { w.sinks.push(up) } else { w.forces.push(up) }
+}
+/// What is in `forces` has to stay if a guarded LOAD can reach it.
+fn Work.force_found(mut w: Work, mut fd: ir.Fd) {
+    for op in w.forces {
+        let out = fd.ops[op].out
+        let a = fd.vars[out].at(fd)
+        // The original unites the ranges first. For one byte that makes no difference.
+        for g in fd.heritage.load_guards { if g.space == a.space && a.offset >= g.min && a.offset <= g.max { fd.set_addr_force(out); break } }
+        fd.op_clear_mark(op)
+    }
+}
+/// `handleNewLoadCopies`: what a guarded LOAD can reach has to stay, but not the COPYs that say so.
+fn Work.drop_load_copies(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let n = fd.heritage.load_copies.len()
+    if n == 0 { return }
+    w.find_forces(mut fd)
+    w.force_found(mut fd)
+    for i in 0..n {
+        let op = fd.heritage.load_copies[i]
+        // `propagateCopyAway`
+        let vn = fd.input(op, 0)
+        while fd.vars[vn].is_written() {
+            let up = fd.vars[vn].def
+            if fd.ops[up].code != ir.opc.COPY { break }
+            let next = fd.input(up, 0)
+            if !fd.vars[next].is_same_place(fd, fd.vars[vn]) { break }
+            vn = next
+        }
+        fd.total_replace(fd.ops[op].out, vn)?
+        fd.op_destroy(op)
+    }
+    for i in n..fd.heritage.load_copies.len() { fd.op_clear_mark(fd.heritage.load_copies[i]) }
+    fd.heritage.load_copies.clear()
+}

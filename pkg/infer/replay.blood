@@ -1,0 +1,1120 @@
+namespace infer
+
+// Rounds after the first. Between two rounds other passes change about a sixth of a function, and the result of a full round is
+// the same everywhere else. To get exactly what a full round would give, its history is kept and corrected:
+//
+// - A round is a list of *turns*, one for each varnode by location, and a turn is what `spread` does from there. For each varnode
+//   `past` has an event for every turn that changed its type, so its type at the start of any turn is known.
+// - A turn has to be done again if something it looked at is different: the ops around a varnode it worked on, or the type that a
+//   neighbour of one had at the time.
+// - Turns are done again in order. Each is worked out from the types of its time. Where the outcome is another than before, the
+//   turns after it that looked there are due as well.
+//
+// - Most turns that may be different are not. So each event also says who gave the type and when, and before a turn is done again, the
+//   varnodes that made it doubtful are asked what they would pass on now. If that is the same, to the same ones and in the same order, then
+//   nothing else in the turn can be different either: `is_same`.
+//
+// What the RETURNs and the stack pointer pass on after all turns is taken back at the start of a round and always done anew.
+
+/// A varnode's type changed in the turn of `root`.
+@derive(Copy)
+struct Event { value: u32 = ir.NONE, vn: u32 = ir.NONE, root: u32 = ir.NONE, next: u32 = ir.NONE, mate: u32 = ir.NONE, key: u64 = 0, part: Part = Part {} }
+/// How a varnode took part in a turn: who gave it the type, and `MANY` if that happened more than once; when; when all that followed from it was
+/// done; and how many it gave its type to.
+@derive(Copy)
+struct Part { by: u32 = MANY, time: u32 = 0, done: u32 = 0, kids: u32 = 0 }
+const MANY: u32 = 0xffff_fffe
+
+/// Something that is done after all turns, and like a turn of its own: `vn` points to `at`. Without `vn`, the RETURNs give each other
+/// their type. In events its `root` is `END` and its position.
+@derive(Copy)
+struct End { vn: u32 = ir.NONE, at: ir.Addr = ir.Addr {}, size: u64 = 0, turn: u32 = ir.NONE, queued: bool = false }
+const END: u32 = 0x8000_0000
+/// Keys from here on are for `ends`.
+priv const LAST: u64 = 0xff << 56
+
+@derive(Default)
+struct Past {
+    /// The varnode whose turn it is, and the type that it passes on.
+    root: u32 = 0
+    passes: u32 = ir.NONE
+    /// Its place, while turns are done again.
+    at: u64 = 0
+    /// There is a round to go on from.
+    ready: bool = false
+    /// By varnode, for the first `count`.
+    cells: Vec<Cell> = []
+    count: u64 = 0
+    /// By varnode: its place among all turns, 0 if it has none. Worked out when a second round needs it.
+    key: Vec<u64> = []
+    keyed: bool = false
+    now: u32 = 0
+    events: Vec<Event> = []
+    free: u32 = ir.NONE
+    /// Parts in the turn in hand by varnode, the last time in it, and the varnode that passes its type on.
+    parts: Vec<Part> = []
+    time: u32 = 0
+    giver: u32 = ir.NONE
+    /// In a full round, the last event of this turn.
+    last: u32 = ir.NONE
+    /// Why turns are doubtful: lists of varnodes, from `Cell.doubts` on.
+    doubts: Vec<(u32, u32)> = []
+    /// In `is_same`: events after this time have not happened yet. How many turns were found the same, and how many were done again.
+    until: u32 = 0
+    /// The number of the turn that is asked about. It never starts again, because `parts` keeps what earlier functions left.
+    question: u32 = 0
+    /// Turns to do again: a heap by key.
+    due: Vec<(u64, u32)> = []
+    /// `now` at the start of this round. A varnode with a higher `seen` is in `recalled` already.
+    base: u32 = 0
+    /// Varnodes whose type was set to that of another time, and those that this turn changed.
+    recalled: Vec<u32> = []
+    wrote: Vec<u32> = []
+    changed: Vec<u32> = []
+    /// What comes after all turns: RETURNs, then each pointer to the stack.
+    ends: Vec<End> = []
+    /// The same by place and by varnode, to find those that something concerns; and the most bytes that one of them looks at.
+    by_place: Vec<(u64, u32)> = []
+    by_pointer: Vec<(u64, u32)> = []
+    reach: u64 = 0
+    /// What `ends` was made from.
+    end_sum: u64 = 0
+    /// Varnodes that were asked whether they are more than a bool.
+    asked: Vec<u32> = []
+    /// What other passes change without saying so, as it was: calls, the function's own output, map entries of varnodes, and what
+    /// is at each place that the stack pointer leads to.
+    calls: Vec<(u32, u64)> = []
+    output: u32 = ir.NONE
+    symbols: Vec<(u32, u32)> = []
+    places: Vec<(u32, u32, i64)> = []
+    /// Outputs that start with the type they have, which the last round wrote.
+    own: Vec<u32> = []
+    /// Lists that are borrowed.
+    vars: Vec<u32> = []
+    ops: Vec<u32> = []
+    dirty: Vec<u32> = []
+    fresh: Vec<u32> = []
+    exact: Vec<u32> = []
+    rekeyed: bool = false
+}
+// Bits of `marks`.
+priv const ASKED: u32 = 1
+/// More than a bool.
+priv const WIDE: u32 = 2
+priv const QUEUED: u32 = 4
+priv const DIRTY: u32 = 8
+/// It is in `symbols`.
+priv const LISTED: u32 = 16
+/// The type it starts with is another.
+priv const RETYPED: u32 = 32
+/// It is in `own`.
+priv const OWN: u32 = 64
+/// A RETURN reads it.
+const RETURNED: u32 = 128
+/// It is in `ends`.
+const POINTED: u32 = 256
+/// The type of an end was compared with its own.
+const ABOVE: u32 = 512
+/// It got a type while it was being worked on, and so may have had something to pass on in its own turn.
+const LATE: u32 = 1024
+/// Its turn passed around several types.
+priv const MIXED: u32 = 2048
+/// It was a global when its start was worked out. Only kept up while there are `Fd.hints`.
+const GLOBAL: u32 = 4096
+/// Its writer is one that ops behind it look at; see `soil_beyond`.
+const FACTOR: u32 = 8192
+/// Its turn has to be done again, whatever its doubts say.
+priv const SURE: u32 = 16384
+/// In its turn a varnode got a type twice, or one while it was being worked on. Who gave what is not known then, so such a turn is not asked.
+priv const TWICE: u32 = 32768
+/// Distance between two keys at first. The space is in the bits from 56 up.
+priv const GAP: u64 = 1 << 30
+
+// ---- History
+
+fn Past.begin(mut p: Past) {
+    p.ready = false
+    p.keyed = false
+    p.now = 0
+    p.events.clear()
+    p.free = ir.NONE
+    p.asked.clear()
+    p.ends.clear()
+    p.symbols.clear()
+    p.own.clear()
+    p.due.clear()
+}
+/// Before anything is done again: a key for every varnode of the last round.
+fn Past.catch_up(mut p: Past, fd: ir.Fd, order: Vec<u32>) {
+    let n = fd.num_vars().to_u64()
+    if !p.keyed {
+        set_all(mut p.key, n, 0)
+        p.number(fd, order)
+        p.keyed = true
+    }
+    while p.key.len() < n { p.key.push(0) }
+}
+/// What decides about a varnode's place among those with the same storage.
+@inline
+fn writer_of(fd: ir.Fd, vn: u32) -> u32 { let v = fd.vars[vn]; if v.is_input() { 0xffff_fffe } else { v.def } }
+/// Give every varnode a key.
+priv fn Past.number(mut p: Past, fd: ir.Fd, order: Vec<u32>) {
+    let space = ir.NONE
+    let k: u64 = 0
+    for vn in order {
+        let s = fd.vars[vn].space
+        if !fd.vars[vn].is_live() { continue }
+        if s != space { space = s; k = (s.to_u64() + 1) << 56 }
+        k += GAP
+        p.key[vn] = k
+    }
+    for i in 0..p.events.len() { let root = p.events[i].root; if root & END == 0 { p.events[i].key = p.key[root] } else { p.events[i].key = LAST + (root & ~END).to_u64() } }
+}
+/// The place of a turn or an end.
+@inline
+priv fn Past.key_of(p: Past, root: u32) -> u64 { if root & END != 0 { LAST + (root & ~END).to_u64() } else { p.key[root] } }
+@inline
+priv fn Past.turn_of(p: Past, root: u32) -> u32 { if root & END != 0 { p.ends[root & ~END].turn } else { p.cells[root].turn } }
+@inline
+priv fn Past.set_turn(mut p: Past, root: u32, e: u32) { if root & END != 0 { p.ends[root & ~END].turn = e } else { p.cells[root].turn = e } }
+/// An end looks at the type of a varnode, and notes why with a bit of `marks`.
+fn Work.look(mut w: Work, vn: u32, why: u32) {
+    if w.mode is .Plain { return }
+    if w.mode is .Redo { w.recall(vn) }
+    w.past.cells[vn].marks |= why
+}
+priv fn Past.add(mut p: Past, vn: u32, root: u32, value: u32, part: Part) {
+    let t = if p.keyed { p.key_of(root) } else { 0 }
+    let e = Event { value, vn, root, mate: p.turn_of(root), key: t, part }
+    let i = p.free
+    if i == ir.NONE { i = p.events.len().to_u32(); p.events.push(e) } else { p.free = p.events[i].next; p.events[i] = e }
+    p.set_turn(root, i)
+    // Newest first. Nearly always it is the newest.
+    let at = p.cells[vn].newest
+    let before = ir.NONE
+    while p.keyed && at != ir.NONE && p.events[at].key > t { before = at; at = p.events[at].next }
+    p.events[i].next = at
+    if before == ir.NONE { p.cells[vn].newest = i } else { p.events[before].next = i }
+}
+/// Take an event out of its varnode's list. Its turn's list is up to the caller.
+priv fn Past.drop(mut p: Past, i: u32) {
+    let e = p.events[i]
+    if p.cells[e.vn].newest == i { p.cells[e.vn].newest = e.next } else {
+        let at = p.cells[e.vn].newest
+        while p.events[at].next != i { at = p.events[at].next }
+        p.events[at].next = e.next
+    }
+    p.events[i].next = p.free
+    p.free = i
+}
+/// `vn` was gone, and may count again now. What it got before then may still be there, because the turns that gave it were the same without it.
+@inline(never)
+priv fn Past.drop_old(mut p: Past, vn: u32) {
+    while p.cells[vn].newest != ir.NONE {
+        let i = p.cells[vn].newest
+        let e = p.events[i]
+        if p.turn_of(e.root) == i { p.set_turn(e.root, e.mate) } else {
+            let at = p.turn_of(e.root)
+            while p.events[at].mate != i { at = p.events[at].mate }
+            p.events[at].mate = e.mate
+        }
+        p.drop(i)
+    }
+}
+/// The type of a varnode before the turn at `t`.
+priv fn Past.before(p: Past, vn: u32, t: u64) -> u32 {
+    let at = p.cells[vn].newest
+    while at != ir.NONE { let e = p.events[at]; if e.key < t { return e.value }; at = e.next }
+    p.cells[vn].local
+}
+/// Its type after all turns.
+priv fn Past.final_type(p: Past, vn: u32) -> u32 { if p.cells[vn].newest == ir.NONE { p.cells[vn].local } else { p.events[p.cells[vn].newest].value } }
+
+/// Every new type goes through here.
+@inline(always)
+fn Work.put(mut w: Work, vn: u32, ty: u32) {
+    match w.mode {
+        .Plain => {}
+        .Full => { w.past.mix(ty); w.past.note(vn, ty, w.hot[vn].gate & BUSY != 0) }
+        .Redo => { w.past.mix(ty); let again = w.hot[vn].seen != w.past.now; if !again { w.hot[vn].seen = w.past.now + 1; w.past.wrote.push(vn) }; let many = again || w.hot[vn].gate & BUSY != 0; if many { w.past.give_twice() }; w.past.time += 1; w.past.parts[vn] = Part { by: if many { MANY } else { w.past.giver }, time: w.past.time } }
+        // Only what would happen is asked for.
+        .Ask => { w.past.passes = ty; return }
+    }
+    w.hot[vn].ty = ty
+}
+@inline(always)
+priv fn Past.give_twice(mut p: Past) { if p.root & END == 0 { p.cells[p.root].marks |= TWICE } }
+/// `vn` got a type while it was being worked on, so its own turn has something to do. If that is new its turn is due, even if the type is the one that it
+/// had before: nobody else would ask for it then.
+fn Work.set_late(mut w: Work, vn: u32) {
+    if w.past.cells[vn].marks & LATE != 0 { return }
+    w.past.cells[vn].marks |= LATE
+    if w.mode is .Redo { w.past.want(vn, w.past.at) }
+}
+/// The turn in hand passes on `ty`.
+@inline(always)
+priv fn Past.mix(mut p: Past, ty: u32) {
+    if ty == p.passes { return }
+    if p.passes != ir.NONE && p.root & END == 0 { p.cells[p.root].marks |= MIXED }
+    p.passes = ty
+}
+@inline
+priv fn Past.note(mut p: Past, vn: u32, ty: u32, busy: bool) {
+    let at = p.cells[vn].newest
+    p.time += 1
+    if at != ir.NONE && p.events[at].root == p.root { p.events[at].value = ty; p.events[at].part.by = MANY; p.give_twice(); return }
+    // Turns come in order, and nothing has been dropped yet.
+    let i = p.events.len().to_u32()
+    if busy { p.give_twice() }
+    p.events.push(Event { value: ty, vn, root: p.root, next: at, mate: p.last, part: Part { by: if busy { MANY } else { p.giver }, time: p.time } })
+    p.last = i
+    p.cells[vn].newest = i
+}
+/// Before a turn.
+fn Past.first_part(mut p: Past, root: u32) {
+    p.time = 0
+    p.giver = ir.NONE
+    p.last = ir.NONE
+}
+/// After a turn of a full round.
+fn Past.last_part(mut p: Past) { p.set_turn(p.root, p.last) }
+/// All that follows from the type of `vn` in this turn is done.
+@inline(always)
+fn Past.leave(mut p: Past, vn: u32, kids: u32, full: bool) {
+    if vn == p.root { p.cells[vn].kids = kids; return }
+    if !full { p.parts[vn].done = p.time; p.parts[vn].kids = kids; return }
+    // In a full round its event is there already.
+    let at = p.cells[vn].newest
+    p.events[at].part.done = p.time
+    p.events[at].part.kids = kids
+}
+/// See that `temp` has the type of the time of this turn.
+@inline
+fn Work.recall(mut w: Work, vn: u32) { if w.mode is .Ask { w.recall_then(vn) } else if w.hot[vn].seen < w.past.now { w.recall_now(vn) } }
+priv fn Work.recall_now(mut w: Work, vn: u32) {
+    if w.hot[vn].seen <= w.past.base { w.past.recalled.push(vn) }
+    w.hot[vn].seen = w.past.now
+    w.hot[vn].ty = w.past.before(vn, w.past.at)
+}
+/// Its type at the end is asked for, whether a turn looks at it or not.
+@inline
+priv fn Work.settle_later(mut w: Work, vn: u32) { if w.hot[vn].seen <= w.past.base { w.hot[vn].seen = w.past.base + 1; w.past.recalled.push(vn) } }
+/// Whether a value may be something else than 0 or 1.
+fn Work.is_wide(mut w: Work, fd: ir.Fd, vn: u32) -> bool {
+    let wide = fd.nzm(vn) > 1
+    if !(w.mode is .Plain) && w.past.cells[vn].marks & ASKED == 0 {
+        w.past.cells[vn].marks |= ASKED | (if wide { WIDE } else { 0u32 })
+        w.past.asked.push(vn)
+    }
+    wide
+}
+
+// ---- What to do again
+
+/// Do the turn of `vn` again, if it comes after `t`.
+@inline
+priv fn Past.want(mut p: Past, vn: u32, t: u64) {
+    if p.key_of(vn) <= t { return }
+    if vn & END == 0 { p.cells[vn].marks |= SURE }
+    p.queue(vn)
+}
+/// The same, but only if `why` does something else in that turn than it did.
+priv fn Past.doubt(mut p: Past, vn: u32, why: u32, t: u64) {
+    if p.key_of(vn) <= t { return }
+    if vn & END == 0 && p.cells[vn].marks & SURE == 0 { let next = p.cells[vn].doubts; p.cells[vn].doubts = p.doubts.len().to_u32(); p.doubts.push((why, next)) }
+    p.queue(vn)
+}
+priv fn Past.queue(mut p: Past, vn: u32) {
+    let k = p.key_of(vn)
+    if vn & END != 0 {
+        if p.ends[vn & ~END].queued { return }
+        p.ends[vn & ~END].queued = true
+    } else {
+        if p.cells[vn].marks & QUEUED != 0 { return }
+        p.cells[vn].marks |= QUEUED
+    }
+    p.due.push((k, vn))
+    let i = p.due.len() - 1
+    while i > 0 && p.due[(i - 1) / 2].0 > p.due[i].0 {
+        let up = (i - 1) / 2
+        let x = p.due[i]
+        p.due[i] = p.due[up]
+        p.due[up] = x
+        i = up
+    }
+}
+priv fn Past.next_due(mut p: Past) -> u32 {
+    let n = p.due.len()
+    if n == 0 { return ir.NONE }
+    let vn = p.due[0].1
+    if vn & END != 0 { p.ends[vn & ~END].queued = false } else { p.cells[vn].marks &= ~QUEUED }
+    let x = p.due[n - 1]
+    p.due.truncate(n - 1)
+    n -= 1
+    if n == 0 { return vn }
+    let i: u64 = 0
+    loop {
+        let c = 2 * i + 1
+        if c >= n { break }
+        if c + 1 < n && p.due[c + 1].0 < p.due[c].0 { c += 1 }
+        if p.due[c].0 >= x.0 { break }
+        p.due[i] = p.due[c]
+        i = c
+    }
+    p.due[i] = x
+    vn
+}
+/// Every turn after `t` up to `end` that worked on `vn`: its own, and those that gave it a type.
+priv fn Past.want_all(mut p: Past, vn: u32, t: u64, end: u64) {
+    if p.key[vn] <= end { p.want(vn, t) }
+    let at = p.cells[vn].newest
+    while at != ir.NONE { let e = p.events[at]; if e.key <= t { return }; if e.key <= end { p.want(e.root, t) }; at = e.next }
+}
+/// The same, if `vn` itself does something else in them.
+priv fn Past.doubt_all(mut p: Past, vn: u32, t: u64, end: u64) {
+    if p.key[vn] <= end { p.doubt(vn, vn, t) }
+    let at = p.cells[vn].newest
+    while at != ir.NONE { let e = p.events[at]; if e.key <= t { return }; if e.key <= end { p.doubt(e.root, vn, t) }; at = e.next }
+}
+/// Every turn that gave `vn` a type, if whoever did that would not do it any more.
+priv fn Past.doubt_givers(mut p: Past, vn: u32) {
+    let at = p.cells[vn].newest
+    while at != ir.NONE { let e = p.events[at]; if e.part.by == MANY { p.want(e.root, 0) } else { p.doubt(e.root, e.part.by, 0) }; at = e.next }
+}
+/// Did a varnode have a type with a field to choose at any time? Then what it passes on is the type of the field, and nothing can be said
+/// about that without asking.
+priv fn Past.had_choice(p: Past, fd: ir.Fd, vn: u32) -> bool {
+    if p.cells[vn].local != ir.NONE && fd.types.chooses(p.cells[vn].local) { return true }
+    let at = p.cells[vn].newest
+    while at != ir.NONE { let e = p.events[at]; if fd.types.chooses(e.value) { return true }; at = e.next }
+    false
+}
+/// Did the last run of a turn pass around more than one type?
+@inline
+priv fn Past.is_mixed(p: Past, root: u32) -> bool { root & END != 0 || p.cells[root].marks & MIXED != 0 }
+/// The type of `vn` is different after the turn at `t`: do again what may come out differently now. With `gate`, what may pass into it
+/// is another too.
+///
+/// - The type is only different up to the next turn that gives it one, so nothing after that matters.
+/// - That next turn does the same as before if all it passed around was one type, and that is still better than what is here now.
+/// - Types only become more specific, so where the last type of a neighbour would not do, none did.
+/// - A varnode passes a type on in the same turn in which it gets it. So its own turn, later, only does something with the type it
+///   started with, or with one it got while it was being worked on, which sets LATE. If it did nothing the last time, it does nothing now
+///   either, unless it has the type it started with again: the last time an earlier turn may have given it a better one, and passed that on.
+priv fn Work.upset(mut w: Work, fd: ir.Fd, vn: u32, t: u64, gate: bool) {
+    let ty = w.past.before(vn, t + 1)
+    let end = std.u64.MAX
+    if w.choices && (gate || w.past.had_choice(fd, vn)) { w.past.want_all(vn, t, end) } else if gate { w.past.want(vn, t); w.past.doubt_givers(vn) } else {
+        let next = ir.NONE
+        let at = w.past.cells[vn].newest
+        while at != ir.NONE && w.past.events[at].key > t { next = at; at = w.past.events[at].next }
+        if next != ir.NONE {
+            let e = w.past.events[next]
+            end = e.key
+            // Where several types go around, another one than the one that gave it this may now give it something first.
+            if w.past.is_mixed(e.root) { w.past.want(e.root, t) } else if ty == ir.NONE || !w.beats(fd, e.value, ty) { w.past.doubt(e.root, e.part.by, t) }
+        }
+        if (w.past.cells[vn].turn != ir.NONE || w.past.cells[vn].local == ty || w.past.cells[vn].marks & LATE != 0 || w.hot[vn].gate & BASE != 0) && w.past.key[vn] <= end { w.past.want(vn, t) }
+    }
+    if end >= LAST && w.past.cells[vn].marks & (RETURNED | POINTED | ABOVE) != 0 { w.past.want_ends(fd, vn, t) }
+    if ty == ir.NONE { return }
+    let plain = !w.choices
+    // Where its own type would go as it is, theirs would come from.
+    let at = w.hot[vn].ways
+    if at == ir.NONE { at = w.ways_from(fd, vn) }
+    loop {
+        let e = w.ways[at]
+        at += 1
+        if e < AT_OP && plain { if !has_it(w.past.cells.view_of(), w.past.events.view_of(), w.hot.view_of(), e & ~WHICH, ty, t) { w.upset_same(fd, e & ~WHICH, ty, t, end) } } else if e >= DONE { break } else { w.upset_op(fd, e & ~WHICH, vn, ty, t, end) }
+    }
+}
+priv fn Work.upset_op(mut w: Work, fd: ir.Fd, op: u32, vn: u32, ty: u32, t: u64, end: u64) {
+    let o = fd.ops[op]
+    let class = CLASS[o.code]
+    if class == NOT { return }
+    if class == SAME || class == INDIRECT {
+        // Without choices only the ones that read the stack pointer are looked at as ops, and that is an input of the function.
+        w.upset_same(fd, o.out, ty, t, end)
+        if o.out == vn { for x in fd.inputs_of(op) { if x != ir.NONE && w.hot[x].gate & NOTE == 0 { w.upset_same(fd, x, ty, t, end) } } }
+        return
+    }
+    if o.out != vn && o.out != ir.NONE { w.past.doubt_all(o.out, t, end) }
+    // The first input of a LOAD or STORE is a space.
+    let list = fd.inputs_of(op)
+    for i in (if o.code == ir.opc.LOAD || o.code == ir.opc.STORE { 1u64 } else { 0u64 })..list.len() {
+        let x = list[i]
+        if x != vn && x != ir.NONE && w.hot[x].gate & NOTE == 0 { w.past.doubt_all(x, t, end) }
+    }
+}
+/// Did `vn` get the type `ty` last, or nothing after `t`? Then `upset_same` has nothing to do. That is so for most.
+@inline(always)
+priv fn has_it(cells: [Cell], events: [Event], hot: [Hot], vn: u32, ty: u32, t: u64) -> bool {
+    let at = cells[vn].newest
+    if at == ir.NONE || cells[vn].marks & LATE != 0 || hot[vn].gate & BASE != 0 { return false }
+    events[at].value == ty || events[at].key <= t
+}
+/// Is `a` better than `b`? As `is_better`, but a type that is only compared here need not have its members.
+@inline
+priv fn Work.beats(mut w: Work, fd: ir.Fd, a: u32, b: u32) -> bool {
+    if a == b { return false }
+    let key = ((a.to_u64() << 32) | b.to_u64()) << 1
+    let at = (a.wrapping_mul(7) ^ b).to_u64() & 63
+    let known = w.orders[at]
+    if known | 1 == key | 1 { return known & 1 != 0 }
+    let r = fd.types.prefer_order(a, b) < 0
+    w.orders[at] = key | (if r { 1 } else { 0u64 })
+    r
+}
+/// `from` passes its type on as it is, to a varnode that has type `ty` until `end`. That was in the turns that gave `from` a better type
+/// than that, or in its own if it started with one.
+priv fn Work.upset_same(mut w: Work, fd: ir.Fd, from: u32, ty: u32, t: u64, end: u64) {
+    if from == ir.NONE { return }
+    let c = w.past.cells[from]
+    if c.local == ir.NONE { return }
+    if w.hot[from].gate & BASE != 0 || w.choices && w.past.had_choice(fd, from) { w.past.doubt_all(from, t, end); return }
+    if c.marks & LATE != 0 { w.past.doubt(from, from, t) }
+    let at = c.newest
+    while at != ir.NONE {
+        let e = w.past.events[at]
+        at = e.next
+        // The older ones are worse still.
+        if e.key <= t || e.value == ty { return }
+        if e.key >= end { continue }
+        if !w.beats(fd, e.value, ty) { return }
+        w.past.doubt(e.root, from, t)
+    }
+    if c.local != ty && w.past.key[from] < end && w.beats(fd, c.local, ty) { w.past.doubt(from, from, t) }
+}
+
+/// The ends that looked at `vn`, or do now.
+priv fn Past.want_ends(mut p: Past, fd: ir.Fd, vn: u32, t: u64) {
+    let marks = p.cells[vn].marks
+    if marks & RETURNED != 0 { p.want(END, t) }
+    let v = fd.vars[vn]
+    if p.ends.len() < 2 { return }
+    if marks & POINTED != 0 {
+        let i = first_from(p.by_pointer.view_of(), vn.to_u64())
+        while i < p.by_pointer.len() && p.by_pointer[i].0 == vn.to_u64() { let at = p.by_pointer[i].1; p.doubt(END | at, vn, t); i += 1 }
+    }
+    if v.space != p.ends[1].at.space || p.reach == 0 { return }
+    let off = v.off(fd)
+    let place = off ^ MIDDLE
+    // Only near the end of the space can one before it reach around it.
+    let low = if place < p.reach { 0 } else { place - (p.reach - 1) }
+    let i = first_from(p.by_place.view_of(), low)
+    while i < p.by_place.len() && (low == 0 || p.by_place[i].0 <= place) {
+        let at = p.by_place[i].1
+        let e = p.ends[at]
+        if off.wrapping_sub(e.at.offset) < e.size { p.doubt(END | at, vn, t) }
+        i += 1
+    }
+}
+/// Offsets on the stack go up from below 0, so for `by_place` 0 is in the middle.
+priv const MIDDLE: u64 = 1 << 63
+/// Where the first that is not below `x` stands.
+priv fn first_from(list: [(u64, u32)], x: u64) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high { let k = (low + high) / 2; if list[k].0 < x { low = k + 1 } else { high = k } }
+    low
+}
+/// After `ends` was made.
+fn Past.index_ends(mut p: Past) {
+    p.by_place.clear()
+    p.by_pointer.clear()
+    p.reach = 0
+    for i in 1..p.ends.len() { p.by_place.push((p.ends[i].at.offset ^ MIDDLE, i.to_u32())); p.by_pointer.push((p.ends[i].vn.to_u64(), i.to_u32())) }
+    p.by_place.sort_by { a, b => a.0.cmp(b.0) }
+    p.by_pointer.sort_by { a, b => a.0.cmp(b.0) }
+}
+/// See whether there are other ends now. Then all are done anew.
+priv fn Work.renew_ends(mut w: Work, fd: ir.Fd) {
+    let old = w.past.end_sum
+    w.past.end_sum = ends_of(fd)
+    if old == w.past.end_sum { return }
+    for i in 0..w.past.ends.len() {
+        let at = w.past.ends[i].turn
+        while at != ir.NONE {
+            let e = w.past.events[at]
+            w.past.drop(at)
+            w.settle_later(e.vn)
+            at = e.mate
+        }
+    }
+    w.past.list_ends(fd)
+    for i in 0..w.past.ends.len() { w.past.want(END | i.to_u32(), 0) }
+}
+/// What `ends` comes from, as one number: the RETURNs with a value and whether they matter, and the ops at the stack pointer.
+fn ends_of(fd: ir.Fd) -> u64 {
+    let h = if fd.proto.output_locked() { 1u64 } else { 2u64 }
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if returns_value(fd, op) { h = sum(sum(h, op.to_u64()), fd.input(op, 1).to_u64()) }
+        op = fd.next_op_code(op)
+    }
+    let vn = stack_pointer(fd)
+    if vn == ir.NONE { return h }
+    h = sum(h, vn.to_u64())
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.code != ir.opc.COPY && o.code != ir.opc.INT_ADD && o.code != ir.opc.PTRSUB && o.code != ir.opc.PTRADD { continue }
+        h = sum(sum(h, op.to_u64() << 8 | o.code.to_u64()), o.out.to_u64())
+        for x in fd.inputs_of(op) { if x != ir.NONE { h = sum(h, x.to_u64()) } }
+    }
+    h
+}
+
+/// The type that `vn` has in the turn in hand after the step `until`.
+priv fn Work.recall_then(mut w: Work, vn: u32) {
+    w.settle_later(vn)
+    let at = w.past.cells[vn].newest
+    while at != ir.NONE {
+        let e = w.past.events[at]
+        if e.key < w.past.at { w.hot[vn].ty = e.value; return }
+        if e.key == w.past.at && e.part.time <= w.past.until { w.hot[vn].ty = e.value; return }
+        at = e.next
+    }
+    w.hot[vn].ty = w.past.cells[vn].local
+}
+/// The event of `vn` in the turn in hand, or `NONE`.
+@inline
+priv fn Past.event_now(p: Past, vn: u32) -> u32 {
+    let at = p.cells[vn].newest
+    while at != ir.NONE && p.events[at].key > p.at { at = p.events[at].next }
+    if at != ir.NONE && p.events[at].key == p.at { at } else { ir.NONE }
+}
+/// Would the turn of `root` be the same as the last time? All that may be different is around the varnodes on its list of doubts, and the others
+/// do what they did as long as these do. False if that is not certain.
+priv fn Work.is_same(mut w: Work, mut fd: ir.Fd, env: ir.Env, root: u32) -> bool fails { ir.Lowlevel } {
+    // An end is always done again: asking saved 0.5% of the pass, and no test guarded half of its lines.
+    // Without a varnode to start from the turn is nothing, and has to be taken back.
+    if root & END != 0 || w.choices || w.past.cells[root].marks & (SURE | TWICE) != 0 || w.past.cells[root].local == ir.NONE { return false }
+    w.past.root = root
+    w.past.at = w.past.key[root]
+    // Each is asked once, and `parts` says who was. `kids` is how many more it should give its type to.
+    w.past.question += 1
+    let gone = false
+    let i = w.past.cells[root].doubts
+    while i != ir.NONE {
+        let d = w.past.doubts[i]
+        i = d.1
+        if w.past.cells[d.0].local != ir.NONE || w.past.is_noted(d.0) { continue }
+        w.past.parts[d.0] = Part { by: NOTED, time: w.past.question }
+        let at = w.past.event_now(d.0)
+        if at == ir.NONE { continue }
+        // Whoever gave it a type now gives to those that it did.
+        let x = w.past.events[at].part
+        let by = w.past.giver_now(x.by)
+        if by == MANY { return false }
+        if !w.past.is_noted(by) { w.past.parts[by] = Part { by: NOTED, time: w.past.question }; w.past.doubts.push((by, w.past.cells[root].doubts)); w.past.cells[root].doubts = w.past.doubts.len().to_u32() - 1 }
+        w.past.parts[by].kids = w.past.parts[by].kids.wrapping_add(x.kids).wrapping_sub(1)
+        gone = true
+    }
+    w.mode = .Ask
+    let same = true
+    i = w.past.cells[root].doubts
+    while same && i != ir.NONE {
+        let d = w.past.doubts[i]
+        i = d.1
+        if w.past.cells[d.0].local == ir.NONE { continue }
+        let more: u32 = 0
+        let p = w.past.parts[d.0]
+        if w.past.is_noted(d.0) { if p.done == ASKED_NOW { continue }; more = p.kids }
+        w.past.parts[d.0] = Part { by: NOTED, time: w.past.question, done: ASKED_NOW }
+        same = w.does_same(mut fd, env, root, d.0, more, gone)?
+    }
+    w.mode = .Redo
+    if same && gone { w.past.drop_gone(root) }
+    same
+}
+/// The turn of `root` stays, and those that are gone have no part in it any more. If they did, the next time that somebody reports one of them its giver
+/// would be thought to have given to one less again, and that would hide one that it really lost.
+priv fn Past.drop_gone(mut p: Past, root: u32) {
+    let at = p.cells[root].turn
+    p.cells[root].turn = ir.NONE
+    while at != ir.NONE {
+        let e = p.events[at]
+        if p.cells[e.vn].local == ir.NONE { p.drop(at) } else { p.events[at].mate = p.cells[root].turn; p.cells[root].turn = at }
+        at = e.mate
+    }
+}
+/// In `by` of one that `is_same` has come across; `time` says for which turn. In `done`, if it was asked.
+priv const NOTED: u32 = 0xffff_fffd
+priv const ASKED_NOW: u32 = 1
+@inline(always)
+priv fn Past.is_noted(p: Past, vn: u32) -> bool { p.parts[vn].by == NOTED && p.parts[vn].time == p.question }
+/// Who `by` stands for in the turn in hand: itself, or if it is gone the one that gave it the type. `MANY` if that is not clear.
+priv fn Past.giver_now(p: Past, by: u32) -> u32 {
+    let who = by
+    while who != MANY && who != p.root && p.cells[who].local == ir.NONE { let at = p.event_now(who); who = if at == ir.NONE { MANY } else { p.events[at].part.by } }
+    who
+}
+priv fn Work.does_same(mut w: Work, mut fd: ir.Fd, env: ir.Env, root: u32, vn: u32, more: u32, gone: bool) -> bool fails { ir.Lowlevel } {
+    let kids = w.past.cells[root].kids
+    let mine = ir.NONE
+    if vn == root { w.past.until = 0 } else {
+        let at = w.past.event_now(vn)
+        // It has no part in this turn. If it should have, that is the affair of those that may give it something.
+        if at == ir.NONE { return true }
+        mine = at
+        let s = w.past.events[at].part
+        w.past.until = s.time
+        kids = s.kids
+    }
+    w.recall(vn)
+    let ty = w.hot[vn].ty
+    let kind = w.kind(fd, ty)
+    let at = w.hot[vn].ways
+    if at == ir.NONE { at = w.ways_from(fd, vn) }
+    let n: u32 = 0
+    loop {
+        let e = w.ways[at]
+        if e >= DONE { break }
+        at += 1
+        let slot: i32 = -1
+        loop {
+            let to = if e < AT_OP { if w.give(mut fd, ty, kind, e & ~WHICH, e >= UP) { e & ~WHICH } else { ir.NONE } } else { at_op(mut fd, env, mut w, vn, e, mut slot, kind)? }
+            if w.open { return false }
+            if to == ir.NONE { break }
+            let k = w.past.event_now(to)
+            if k == ir.NONE { return false }
+            let x = w.past.events[k]
+            if (if gone { w.past.giver_now(x.part.by) } else { x.part.by }) != vn || x.value != w.past.passes { return false }
+            // It got it later than `until`, or it would have it already and take nothing. So the order is the same too.
+            // If this turn is done again after all, all of this is written anew.
+            if gone { w.past.events[k].part.by = vn }
+            w.past.until = x.part.done
+            n += 1
+            if e < AT_OP { break }
+        }
+    }
+    if n != kids.wrapping_add(more) { return false }
+    if more != 0 { if mine == ir.NONE { w.past.cells[root].kids = n } else { w.past.events[mine].part.kids = n } }
+    true
+}
+
+/// Do one turn again, and see what is different after it.
+priv fn redo(mut fd: ir.Fd, env: ir.Env, mut w: Work, root: u32) fails { ir.Lowlevel } {
+    w.past.now += 2
+    w.past.root = root
+    w.past.passes = ir.NONE
+    if root & END == 0 { w.past.cells[root].marks &= ~(MIXED | TWICE) }
+    w.past.wrote.clear()
+    w.past.changed.clear()
+    w.past.first_part(root)
+    let t = w.past.key_of(root)
+    w.past.at = t
+    if root & END != 0 { do_end(mut fd, env, mut w, (root & ~END).to_u64())? }
+    else if w.past.cells[root].local != ir.NONE { w.recall(root); w.past.passes = w.hot[root].ty; spread(mut fd, env, mut w, root)? }
+    let written = w.past.now + 1
+    let at = w.past.turn_of(root)
+    w.past.set_turn(root, ir.NONE)
+    while at != ir.NONE {
+        let e = w.past.events[at]
+        if w.hot[e.vn].seen == written && w.past.cells[e.vn].local != ir.NONE {
+            // It happened again. Was it the same?
+            w.hot[e.vn].seen = w.past.now
+            if w.hot[e.vn].ty != e.value { w.past.events[at].value = w.hot[e.vn].ty; w.past.changed.push(e.vn) }
+            w.past.events[at].part = w.past.parts[e.vn]
+            w.past.events[at].mate = w.past.turn_of(root)
+            w.past.set_turn(root, at)
+        } else {
+            w.past.drop(at)
+            // Its type may be another now although this turn did not look at it.
+            w.settle_later(e.vn)
+            if w.past.cells[e.vn].local != ir.NONE && w.past.before(e.vn, t) != e.value { w.past.changed.push(e.vn) }
+        }
+        at = e.mate
+    }
+    for i in 0..w.past.wrote.len() {
+        let vn = w.past.wrote[i]
+        if w.hot[vn].seen == written { w.hot[vn].seen = w.past.now; w.past.add(vn, root, w.hot[vn].ty, w.past.parts[vn]); w.past.changed.push(vn) }
+    }
+    for i in 0..w.past.changed.len() { w.upset(fd, w.past.changed[i], t, false) }
+}
+
+/// Put a varnode on the list of those that have to be looked at.
+@inline
+priv fn Past.soil(mut p: Past, vn: u32) { if vn != ir.NONE && p.cells[vn].marks & DIRTY == 0 { p.cells[vn].marks |= DIRTY; p.dirty.push(vn) } }
+/// The same, and those next to it have to look again too.
+priv fn Past.soil_type(mut p: Past, vn: u32) { p.soil(vn); p.cells[vn].marks |= RETYPED }
+priv fn Past.soil_op(mut p: Past, fd: ir.Fd, op: u32) {
+    if !fd.op_is_live(op) { return }
+    p.soil(fd.ops[op].out)
+    for vn in fd.inputs_of(op) { p.soil(vn) }
+}
+/// Do ops look through a varnode at the one that writes it? A sum asks whether its other side is a product, and by what factor, and NEW where
+/// its input comes from.
+@inline(always)
+fn is_looked_through(code: u8) -> bool { code == ir.opc.INT_MULT || code == ir.opc.CPOOLREF }
+/// Another op may write `vn` now, or the one that does has changed.
+priv fn Past.soil_beyond(mut p: Past, fd: ir.Fd, vn: u32) {
+    if vn == ir.NONE { return }
+    let d = fd.vars[vn].def
+    if p.cells[vn].marks & FACTOR == 0 && (d == ir.NONE || !is_looked_through(fd.ops[d].code)) { return }
+    let it = fd.vars[vn].readers.first
+    while it != ir.NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        if fd.ops[op].code == ir.opc.INT_ADD || fd.ops[op].code == ir.opc.NEW { p.soil_op(fd, op) }
+    }
+}
+
+/// A round that starts from the one before. `vars` and `ops` have at least everything that changed since.
+fn short_round(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32, vars: Vec<u32>, ops: Vec<u32>) fails { ir.Lowlevel } {
+    w.short_rounds += 1
+    let before = if w.check && w.choices { fd.sorted_unions() } else { [] }
+    let n = fd.num_vars().to_u64()
+    w.past.catch_up(fd, w.order)
+    for i in w.past.count.to_u32()..fd.num_vars() { if i < w.past.cells.len().to_u32() { w.clear_cell(i) } else { w.add_cell() } }
+    w.past.count = n
+    w.past.recalled.clear()
+    w.past.doubts.clear()
+    w.ranks = [0; 64]
+    w.orders = [0; 64]
+    w.past.base = w.past.now + 1
+    w.past.now += 2
+    w.past.dirty.clear()
+    w.past.fresh.clear()
+    w.past.rekeyed = false
+    for vn in vars { w.past.soil(vn); w.past.soil_beyond(fd, vn) }
+    for op in ops { w.past.soil_op(fd, op); w.past.soil_beyond(fd, fd.ops[op].out) }
+    for vn in w.hinted { w.past.soil(vn) }
+    for i in 0..w.past.own.len() { let vn = w.past.own[i]; w.past.soil(vn) }
+    w.past.find_unsaid(mut fd)
+    w.renew_locals(mut fd, env)?
+    w.renew_keys(mut fd)
+    w.renew_ends(fd)
+    if w.check { w.check_news(fd)? }
+    // An op that changed has all its varnodes on the list, so their neighbours only matter where the type itself is another.
+    for i in 0..w.past.dirty.len() {
+        let vn = w.past.dirty[i]
+        let marks = w.past.cells[vn].marks
+        w.past.cells[vn].marks = marks & ~RETYPED
+        if w.choices { w.past.want_all(vn, 0, std.u64.MAX) } else { w.past.doubt_all(vn, 0, std.u64.MAX) }
+        w.past.want_ends(fd, vn, 0)
+        if marks & RETYPED != 0 && (w.choices || w.past.cells[vn].local != ir.NONE) { w.upset(fd, vn, 0, true) }
+    }
+    w.mode = .Redo
+    loop {
+        let root = w.past.next_due()
+        if root == ir.NONE { break }
+        let same = w.is_same(mut fd, env, root)?
+        if root & END == 0 { w.past.cells[root].marks &= ~SURE; w.past.cells[root].doubts = ir.NONE }
+        if same { w.same_turns += 1; continue }
+        w.redone_turns += 1
+        if !w.open { redo(mut fd, env, mut w, root)? }
+        // A choice between fields may show anywhere. What has been made so far is what a full round makes first.
+        if w.open { return full_round(mut fd, env, mut w, mut rounds)? }
+    }
+    for i in 0..w.past.dirty.len() { let vn = w.past.dirty[i]; w.past.cells[vn].marks &= ~DIRTY; w.settle_later(vn) }
+    for i in 0..w.past.recalled.len() { let vn = w.past.recalled[i]; w.hot[vn].ty = w.past.final_type(vn) }
+    w.past.remember(mut fd)
+    let mine = if w.check && w.choices { fd.swap_unions(before) } else { [] }
+    let should = if w.check { w.compare(mut fd, env)? } else { false }
+    if w.check && w.choices { same_choices(mine, fd.sorted_unions())? }
+    let changed = false
+    // One that is gone, or that nothing reads or writes any more, may still have events. The original does not look at it, and it must
+    // not count as a change: after seven rounds with changes no more are made.
+    for vn in w.past.recalled { let ty = w.hot[vn].ty; if ty != ir.NONE && ty != fd.var_more[vn].ty && fd.vars[vn].is_live() && counts(fd, vn) && fd.update_type(vn, ty) { changed = true } }
+    if w.check && changed != should { fail ir.Lowlevel { why: "infer: a short round ${if changed { "changes" } else { "does not change" }} types, a full one ${if should { "does" } else { "does not" }}" } }
+    if changed { rounds += 1 }
+}
+
+/// Work out again what the ops around the varnodes on the list say about them.
+priv fn Work.renew_locals(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let exact = std.mem.take(mut w.past.exact)
+    exact.clear()
+    let i: u64 = 0
+    while i < w.past.dirty.len() {
+        let vn = w.past.dirty[i]
+        i += 1
+        let gate = w.hot[vn].gate & (LOCKED | STOPS | BASE)
+        let was = w.past.cells[vn].local
+        let writer = w.past.cells[vn].writer
+        w.hot[vn].ty = ir.NONE
+        w.past.cells[vn].local = ir.NONE
+        w.hot[vn].gate = NOTE
+        w.hot[vn].asks = 0
+        let live = fd.vars[vn].is_live()
+        w.hot[vn].ways = ir.NONE
+        if live && counts(fd, vn) { w.hot[vn].asks = asks_of(fd, vn) }
+        // `renew_keys` looks at that.
+        let done = !live || w.start_one(fd, vn)
+        w.past.cells[vn].writer = writer
+        if was == ir.NONE && live && w.past.cells[vn].newest != ir.NONE { w.past.drop_old(vn) }
+        if done { w.past.start(vn, was) } else { w.past.cells[vn].local = was; exact.push(vn) }
+        if w.hot[vn].gate & (LOCKED | STOPS | BASE) != gate { w.past.cells[vn].marks |= RETYPED }
+        if live {
+            w.past.list_own(fd, vn)
+            let d = fd.vars[vn].def
+            if d != ir.NONE && is_looked_through(fd.ops[d].code) { w.past.cells[vn].marks |= FACTOR } else { w.past.cells[vn].marks &= ~FACTOR }
+        }
+    }
+    if exact.len() > 0 {
+        // Types are made in the order of location.
+        w.renew_keys(mut fd)
+        exact.sort_by { a, b => w.past.key[a].cmp(w.past.key[b]) }
+        for vn in exact { let gate = w.hot[vn].gate; let was = w.past.cells[vn].local; w.start_exactly(mut fd, env, vn)?; if w.hot[vn].gate & STOPS != gate & STOPS { w.past.cells[vn].marks |= RETYPED }; w.past.start(vn, was) }
+    }
+    w.past.exact = move exact
+}
+
+/// A varnode started with `was` in the last round.
+@inline
+priv fn Past.start(mut p: Past, vn: u32, was: u32) {
+    // What was not there before has only neighbours that are on the list themselves.
+    if was != ir.NONE && p.cells[vn].local != was { p.cells[vn].marks |= RETYPED }
+}
+/// Give new varnodes, and those that are written by another op now, their place among the turns. Those that are gone lose it.
+priv fn Work.renew_keys(mut w: Work, mut fd: ir.Fd) {
+    if w.past.rekeyed { return }
+    w.past.rekeyed = true
+    for i in 0..w.past.dirty.len() {
+        let vn = w.past.dirty[i]
+        let live = fd.vars[vn].is_live()
+        let by = if live { writer_of(fd, vn) } else { ir.NONE }
+        if live && w.past.key[vn] != 0 && w.past.cells[vn].writer == by { continue }
+        w.past.cells[vn].writer = by
+        // The turn it had counts no longer.
+        let at = w.past.cells[vn].turn
+        w.past.cells[vn].turn = ir.NONE
+        while at != ir.NONE {
+            let e = w.past.events[at]
+            w.past.drop(at)
+            w.past.soil_type(e.vn)
+            at = e.mate
+        }
+        w.past.key[vn] = 0
+        w.past.cells[vn].kids = 0
+        if live { w.past.fresh.push(vn) }
+    }
+    // New varnodes often come in rows. Spread each row evenly between its neighbours.
+    let row = std.mem.take(mut w.there)
+    let full = false
+    for i in 0..w.past.fresh.len() {
+        if w.past.key[w.past.fresh[i]] != 0 { continue }
+        let low = w.past.fresh[i]
+        row.clear()
+        row.push(low)
+        loop { low = fd.prev_loc(low); if low == ir.NONE || w.past.key[low] != 0 { break }; row.push(low) }
+        row.reverse()
+        let high = w.past.fresh[i]
+        loop { high = fd.next_loc(high); if high == ir.NONE || w.past.key[high] != 0 { break }; row.push(high) }
+        let a = if low == ir.NONE { (fd.vars[row[0]].space.to_u64() + 1) << 56 } else { w.past.key[low] }
+        let n = row.len() + 1
+        let b = if high == ir.NONE { a + n * GAP } else { w.past.key[high] }
+        let step = (b - a) / n
+        if step == 0 { full = true; break }
+        for k in 0..row.len() { w.past.key[row[k]] = a + (k + 1) * step }
+    }
+    w.there = move row
+    if full { fd.loc_order(mut w.order); w.past.number(fd, w.order) }
+}
+
+// ---- Changes that no list has
+
+/// The types and locks of a prototype, as one number.
+priv fn prototype_sum(p: proto.Func) -> u64 {
+    let h = sum(p.out.ty.to_u64(), (p.out.flags & types.P_TYPE_LOCK).to_u64())
+    for x in p.ins { h = sum(h, (x.ty.to_u64() << 8) | (x.flags & (types.P_TYPE_LOCK | types.P_THIS)).to_u64() | (if x.live { 0x80 } else { 0u64 })) }
+    h
+}
+@inline
+priv fn sum(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) }
+/// The type of the symbol a varnode is part of, if that is locked.
+@inline
+priv fn symbol_type(fd: ir.Fd, vn: u32) -> u32 {
+    let e = fd.symbol(vn)
+    if e == ir.NONE { return e }
+    let s = fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol)
+    if s.is_type_locked() { s.ty } else { ir.NONE }
+}
+/// What a pointer into the local stack finds: for `op`, which adds a constant to the stack pointer, a type and an offset.
+priv fn place_of(mut fd: ir.Fd, ty: u32, op: u32) -> (u32, u32, i64) {
+    let o = fd.ops[op]
+    if (o.code != ir.opc.INT_ADD && o.code != ir.opc.PTRSUB && o.code != ir.opc.PTRADD) || !fd.vars[fd.input(op, 1)].is_constant() { return (op, 0, 0) }
+    let off = fd.vars[fd.input(op, 1)].off(fd)
+    if o.code == ir.opc.PTRADD { off = off.wrapping_mul(fd.vars[fd.input(op, 2)].off(fd)) }
+    let at = off.wrapping_mul(fd.types.at(ty).word.to_u64()).to_i64()
+    let s = expr.spacebase_sub(mut fd, fd.types.at(ty).elem, at)
+    // With `ir.Better.stack_pointers` it also counts whether somebody stated the type of a variable that has a pointer to a pointer. A lock
+    // changes without a report, so it is part of what is compared.
+    let v = if s.ty == ir.NONE { ir.NONE } else { fd.types.at(s.ty).elem }
+    let deep = v != ir.NONE && fd.types.at(s.ty).meta == types.TYPE_PTR && fd.types.at(v).meta == types.TYPE_PTR
+    (op, s.ty, s.off.wrapping_mul(2) + (if deep && expr.is_stated(fd, fd.types.at(ty).elem, at) { 1i64 } else { 0 }))
+}
+/// The stack pointer that the function starts with, if it points into the local scope.
+fn stack_pointer(fd: ir.Fd) -> u32 {
+    if fd.syms.local.space == ir.NONE { return ir.NONE }
+    let vn = fd.find_spacebase_input(fd.syms.local.space)
+    if vn == ir.NONE { return vn }
+    let t = fd.types.at(fd.ty(vn))
+    if t.meta == types.TYPE_PTR && fd.types.at(t.elem).meta == types.TYPE_SPACEBASE { vn } else { ir.NONE }
+}
+/// Keep what `find_unsaid` compares with.
+fn Past.remember(mut p: Past, mut fd: ir.Fd) {
+    p.calls.clear()
+    for c in fd.calls { p.calls.push((c.op, prototype_sum(c.proto))) }
+    p.output = fd.proto.out.ty
+    p.end_sum = ends_of(fd)
+    p.places.clear()
+    let vn = stack_pointer(fd)
+    if vn == ir.NONE { return }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let x = place_of(mut fd, fd.ty(vn), fd.reader(it)); p.places.push(x); it = fd.next_descend(it) }
+}
+/// Keep the locked type of the symbol that a varnode is part of, to see whether it changes. The type, or `NONE`.
+fn Past.list_symbol(mut p: Past, fd: ir.Fd, vn: u32) -> u32 {
+    let ty = symbol_type(fd, vn)
+    if p.cells[vn].marks & LISTED == 0 { p.cells[vn].marks |= LISTED; p.symbols.push((vn, ty)) }
+    ty
+}
+fn Past.list_own(mut p: Past, fd: ir.Fd, vn: u32) {
+    let d = fd.vars[vn].def
+    if d == ir.NONE || fd.ops[d].code != ir.opc.CALLOTHER || p.cells[vn].marks & OWN != 0 || fd.vars[fd.input(d, 0)].off(fd) != expr.STRING_DATA { return }
+    p.cells[vn].marks |= OWN
+    p.own.push(vn)
+}
+/// Put on the list what other passes changed without a report.
+priv fn Past.find_unsaid(mut p: Past, mut fd: ir.Fd) {
+    // What a global holds may be suggested, and nobody reports that a varnode is one now: telling would cost functions without suggestions.
+    if !fd.hints.is_empty() { for vn in 0..p.count.to_u32() { if fd.vars[vn].is_live() && fd.vars[vn].is_persist() != (p.cells[vn].marks & GLOBAL != 0) { p.soil(vn) } } }
+    for i in 0..std.num.max(p.calls.len(), fd.calls.len()) {
+        let old = if i < p.calls.len() { p.calls[i] } else { (ir.NONE, 0u64) }
+        let now = if i < fd.calls.len() { (fd.calls[i].op, prototype_sum(fd.calls[i].proto)) } else { (ir.NONE, 0u64) }
+        if old == now { continue }
+        if old.0 != ir.NONE { p.soil_op(fd, old.0) }
+        if now.0 != ir.NONE { p.soil_op(fd, now.0) }
+    }
+    if p.output != fd.proto.out.ty {
+        let op = fd.begin_op_code(ir.opc.RETURN)
+        while op != ir.NONE { p.soil_op(fd, op); op = fd.next_op_code(op) }
+    }
+    for i in 0..p.symbols.len() {
+        let x = p.symbols[i]
+        if !fd.vars[x.0].is_live() { continue }
+        let now = symbol_type(fd, x.0)
+        if now != x.1 { p.symbols[i].1 = now; p.soil(x.0) }
+    }
+    for i in 0..p.asked.len() {
+        let vn = p.asked[i]
+        if fd.vars[vn].is_live() && (fd.nzm(vn) > 1) != (p.cells[vn].marks & WIDE != 0) { p.cells[vn].marks ^= WIDE; p.soil_type(vn) }
+    }
+    let vn = stack_pointer(fd)
+    let i: u64 = 0
+    let it = if vn == ir.NONE { vn } else { fd.begin_descend(vn) }
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        let x = place_of(mut fd, fd.ty(vn), op)
+        if i >= p.places.len() || p.places[i] != x { p.soil_op(fd, op); if i < p.places.len() { p.soil_op(fd, p.places[i].0) } }
+        it = fd.next_descend(it)
+        i += 1
+    }
+}
+
+/// Everything here hangs on the news of `ir.on.TYPES`. So, for every varnode that is not on the list: are the ops around it still the ones
+/// that its list of ways was made from? If somebody changed one without a report, that may not show in any type for a long time.
+priv fn Work.check_news(mut w: Work, fd: ir.Fd) fails { ir.Lowlevel } {
+    for vn in 0..fd.num_vars() {
+        let old = w.hot[vn].ways
+        if old == ir.NONE || w.past.cells[vn].marks & DIRTY != 0 { continue }
+        let end = w.ways.len()
+        let now = w.ways_from(fd, vn)
+        w.hot[vn].ways = old
+        let k: u32 = 0
+        while w.ways[old + k] == w.ways[now + k] && w.ways[old + k] != DONE { k += 1 }
+        let a = w.ways[old + k]
+        let b = w.ways[now + k]
+        w.ways.truncate(end)
+        if a != b { fail ir.Lowlevel { why: "infer: the ops around varnode $vn changed and nobody told ir.on.TYPES: way $k was ${way_text(fd, a)}, is ${way_text(fd, b)}" } }
+        // The same op, but with other inputs?
+        let i = old
+        while w.ways[i] != DONE { if w.ways[i] >= AT_OP { let op = w.ways[i] & ~WHICH; if !fd.op_is_live(op) || !touches(fd, op, vn) { fail ir.Lowlevel { why: "infer: op $op no longer has varnode $vn, and nobody told ir.on.TYPES" } } }; i += 1 }
+    }
+}
+priv fn touches(fd: ir.Fd, op: u32, vn: u32) -> bool { if fd.ops[op].out == vn { return true }; for x in fd.inputs_of(op) { if x == vn { return true } }; false }
+priv fn way_text(fd: ir.Fd, e: u32) -> str {
+    if e >= DONE { return "none" }
+    if e < AT_OP { return "varnode ${e & ~WHICH}" }
+    let op = e & ~WHICH
+    "op $op ${if fd.op_is_live(op) { ir.opc.NAMES[fd.ops[op].code].clone() } else { "that is gone" }}"
+}
+
+/// Fail if a round done as the original does it would give another type anywhere, or make one.
+priv fn Work.compare(w: Work, mut fd: ir.Fd, env: ir.Env) -> bool fails { ir.Lowlevel } {
+    let had = fd.types.len()
+    let x = Work.default()
+    x.settle_plain(mut fd, env)?
+    if fd.types.len() != had { fail ir.Lowlevel { why: "infer: a full round makes ${fd.types.len() - had} more types" } }
+    let changes = false
+    for vn in 0..fd.num_vars() {
+        if fd.vars[vn].is_live() && counts(fd, vn) && !fd.vars[vn].is_type_lock() && x.hot[vn].ty != fd.ty(vn) { changes = true }
+        let mine = if counts(fd, vn) { w.hot[vn].ty } else { x.hot[vn].ty }
+        if fd.vars[vn].is_live() && mine != x.hot[vn].ty { fail ir.Lowlevel { why: "infer: varnode $vn has type $mine instead of ${x.hot[vn].ty}${w.explain(mut fd, env, vn)?}" } }
+    }
+    changes
+}
+/// With `check` and `choices`: the original's way first, and then the same again from the same choices.
+fn Work.settle_choices(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    let before = fd.sorted_unions()
+    let x = Work.default()
+    x.settle_plain(mut fd, env)?
+    let had = fd.types.len()
+    let right = fd.swap_unions(before)
+    w.settle_all(mut fd, env)?
+    if fd.types.len() != had { fail ir.Lowlevel { why: "infer: a round with choices makes ${fd.types.len() - had} more types" } }
+    same_choices(fd.sorted_unions(), right)?
+    for vn in 0..fd.num_vars() { if fd.vars[vn].is_live() && counts(fd, vn) && w.hot[vn].ty != x.hot[vn].ty { fail ir.Lowlevel { why: "infer: with choices varnode $vn has type ${w.hot[vn].ty} instead of ${x.hot[vn].ty}" } } }
+}
+priv fn same_choices(mine: Vec<ir.UnionChoice>, right: Vec<ir.UnionChoice>) fails { ir.Lowlevel } {
+    if mine.len() != right.len() { fail ir.Lowlevel { why: "infer: ${mine.len()} choices between fields instead of ${right.len()}" } }
+    for i in 0..right.len() {
+        let a = mine[i]
+        let b = right[i]
+        if a.type_id != b.type_id || a.time != b.time || a.encoding != b.encoding { fail ir.Lowlevel { why: "infer: a choice between fields at time ${a.time} instead of ${b.time}" } }
+        if a.resolved != b.resolved || a.field != b.field || a.lock != b.lock { fail ir.Lowlevel { why: "infer: at time ${b.time} field ${a.field} is chosen instead of ${b.field}" } }
+    }
+}
+/// For a failed check: the first turn in which this history differs from that of a full round, and what both say of it.
+priv fn Work.explain(w: Work, mut fd: ir.Fd, env: ir.Env, wrong: u32) -> str fails { ir.Lowlevel } {
+    let y = Work.default()
+    y.settle_all(mut fd, env)?
+    let at = std.u64.MAX
+    let who = ir.NONE
+    for vn in 0..fd.num_vars() {
+        if !counts(fd, vn) { continue }
+        if y.past.cells[vn].local != w.past.cells[vn].local { return "; it starts varnode $vn with ${w.past.cells[vn].local}, not ${y.past.cells[vn].local}, gate ${w.hot[vn].gate} ${y.hot[vn].gate}" }
+        let k = w.past.key[vn]
+        if k < at && w.past.turn_text(vn) != y.past.turn_text(vn) { at = k; who = vn }
+    }
+    if who == ir.NONE {
+        let r = "; the turns are the same, a full round gives it ${y.hot[wrong].ty}, ${w.past.final_type(wrong)} before the end, by${w.past.history_text(wrong)}, should be${y.past.history_text(wrong)}"
+        return r
+    }
+    let v = fd.vars[who]
+    let around = "def ${if v.def == ir.NONE { "-" } else { ir.opc.NAMES[fd.ops[v.def].code].clone() }} readers"
+    for op in fd.readers(who) { around.push(" ${ir.opc.NAMES[fd.ops[op].code]}") }
+    "; first in the turn of $who ($around): ${w.past.turn_text(who)} instead of ${y.past.turn_text(who)}; $wrong starts with ${w.past.cells[wrong].local}, then${w.past.history_text(wrong)}, should be${y.past.history_text(wrong)}"
+}
+/// Who changed a varnode, the last first.
+priv fn Past.history_text(p: Past, vn: u32) -> str {
+    let r = ""
+    let at = p.cells[vn].newest
+    while at != ir.NONE { r.push(" ${p.events[at].root}:${p.events[at].value}"); if p.keyed { r.push("@${p.events[at].key >> 20}/${p.key_of(p.events[at].root) >> 20}") }; at = p.events[at].next }
+    r
+}
+/// What a turn changed, sorted.
+priv fn Past.turn_text(p: Past, root: u32) -> str {
+    let l: Vec<(u32, u32)> = []
+    let at = p.cells[root].turn
+    while at != ir.NONE { l.push((p.events[at].vn, p.events[at].value)); at = p.events[at].mate }
+    l.sort_by { a, b => a.0.cmp(b.0) }
+    let r = "["
+    for x in l { r.push(" ${x.0}:${x.1}") }
+    r.push(" ]")
+    r
+}

@@ -1,0 +1,187 @@
+namespace pdb
+
+// The container of a PDB: "MSF 7.00", a file of equal blocks that holds numbered streams. Ported from Ghidra's
+// pdb2/pdbreader/msf.
+//
+// A Bedrock PDB is over a gigabyte, so nothing here copies it. The caller maps the file and passes its bytes to every call;
+// what is kept is only where each stream lies. Blocks of a stream that follow each other in the file make one `Run`, and a
+// record that lies in one run is lent as it stands. Only one that crosses into another run is put together in `buf`.
+
+/// The file is damaged, or not one this reader understands.
+pub struct Bad { pub why: str }
+
+@cold
+fn bad<T>(why: str) -> T fails { Bad } { fail Bad { why: why.clone() } }
+
+/// `len` bytes of a stream from its offset `at`, stored at `file`.
+@derive(Copy)
+priv struct Run { at: u32, len: u32, file: u64 }
+
+@derive(Copy)
+pub struct Stream { pub size: u32 = 0, first: u32 = 0, count: u32 = 0 }
+
+/// "No stream".
+pub const NIL: u32 = 0xffff
+
+pub struct Msf {
+    pub block: u32
+    pub blocks: u32
+    pub streams: Vec<Stream>
+    runs: Vec<Run>
+}
+
+/// Where a reader of one stream is, so that going forward needs no search.
+@derive(Copy)
+pub struct Near { run: u32 = 0 }
+
+const MAGIC: [u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
+
+@inline
+pub fn u16_at(d: [u8], at: u64) -> u32 fails { Bad } {
+    if at + 2 > d.len() { return bad("a record is too short")? }
+    d[at].to_u32() | (d[at + 1].to_u32() << 8)
+}
+
+@inline
+pub fn u32_at(d: [u8], at: u64) -> u32 fails { Bad } {
+    if at + 4 > d.len() { return bad("a record is too short")? }
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+@inline
+pub fn u64_at(d: [u8], at: u64) -> u64 fails { Bad } { u32_at(d, at)?.to_u64() | (u32_at(d, at + 4)?.to_u64() << 32) }
+
+/// Blocks that hold `size` bytes.
+priv fn blocks_for(size: u32, block: u32) -> u64 { (size.to_u64() + block.to_u64() - 1) / block.to_u64() }
+
+/// Is this a PDB of the kind that is read here?
+pub fn is_pdb(d: [u8]) -> bool { d.len() >= 32 && d[0..32].eq(MAGIC) }
+
+pub fn Msf.open(d: [u8]) -> Msf fails { Bad } {
+    if !is_pdb(d) { return bad("not a PDB with an MSF 7.00 header")? }
+    let block = u32_at(d, 32)?
+    if block < 512 || block > 65536 || block & (block - 1) != 0 { return bad("the block size is not one of 512 to 65536")? }
+    let blocks = u32_at(d, 40)?
+    let size = u32_at(d, 44)?
+    let map = u32_at(d, 52)?
+    if blocks.to_u64() * block.to_u64() > d.len() { return bad("the file is shorter than its header says")? }
+    let m = Msf { block, blocks, streams: [], runs: [] }
+    // The directory is a stream too, whose blocks are listed at `map`.
+    m.add(d, size, d, map.to_u64() * block.to_u64())?
+    let dir = m.streams[0]
+    let buf = std.bytes.Bytes.new()
+    let near = Near {}
+    let count = u32_at(m.bytes(d, dir, 0, 4, mut near, mut buf)?, 0)?
+    if count.to_u64() * 4 + 4 > size { return bad("the stream directory is too short")? }
+    // It is read as a whole: a few hundred kilobytes at most. 
+    let copy = std.bytes.Bytes.new()
+    let list = m.bytes(d, dir, 0, size, mut near, mut copy)?
+    let at = 4 + 4 * count.to_u64()
+    let made = Msf { block, blocks, streams: Vec.with_capacity(count.to_u64()), runs: [] }
+    for i in 0..count.to_u64() {
+        let n = u32_at(list, 4 + 4 * i)?
+        if n == 0xffff_ffff { n = 0 }
+        made.add(d, n, list, at)?
+        at += 4 * blocks_for(n, block)
+    }
+    move made
+}
+
+/// Add a stream of `size` bytes whose block numbers are at `at` in `list`.
+priv fn Msf.add(mut m: Msf, d: [u8], size: u32, list: [u8], at: u64) fails { Bad } {
+    let first = m.runs.len().to_u32()
+    let n = blocks_for(size, m.block)
+    if at > list.len() || n * 4 > list.len() - at { return bad("a stream's list of blocks is cut off")? }
+    let block = m.block.to_u64()
+    let done: u64 = 0
+    let next: u64 = 0
+    for i in 0..n {
+        let b = u32_at(list, at + 4 * i)?
+        if b == 0 || b >= m.blocks { return bad("a stream has a block outside the file")? }
+        let file = b.to_u64() * block
+        let len = std.num.min(block, size.to_u64() - done)
+        if i > 0 && file == next {
+            let last = m.runs.len() - 1
+            m.runs[last].len += len.to_u32()
+        } else {
+            m.runs.push(Run { at: done.to_u32(), len: len.to_u32(), file })
+        }
+        next = file + block
+        done += len
+    }
+    m.streams.push(Stream { size, first, count: m.runs.len().to_u32() - first })
+}
+
+/// The run of `s` that holds offset `at`, which must be less than its size.
+priv fn Msf.run_of(m: Msf, s: Stream, at: u32, mut near: Near) -> Run {
+    let r = m.runs[s.first + near.run]
+    if at >= r.at && at - r.at < r.len { return r }
+    if near.run + 1 < s.count {
+        let r = m.runs[s.first + near.run + 1]
+        if at >= r.at && at - r.at < r.len { near.run += 1; return r }
+    }
+    let lo: u32 = 0
+    let hi = s.count
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if m.runs[s.first + mid].at <= at { lo = mid } else { hi = mid }
+    }
+    near.run = lo
+    m.runs[s.first + lo]
+}
+
+/// `len` bytes of a stream from `at`: where they stand in the file if that is in one piece, else copied to `buf`.
+/// `near` belongs to one stream. Start with an empty one.
+@inline
+pub fn Msf.bytes(m: Msf, d: [u8], s: Stream, at: u32, len: u32, mut near: Near, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    if len > s.size || at > s.size - len { return bad("a read goes past the end of a stream")? }
+    if len == 0 { return d[0..0] }
+    if near.run >= s.count { near.run = 0 }
+    let r = m.run_of(s, at, mut near)
+    let skip = at - r.at
+    if len <= r.len - skip { let from = r.file + skip.to_u64(); return d[from..from + len.to_u64()] }
+    m.gather(d, s, at, len, mut near, mut buf)
+}
+
+@inline(never)
+priv fn Msf.gather(m: Msf, d: [u8], s: Stream, at: u32, len: u32, mut near: Near, mut buf: std.bytes.Bytes) -> [u8] from { buf } {
+    buf.clear()
+    let pos = at
+    let end = at + len
+    while pos < end {
+        let r = m.run_of(s, pos, mut near)
+        let skip = pos - r.at
+        let n = std.num.min(r.len - skip, end - pos)
+        let from = r.file + skip.to_u64()
+        buf.push_bytes(d[from..from + n.to_u64()])
+        pos += n
+    }
+    buf.view_of()
+}
+
+/// How many bytes of `s` from `at` lie together, up to `len`. The bytes start at the second number in the file.
+@inline
+fn Msf.together(m: Msf, s: Stream, at: u32, mut near: Near) -> (u32, u64) {
+    if at >= s.size { return (0, 0) }
+    if near.run >= s.count { near.run = 0 }
+    let r = m.run_of(s, at, mut near)
+    (r.len - (at - r.at), r.file + (at - r.at).to_u64())
+}
+
+/// Stream `i`, or an empty one.
+@inline
+pub fn Msf.stream(m: Msf, i: u32) -> Stream { if i < m.streams.len() { m.streams[i] } else { Stream {} } }
+
+/// The text from `at` to the next zero byte.
+pub fn Msf.text(m: Msf, d: [u8], s: Stream, at: u32, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    let near = Near {}
+    let pos = at
+    while pos < s.size {
+        let (n, file) = m.together(s, pos, mut near)
+        let end = file + n.to_u64()
+        let z = std.bytes.find_byte(d, file, end, 0)
+        if z < end { return m.bytes(d, s, at, pos - at + (z - file).to_u32(), mut near, mut buf)? }
+        pos += n
+    }
+    bad("a name has no end")?
+}

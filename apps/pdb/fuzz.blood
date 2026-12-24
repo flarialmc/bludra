@@ -1,0 +1,142 @@
+namespace pdb_tool
+
+// `pdb fuzz GHIDRA EXE FILE.pdb SEED N [FROM]`: damages the PDB in memory N times, from case FROM on, and asks everything of it: every dump, all types in both orders,
+// all addresses, and what the decompiler is told. Answers and errors are both fine; a trap or a hang is not.
+
+struct Dice { state: u64 }
+fn Dice.next(mut r: Dice, below: u64) -> u64 { r.state ^= r.state << 13; r.state ^= r.state >> 7; r.state ^= r.state << 17; if below == 0 { 0 } else { (r.state >> 11) % below } }
+
+/// Change some bytes, and remember what they were.
+fn damage(mut b: Vec<u8>, mut r: Dice, mut old: Vec<(u64, u8)>) {
+    let n = b.len()
+    let block = std.num.max(std.bytes.load_u32_le(b.view_of(), 32).to_u64(), 512)
+    let directory = std.bytes.load_u32_le(b.view_of(), 52).to_u64() * block
+    let odd: [u32; 12] = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0xffff_fffe, 0xffff, 0x8000, 0x1000, 0x0fff, 0x1_0000, 0x7fff]
+    // Most cases leave the headers alone, which are checked first and end it all.
+    let body = r.next(4) > 0
+    for _ in 0..1 + r.next(12) {
+        // The header, the list of the directory's blocks, the directory, the start of some stream, or anywhere.
+        let at = match if body { 4 + r.next(8) } else { r.next(12) } { 0 => r.next(64), 1 => directory + r.next(16), 2 | 3 => { let k = std.bytes.load_u32_le(b.view_of(), std.num.min(directory, n - 4)).to_u64() * block; k + r.next(2048) }, 4 | 5 => r.next(n / block) * block + r.next(96), _ => r.next(n) }
+        if at + 8 > n { continue }
+        let put: Vec<u8> = []
+        match r.next(6) {
+            0 => put.push((r.next(256)).to_u8()),
+            1 => put.push(b[at] ^ [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8][r.next(8)]),
+            2 | 3 => { let v = odd[r.next(12)]; for k in 0u32..4 { put.push(((v >> (8 * k)) & 255).to_u8()) } }
+            4 => { let from = r.next(n - 8); for k in 0u64..8 { put.push(b[from + k]) } }
+            _ => { let v = std.bytes.load_u32_le(b.view_of(), at).wrapping_add(r.next(9).to_u32()).wrapping_sub(4); for k in 0u32..4 { put.push(((v >> (8 * k)) & 255).to_u8()) } }
+        }
+        for k in 0..put.len() { old.push((at + k, b[at + k])); b[at + k] = put[k] }
+    }
+}
+
+fn fuzz(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, ir.BadEnv, pe.Bad, symbols.Bad, types.Bad } {
+    let shelf = langs.Shelf.open("${args[1]}/Ghidra/Processors")
+    let i = shelf.fetch("x86:LE:64:default:windows")?
+    let exe = std.sys.Fs.read(args[2])?
+    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    let b = std.sys.Fs.read(args[3])?
+    let seed = parse(args[4]).to_u64()
+    let good: u32 = 0
+    let refused: u32 = 0
+    let errors: Set<str> = Set.new()
+    let start = if args.len() > 6 { parse_hex(args[6]) } else { 0 }
+    for k in start..start + parse(args[5]).to_u64() {
+        // Written first, so that a trap says which one it was.
+        std.sys.Stdio.eprintln("case $seed $k")
+        let r = Dice { state: (seed * 1_000_003 + k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+        for _ in 0..4 { let _ = r.next(2) }
+        let old: Vec<(u64, u8)> = []
+        damage(mut b, mut r, mut old)
+        let cut = if r.next(12) == 0 { r.next(b.len()) } else { b.len() }
+        let d = b.view_of()[0..cut]
+        let t = try pdb.Pdb.open(d)
+        match move t {
+            .Ok(p) => { good += 1; everything(p, d, exe, mut shelf.envs[i], image.base, mut errors) }
+            .Err(e) => { refused += 1; let _ = errors.insert(e.why.clone()) }
+        }
+        while old.len() > 0 { let x = old[old.len() - 1]; b[x.0] = x.1; old.truncate(old.len() - 1) }
+    }
+    std.sys.Stdio.write_out("$seed: $good opened, $refused refused, ${errors.len()} different errors\n")?
+    0
+}
+
+fn note<T>(mut errors: Set<str>, move r: Result<T, pdb.Bad>) { if r is .Err(e) { let _ = errors.insert(e.why.clone()) } }
+
+/// Ask all there is to ask.
+fn everything(move p: pdb.Pdb, d: [u8], exe: [u8], mut env: ir.Env, base: u64, mut errors: Set<str>) needs { std.sys.Host, std.tasks.Tasks } {
+    note(mut errors, try p.fits(exe))
+    std.sys.Stdio.eprintln("case, headers")
+    note(mut errors, try headers(p, d))
+    std.sys.Stdio.eprintln("case, types and ids")
+    for items in [false, true] {
+        let t = if items { p.items } else { p.types }
+        let full: Vec<u32> = if items { [] } else { (try full_types(p, d)).ok() ?? [] }
+        for s in pieces(t.first, std.num.min(t.end, t.first.saturating_add(200_000)), 64) { note(mut errors, try types(p, d, items, s.from, s.to, full)) }
+    }
+    std.sys.Stdio.eprintln("case, symbols")
+    for m in 0..std.num.min(p.modules.len(), 2000).to_u32() { note(mut errors, try module_symbols(p, d, m)) }
+    std.sys.Stdio.eprintln("case, globals")
+    for public in [false, true] {
+        let h = try p.hash(d, public)
+        match h { .Ok(h) => for s in pieces(0, std.num.min(h.count, 100_000), 64) { note(mut errors, try hashed(p, d, h, s.from, s.to)) }, .Err(e) => { let _ = errors.insert(e.why.clone()) } }
+    }
+    // On its own, without any index.
+    std.sys.Stdio.eprintln("case, single addresses")
+    let q = pdb.Reader.new()
+    for rva in [0x1000u32, 0x1010, 0x1380, 0x5000, 0x6000, 0xffff_ffff] { note(mut errors, try q.about(p, d, rva, [])); note(mut errors, try p.function_at(d, rva)) }
+    std.sys.Stdio.eprintln("case, index")
+    note(mut errors, try p.index(d))
+    std.sys.Stdio.eprintln("case, places")
+    note(mut errors, try p.index_places(d))
+    std.sys.Stdio.eprintln("case, tables")
+    note(mut errors, try p.read_tables(d, exe))
+    std.sys.Stdio.eprintln("case, members")
+    let members = std.bytes.Bytes.new()
+    note(mut errors, try p.members_file(d, 1, mut members))
+    let failed: u32 = 0
+    let a = pdb.Types.new(pdb.Options {})
+    std.sys.Stdio.eprintln("case, all types")
+    a.make_all(p, d, mut failed)
+    let _ = a.merged()
+    std.sys.Stdio.eprintln("case, types with bases")
+    let z = pdb.Types.new(pdb.Options { bases: true, varargs: true })
+    for i in p.types.first..std.num.min(p.types.end, p.types.first.saturating_add(200_000)) { note(mut errors, try { let k = z.of(p, d, i)?; z.complete(p, d, k)? }) }
+    let _ = try z.add_typedefs(p, d)
+    std.sys.Stdio.eprintln("case, addresses")
+    let functions: Vec<u64> = []
+    let rvas: Vec<u32> = (try p.addresses(d)).ok() ?? []
+    for rva in rvas {
+        let r = try q.about(p, d, rva, [])
+        match r { .Ok(x) => if x.is_function { functions.push(base + rva.to_u64()); note(mut errors, try p.body(d, x.symbol)) }, .Err(e) => { let _ = errors.insert(e.why.clone()) } }
+    }
+    std.sys.Stdio.eprintln("case, feed")
+    for better in [true, false] {
+        // Lines, and what lists of names ask.
+        let source = pdb.Source.new()
+        let finder = pdb.Finder.new(better)
+        let kinds = pdb.Types.new(pdb.Options { bases: better, varargs: better })
+        let _ = p.unread(d)
+        // Whatever the PDB says, the file made from it has to be whole.
+        let flat = std.bytes.Bytes.new()
+        let stamp = lines.Stamp { size: 1, a: 2, b: 3 }
+        let _ = p.lines_file(d, stamp, 4, mut flat)
+        let whole: Option<()> = try { lines.Lines.open(flat.view_of(), stamp)?.check()? }
+        assert whole is .Some(_)
+        for at in functions {
+            let rva = (at - base).to_u32()
+            try { let _ = source.written(p, d, rva, 200)?; let _ = source.at(p, d, rva.wrapping_add(5))?; let _ = finder.at(p, d, mut kinds, rva.wrapping_add(1))?; let _ = finder.own_number(p, d, rva)? } catch { pdb.Bad { why } => { let _ = errors.insert(why.clone()) } }
+        }
+        let l = pdb.Layer.new(p, env, base, pdb.LayerOptions { better })
+        let fac = types.Factory.over(env.types)
+        let places: Vec<u32> = []
+        for at in functions {
+            let rva = (at - base).to_u32()
+            try { l.read(p, d, env, rva, mut places)?; l.prepare(p, d, env, mut fac, rva, places)? } catch {
+                pdb.Bad { why } => { let _ = errors.insert(why.clone()) }
+                types.Bad { why } => { let _ = errors.insert(why.clone()) }
+                proto.Bad { why } => { let _ = errors.insert(why.clone()) }
+            }
+        }
+    }
+}

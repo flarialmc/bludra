@@ -1,0 +1,267 @@
+namespace heritage
+
+// Registers that a processor specification asks to be treated as two halves: PreferSplitManager. Ported from prefersplit.cc.
+//
+// The specification lists them as `splits`, each to be cut in the middle, in order of space, size from the biggest, and offset.
+
+/// `findRecord`: where storage like this is to be cut, or 0 if it is not in the list.
+priv fn cut_of(fd: ir.Fd, env: ir.Env, v: ir.Var) -> u32 {
+    for s in env.arch.splits { if s.space == v.space && s.size == v.size && s.offset == v.off(fd) { return s.size / 2 } }
+    0
+}
+@inline
+priv fn is_temporary(fd: ir.Fd, v: ir.Var) -> bool { fd.space_kind(v.space) == ir.sk.INTERNAL }
+
+/// `fillinInstance`: make the halves of a varnode that are wanted and not there yet, the lower one first.
+priv fn fill_in(mut fd: ir.Fd, mut h: Halves, big: bool, hi: bool, lo: bool) fails { ir.Lowlevel } {
+    let v = fd.vars[h.vn]
+    let low = if big { v.size - h.cut } else { h.cut }
+    let high = v.size - low
+    if v.is_constant() {
+        if lo && h.lo == ir.NONE { h.lo = fd.new_constant(low, v.off(fd) & num.mask(low)) }
+        if hi && h.hi == ir.NONE { h.hi = fd.new_constant(high, shifted(v.off(fd), low) & num.mask(high)) }
+        return
+    }
+    let first = v.at(fd)
+    let second = fd.addr_add(first, h.cut.to_i64())
+    if lo && h.lo == ir.NONE { h.lo = fd.new_varnode(low, if big { second } else { first })? }
+    if hi && h.hi == ir.NONE { h.hi = fd.new_varnode(high, if big { first } else { second })? }
+}
+/// C++ leaves a shift by 64 bits or more undefined; x86-64 uses the low 6 bits of the count.
+priv fn shifted(v: u64, bytes: u32) -> u64 { v >> ((8 * bytes) & 63).to_u64() }
+
+/// `createCopyOps`: two COPYs in the place of `op`.
+priv fn Work.copy_halves(mut w: Work, mut fd: ir.Fd, from: Halves, to: Halves, op: u32) fails { ir.Lowlevel } {
+    let hi = fd.new_op(1, fd.op_addr(op))
+    let lo = fd.new_op(1, fd.op_addr(op))
+    fd.op_set_opcode(hi, ir.opc.COPY)
+    fd.op_set_opcode(lo, ir.opc.COPY)
+    fd.op_insert_after(lo, op)
+    fd.op_insert_after(hi, op)
+    fd.op_unset_input(op, 0)
+    fd.op_set_output(hi, to.hi)?
+    fd.op_set_output(lo, to.lo)?
+    fd.op_set_input(hi, from.hi, 0)?
+    fd.op_set_input(lo, from.lo, 0)?
+    w.halves.push(hi)
+    w.halves.push(lo)
+}
+/// The bytes in the lower half.
+@inline
+priv fn low_size(fd: ir.Fd, h: Halves, big: bool) -> u32 { if big { fd.vars[h.vn].size - h.cut } else { h.cut } }
+
+/// `testPiece`, `testZext` and the case of LOAD: whether the op that writes `h.vn` makes it from halves.
+priv fn made_of_halves(fd: ir.Fd, h: Halves, op: u32) -> bool {
+    let big = fd.is_big_endian(fd.vars[h.vn].space)
+    match fd.ops[op].code {
+        ir.opc.PIECE => fd.vars[fd.input(op, if big { 0 } else { 1 })].size == h.cut,
+        ir.opc.LOAD => true,
+        ir.opc.INT_ZEXT => { let v = fd.vars[fd.input(op, 0)]; v.is_constant() || v.size == low_size(fd, h, big) }
+        _ => false,
+    }
+}
+/// `testSubpiece` and the case of STORE: whether an op can read the halves of `h.vn` instead.
+priv fn can_read_halves(fd: ir.Fd, h: Halves, op: u32) -> bool {
+    if fd.ops[op].code == ir.opc.STORE { return true }
+    if fd.ops[op].code != ir.opc.SUBPIECE { return false }
+    let size = fd.vars[h.vn].size
+    let out = fd.vars[fd.ops[op].out].size
+    let off = fd.vars[fd.input(op, 1)].off(fd).to_u32()
+    if off == 0 { size - h.cut == out } else { size.wrapping_sub(off) == h.cut && out == h.cut }
+}
+/// `splitPiece`, `splitLoad` and `splitZext`.
+priv fn Work.write_halves(mut w: Work, mut fd: ir.Fd, mut h: Halves, op: u32) fails { ir.Lowlevel } {
+    let big = fd.is_big_endian(fd.vars[h.vn].space)
+    match fd.ops[op].code {
+        ir.opc.PIECE => {
+            let low = fd.input(op, 1)
+            let high = fd.input(op, 0)
+            fill_in(mut fd, mut h, big, true, true)?
+            let hi = fd.new_op(1, fd.op_addr(op))
+            let lo = fd.new_op(1, fd.op_addr(op))
+            fd.op_set_opcode(hi, ir.opc.COPY)
+            fd.op_set_opcode(lo, ir.opc.COPY)
+            fd.op_set_output(hi, h.hi)?
+            fd.op_set_output(lo, h.lo)?
+            fd.op_insert_after(lo, op)
+            fd.op_insert_after(hi, op)
+            fd.op_unset_input(op, 0)
+            fd.op_unset_input(op, 1)
+            for x in [(hi, high), (lo, low)] {
+                let v = fd.vars[x.1]
+                let from = if v.is_constant() { fd.same_constant(v) } else { x.1 }
+                fd.op_set_input(x.0, from, 0)?
+            }
+        }
+        ir.opc.INT_ZEXT => {
+            let from = Halves { vn: fd.input(op, 0), cut: h.cut }
+            let low = low_size(fd, h, big)
+            let high = fd.vars[h.vn].size - low
+            let v = fd.vars[from.vn]
+            if v.is_constant() {
+                from.lo = fd.new_constant(low, v.off(fd) & num.mask(low))
+                from.hi = fd.new_constant(high, shifted(v.off(fd), low) & num.mask(high))
+            } else {
+                from.lo = from.vn
+                from.hi = fd.new_constant(high, 0)
+            }
+            fill_in(mut fd, mut h, big, true, true)?
+            w.copy_halves(mut fd, from, h, op)?
+        }
+        _ => { fill_in(mut fd, mut h, big, true, true)?; two_accesses(mut fd, h, op, ir.opc.LOAD)? }
+    }
+}
+/// The rest of `splitLoad` and `splitStore`: two ops through two pointers in the place of one.
+priv fn two_accesses(mut fd: ir.Fd, h: Halves, op: u32, code: u8) fails { ir.Lowlevel } {
+    let n: u64 = if code == ir.opc.LOAD { 2 } else { 3 }
+    let addr = fd.op_addr(op)
+    let hi = fd.new_op(n, addr)
+    let lo = fd.new_op(n, addr)
+    let add = fd.new_op(2, addr)
+    let ptr = fd.input(op, 1)
+    fd.op_set_opcode(hi, code)
+    fd.op_set_opcode(lo, code)
+    fd.op_set_opcode(add, ir.opc.INT_ADD)
+    fd.op_insert_after(lo, op)
+    fd.op_insert_after(hi, op)
+    fd.op_insert_after(add, op)
+    fd.op_unset_input(op, 1)
+    if n == 3 { fd.op_unset_input(op, 2) }
+    let p = fd.vars[ptr]
+    let second = fd.new_unique_out(p.size, add)?
+    fd.op_set_input(add, ptr, 0)?
+    let cut = fd.new_constant(p.size, h.cut.to_u64())
+    fd.op_set_input(add, cut, 1)?
+    if n == 2 {
+        fd.op_set_output(hi, h.hi)?
+        fd.op_set_output(lo, h.lo)?
+    } else {
+        fd.op_set_input(hi, h.hi, 2)?
+        fd.op_set_input(lo, h.lo, 2)?
+    }
+    let s = fd.vars[fd.input(op, 0)]
+    for x in [hi, lo] { let id = fd.same_constant(s); fd.op_set_input(x, id, 0)? }
+    // A varnode that is not linked can only have one reader.
+    if fd.vars[ptr].is_free() { ptr = fd.new_varnode(p.size, p.at(fd))? }
+    let big = fd.is_big_endian(s.off(fd).to_u32())
+    fd.op_set_input(hi, if big { ptr } else { second }, 1)?
+    fd.op_set_input(lo, if big { second } else { ptr }, 1)?
+}
+/// `splitSubpiece` and `splitStore`.
+priv fn read_halves(mut fd: ir.Fd, mut h: Halves, op: u32) fails { ir.Lowlevel } {
+    let big = fd.is_big_endian(fd.vars[h.vn].space)
+    if fd.ops[op].code == ir.opc.STORE {
+        fill_in(mut fd, mut h, big, true, true)?
+        return two_accesses(mut fd, h, op, ir.opc.STORE)?
+    }
+    let low = fd.vars[fd.input(op, 1)].off(fd).to_u32() == 0
+    fill_in(mut fd, mut h, big, !low, low)?
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_remove_input(op, 1)
+    fd.op_set_input(op, if low { h.lo } else { h.hi }, 0)?
+}
+
+/// `splitVarnode`: true if it was divided.
+priv fn Work.split_one(mut w: Work, mut fd: ir.Fd, env: ir.Env, vn: u32, cut: u32) -> bool fails { ir.Lowlevel } {
+    let h = Halves { vn, cut }
+    let v = fd.vars[vn]
+    let big = fd.is_big_endian(v.space)
+    if v.is_written() {
+        // Readers mean that it has been linked.
+        if !v.has_no_descend() { return false }
+        let op = v.def
+        if fd.ops[op].code == ir.opc.COPY {
+            // `testDefiningCopy`
+            let from = fd.vars[fd.input(op, 0)]
+            if !from.is_constant() && !is_temporary(fd, from) && (cut_of(fd, env, from) != cut || !from.is_free()) { return false }
+            let other = Halves { vn: fd.input(op, 0), cut }
+            fill_in(mut fd, mut h, big, true, true)?
+            fill_in(mut fd, mut other, big, true, true)?
+            w.copy_halves(mut fd, other, h, op)?
+        } else {
+            if !made_of_halves(fd, h, op) { return false }
+            w.write_halves(mut fd, mut h, op)?
+        }
+        fd.op_destroy(op)
+        return true
+    }
+    if !v.is_free() { return false }
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE { return false }
+    if fd.ops[op].code == ir.opc.COPY {
+        // `testReadingCopy`
+        let to = fd.vars[fd.ops[op].out]
+        if !is_temporary(fd, to) && cut_of(fd, env, to) != cut { return false }
+        let other = Halves { vn: fd.ops[op].out, cut }
+        fill_in(mut fd, mut h, big, true, true)?
+        fill_in(mut fd, mut other, big, true, true)?
+        w.copy_halves(mut fd, h, other, op)?
+    } else {
+        if !can_read_halves(fd, h, op) { return false }
+        read_halves(mut fd, mut h, op)?
+        if fd.ops[op].code != ir.opc.STORE { return true }
+    }
+    fd.op_destroy(op)
+    true
+}
+/// `split`, before the first pass.
+fn Work.split_preferred(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    for s in env.arch.splits {
+        let at = ir.Addr { space: s.space, offset: s.offset }
+        let it = fd.begin_loc_size(s.size, at)
+        // Once something was divided, the original starts again.
+        while it != ir.NONE && fd.vars[it].size == s.size && fd.vars[it].is_at(fd, at) {
+            let vn = it
+            it = fd.next_loc(it)
+            if w.split_one(mut fd, env, vn, s.size / 2)? { it = fd.begin_loc_size(s.size, at) }
+        }
+    }
+}
+/// `splitAdditional`, after it: temporaries that the COPYs made then lead to or from.
+fn Work.split_more(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    w.forces.clear()
+    for op in w.halves {
+        if fd.ops[op].is_dead() { continue }
+        let v = fd.vars[fd.input(op, 0)]
+        if v.is_written() && fd.ops[v.def].code == ir.opc.SUBPIECE && is_temporary(fd, fd.vars[fd.input(v.def, 0)]) { w.forces.push(v.def) }
+        let it = fd.begin_descend(fd.ops[op].out)
+        while it != ir.NONE {
+            let to = fd.reader(it)
+            it = fd.next_descend(it)
+            if fd.ops[to].code == ir.opc.PIECE && is_temporary(fd, fd.vars[fd.ops[to].out]) { w.forces.push(to) }
+        }
+    }
+    for i in 0..w.forces.len() {
+        let op = w.forces[i]
+        if fd.ops[op].is_dead() { continue }
+        let h = Halves {}
+        if fd.ops[op].code == ir.opc.PIECE {
+            h.vn = fd.ops[op].out
+            h.cut = fd.vars[fd.input(op, if fd.is_big_endian(fd.vars[h.vn].space) { 0 } else { 1 })].size
+        } else if fd.ops[op].code == ir.opc.SUBPIECE {
+            h.vn = fd.input(op, 0)
+            let off = fd.vars[fd.input(op, 1)].off(fd).to_u32()
+            let size = fd.vars[h.vn].size
+            let out = fd.vars[fd.ops[op].out].size
+            h.cut = if fd.is_big_endian(fd.vars[h.vn].space) { size.wrapping_sub(if off == 0 { out } else { off }) } else if off == 0 { out } else { off }
+        } else { continue }
+        w.split_temporary(mut fd, h)?
+    }
+}
+/// `testTemporary` and `splitTemporary`.
+priv fn Work.split_temporary(mut w: Work, mut fd: ir.Fd, move start: Halves) fails { ir.Lowlevel } {
+    let h = start
+    let op = fd.vars[h.vn].def
+    if op == ir.NONE { fail ir.Lowlevel { why: "a temporary that nothing writes" } }
+    if !made_of_halves(fd, h, op) { return }
+    let it = fd.begin_descend(h.vn)
+    while it != ir.NONE { if !can_read_halves(fd, h, fd.reader(it)) { return }; it = fd.next_descend(it) }
+    w.write_halves(mut fd, mut h, op)?
+    while fd.begin_descend(h.vn) != ir.NONE {
+        let to = fd.reader(fd.begin_descend(h.vn))
+        let store = fd.ops[to].code == ir.opc.STORE
+        read_halves(mut fd, mut h, to)?
+        if store { fd.op_destroy(to) }
+    }
+    fd.op_destroy(op)
+}

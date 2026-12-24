@@ -1,0 +1,254 @@
+namespace program
+
+// Which registers a function takes its arguments in: those that some path reads before anything writes them. Improvement 1 of
+// docs/QUALITY.md: a direct call has the arguments that the called function reads, whatever else the caller has left in registers.
+//
+// A path is followed from the start of the function to its first call, because a call destroys these registers. What has not been written
+// by then goes on to the called function, and is an argument if that one reads it. The answer is the least set for which this holds.
+// Two things stay open and are said so: calls to an address that is not known, and registers that are only stored in the caller's frame, as
+// functions with a variable number of arguments do.
+//
+// One word for each function. Bit i: it reads RCX, RDX, R8, R9 (i 0 to 3), XMM0 to XMM3 (4 to 7). Bit 8 + i: it may. Two bits from
+// 16 + 2i: how much of it is read, 1, 2, 4 or 8 bytes.
+
+pub const TAKES: u32 = 0xff
+pub const MAY_TAKE: u32 = 0xff00
+priv const NAMES: [str; 8] = ["RCX", "RDX", "R8", "R9", "XMM0", "XMM1", "XMM2", "XMM3"]
+/// Instructions of one function that are looked at. What is open after that may be read.
+priv const MOST: u32 = 2048
+
+/// The registers of `NAMES`: where each begins.
+struct Places { at: [u64; 8] = [0; 8], space: u32 = NONE, stack: u64 = 0 }
+fn Places.of(sla: sleigh.Sla) -> Places {
+    let p = Places {}
+    for i in 0..8u64 { if sla.register_named(NAMES[i]) is .Some(v) { p.at[i] = v.offset; p.space = v.space } }
+    if sla.register_named("RSP") is .Some(v) { p.stack = v.offset }
+    p
+}
+/// Which of the registers a varnode is in, or 8.
+@inline
+fn Places.of_var(p: Places, v: sleigh.Var) -> u64 {
+    if v.space != p.space { return 8 }
+    for i in 0..8u64 { if v.offset >= p.at[i] && v.offset - p.at[i] < (if i < 4 { 8 } else { 16 }) { return i } }
+    8
+}
+
+/// What one function does by itself: the word, and to whom it passes on which registers.
+struct Taken { word: u32 = 0, passes: Vec<(u32, u32)> = [] }
+struct Look { reader: Reader, stack: Vec<(u32, u32, Homes)> = [], seen: Map<u32, u32> }
+/// What a path knows of the stack. The caller leaves room for the four registers above the return address, `home`: there a function with `...` stores them,
+/// and that is not reading them; taking one back from there is.
+@derive(Copy)
+struct Homes {
+    /// How far RSP is below where it was at the start; `known` as long as only numbers were added.
+    down: u64 = 0, known: bool = true,
+    /// Another register that holds an address in the frame, `mov rax,rsp`, and how far below; or `NO_TWIN`.
+    twin: u64 = NO_TWIN, twin_down: u64 = 0,
+    /// Registers that stand in their homes, a bit for each.
+    homed: u32 = 0,
+}
+priv const NO_TWIN: u64 = std.u64.MAX
+priv const INT_ADD: u8 = 19
+priv const INT_SUB: u8 = 20
+/// An address in the frame as the distance to where RSP was at the start.
+@overflow(wrap)
+priv fn Homes.place(f: Homes, p: Places, v: sleigh.Var) -> Option<u64> {
+    if v.space != p.space || v.size != 8 { return .None }
+    if v.offset == p.stack { return if f.known { .Some(0 - f.down) } else { .None } }
+    if v.offset == f.twin { .Some(0 - f.twin_down) } else { .None }
+}
+
+priv fn size_code(size: u32) -> u32 { if size >= 8 { 3 } else { if size >= 4 { 2 } else { size - 1 } } }
+/// Of two words: reads of either, and the larger size of each.
+@inline
+priv fn join(a: u32, b: u32) -> u32 {
+    let r = (a | b) & 0xffff
+    for i in 0..8u32 { let x = (a >> (16 + 2 * i)) & 3; let y = (b >> (16 + 2 * i)) & 3; r = r | ((if x > y { x } else { y }) << (16 + 2 * i)) }
+    r
+}
+/// A word without what is not in `open`.
+@inline
+priv fn only(w: u32, open: u32) -> u32 {
+    let r = w & (open | (open << 8))
+    for i in 0..8u32 { if open & (1 << i) != 0 { r = r | (w & (3 << (16 + 2 * i))) } }
+    r
+}
+/// Whether an op gives the same whatever the register that it reads holds.
+@inline
+priv fn is_constant(code: u8, a: sleigh.Var, b: sleigh.Var) -> bool {
+    if a == b { return code >= 11 && code <= 16 || code == 20 || code == 23 || code == 26 }
+    // `or rdi,-1` and `and ecx,0`.
+    b.space == 0 && (code == 28 && b.offset == (if b.size >= 8 { std.u64.MAX } else { (1u64 << (8 * b.size)) - 1 }) || code == 27 && b.offset == 0)
+}
+
+/// `v + n` or `v - n` for an address `v` of the frame.
+@overflow(wrap)
+priv fn shifted(f: Homes, p: Places, a: sleigh.Var, b: sleigh.Var, less: bool) -> Option<u64> {
+    if b.space == 0 { let x = f.place(p, a)?; return .Some(if less { x - b.offset } else { x + b.offset }) }
+    if a.space == 0 && !less { let x = f.place(p, b)?; return .Some(x + a.offset) }
+    .None
+}
+/// Whether an instruction stores temporary `t`, which is register `r` of the four, in the home of that register.
+priv fn sleigh.Pcode.goes_home(c: view sleigh.Pcode, f: Homes, p: Places, t: u64, r: u32) -> bool {
+    let (spot, at) = (NO_TWIN, 0u64)
+    for o in c.ops {
+        let from = o.first.to_u64() + o.outs.to_u64()
+        if (o.code == INT_ADD || o.code == INT_SUB) && o.ins == 2 && o.outs != 0 { if shifted(f, p, c.vars[from], c.vars[from + 1], o.code == INT_SUB) is .Some(x) { spot = c.vars[o.first].offset; at = x } }
+        if o.code != STORE || c.vars[from + 2].offset != t || c.vars[from + 2].space == p.space { continue }
+        let a = c.vars[from + 1]
+        let x = if a.space == p.space { f.place(p, a) ?? 0 } else if a.offset == spot { at } else { 0 }
+        return x == 8 + 8 * r.to_u64()
+    }
+    false
+}
+
+priv fn Look.function(mut w: Look, sla: sleigh.Sla, db: Db, facts: [u8], p: Places, i: u64) -> Taken {
+    let f = db.function(i)
+    let t = Taken {}
+    w.stack.clear()
+    w.seen.clear()
+    w.stack.push((f.rva, TAKES, Homes {}))
+    let steps: u32 = 0
+    while w.stack.len() > 0 {
+        let (at, open, frame) = w.stack[w.stack.len() - 1]
+        w.stack.truncate(w.stack.len() - 1)
+        while open != 0 {
+            let had = w.seen.lookup(at) ?? 0
+            if had & open == open { break }
+            w.seen.insert(at, had | open)
+            steps += 1
+            let b = db.image.bytes(db.exe, at)
+            if b.len() < 2 || steps > MOST || db.at(at) != i.to_u32() { t.word = t.word | (open << 8); break }
+            if b[0] == 0xcc || b[0] == 0xcd && b[1] == 0x29 || b[0] == 0x0f && b[1] == 0x0b { break }
+            if !w.reader.step(sla, db.image, b, 0, at) || w.reader.len == 0 { t.word = t.word | (open << 8); break }
+            // Two temporaries: an address in the frame, and one of the four registers on its way there.
+            let (spot, spot_at) = (NO_TWIN, 0u64)
+            let (carried, whose) = (NO_TWIN, 0u32)
+            for o in w.reader.pcode().ops {
+                let from = o.first.to_u64() + o.outs.to_u64()
+                let ins = o.ins.to_u64()
+                let vars = w.reader.pcode().vars.view_of()
+                // `[rsp + n]`, wherever it is used.
+                let where_: Option<u64> = if (o.code == STORE || o.code == LOAD) && ins >= 2 { let a = vars[from + 1]; if a.space == p.space { frame.place(p, a) } else if a.offset == spot { .Some(spot_at) } else { .None } } else { .None }
+                let home = match where_ { .Some(x) => if x >= 8 && x < 40 && x & 7 == 0 { (x / 8 - 1).to_u32() } else { 8 }, .None => 8 }
+                if o.code == STORE && home < 8 && ins == 3 {
+                    let v = vars[from + 2]
+                    let r = if v.offset == carried && v.space != p.space { whose } else { p.of_var(v).to_u32() }
+                    if r == home && v.size == 8 && open & (1 << r) != 0 { frame.homed = frame.homed | (1 << r); t.word = t.word | (0x100 << r); continue }
+                    // Something else stands there now.
+                    frame.homed = frame.homed & ~(1 << home)
+                }
+                // Taken back.
+                if o.code == LOAD && home < 8 && frame.homed & (1 << home) != 0 { t.word = join(t.word, (1 << home) | (size_code(vars[o.first].size) << (16 + 2 * home))) }
+                if !(ins == 2 && is_constant(o.code, vars[from], vars[from + 1])) {
+                    for k in 0..ins {
+                        let v = vars[from + k]
+                        let r = p.of_var(v)
+                        if r == 8 || open & (1 << r.to_u32()) == 0 { continue }
+                        // The upper half of a vector register is no argument.
+                        if v.offset - p.at[r] >= 8 { continue }
+                        // Perhaps only on its way home: the store says so.
+                        if o.code == COPY && r < 4 && v.size == 8 && vars[o.first].space != p.space && carried == NO_TWIN { carried = vars[o.first].offset; whose = r.to_u32(); if w.reader.pcode().goes_home(frame, p, carried, whose) { continue } }
+                        t.word = join(t.word, (1 << r.to_u32()) | (size_code(v.size) << (16 + 2 * r.to_u32())))
+                    }
+                }
+                if o.outs == 0 { continue }
+                let to = vars[o.first]
+                // A number more or less than an address of the frame.
+                let sum: Option<u64> = if o.code == COPY { frame.place(p, vars[from]) } else if (o.code == INT_ADD || o.code == INT_SUB) && ins == 2 { shifted(frame, p, vars[from], vars[from + 1], o.code == INT_SUB) } else { .None }
+                if to.space != p.space { if sum is .Some(x) { spot = to.offset; spot_at = x } else if to.offset == spot { spot = NO_TWIN }; continue }
+                if to.offset == p.stack { if sum is .Some(x) { frame.down = 0u64.wrapping_sub(x) } else { frame.known = false }; continue }
+                if to.offset & ~7u64 == frame.twin { frame.twin = NO_TWIN }
+                if sum is .Some(x) { if to.size == 8 { frame.twin = to.offset; frame.twin_down = 0u64.wrapping_sub(x) } }
+                let r = p.of_var(to)
+                if r != 8 { open = open & ~(1 << r.to_u32()) }
+            }
+            // Nothing more to find out about what is read already.
+            open = open & ~(t.word & TAKES)
+            let gone = false
+            let jumped = false
+            for x in w.reader.found {
+                if x.kind != CALL && x.kind != JUMP { continue }
+                let g = if db.image.is_code(x.to) { db.at(x.to) } else { NONE }
+                if x.kind == JUMP && !w.reader.indirect_jump {
+                    jumped = true
+                    if g == i.to_u32() { w.stack.push((x.to, open, frame)); continue }
+                }
+                // The stack probe leaves them alone.
+                if g != NONE && facts[g] & PROBE != 0 && x.kind == CALL { continue }
+                if g != NONE && db.function(g.to_u64()).rva == x.to { if open != 0 { t.passes.push((g, open)) } } else { t.word = t.word | (open << 8) }
+                if x.kind == CALL { gone = true } else { jumped = true }
+            }
+            if (w.reader.indirect_call || w.reader.indirect_jump) && !gone && !jumped { t.word = t.word | (open << 8); gone = true }
+            if gone || w.reader.ends { break }
+            at += w.reader.len
+        }
+    }
+    move t
+}
+
+/// The word of every function of the index, in its order. `facts` is from `ends`. Functions that nobody calls directly have all bits of
+/// `MAY_TAKE`: nobody asks about them.
+pub fn takes(db: Db, sla: sleigh.Sla, facts: [u8]) -> Vec<u32> needs { std.tasks.Tasks } { let c = Crew.new(sla, db.image, db.exe); c.takes(db, sla, facts) }
+pub fn Crew.takes(mut c: Crew, db: Db, sla: sleigh.Sla, facts: [u8]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = db.functions()
+    let words: Vec<u32> = Vec.filled(n, MAY_TAKE)
+    let p = Places.of(sla)
+    if p.space == NONE { return move words }
+    let round: Vec<u32> = []
+    for i in 0..n {
+        let f = db.function(i)
+        if f.kind == UNWIND { continue }
+        let r = db.refs_to(f.rva, f.rva + 1)
+        for k in r.0..r.1 { if db.reference(k).1 <= JUMP { round.push(i.to_u32()); break } }
+    }
+    let runs: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while k < round.len() { let e = std.num.min(k + 2048, round.len()); runs.push((k, e)); k = e }
+    let turns = std.sync.Atomic.new(0u64)
+    let seats: Vec<Seat<Vec<Taken>>> = c.sit()
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, mut seat =>
+        let w = Look { reader: Reader.with(mut seat[0].hand, sla), seen: Map.new() }
+        loop {
+            let s = turns.fetch_add(1, .Relaxed)
+            if s >= runs.len() { break }
+            let out: Vec<Taken> = []
+            for k in runs[s].0..runs[s].1 { out.push(w.function(sla, db, facts, p, round[k].to_u64())) }
+            seat[0].out.push((s, move out))
+        }
+        let Look { reader, .. } = move w
+        reader.leave(mut seat[0].hand)
+    }
+    let found = c.rise(move seats, runs.len())
+    // Who passes registers on, by whom they pass them to: whoever learns something new tells them.
+    let edges: Vec<(u32, u32, u32)> = []
+    for r in 0..runs.len() {
+        for k in 0..found[r].len() {
+            let i = round[runs[r].0 + k]
+            words[i] = found[r][k].word
+            for e in found[r][k].passes { edges.push((e.0, i, e.1)) }
+        }
+    }
+    edges.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } } }
+    let todo: Vec<u32> = []
+    for e in edges { if todo.len() == 0 || todo[todo.len() - 1] != e.0 { todo.push(e.0) } }
+    while todo.len() > 0 {
+        let g = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let lo: u64 = 0
+        let hi = edges.len()
+        while lo < hi { let mid = (lo + hi) / 2; if edges[mid].0 < g { lo = mid + 1 } else { hi = mid } }
+        while lo < edges.len() && edges[lo].0 == g {
+            let e = edges[lo]
+            lo += 1
+            let now = join(words[e.1], only(words[g], e.2))
+            if now != words[e.1] { words[e.1] = now; todo.push(e.1) }
+        }
+    }
+    // An argument is in the general register or in the vector one. Where both seem to be read, the vector one can be a value
+    // that is not there, copied along by a function that returns an optional number. Vector code can have conventions of its own.
+    for w in mut words { let both = (w & 15) & ((w >> 4) & 15); w = (w & ~(both << 4)) | (both << 12) }
+    // What is read for sure is not open.
+    for w in mut words { w = w & ~((w & TAKES) << 8) }
+    move words
+}

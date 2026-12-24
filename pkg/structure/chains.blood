@@ -1,0 +1,285 @@
+namespace structure
+
+// Comparisons of one value with constants that belong into one switch: `ir.Better.chains`. Not Ghidra's.
+//
+//   if (x < 5) { if (x == 1) A else if (x == 3) B else D } else if (x == 5) C else if (x == 900) E else D     becomes     switch (x) { case 1: A ... default: D }
+//
+// Compilers make such trees of a switch whose cases are far apart. Ghidra shows the tree, with a goto for each further way to D.
+//
+// A region is a block with a condition, the root, and blocks behind it that do nothing but compare the same value and are only entered from the region. The way
+// through it depends on nothing but that value. So the place for every value can be worked out: between two neighbouring constants nothing changes. If all values
+// but a few lead to one place, that is the default, and the others are the cases. Nothing is guessed.
+
+/// `flow.NO_LABEL`.
+priv const NO_LABEL: u64 = 0xBAD1ABE1BAD1ABE1
+/// No more blocks in a region, and no more cases.
+priv const MOST_BLOCKS: u64 = 64
+priv const MOST_LABELS: u64 = 64
+/// A stretch of values that lead to one case is written out if it is no longer than this.
+priv const LONGEST: u64 = 8
+
+@derive(Default)
+struct ChainWork {
+    /// The root first.
+    blocks: Vec<u32> = []
+    /// Values where the answer of some comparison may change.
+    edges: Vec<u64> = []
+    /// Cases: value and target. Targets without repeats, the default last.
+    labels: Vec<(u64, u32)> = []
+    targets: Vec<u32> = []
+    seen: Vec<u32> = []
+    todo: Vec<u32> = []
+}
+
+priv fn signed(v: u64, size: u32) -> i64 { let sh = (8 - size.to_u64()) * 8; (v << sh).to_i64() >> sh.to_i64() }
+priv fn is_comparison(code: u8) -> bool { code == ir.opc.INT_EQUAL || code == ir.opc.INT_NOTEQUAL || code == ir.opc.INT_LESS || code == ir.opc.INT_LESSEQUAL || code == ir.opc.INT_SLESS || code == ir.opc.INT_SLESSEQUAL }
+priv fn is_connective(code: u8) -> bool { code == ir.opc.BOOL_AND || code == ir.opc.BOOL_OR || code == ir.opc.BOOL_NEGATE }
+/// The value that a condition compares with constants, without a constant that is added to it. `NO` if it is more than one, or something else.
+priv fn compared(fd: ir.Fd, vn: u32, depth: u32) -> u32 {
+    if !fd.vars[vn].is_written() || depth > 4 { return NO }
+    let op = fd.vars[vn].def
+    let code = fd.ops[op].code
+    if is_connective(code) {
+        let a = compared(fd, fd.input(op, 0), depth + 1)
+        if code == ir.opc.BOOL_NEGATE || a == NO { return a }
+        return if compared(fd, fd.input(op, 1), depth + 1) == a { a } else { NO }
+    }
+    if !is_comparison(code) { return NO }
+    let a = fd.input(op, 0)
+    let b = fd.input(op, 1)
+    if fd.vars[a].is_constant() { std.mem.swap(mut a, mut b) }
+    if fd.vars[a].is_constant() || !fd.vars[b].is_constant() || fd.vars[a].size > 8 { return NO }
+    without_sum(fd, a)
+}
+priv fn without_sum(fd: ir.Fd, vn: u32) -> u32 {
+    if fd.vars[vn].is_written() { let op = fd.vars[vn].def; if fd.ops[op].code == ir.opc.INT_ADD && fd.vars[fd.input(op, 1)].is_constant() && !fd.vars[fd.input(op, 0)].is_free() { return fd.input(op, 0) } }
+    vn
+}
+/// What a condition gives if `of` has the value `v`. Only for what `compared` accepts.
+@overflow(wrap)
+priv fn answer(fd: ir.Fd, vn: u32, of: u32, v: u64) -> u64 {
+    let x = fd.vars[vn]
+    if vn == of { return v }
+    if x.is_constant() { return x.off(fd) }
+    let op = x.def
+    let a = answer(fd, fd.input(op, 0), of, v)
+    let code = fd.ops[op].code
+    if code == ir.opc.BOOL_NEGATE { return a ^ 1 }
+    let b = answer(fd, fd.input(op, 1), of, v)
+    let size = fd.vars[fd.input(op, 0)].size
+    let yes = match code {
+        ir.opc.BOOL_AND => a != 0 && b != 0,
+        ir.opc.BOOL_OR => a != 0 || b != 0,
+        ir.opc.INT_EQUAL => a == b,
+        ir.opc.INT_NOTEQUAL => a != b,
+        ir.opc.INT_LESS => a < b,
+        ir.opc.INT_LESSEQUAL => a <= b,
+        ir.opc.INT_SLESS => signed(a, size) < signed(b, size),
+        ir.opc.INT_SLESSEQUAL => signed(a, size) <= signed(b, size),
+        _ => return (a + b) & num.mask(x.size),
+    }
+    if yes { 1 } else { 0 }
+}
+/// Note where the answer of a condition may change: at the constant and behind it, and where numbers begin again.
+@overflow(wrap)
+priv fn ChainWork.note_edges(mut c: ChainWork, fd: ir.Fd, vn: u32) {
+    let op = fd.vars[vn].def
+    if is_connective(fd.ops[op].code) { for i in 0..fd.num_input(op) { c.note_edges(fd, fd.input(op, i)) }; return }
+    let a = fd.input(op, 0)
+    let b = fd.input(op, 1)
+    if fd.vars[a].is_constant() { std.mem.swap(mut a, mut b) }
+    let mask = num.mask(fd.vars[a].size)
+    let add: u64 = 0
+    if without_sum(fd, a) != a { add = fd.vars[fd.input(fd.vars[a].def, 1)].off(fd) }
+    let k = fd.vars[b].off(fd)
+    let half = (mask >> 1) + 1
+    for x in [k, k + 1, 0u64, half] { c.edges.push((x - add) & mask) }
+}
+/// The condition at the end of a block, or `NO`.
+@inline
+priv fn condition_of(fd: ir.Fd, bl: u32) -> u32 {
+    if fd.blocks[bl].outs.len() != 2 { return NO }
+    let last = fd.last_op(bl)
+    if last == NO || fd.ops[last].code != ir.opc.CBRANCH || fd.blocks[bl].outs[0].block == fd.blocks[bl].outs[1].block { NO } else { fd.input(last, 1) }
+}
+/// Whether a block only compares `of`: all it computes is read by blocks of the same kind.
+priv fn only_compares(fd: ir.Fd, bl: u32, of: u32) -> bool {
+    let cond = condition_of(fd, bl)
+    if cond == NO || compared(fd, cond, 0) != of { return false }
+    let last = fd.last_op(bl)
+    let op = fd.begin_op(bl)
+    while op != last {
+        let o = fd.ops[op]
+        if !is_comparison(o.code) && !is_connective(o.code) && o.code != ir.opc.INT_ADD || o.out == of { return false }
+        let r = fd.begin_descend(o.out)
+        while r != NO { if fd.ops[fd.reader(r)].block != bl { return false }; r = fd.next_descend(r) }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Where the value `v` leads to.
+priv fn ChainWork.place(c: ChainWork, fd: ir.Fd, of: u32, v: u64) -> u32 {
+    let at = c.blocks[0]
+    loop {
+        let last = fd.last_op(at)
+        let yes = (answer(fd, fd.input(last, 1), of, v) != 0) != fd.ops[last].is_boolean_flip()
+        at = fd.blocks[at].outs[if yes { 1u64 } else { 0 }].block
+        if !c.blocks.contains(at) || at == c.blocks[0] { return at }
+    }
+    NO
+}
+/// Find the region behind `root` and its cases. False if it is no switch.
+priv fn ChainWork.find(mut c: ChainWork, fd: ir.Fd, root: u32) -> bool {
+    let cond = condition_of(fd, root)
+    if cond == NO { return false }
+    let of = compared(fd, cond, 0)
+    if of == NO || fd.vars[of].is_constant() || fd.vars[of].is_free() { return false }
+    c.blocks.clear()
+    c.blocks.push(root)
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        for e in fd.blocks[c.blocks[i]].outs { if c.blocks.len() < MOST_BLOCKS && fd.blocks[e.block].ins.len() == 1 && !c.blocks.contains(e.block) && only_compares(fd, e.block, of) { c.blocks.push(e.block) } }
+        i += 1
+    }
+    if c.blocks.len() < 3 { return false }
+    c.edges.clear()
+    for bl in c.blocks { c.note_edges(fd, fd.input(fd.last_op(bl), 1)) }
+    c.edges.sort()
+    c.edges.dedup()
+    // The default is where the most values go.
+    let mask = num.mask(fd.vars[of].size)
+    let n = c.edges.len()
+    let rest = NO
+    let most: u64 = 0
+    c.labels.clear()
+    c.targets.clear()
+    for i in 0..n {
+        let to = c.place(fd, of, c.edges[i])
+        if to == root { return false }
+        c.labels.push((c.edges[i], to))
+        let wide = (if i + 1 < n { c.edges[i + 1] - 1 } else { mask }) - c.edges[i]
+        if rest == NO || wide > most { most = wide; rest = to }
+    }
+    if most < 2 * LONGEST { return false }
+    // Everything else, value by value.
+    let stretches = c.labels.len()
+    for i in 0..stretches {
+        let (from, to) = c.labels[i]
+        if to == rest { continue }
+        let wide = (if i + 1 < n { c.edges[i + 1] - 1 } else { mask }) - from
+        if wide >= LONGEST || c.labels.len() - stretches + wide >= MOST_LABELS { return false }
+        for k in 0..wide + 1 { c.labels.push((from + k, to)) }
+        if !c.targets.contains(to) { c.targets.push(to) }
+    }
+    c.labels.reverse()
+    c.labels.truncate(c.labels.len() - stretches)
+    c.labels.reverse()
+    // Two cases are an `if` with an `else if`.
+    if c.targets.len() < 2 || c.labels.len() < 3 { return false }
+    c.targets.push(rest)
+    c.same_values(fd)
+}
+/// Whether each target gets the same values from every block of the region: then it does not matter from which one control comes.
+priv fn ChainWork.same_values(c: ChainWork, fd: ir.Fd) -> bool {
+    for to in c.targets {
+        let op = fd.begin_op(to)
+        while op != NO && fd.ops[op].code == ir.opc.MULTIEQUAL {
+            let vn = NO
+            for i in 0..fd.blocks[to].ins.len() {
+                if !c.blocks.contains(fd.blocks[to].ins[i].block) { continue }
+                let x = fd.input(op, i)
+                let same = vn == NO || x == vn || fd.vars[x].is_constant() && fd.vars[vn].is_constant() && fd.vars[x].is_same_place(fd, fd.vars[vn])
+                if !same { return false }
+                vn = x
+            }
+            op = fd.next_in_block(op)
+        }
+    }
+    true
+}
+
+/// The region becomes one block that switches.
+priv fn ChainWork.change(mut c: ChainWork, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let root = c.blocks[0]
+    let branch = fd.last_op(root)
+    let cond = fd.input(branch, 1)
+    let of = compared(fd, cond, 0)
+    let at = fd.op_addr(branch)
+    // Ways to the targets, after the two that are there.
+    for to in c.targets {
+        c.todo.clear()
+        let slot: u64 = 0
+        while !c.blocks.contains(fd.blocks[to].ins[slot].block) { slot += 1 }
+        let op = fd.begin_op(to)
+        while op != NO && fd.ops[op].code == ir.opc.MULTIEQUAL { c.todo.push(op); op = fd.next_in_block(op) }
+        fd.add_edge(root, to)
+        for op in c.todo {
+            let vn = fd.input(op, slot)
+            if fd.vars[vn].is_constant() { vn = fd.same_constant(fd.vars[vn]) }
+            fd.op_insert_input(op, vn, fd.num_input(op))?
+        }
+    }
+    fd.op_destroy(branch)
+    let jump = fd.new_op(1, at)
+    fd.op_set_opcode(jump, ir.opc.BRANCHIND)
+    fd.op_set_input(jump, of, 0)?
+    fd.op_insert_end(jump, root)
+    fd.remove_branch_quietly(root, 0)?
+    fd.remove_branch_quietly(root, 0)?
+    // The condition, if nobody else reads it.
+    c.todo.clear()
+    c.todo.push(cond)
+    while c.todo.try_pop() is .Some(vn) {
+        if vn == of || !fd.vars[vn].is_written() || !fd.no_descend(vn) { continue }
+        let op = fd.vars[vn].def
+        for i in 0..fd.num_input(op) { c.todo.push(fd.input(op, i)) }
+        fd.op_destroy(op)
+    }
+    let t = fd.spare_jump()
+    t.op = jump
+    t.addr = at
+    t.recover_count = 1
+    for l in c.labels {
+        let k = c.targets.index_of(l.1) ?? 0
+        t.block2addr.push((k.to_i32(), t.labels.len().to_i32()))
+        t.labels.push(l.0)
+        t.addresses.push(fd.get_start(l.1))
+    }
+    // The default has an entry without a label, as in the tables of `flow`.
+    t.block2addr.push((c.targets.len().to_i32() - 1, t.labels.len().to_i32()))
+    t.labels.push(NO_LABEL)
+    t.addresses.push(fd.get_start(c.targets[c.targets.len() - 1]))
+    t.block2addr.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    t.default_block = c.targets.len().to_i32() - 1
+    t.last_block = t.default_block
+    fd.jumps.push(move t)
+}
+
+/// Make switches of trees and chains of comparisons. The number of them.
+pub fn make_switches(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let _ = env.options.max_implied_ref
+    // Three conditions one behind the other.
+    if fd.blocks[fd.flow].parts.len() < 5 { return 0 }
+    let c = std.mem.take(mut w.chains)
+    let r = try c.make_all(mut fd)
+    w.chains = move c
+    r?
+}
+priv fn ChainWork.make_all(mut c: ChainWork, mut fd: ir.Fd) -> i32 fails { ir.Lowlevel } {
+    let done: i32 = 0
+    c.seen.clear()
+    for bl in fd.blocks[fd.flow].parts { if fd.blocks[bl].outs.len() == 2 { c.seen.push(bl) } }
+    for i in 0..c.seen.len() {
+        let bl = c.seen[i]
+        if bl == NO || !c.find(fd, bl) { continue }
+        c.change(mut fd)?
+        // The others are gone in a moment.
+        for x in c.blocks { if x != bl { let _ = c.forget(x) } }
+        done += 1
+        fd.structure_reset()?
+        let _ = fd.remove_unreachable_blocks(false, false)?
+    }
+    if done > 0 { fd.clear_dead_ops() }
+    done
+}
+priv fn ChainWork.forget(mut c: ChainWork, bl: u32) -> bool { for i in 0..c.seen.len() { if c.seen[i] == bl { c.seen[i] = NO; return true } }; false }

@@ -1,0 +1,655 @@
+namespace rules
+
+// The rules that make 96% of all applications. Ported from ruleaction.cc.
+
+/// The rules of this file that work, and what each needs.
+fn common_ports() -> Vec<Port> {
+    [
+        Port { id: 0, unread: true },  // earlyremoval
+        Port { id: 1, a: [CONST], b: [WRITTEN, INPUT, FREE] },  // termorder
+        Port { id: 3, either: [ir.opc.INT_ADD, ir.opc.INT_MULT] },  // collect_terms
+        Port { id: 10, same: true },  // trivialarith
+        Port { id: 15, b: [ZERO, ONE] },  // identityel
+        Port { id: 17 },  // andmask
+        Port { id: 38, either: [ir.opc.MULTIEQUAL] },  // multicollapse
+        Port { id: 39 },  // aliasupdate
+        Port { id: 41 },  // sub2add
+        Port { id: 47, a: [ZERO, ir.opc.INT_ADD], b: [ZERO, ir.opc.INT_ADD] },  // equal2zero
+        Port { id: 51, a: [ir.opc.INT_ADD, ir.opc.INT_MULT], b: [CONST] },  // addmultcollapse
+        Port { id: 52, consts: true },  // collapseconstants
+        Port { id: 54 },  // propagatecopy
+        Port { id: 73, a: [ir.opc.SUBPIECE, ir.opc.INT_RIGHT] },  // subzext
+        Port { id: 76, a: [ir.opc.SUBPIECE], b: [ir.opc.SUBPIECE] },  // humptydumpty
+        Port { id: 77, a: [ir.opc.PIECE] },  // dumptyhump
+        Port { id: 95 },  // condnegate
+        Port { id: 96, a: [WRITTEN] },  // boolnegate
+        Port { id: 102, a: [ZERO] },  // piece2zext
+        Port { id: 200, when: STARTED },  // pushptr
+        Port { id: 202, when: STARTED },  // ptrarith
+        Port { id: 203, b: [CONST, INPUT, ir.opc.INT_ADD, ir.opc.SEGMENTOP] },  // loadvarnode
+        Port { id: 204, b: [CONST, INPUT, ir.opc.INT_ADD, ir.opc.SEGMENTOP] },  // storevarnode
+    ]
+}
+@inline
+fn common_apply(mut fd: ir.Traced, env: ir.Env, mut w: Work, id: u32, op: u32) -> i32 fails { ir.Lowlevel } {
+    match id {
+        0 => rule_earlyremoval(mut fd, env, mut w, op)?,
+        1 => rule_termorder(mut fd, env, mut w, op)?,
+        3 => rule_collect_terms(mut fd, env, mut w, op)?,
+        10 => rule_trivialarith(mut fd, env, mut w, op)?,
+        15 => rule_identityel(mut fd, env, mut w, op)?,
+        17 => rule_andmask(mut fd, env, mut w, op)?,
+        38 => rule_multicollapse(mut fd, env, mut w, op)?,
+        39 => rule_aliasupdate(mut fd, env, mut w, op)?,
+        41 => rule_sub2add(mut fd, env, mut w, op)?,
+        47 => rule_equal2zero(mut fd, env, mut w, op)?,
+        51 => rule_addmultcollapse(mut fd, env, mut w, op)?,
+        52 => rule_collapseconstants(mut fd, env, mut w, op)?,
+        54 => rule_propagatecopy(mut fd, env, mut w, op)?,
+        73 => rule_subzext(mut fd, env, mut w, op)?,
+        76 => rule_humptydumpty(mut fd, env, mut w, op)?,
+        77 => rule_dumptyhump(mut fd, env, mut w, op)?,
+        95 => rule_condnegate(mut fd, env, mut w, op)?,
+        96 => rule_boolnegate(mut fd, env, mut w, op)?,
+        102 => rule_piece2zext(mut fd, env, mut w, op)?,
+        200 => rule_pushptr(mut fd, env, mut w, op)?,
+        202 => rule_ptrarith(mut fd, env, mut w, op)?,
+        203 => rule_loadvarnode(mut fd, env, mut w, op)?,
+        204 => rule_storevarnode(mut fd, env, mut w, op)?,
+        _ => 0,
+    }
+}
+
+/// Remove an op whose output nobody reads.
+@inline
+pub fn rule_earlyremoval(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let o = fd.o(op)
+    if o.is_call() || o.is_indirect_source() || o.out == ir.NONE || !fd.no_descend(o.out) || fd.v(o.out).is_auto_live() { return 0 }
+    let space = fd.v(o.out).space
+    if fd.now.spaces[space].flags & ir.sf.DOES_DEADCODE != 0 { fd.see_state(); if !fd.dead_removal_allowed_seen(space) { return 0 } }
+    fd.op_destroy_unread(op)
+    1
+}
+/// Constants come last in a commutative op.
+@inline
+pub fn rule_termorder(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(op, 0)).is_constant() || fd.v(fd.arg(op, 1)).is_constant() { return 0 }
+    fd.op_swap_input(op, 0, 1)
+    1
+}
+/// `getMultCoeff`: the varnode and factor of a term.
+priv fn mult_coeff(fd: ir.Traced, vn: u32) -> (u32, u64) {
+    let def = fd.v(vn).def
+    if def == ir.NONE || fd.o(def).code != ir.opc.INT_MULT { return (vn, 1) }
+    let c = fd.v(fd.arg(def, 1))
+    if c.is_constant() { (fd.arg(def, 0), c.off(fd.plain())) } else { (vn, 1) }
+}
+/// `V * c + V * d` to `V * (c + d)`, over the whole of a sum; and all its constants into one.
+pub fn rule_collect_terms(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let next = fd.lone_descend(fd.o(op).out)
+    if next != ir.NONE && fd.o(next).code == ir.opc.INT_ADD { return 0 }
+    // A sum of two terms that are not sums themselves has nothing to collect unless they are of one varnode or both constant.
+    let a = fd.arg(op, 0)
+    let b = fd.arg(op, 1)
+    if a != b {
+        let one = fd.v(a).is_constant()
+        let two = fd.v(b).is_constant()
+        if !one || !two {
+            // A constant is a term, and never the varnode of another one.
+            let x = if one { a } else { sole_term(fd, a) }
+            if x != ir.NONE { let y = if two { b } else { sole_term(fd, b) }; if y != ir.NONE && x != y { return 0 } }
+        }
+    }
+    let order = std.mem.take(mut w.order)
+    order.collect(fd, op)
+    let r: i32 = 0
+    if can_collect(fd, order) { order.sort(fd); r = collect(mut fd, order)? }
+    w.order = move order
+    r
+}
+/// Whether two terms have the same varnode, or two constants could be added. Sorting puts such terms side by side, so without
+/// any the answer is 0. Most sums are short; the others are not worth the search.
+priv fn can_collect(fd: ir.Traced, order: expr.TermOrder) -> bool {
+    let n = order.terms.len()
+    if n > 8 { return true }
+    let consts: u32 = 0
+    for i in 0..n {
+        let t = order.terms[i]
+        let v = fd.v(t.vn)
+        if v.is_constant() { if !v.equals(fd.plain(), 0) && t.mult == ir.NONE { consts += 1 }; continue }
+        let vn = mult_coeff(fd, t.vn).0
+        for j in 0..i { let o = order.terms[j].vn; if !fd.v(o).is_constant() && mult_coeff(fd, o).0 == vn { return true } }
+    }
+    consts > 1
+}
+/// The varnode of a term as `mult_coeff` gives it, if `TermOrder.collect` surely takes `vn` for one term; else `NONE`.
+priv fn sole_term(fd: ir.Traced, vn: u32) -> u32 {
+    let def = fd.v(vn).def
+    if def == ir.NONE { return vn }
+    let c = fd.o(def).code
+    // A sum with several readers is not taken apart.
+    if c == ir.opc.INT_ADD { return if fd.lone_descend(vn) == ir.NONE { vn } else { ir.NONE } }
+    if c != ir.opc.INT_MULT { return vn }
+    let base = fd.arg(def, 0)
+    if fd.def_code(base) == ir.opc.INT_ADD { return ir.NONE }
+    if fd.v(fd.arg(def, 1)).is_constant() { base } else { vn }
+}
+priv fn collect(mut fd: ir.Traced, order: expr.TermOrder) -> i32 fails { ir.Lowlevel } {
+    let n = order.terms.len()
+    let i: u64 = 0
+    if !fd.v(order.terms[0].vn).is_constant() {
+        i = 1
+        while i < n {
+            let s = order.terms[i - 1]
+            let t = order.terms[i]
+            if fd.v(t.vn).is_constant() { break }
+            let x = mult_coeff(fd, s.vn)
+            let y = mult_coeff(fd, t.vn)
+            if x.0 == y.0 {
+                if s.mult != ir.NONE { return if fd.distribute_int_mult_add(s.mult)? { 1 } else { 0 } }
+                if t.mult != ir.NONE { return if fd.distribute_int_mult_add(t.mult)? { 1 } else { 0 } }
+                let size = fd.v(x.0).size
+                let c = x.1.wrapping_add(y.1) & num.mask(size)
+                let factor = fd.new_constant(size, c)
+                let zero = fd.new_constant(size, 0)
+                fd.op_set_input(s.op, zero, s.slot.to_u64())?
+                if c == 0 { fd.op_set_input(t.op, factor, t.slot.to_u64())? } else {
+                    let mult = fd.new_op(2, fd.op_addr(t.op))
+                    let out = fd.new_unique_out(size, mult)?
+                    fd.op_set_opcode(mult, ir.opc.INT_MULT)
+                    fd.op_set_input(mult, x.0, 0)?
+                    fd.op_set_input(mult, factor, 1)?
+                    fd.op_insert_before(mult, t.op)
+                    fd.op_set_input(t.op, out, t.slot.to_u64())?
+                }
+                return 1
+            }
+            i += 1
+        }
+    }
+    let sum: u64 = 0
+    let count: u32 = 0
+    let last: u64 = 0
+    let j = n
+    while j > i {
+        j -= 1
+        if order.terms[j].mult != ir.NONE { continue }
+        let val = fd.v(order.terms[j].vn).off(fd.plain())
+        if val != 0 { count += 1; sum = sum.wrapping_add(val); last = j }
+    }
+    if count <= 1 { return 0 }
+    let size = fd.v(order.terms[last].vn).size
+    for k in last + 1..n {
+        let t = order.terms[k]
+        if t.mult == ir.NONE { fd.op_set_input(t.op, fd.new_constant(size, 0), t.slot.to_u64())? }
+    }
+    let t = order.terms[last]
+    fd.op_set_input(t.op, fd.new_constant(size, sum & num.mask(size)), t.slot.to_u64())?
+    1
+}
+/// A comparison or logical op of a value with itself.
+pub fn rule_trivialarith(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let o = fd.o(op)
+    if o.num_input() != 2 { return 0 }
+    let a = fd.arg(op, 0)
+    let b = fd.arg(op, 1)
+    if a != b {
+        if !fd.v(a).is_written() || !fd.v(b).is_written() || !fd.is_cse_match(fd.v(a).def, fd.v(b).def) { return 0 }
+    }
+    let c = o.code
+    let now = ir.NONE
+    if c == ir.opc.INT_NOTEQUAL || c == ir.opc.INT_SLESS || c == ir.opc.INT_LESS || c == ir.opc.BOOL_XOR || c == ir.opc.FLOAT_NOTEQUAL || c == ir.opc.FLOAT_LESS { now = fd.new_constant(1, 0) }
+    else { if c == ir.opc.INT_EQUAL || c == ir.opc.INT_SLESSEQUAL || c == ir.opc.INT_LESSEQUAL || c == ir.opc.FLOAT_EQUAL || c == ir.opc.FLOAT_LESSEQUAL { now = fd.new_constant(1, 1) }
+    else { if c == ir.opc.INT_XOR { now = fd.new_constant(fd.v(o.out).size, 0) }
+    else { if c != ir.opc.BOOL_AND && c != ir.opc.BOOL_OR && c != ir.opc.INT_AND && c != ir.opc.INT_OR { return 0 } } } }
+    fd.op_remove_input(op, 1)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    if now != ir.NONE { fd.op_set_input(op, now, 0)? }
+    1
+}
+/// `V + 0`, `V * 1` and the like to `V`, and `V * 0` to 0.
+pub fn rule_identityel(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let c = fd.v(fd.arg(op, 1))
+    if !c.is_constant() || c.below(fd.plain(), 2) > 1 { return 0 }
+    let mult = fd.o(op).code == ir.opc.INT_MULT
+    if c.equals(fd.plain(), 1) && !mult { return 0 }
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_remove_input(op, if mult && c.equals(fd.plain(), 0) { 0 } else { 1 })
+    1
+}
+/// An INT_AND that changes nothing, or whose result is 0 as far as anybody looks.
+pub fn rule_andmask(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let out = fd.o(op).out
+    let size = fd.v(out).size
+    if size > 8 { return 0 }
+    let how = ir.masks_and(fd, fd.arg(op, 0), fd.arg(op, 1), out)
+    let now = ir.NONE
+    if how == 0 { now = fd.new_constant(size, 0) }
+    else {
+        if how == 2 || !fd.v(fd.arg(op, 1)).is_constant() { return 0 }
+        now = fd.arg(op, 0)
+    }
+    if !fd.v(now).is_heritage_known() { return 0 }
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_remove_input(op, 1)
+    fd.op_set_input(op, now, 0)?
+    1
+}
+/// A MULTIEQUAL whose inputs all come from one value.
+pub fn rule_multicollapse(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let n = fd.o(op).num_input()
+    let base = ir.NONE
+    let by_function = false
+    let deeper = false
+    // The common failure: two inputs that are not MULTIEQUALs themselves and have nothing to do with each other.
+    for i in 0..n {
+        let vn = fd.arg(op, i)
+        if vn == base { continue }
+        let v = fd.v(vn)
+        if !v.is_heritage_known() { return 0 }
+        if v.is_written() && fd.o(v.def).code == ir.opc.MULTIEQUAL { deeper = true; continue }
+        if base == ir.NONE { base = vn; continue }
+        if looks_different(fd, base, v) || (v.is_written() && !expr.functional_equality(fd, base, vn)) { return 0 }
+        by_function = true
+    }
+    if base == ir.NONE { deeper = true }
+    let match_list = std.mem.take(mut w.a)
+    let skip = std.mem.take(mut w.b)
+    match_list.clear()
+    skip.clear()
+    skip.push(fd.o(op).out)
+    let same = !deeper || trace(mut fd, op, base, mut match_list, mut skip, mut by_function, mut base)
+    if same { collapse_multi(mut fd, mut w, skip, base, by_function)? }
+    w.a = move match_list
+    w.b = move skip
+    if same { 1 } else { 0 }
+}
+/// Two varnodes that are surely not functionally equal: not computed by the same kind of op, nor the same constant.
+@inline
+priv fn looks_different(fd: ir.Traced, vn: u32, b: ir.Var) -> bool {
+    let a = fd.v(vn)
+    if !a.is_written() || !b.is_written() { return !a.is_constant() || !b.is_constant() || !a.has_offset_of(fd.plain(), b) }
+    fd.o(a.def).code != fd.o(b.def).code
+}
+/// Go through the MULTIEQUALs that feed `op` until something does not match `base`. `skip` gets the outputs of those passed.
+priv fn trace(mut fd: ir.Traced, op: u32, start: u32, mut list: Vec<u32>, mut skip: Vec<u32>, mut by_function: bool, mut found: u32) -> bool {
+    for i in 0..fd.o(op).num_input() { list.push(fd.arg(op, i)) }
+    let base = start
+    // A MULTIEQUAL is never functionally equal to anything but itself, and neither is a varnode that no op writes.
+    let no_function = false
+    let same = true
+    fd.set_mark(skip[0])
+    let j: u64 = 0
+    by_function = false
+    while j < list.len() {
+        let vn = list[j]
+        j += 1
+        if base == vn { continue }
+        let v = fd.v(vn)
+        if v.is_mark() { continue }
+        if base == ir.NONE { base = vn; no_function = true; continue }
+        if v.is_written() && fd.o(v.def).code == ir.opc.MULTIEQUAL {
+            skip.push(vn)
+            fd.set_mark(vn)
+            for i in 0..fd.o(v.def).num_input() { list.push(fd.arg(v.def, i)) }
+            continue
+        }
+        if no_function || looks_different(fd, base, v) || (v.is_written() && !expr.functional_equality(fd, base, vn)) { same = false; break }
+        by_function = true
+    }
+    for vn in skip { fd.clear_mark(vn) }
+    found = base
+    same
+}
+/// Replace the MULTIEQUALs that write `skip` by `base`, or by copies of the op that computes it.
+priv fn collapse_multi(mut fd: ir.Traced, mut w: Work, skip: Vec<u32>, base: u32, by_function: bool) fails { ir.Lowlevel } {
+    for vn in skip {
+        let op = fd.v(vn).def
+        if !by_function {
+            fd.total_replace(vn, base)?
+            fd.op_destroy(op)
+            continue
+        }
+        let bl = fd.o(op).block
+        let earliest = fd.earliest_use(bl, fd.o(op).out)
+        let like = fd.v(base).def
+        let other = ir.NONE
+        for i in 0..fd.o(like).num_input() {
+            let x = fd.arg(like, i)
+            if !fd.v(x).is_constant() { other = expr.cse_find_in_block(fd, like, x, bl, earliest); break }
+        }
+        if other != ir.NONE {
+            fd.total_replace(vn, fd.o(other).out)?
+            fd.op_destroy(op)
+            continue
+        }
+        let move_it = fd.o(op).code == ir.opc.MULTIEQUAL
+        w.c.clear()
+        for i in 0..fd.o(like).num_input() { w.c.push(fd.arg(like, i)) }
+        fd.op_set_all_input(op, w.c)?
+        fd.op_set_opcode(op, fd.o(like).code)
+        if move_it {
+            fd.op_uninsert(op)
+            fd.op_insert_begin(op, bl)
+        }
+    }
+}
+/// `V - W` to `V + W * -1`.
+pub fn rule_sub2add(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 1)
+    let size = fd.v(vn).size
+    let mult = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(mult, ir.opc.INT_MULT)
+    let out = fd.new_unique_out(size, mult)?
+    fd.op_set_input(op, out, 1)?
+    fd.op_set_input(mult, vn, 0)?
+    fd.op_set_input(mult, fd.new_constant(size, num.mask(size)), 1)?
+    fd.op_set_opcode(op, ir.opc.INT_ADD)
+    fd.op_insert_before(mult, op)
+    1
+}
+/// Whether `sub2add` on `V - c` surely leads to `V + -c`: the product it makes is all constant, no rule looks at the sum in between or does anything
+/// with it, and the product is cleared away in the next pass. `op` is an INT_SUB that `sub2add` is about to change.
+fn ends_in_sum(fd: ir.Traced, op: u32) -> bool {
+    let a = fd.arg(op, 0)
+    let b = fd.arg(op, 1)
+    let v = fd.v(b)
+    if !v.is_constant() || v.size > 8 || fd.v(a).is_constant() || fd.symbol(b) != ir.NONE { return false }
+    if fd.is_high_on() || !fd.removes_temporaries() { return false }
+    // Ops of the same instruction behind it have their turn before the product. A push has a STORE there, a call that and a CALL. They must not
+    // look at the sum, and make nothing, which would get other numbers then.
+    let next_op = fd.next_of_instruction(op)
+    while next_op != ir.NONE {
+        let o = fd.o(next_op)
+        let quiet = o.is_dead() || match o.code {
+            ir.opc.STORE => !fd.op_has_alias_update(next_op) && fd.def_code(fd.arg(next_op, 2)) != ir.opc.SUBPIECE,
+            ir.opc.CALL => !fd.op_has_alias_update(next_op),
+            ir.opc.CALLIND => !fd.op_has_alias_update(next_op) && fd.def_code(fd.arg(next_op, 0)) != ir.opc.INT_AND,
+            ir.opc.INDIRECT | ir.opc.BRANCH | ir.opc.RETURN => true,
+            _ => false,
+        }
+        if !quiet { return false }
+        next_op = fd.next_of_instruction(next_op)
+    }
+    // What the rules for INT_ADD make of `V + c * -1`. `shiftpiece` looks for shifts, and `collect_terms` at longer sums.
+    let def = fd.v(a).def
+    if def == ir.NONE { return true }
+    let code = fd.o(def).code
+    if code == ir.opc.INT_LEFT || code == ir.opc.INT_MULT { return false }
+    if code != ir.opc.INT_ADD || fd.lone_descend(a) == ir.NONE { return true }
+    let reader = fd.lone_descend(fd.o(op).out)
+    if reader != ir.NONE && fd.o(reader).code == ir.opc.INT_ADD { return true }
+    fd.v(fd.arg(def, 1)).is_constant() && sole_term(fd, fd.arg(def, 0)) != ir.NONE
+}
+/// `V + W * -1 == 0` to `V == W`, and `V + c == 0` to `V == -c`, if the sum is only compared.
+pub fn rule_equal2zero(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let sum = fd.arg(op, 0)
+    if fd.v(sum).is_value(fd.plain(), 0) { sum = fd.arg(op, 1) } else { if !fd.v(fd.arg(op, 1)).is_value(fd.plain(), 0) { return 0 } }
+    // The original looks at the readers first; the order makes no difference.
+    let add = fd.v(sum).def
+    if add == ir.NONE || fd.o(add).code != ir.opc.INT_ADD { return 0 }
+    let it = fd.begin_descend(sum)
+    while it != ir.NONE {
+        if !fd.o(fd.reader(it)).is_bool_output() { return 0 }
+        it = fd.next_descend(it)
+    }
+    let a = fd.arg(add, 0)
+    let b = fd.arg(add, 1)
+    let pos = a
+    let neg = ir.NONE
+    let c = fd.v(b)
+    if c.is_constant() {
+        neg = fd.new_varnode(c.size, ir.Addr { space: c.space, offset: 0u64.wrapping_sub(c.off(fd.plain())) & num.mask(c.size) })?
+        copy_symbol_if_valid(mut fd, neg, b)
+    } else {
+        if fd.v(a).is_written() && fd.verify_mult_neg_one(fd.v(a).def) { pos = b; neg = fd.arg(fd.v(a).def, 0) }
+        else { if c.is_written() && fd.verify_mult_neg_one(c.def) { neg = fd.arg(c.def, 0) } else { return 0 } }
+    }
+    if !fd.v(pos).is_heritage_known() || !fd.v(neg).is_heritage_known() {
+        // The original has made a constant by now, and makes another one on every pass.
+        if c.is_constant() { fd.track_again() }
+        return 0
+    }
+    fd.op_set_input(op, pos, 0)?
+    fd.op_set_input(op, neg, 1)?
+    1
+}
+/// `(V + c) + d` to `V + (c + d)`, the same for products, and constants added to a stack pointer above another term.
+pub fn rule_addmultcollapse(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let code = fd.o(op).code
+    let c0 = fd.arg(op, 1)
+    if !fd.v(c0).is_constant() { return 0 }
+    let sub = fd.v(fd.arg(op, 0)).def
+    if sub == ir.NONE || fd.o(sub).code != code { return 0 }
+    let c1 = fd.arg(sub, 1)
+    if fd.v(c1).is_constant() {
+        let rest = fd.arg(sub, 0)
+        if fd.v(rest).is_free() { return 0 }
+        let now = joined_constant(mut fd, code, c0, c1)
+        fd.op_set_input(op, now, 1)?
+        fd.op_set_input(op, rest, 0)?
+        return 1
+    }
+    if code != ir.opc.INT_ADD { return 0 }
+    for i in 0..2u64 {
+        let other = fd.arg(sub, i)
+        if fd.v(other).is_constant() || fd.v(other).is_free() { continue }
+        let inner = fd.v(fd.arg(sub, 1 - i)).def
+        if inner == ir.NONE || fd.o(inner).code != ir.opc.INT_ADD { continue }
+        let c = fd.arg(inner, 1)
+        if !fd.v(c).is_constant() { continue }
+        let base = fd.arg(inner, 0)
+        if !fd.v(base).is_spacebase() || !fd.v(base).is_input() { continue }
+        let now = joined_constant(mut fd, code, c0, c)
+        let add = fd.new_op(2, fd.op_addr(op))
+        fd.op_set_opcode(add, ir.opc.INT_ADD)
+        let out = fd.new_unique_out(fd.v(c0).size, add)?
+        fd.op_set_input(add, base, 0)?
+        fd.op_set_input(add, now, 1)?
+        fd.op_insert_before(add, op)
+        fd.op_set_input(op, out, 0)?
+        fd.op_set_input(op, other, 1)?
+        return 1
+    }
+    0
+}
+/// The sum or product of two constants, with the symbol of one of them.
+priv fn joined_constant(mut fd: ir.Traced, code: u8, a: u32, b: u32) -> u32 {
+    let x = fd.v(a)
+    let y = fd.v(b).passed_on()
+    let now = fd.new_constant(x.size, (if code == ir.opc.INT_ADD { x.passed_on().wrapping_add(y) } else { x.passed_on().wrapping_mul(y) }) & num.mask(x.size))
+    fd.is_folded_pair(now, code, a, b)
+    if fd.symbol(a) != ir.NONE { copy_symbol_if_valid(mut fd, now, a) } else { if fd.symbol(b) != ir.NONE { copy_symbol_if_valid(mut fd, now, b) } }
+    now
+}
+/// An op on constants becomes a COPY of the result.
+@inline
+pub fn rule_collapseconstants(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.is_collapsible(op) { return 0 }
+    let r = expr.collapse(fd, op) catch { _ => { fd.op_mark_no_collapse(op); return 0 } }
+    let now = fd.new_varnode(fd.v(fd.o(op).out).size, ir.Addr { space: 0, offset: r.0 })?
+    fd.is_folded(now, op)
+    if r.1 { let from = expr.symbol_source(fd, op); if from != ir.NONE { copy_symbol_if_valid(mut fd, now, from) } }
+    let i = fd.o(op).num_input()
+    while i > 1 { i -= 1; fd.op_remove_input(op, i) }
+    fd.op_set_input(op, now, 0)?
+    fd.op_set_opcode(op, ir.opc.COPY)
+    1
+}
+/// Whether a COPY from `from` to `vn` puts an earlier value of a place in the frame back there.
+@inline(never)
+fn is_put_back(fd: ir.Traced, vn: u32, from: u32) -> bool {
+    let v = fd.v(from)
+    // unrecorded: what kind a space is does not depend on a value
+    v.is_addr_tied() && fd.v(vn).is_addr_tied() && fd.now.space_kind(v.space) == ir.sk.SPACEBASE && fd.v(vn).is_same_place(fd.plain(), v)
+}
+/// Whoever reads a COPY reads its input instead.
+pub fn rule_propagatecopy(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.o(op).out
+    let from = fd.arg(op, 0)
+    if from == vn { fail ir.Lowlevel { why: "Self-defined varnode" } }
+    let v = fd.v(from)
+    if !v.is_heritage_known() { return 0 }
+    let count: i32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let at = it
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.o(r)
+        if o.is_return_copy() { continue }
+        // The original goes on to a later slot if a marker reads `vn` twice and the first may not change.
+        for slot in 0..o.num_input() {
+            if fd.arg(r, slot) != vn { continue }
+            if o.is_marker() {
+                if v.is_constant() || fd.v(vn).is_addr_force() { continue }
+                if v.is_addr_tied() && fd.v(o.out).is_addr_tied() && !fd.v(o.out).is_same_place(fd.plain(), v) { continue }
+                // Not in the original: a value that is put back to its own place in the frame, `x = old` behind a call that has changed x, is written there. A later
+                // call that gets the address of x reads that, and not what x was before the first one.
+                if env.options.better.keeps_moves() && is_put_back(fd, vn, from) && fd.v(o.out).is_same_place(fd.plain(), v) { continue }
+                // Not in the original: 16 bytes put together from two other places, or a wide constant, are to the frame what one such place, or a
+                // constant, is above.
+                if env.options.better.keeps_wide() && fd.v(o.out).is_addr_tied() && (v.size >= 16 || fd.is_stack_store(vn)) && (fd.def_code(from) == ir.opc.PIECE || fd.def_code(from) == ir.opc.INT_ZEXT) { continue }
+                if o.code == ir.opc.MULTIEQUAL && fd.o(op).block == fd.b(o.block).get_in(slot) { fd.set_copy_immed(r, slot) }
+            }
+            // Were there an earlier one of the same op, it would have been changed in its turn.
+            fd.move_read(at, vn, slot, from)?
+            count += 1
+            break
+        }
+    }
+    count
+}
+/// `zext(sub(V, c))`, also with a shift between, to a shift and a mask of `V`.
+pub fn rule_subzext(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let sub_vn = fd.arg(op, 0)
+    let sub = fd.v(sub_vn).def
+    if sub == ir.NONE { return 0 }
+    let out_size = fd.v(fd.o(op).out).size
+    if fd.o(sub).code == ir.opc.SUBPIECE {
+        let base = fd.arg(sub, 0)
+        let size = fd.v(base).size
+        if fd.v(base).is_free() || size != out_size || size > 8 { return 0 }
+        let c = fd.v(fd.arg(sub, 1))
+        if !c.equals(fd.plain(), 0) {
+            if fd.lone_descend(sub_vn) != op { return 0 }
+            let now = fd.new_unique(size)
+            fd.op_set_input(op, now, 0)?
+            fd.op_set_opcode(sub, ir.opc.INT_RIGHT)
+            fd.op_set_input(sub, fd.new_constant(c.size, c.off(fd.plain()).wrapping_mul(8)), 1)?
+            fd.op_set_output(sub, now)?
+        } else { fd.op_set_input(op, base, 0)? }
+        // The original reads the size of the truncated varnode here, which is still there, free, in the first case.
+        let mask = fd.new_constant(size, num.mask(fd.v(sub_vn).size))
+        fd.op_set_opcode(op, ir.opc.INT_AND)
+        fd.op_insert_input(op, mask, 1)?
+        return 1
+    }
+    if fd.o(sub).code != ir.opc.INT_RIGHT { return 0 }
+    let shift = sub
+    let by = fd.v(fd.arg(shift, 1))
+    if !by.is_constant() { return 0 }
+    let mid = fd.arg(shift, 0)
+    if fd.def_code(mid) != ir.opc.SUBPIECE { return 0 }
+    sub = fd.v(mid).def
+    let base = fd.arg(sub, 0)
+    let size = fd.v(base).size
+    if fd.v(base).is_free() || size != out_size || fd.lone_descend(mid) != shift || fd.lone_descend(sub_vn) != op { return 0 }
+    // C++ shifts by a count that x86-64 masks.
+    let val = num.mask(fd.v(mid).size) >> (by.off(fd.plain()) & 63)
+    let sa = by.off(fd.plain()).wrapping_add(fd.v(fd.arg(sub, 1)).off(fd.plain()).wrapping_mul(8))
+    let now = fd.new_unique(size)
+    fd.op_set_input(op, now, 0)?
+    fd.op_set_input(shift, base, 0)?
+    fd.op_set_input(shift, fd.new_constant(by.size, sa), 1)?
+    fd.op_set_output(shift, now)?
+    let mask = fd.new_constant(size, val)
+    fd.op_set_opcode(op, ir.opc.INT_AND)
+    fd.op_insert_input(op, mask, 1)?
+    1
+}
+/// `concat(sub(V, c), sub(V, d))` to `V` or a larger piece of it.
+pub fn rule_humptydumpty(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let a = fd.arg(op, 0)
+    let b = fd.arg(op, 1)
+    if fd.def_code(a) != ir.opc.SUBPIECE || fd.def_code(b) != ir.opc.SUBPIECE { return 0 }
+    let x = fd.v(a).def
+    let y = fd.v(b).def
+    let root = fd.arg(x, 0)
+    if root != fd.arg(y, 0) { return 0 }
+    let low = fd.v(fd.arg(y, 1))
+    let size = fd.v(b).size
+    if fd.v(fd.arg(x, 1)).off(fd.plain()) != low.off(fd.plain()).wrapping_add(size.to_u64()) { return 0 }
+    if low.equals(fd.plain(), 0) && fd.v(a).size + size == fd.v(root).size {
+        fd.op_remove_input(op, 1)
+        fd.op_set_input(op, root, 0)?
+        fd.op_set_opcode(op, ir.opc.COPY)
+    } else {
+        fd.op_set_input(op, root, 0)?
+        fd.op_set_input(op, fd.same_constant(low), 1)?
+        fd.op_set_opcode(op, ir.opc.SUBPIECE)
+    }
+    1
+}
+/// `sub(concat(V, W), c)` to a piece of `V` or `W`.
+pub fn rule_dumptyhump(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let base = fd.arg(op, 0)
+    if fd.def_code(base) != ir.opc.PIECE { return 0 }
+    let piece = fd.v(base).def
+    let offset = fd.v(fd.arg(op, 1)).off(fd.plain()).to_i32()
+    let size = fd.v(fd.o(op).out).size.to_i32()
+    let low = fd.arg(piece, 1)
+    let low_size = fd.v(low).size.to_i32()
+    let vn = low
+    if offset < low_size { if offset.wrapping_add(size) > low_size { return 0 } } else { vn = fd.arg(piece, 0); offset -= low_size }
+    let v = fd.v(vn)
+    if v.is_free() && !v.is_constant() { return 0 }
+    if offset == 0 && size == v.size.to_i32() {
+        fd.op_set_opcode(op, ir.opc.COPY)
+        fd.op_remove_input(op, 1)
+        fd.op_set_input(op, vn, 0)?
+    } else {
+        fd.op_set_input(op, vn, 0)?
+        fd.op_set_input(op, fd.new_constant(4, offset.to_i64().to_u64()), 1)?
+    }
+    1
+}
+/// Give a CBRANCH that is taken on false the opposite condition.
+pub fn rule_condnegate(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.o(op).is_boolean_flip() { return 0 }
+    if fd.op_normalize_flip(op)? { return 1 }
+    let vn = fd.arg(op, 1)
+    let not = fd.new_op(1, fd.op_addr(op))
+    fd.op_set_opcode(not, ir.opc.BOOL_NEGATE)
+    let out = fd.new_unique_out(1, not)?
+    fd.op_set_input(not, vn, 0)?
+    fd.op_set_input(op, out, 1)?
+    fd.op_insert_before(not, op)
+    fd.op_flip_condition(op)
+    1
+}
+/// `!(V == W)` to `V != W` and so on, if every reader of the comparison negates it.
+pub fn rule_boolnegate(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    if !fd.v(vn).is_written() { return 0 }
+    let by = fd.v(vn).def
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        if fd.o(fd.reader(it)).code != ir.opc.BOOL_NEGATE { return 0 }
+        it = fd.next_descend(it)
+    }
+    let f = fd.plain().opposite(fd.o(by).code)
+    if f.0 == ir.opc.MAX { return 0 }
+    fd.op_set_opcode(by, f.0)
+    if f.1 { fd.op_swap_input(by, 0, 1) }
+    it = fd.begin_descend(vn)
+    while it != ir.NONE { fd.op_set_opcode(fd.reader(it), ir.opc.COPY); it = fd.next_descend(it) }
+    1
+}
+/// `concat(0, W)` to `zext(W)`.
+pub fn rule_piece2zext(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(op, 0)).is_value(fd.plain(), 0) { return 0 }
+    fd.op_remove_input(op, 0)
+    fd.op_set_opcode(op, ir.opc.INT_ZEXT)
+    1
+}

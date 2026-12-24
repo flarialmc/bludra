@@ -1,0 +1,352 @@
+namespace tries
+
+// Notes on what is destroyed when an exception leaves: pkg/flow/unwinds.blood has found out what the handlers do, as trees that no pass has seen. Now that
+// the function is as it will be printed, they become ops in front of the calls that they are about, with `ir.eh.ON_UNWIND` on top.
+//
+// A place in the frame that a handler reads is either a variable of the function; or something was stored there that only the handler would have read: then
+// that store is gone, and the note says what was stored, if only one store reaches the call. If a value has no name any more at the call, or it cannot be
+// told, the note only names the handler.
+
+/// Where a call is now: its op, and the question in front of it whether it throws, if there is one.
+@derive(Copy)
+struct Anchor { op: u32 = ir.NONE, asks: u32 = ir.NONE, call: bool = false }
+
+pub fn tell(mut fd: ir.Fd, env: ir.Env, data: eh.Data) -> i32 fails { ir.Lowlevel } {
+    fd.tries.weak.on = false
+    for i in 0..fd.tries.filters.len() { put_filter(mut fd, env, data, i.to_u32())? }
+    if fd.tries.told.is_empty() { return 0 }
+    let list = std.mem.take(mut fd.tries.sites)
+    let r = try tell_all(mut fd, env, data, list)
+    fd.tries.sites = move list
+    match r { .Ok(n) => n, .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+}
+/// The expression of an `__except`, at the beginning of its handler: that is where an exception from any call comes, with every variable as it was then.
+priv fn put_filter(mut fd: ir.Fd, env: ir.Env, data: eh.Data, which: u32) fails { ir.Lowlevel } {
+    let f = fd.tries.filters[which]
+    let at = ir.NONE
+    for x in fd.calls { if x.op != ir.NONE && x.entry.offset == ir.eh.THROWN && !fd.ops[x.op].is_dead() && (fd.op_addr(x.op).offset == data.catches[f.catch_].handler || fd.op_addr(x.op).offset == ir.eh.stub_at(env.facts.base, f.catch_)) { at = x.op } }
+    if at == ir.NONE { return }
+    let had = fd.ops.len()
+    let tops: Vec<u32> = []
+    for i in 0..f.count.to_u64() {
+        let .Some(vn) = settle(mut fd, env, f.args[i], at, 0)? else { let k = fd.ops.len(); while k > had { k -= 1; if !fd.ops[k].is_dead() { fd.op_destroy(k.to_u32()) } }; return }
+        tops.push(vn)
+    }
+    let op = fd.new_op(2 + tops.len(), fd.op_addr(at))
+    fd.op_set_opcode(op, ir.opc.CALLOTHER)
+    fd.op_set_input(op, fd.new_constant(4, ir.eh.FILTER), 0)?
+    fd.op_set_input(op, fd.new_constant(4, which.to_u64()), 1)?
+    for i in 0..tops.len() { fd.op_set_input(op, tops[i], 2 + i)? }
+    fd.op_insert_before(op, at)
+    fd.op_mark_non_printing(op)
+}
+/// `GetExceptionInformation()` and `GetExceptionCode()`, as an op in front of `op`.
+priv fn of_exception(mut fd: ir.Fd, op: u32, info: bool, size: u32) -> u32 fails { ir.Lowlevel } {
+    let name = if info { "GetExceptionInformation()" } else { "GetExceptionCode()" }
+    let k = ir.NONE
+    for i in 0..fd.tries.caught.len() { if fd.tries.caught[i].name == name { k = i.to_u32() } }
+    if k == ir.NONE { k = fd.tries.caught.len().to_u32(); fd.tries.caught.push(ir.Caught { name: move name }) }
+    let a = fd.new_constant(4, ir.eh.CAUGHT)
+    let b = fd.new_constant(4, k.to_u64())
+    let out = make(mut fd, op, ir.opc.CALLOTHER, size, a, b)?
+    if !info { let _ = fd.update_type(out, fd.types.base(size.to_i32(), types.TYPE_UINT)) }
+    out
+}
+priv fn tell_all(mut fd: ir.Fd, env: ir.Env, data: eh.Data, sites: Vec<(u64, u64)>) -> i32 fails { ir.Lowlevel } {
+    let anchors: Vec<Anchor> = []
+    for x in sites { let _ = x; anchors.push(Anchor {}) }
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let op = fd.begin_op(fd.blocks[fd.flow].parts[i])
+        while op != ir.NONE {
+            let o = fd.ops[op]
+            let k = if o.is_marker() { ir.NONE } else { site_at(sites, fd.op_addr(op).offset) }
+            if k != ir.NONE {
+                if o.code == ir.opc.CALLOTHER && is_op(fd, op, ir.eh.MAY_THROW) { if anchors[k].asks == ir.NONE { anchors[k].asks = op } }
+                else if o.is_call() && !anchors[k].call { anchors[k].op = op; anchors[k].call = true }
+                else if anchors[k].op == ir.NONE && !o.not_printed() { anchors[k].op = op }
+            }
+            op = fd.next_in_block(op)
+        }
+    }
+    // Of each state, where its notes begin.
+    let first: Vec<u32> = []
+    for i in 0..fd.tries.told.len() { let s = fd.tries.told[i].state; while first.len() <= s { first.push(ir.NONE) }; if first[s] == ir.NONE { first[s] = i.to_u32() } }
+    let n: i32 = 0
+    for k in 0..sites.len() {
+        if anchors[k].op == ir.NONE { continue }
+        let next = sites[k].1
+        if data.kind is .Scopes {
+            for i in 0..std.num.min(data.scopes.len(), first.len()) {
+                let s = data.scopes[i]
+                if first[i] == ir.NONE || next < s.first || next >= s.end { continue }
+                let inside = anchors[k].asks != ir.NONE && { let y = data.scopes[data.tries[asked(fd, anchors[k].asks)].low.to_u64()]; s.first >= y.first && s.end <= y.end }
+                n += put_notes(mut fd, env, first[i], anchors[k], inside)?
+                first[i] = ir.NONE
+            }
+            continue
+        }
+        let i = data.place_at(next)
+        if i == ir.NONE { continue }
+        // Inner states end first.
+        let s = data.places[i].state
+        while s >= 0 && s.to_u64() < data.unwinds.len() {
+            if s.to_u64() < first.len() && first[s.to_u32()] != ir.NONE {
+                let inside = anchors[k].asks != ir.NONE && { let y = data.tries[asked(fd, anchors[k].asks)]; s >= y.low && s <= y.high }
+                n += put_notes(mut fd, env, first[s.to_u32()], anchors[k], inside)?
+                first[s.to_u32()] = ir.NONE
+            }
+            let up = data.unwinds[s.to_u32()].to
+            if up >= s { break }
+            s = up
+        }
+    }
+    n
+}
+priv fn asked(fd: ir.Fd, op: u32) -> u32 { fd.vars[fd.input(op, 1)].off(fd).to_u32() }
+priv fn site_at(sites: Vec<(u64, u64)>, at: u64) -> u32 {
+    let (lo, hi) = (0u64, sites.len())
+    while lo < hi { let mid = (lo + hi) / 2; if sites[mid].0 < at { lo = mid + 1 } else { hi = mid } }
+    if lo < sites.len() && sites[lo].0 == at { lo.to_u32() } else { ir.NONE }
+}
+
+/// All notes of one state, in front of a call. What ends inside of a block that catches belongs into it, behind the question; everything else in front of that.
+priv fn put_notes(mut fd: ir.Fd, env: ir.Env, from: u32, x: Anchor, inside: bool) -> i32 fails { ir.Lowlevel } {
+    let at = if x.asks != ir.NONE && !inside { x.asks } else { x.op }
+    let state = fd.tries.told[from].state
+    let end = from
+    while end < fd.tries.told.len() && fd.tries.told[end].state == state { end += 1 }
+    // All of them or none.
+    let tops: Vec<u32> = []
+    let ops = fd.ops.len()
+    let good = true
+    for i in from..end {
+        let t = fd.tries.told[i]
+        if t.how is .Ends | .Handler { continue }
+        let list: [u32; 6] = [t.guard, t.through, ir.NONE, ir.NONE, ir.NONE, ir.NONE]
+        for j in 0..t.count.to_u64() { list[2 + j] = t.args[j] }
+        for k in list {
+            if k == ir.NONE { continue }
+            match settle(mut fd, env, k, at, 0)? { .Some(vn) => tops.push(vn), .None => good = false }
+            if !good { break }
+        }
+        if !good { break }
+    }
+    if !good { let i = fd.ops.len(); while i > ops { i -= 1; if !fd.ops[i].is_dead() { fd.op_destroy(i.to_u32()) } } }
+    let k: u64 = 0
+    for i in from..end {
+        if !good { let y = fd.tries.told[i]; fd.tries.told[i] = ir.Told { to: y.action, how: .Handler, guard: ir.NONE, ..y } }
+        let t = fd.tries.told[i]
+        let count: u64 = if t.how is .Ends | .Handler { 0 } else { t.count.to_u64() + (if t.guard != ir.NONE { 1u64 } else { 0 }) + (if t.through != ir.NONE { 1u64 } else { 0 }) }
+        let op = fd.new_op(2 + count, fd.op_addr(at))
+        fd.op_set_opcode(op, ir.opc.CALLOTHER)
+        fd.op_set_input(op, fd.new_constant(4, ir.eh.ON_UNWIND), 0)?
+        fd.op_set_input(op, fd.new_constant(4, i.to_u64()), 1)?
+        for j in 0..count { fd.op_set_input(op, tops[k], 2 + j)?; k += 1 }
+        fd.op_insert_before(op, at)
+        if !good { return 1 }
+    }
+    (end - from).to_i32()
+}
+
+/// The varnode for a tree at `op`, with ops in front of that as needed. Nothing if the function does not have the value there.
+priv fn settle(mut fd: ir.Fd, env: ir.Env, k: u32, op: u32, depth: u32) -> Option<u32> fails { ir.Lowlevel } {
+    if depth > 12 { return .None }
+    let t = fd.tries.weak.trees[k]
+    match t.kind {
+        .Unknown | .Own => .None,
+        .Info => .Some(of_exception(mut fd, op, true, t.size)?),
+        .Code => .Some(of_exception(mut fd, op, false, t.size)?),
+        .Const => .Some(fd.new_constant(t.size, t.v)),
+        // What has no name there cannot be pointed to.
+        .Frame => if symbol_at(mut fd, env.arch.machine.stack, t.v, 1) == ir.NONE { .None } else { .Some(address(mut fd, env, t.v, op)?) },
+        .Cell => {
+            let at = ir.Addr { space: env.arch.machine.code, offset: t.v }
+            let vn = fd.find_input(t.size, at)
+            if vn == ir.NONE { vn = fd.set_input_varnode(fd.new_varnode(t.size, at)?)? }
+            fd.set_explicit(vn)
+            .Some(vn)
+        }
+        .Var => {
+            let vn = t.v.to_u32()
+            if !fd.vars[vn].is_live() { return .None }
+            // Not printed until now, because nobody reads it: the note says how it is made.
+            if !fd.vars[vn].is_implied() && is_unread(fd, vn) { return settle(mut fd, env, fd.tree_of_op(fd.vars[vn].def), op, depth + 1)? }
+            if holds(mut fd, vn, op, 0) { .Some(vn) } else { .None }
+        }
+        .Place => stored(mut fd, env, fd.tries.weak.places[t.v], t.v.to_u32(), op, depth)?,
+        .Op => {
+            let .Some(a) = settle(mut fd, env, t.a, op, depth + 1)? else { return .None }
+            let b = ir.NONE
+            if t.b != ir.NONE { let .Some(x) = settle(mut fd, env, t.b, op, depth + 1)? else { return .None }; b = x }
+            if t.code == ir.opc.LOAD { return .Some(make(mut fd, op, t.code, t.size, fd.new_varnode_space(env.arch.machine.code), a)?) }
+            .Some(make(mut fd, op, t.code, t.size, a, b)?)
+        }
+    }
+}
+/// Whether a value that is no call's goes nowhere but into merges and calls that may change it.
+priv fn is_unread(fd: ir.Fd, vn: u32) -> bool {
+    if !fd.vars[vn].is_written() { return false }
+    let o = fd.ops[fd.vars[vn].def]
+    if o.is_marker() || o.is_call() || o.code == ir.opc.LOAD { return false }
+    let r = fd.begin_descend(vn)
+    while r != ir.NONE { let x = fd.reader(r); if !fd.ops[x].is_marker() && !(fd.ops[x].code == ir.opc.COPY && fd.ops[x].not_printed()) { return false }; r = fd.next_descend(r) }
+    true
+}
+priv fn make(mut fd: ir.Fd, op: u32, code: u8, size: u32, a: u32, b: u32) -> u32 fails { ir.Lowlevel } {
+    let new = fd.new_op(if b == ir.NONE { 1 } else { 2 }, fd.op_addr(op))
+    fd.op_set_opcode(new, code)
+    fd.op_set_input(new, a, 0)?
+    if b != ir.NONE { fd.op_set_input(new, b, 1)? }
+    let out = fd.new_unique_out(size, new)?
+    fd.set_implied(out)
+    fd.op_insert_before(new, op)
+    out
+}
+/// The address of something in the frame.
+priv fn address(mut fd: ir.Fd, env: ir.Env, off: u64, op: u32) -> u32 fails { ir.Lowlevel } {
+    let space = env.arch.machine.stack
+    let base = fd.find_spacebase_input(space)
+    if base == ir.NONE {
+        base = fd.set_input_varnode(fd.new_spacebase_ptr(space)?)?
+        fd.set_flags(base, ir.vf.SPACEBASE | ir.vf.UNAFFECTED)
+        let ty = fd.types.spacebase(space, fd.syms.scope(fd.base, fd.syms.local_scope()).id)
+        let _ = fd.update_type(base, fd.types.pointer(8, ty, 1))
+    }
+    // In the middle of a variable: its own address, and how far behind that. A place there has no name.
+    let e = fd.syms.query_container(fd.base, fd.syms.local_scope(), proto.Addr { space, offset: off }, 1, proto.Addr {})
+    let start = if e == ir.NONE { off } else { fd.syms.entry(fd.base, e).offset }
+    let out = make(mut fd, op, ir.opc.PTRSUB, 8, base, fd.new_constant(8, start))?
+    if e != ir.NONE { let ty = fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol).ty; let _ = fd.update_type(out, fd.types.pointer(8, ty, 1)) }
+    if start != off {
+        let n = make(mut fd, op, ir.opc.CAST, 8, out, ir.NONE)?
+        let _ = fd.update_type(n, fd.types.base(8, types.TYPE_INT))
+        out = make(mut fd, op, ir.opc.INT_ADD, 8, n, fd.new_constant(8, off.wrapping_sub(start)))?
+    }
+    out
+}
+priv fn symbol_at(mut fd: ir.Fd, space: u32, off: u64, size: i32) -> u32 {
+    let e = fd.syms.query_container(fd.base, fd.syms.local_scope(), proto.Addr { space, offset: off }, size, proto.Addr {})
+    if e == ir.NONE { ir.NONE } else { fd.syms.entry(fd.base, e).symbol }
+}
+
+/// What is stored at a place of the frame when `op` runs.
+priv fn stored(mut fd: ir.Fd, env: ir.Env, place: (u64, u32), k: u32, op: u32, depth: u32) -> Option<u32> fails { ir.Lowlevel } {
+    let (off, size) = place
+    let space = env.arch.machine.stack
+    // The function's own varnodes for the place.
+    let tied = ir.NONE
+    let read = false
+    let stores: Vec<(u64, u32, bool)> = []
+    let vn = fd.begin_loc_size(size, ir.Addr { space, offset: off })
+    while vn != ir.NONE {
+        let v = fd.vars[vn]
+        if v.space != space || v.off(fd) != off || v.size != size { break }
+        if v.is_written() || v.is_input() {
+            if v.is_addr_tied() { tied = vn }
+            if !v.has_no_descend() { read = true }
+            if v.is_written() && !fd.ops[v.def].is_marker() { stores.push((fd.op_addr(v.def).offset, vn, true)) }
+        }
+        vn = fd.next_loc(vn)
+    }
+    // Nobody else reads it, so its store is not printed. The note says what was stored.
+    if !read && stores.len() > 0 {
+        for x in fd.tries.weak.lost { if x.place == k { stores.push((x.at, x.tree, false)) } }
+        let i = if stores.len() == 1 { 0u32 } else { reaching(fd, stores, op) }
+        if i != ir.NONE && stores[i].2 {
+            let d = fd.vars[stores[i].1].def
+            if fd.ops[d].code == ir.opc.COPY && holds(mut fd, fd.input(d, 0), op, 0) { return .Some(fd.input(d, 0)) }
+        }
+        if tied == ir.NONE { return .None }
+        stores.clear()
+    }
+    // It is in memory: the variable is what the handler reads.
+    if tied != ir.NONE { return .Some(tied) }
+    for x in fd.tries.weak.lost { if x.place == k { stores.push((x.at, x.tree, false)) } }
+    if stores.is_empty() {
+        // A part of something bigger.
+        if symbol_at(mut fd, space, off, size.to_i32()) == ir.NONE { return .None }
+        let p = address(mut fd, env, off, op)?
+        return .Some(make(mut fd, op, ir.opc.LOAD, size, fd.new_varnode_space(env.arch.machine.code), p)?)
+    }
+    let i = if stores.len() == 1 { 0u32 } else { reaching(fd, stores, op) }
+    if i == ir.NONE { return .None }
+    let s = stores[i]
+    if s.2 { return if holds(mut fd, s.1, op, 0) { .Some(s.1) } else { .None } }
+    settle(mut fd, env, s.1, op, depth + 1)?
+}
+/// The only one of some stores, given by their addresses, that reaches `op`; `NONE` if there are more, or none.
+priv fn reaching(fd: ir.Fd, stores: Vec<(u64, u32, bool)>, op: u32) -> u32 {
+    let mark: Vec<bool> = []
+    let todo: Vec<(u32, u64)> = [(fd.ops[op].block, fd.op_addr(op).offset)]
+    let found = ir.NONE
+    while todo.try_pop() is .Some(x) {
+        let (bl, before) = x
+        // The last one in the block that comes earlier.
+        let last = ir.NONE
+        for i in 0..stores.len() { let at = stores[i].0; if at < before && fd.block_contains(bl, ir.Addr { space: fd.addr.space, offset: at }) && (last == ir.NONE || at > stores[last].0) { last = i.to_u32() } }
+        if last != ir.NONE { if found != ir.NONE && found != last { return ir.NONE }; found = last; continue }
+        for e in fd.blocks[bl].ins {
+            while mark.len() <= e.block { mark.push(false) }
+            if mark[e.block] { continue }
+            mark[e.block] = true
+            todo.push((e.block, ~0u64))
+        }
+    }
+    found
+}
+
+/// Whether the variable of `vn` still has that value at `op`. An expression has it if all variables in it do.
+priv fn holds(mut fd: ir.Fd, vn: u32, op: u32, depth: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.is_constant() { return true }
+    if depth > 12 || !v.is_written() && !v.is_input() { return false }
+    if v.is_implied() {
+        if !v.is_written() { return true }
+        let o = fd.ops[v.def]
+        if o.is_call() || o.is_marker() { return false }
+        for i in 0..fd.num_input(v.def) { let x = fd.input(v.def, i); if x != ir.NONE && !fd.vars[x].is_annotation() && !holds(mut fd, x, op, depth + 1) { return false } }
+        return true
+    }
+    let h = fd.high(vn)
+    if h == ir.NONE { return false }
+    let root = root_of(fd, vn)
+    let (alone, here) = (true, false)
+    for i in 0..fd.highs[h].vars.len() {
+        let m = fd.highs[h].vars[i]
+        if !fd.vars[m].is_written() && !fd.vars[m].is_input() { continue }
+        let mine = root_of(fd, m) == root
+        if !mine { alone = false }
+        fd.update_cover(m)
+        if !fd.cover_contain(fd.cover(m), op, 1) { continue }
+        if mine { here = true; continue }
+        // What the call itself leaves there comes too late to matter.
+        if fd.vars[m].is_written() { let d = fd.vars[m].def; if fd.ops[d].block == fd.ops[op].block && fd.cover_index(d) == fd.cover_index(op) { continue } }
+        return false
+    }
+    alone || here
+}
+/// Where a value comes from, through copies and merges of the same.
+priv fn root_of(fd: ir.Fd, vn: u32) -> u32 { let seen: Vec<u32> = []; root_from(fd, vn, mut seen) }
+priv fn root_from(fd: ir.Fd, vn: u32, mut seen: Vec<u32>) -> u32 {
+    let x = vn
+    loop {
+        if !fd.vars[x].is_written() || seen.len() > 60 { return x }
+        let d = fd.vars[x].def
+        let c = fd.ops[d].code
+        if c == ir.opc.MULTIEQUAL {
+            if seen.contains(x) { return ir.NONE }
+            seen.push(x)
+            let one = ir.NONE
+            for i in 0..fd.num_input(d) {
+                let r = root_from(fd, fd.input(d, i), mut seen)
+                // Round a loop it comes back to itself.
+                if r == ir.NONE || r == x { continue }
+                if one != ir.NONE && one != r { return x }
+                one = r
+            }
+            return if one == ir.NONE { x } else { one }
+        }
+        if c != ir.opc.COPY && c != ir.opc.CAST { return x }
+        x = fd.input(d, 0)
+    }
+}

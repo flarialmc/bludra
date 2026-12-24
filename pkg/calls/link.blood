@@ -1,0 +1,183 @@
+namespace calls
+
+// Before the first heritage: every call gets a prototype, its effect on the stack pointer, and inputs and outputs as far as they
+// are known. Ported from coreaction.cc.
+
+const NO_PROTOTYPE: str = "the program has no prototype for a function it knows"
+/// The model to assume for called functions.
+fn called_model(env: ir.Env) -> u32 { if env.arch.eval_called != ir.NONE { env.arch.eval_called } else { env.arch.default_model } }
+
+/// `ActionDefaultParams`.
+pub fn default_params(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let eval = called_model(env)
+    for i in 0..fd.calls.len() {
+        if fd.calls[i].proto.model == ir.NONE {
+            if fd.calls[i].known {
+                let g = fd.known_function(env, fd.calls[i].entry)
+                if g != ir.NONE { copy_proto(mut fd.calls[i], env.function(g).proto, env.function(g).store); if env.function(g).special != 0 { tell_special(mut fd, env, i.to_u32(), env.function(g).special) } } else {
+                    // A function that calls itself.
+                    if fd.calls[i].entry != fd.addr { fail ir.Lowlevel { why: NO_PROTOTYPE } }
+                    copy_proto(mut fd.calls[i], fd.proto, fd.store)
+                }
+                if !fd.calls[i].proto.has(proto.MODEL_LOCK) && fd.calls[i].proto.model != eval { fd.calls[i].proto.set_model(env.arch, eval) }
+            } else {
+                fd.calls[i].proto.ins.clear()
+                fd.calls[i].proto.clear_output(mut fd.types)
+                fd.calls[i].store.kind = .Internal
+                fd.calls[i].proto.set_model(env.arch, eval)
+            }
+        }
+        // Not in the original. See signs.blood.
+        if env.options.better.signatures { sign_call(mut fd, env, i.to_u32())? }
+        // `insertPcode`: what a call does for its caller.
+        let id = env.arch.models[fd.calls[i].proto.model].upon_return
+        if id >= 0 { let op = fd.calls[i].op; fd.live_inject(env, id, fd.op_addr(op), fd.ops[op].block, fd.next_in_block(op))? }
+    }
+    fd.note_symbols()
+    0
+}
+
+/// `ActionExtraPopSetup`: what each call does to the stack pointer.
+pub fn extrapop_setup(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let stack = env.arch.machine.stack
+    if stack == ir.NONE { return 0 }
+    if fd.spaces[stack].bases.len() == 0 { fail ir.Lowlevel { why: "a stack without a stack pointer" } }
+    let sp = fd.spaces[stack].bases[0]
+    let at = ir.Addr { space: sp.space, offset: sp.offset }
+    let m = ir.CallMold {}
+    for i in 0..fd.calls.len() {
+        let pop = fd.calls[i].proto.extrapop
+        if pop == 0 { continue }
+        let call = fd.calls[i].op
+        if pop != proto.EXTRAPOP_UNKNOWN && !fd.is_high_on() && fd.ops[call].block != ir.NONE {
+            if m.space == ir.NONE { m = fd.call_mold(stack)? }
+            fd.calls[i].extrapop = pop
+            fd.add_call_pop(m, call, pop.to_i64().to_u64())
+            continue
+        }
+        let addr = fd.op_addr(call)
+        let op = fd.new_op(2, addr)
+        let _ = fd.new_varnode_out(sp.size, at, op)?
+        let vn = fd.new_varnode(sp.size, at)?
+        fd.op_set_input(op, vn, 0)?
+        if pop != proto.EXTRAPOP_UNKNOWN {
+            fd.calls[i].extrapop = pop
+            fd.op_set_opcode(op, ir.opc.INT_ADD)
+            let c = fd.new_constant(sp.size, pop.to_i64().to_u64())
+            fd.op_set_input(op, c, 1)?
+            fd.op_insert_after(op, call)
+        } else {
+            fd.op_set_opcode(op, ir.opc.INDIRECT)
+            let c = fd.new_varnode_iop(call)
+            fd.op_set_input(op, c, 1)?
+            fd.op_insert_before(op, call)
+        }
+    }
+    0
+}
+
+/// `ActionFuncLink::funcLinkInput`: inputs for locked parameters, a placeholder for the stack pointer, and the search for others.
+priv fn link_inputs(mut fd: ir.Fd, env: ir.Env, k: u32, mut m: ir.CallMold) fails { ir.Lowlevel } {
+    let locked = fd.calls[k].proto.input_locked()
+    let varargs = fd.calls[k].proto.has(proto.DOTDOTDOT)
+    let model = fd.calls[k].proto.model
+    // A stack on which parameters may be passed needs the placeholder.
+    let space = env.arch.models[model].input.stack
+    if !locked || varargs { start_input(mut fd, env, k) }
+    if !locked && env.options.better.arguments { link_taken(mut fd, env, k)? }
+    if locked {
+        let op = fd.calls[k].op
+        let have_holder = varargs
+        for i in 0..fd.calls[k].proto.ins.len() {
+            let at = fd.calls[k].proto.ins[i].at
+            let size = fd.calls[k].proto.ins[i].size
+            // The trial that is changed is number `i`, which is not the new one if there were some before.
+            fd.calls[k].input.register(env.arch.machine, at, size)
+            fd.calls[k].input.trials[i].set_active()
+            if varargs { fd.calls[k].input.trials[i].fixed = i.to_i32() }
+            let vn = ir.NONE
+            if is_stack(fd, at.space) {
+                vn = fd.op_stack_load(at.space, at.offset, size.to_u32(), op, ir.NONE, false)?
+                fd.op_insert_input(op, vn, fd.num_input(op))?
+                if !have_holder { have_holder = true; fd.set_spacebase_placeholder(vn); space = ir.NONE }
+                continue
+            }
+            if fd.space_kind(at.space) == ir.sk.JOIN { vn = joined_param(mut fd, env, op, at.offset, size.to_u32())? }
+            if vn == ir.NONE { vn = fd.new_varnode(size.to_u32(), ir.addr_of(at))? }
+            fd.op_insert_input(op, vn, fd.num_input(op))?
+        }
+    }
+    if space != ir.NONE { create_placeholder(mut fd, k, space, mut m)? }
+}
+/// A parameter in several places, the first or last of which is on the stack: put together before the call. `NONE` if none is.
+priv fn joined_param(mut fd: ir.Fd, env: ir.Env, op: u32, offset: u64, size: u32) -> u32 fails { ir.Lowlevel } {
+    let j = fd.storage.joins.find(offset) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    let n = j.count.to_u64()
+    let first = fd.storage.joins.of(j)[0]
+    let last = fd.storage.joins.of(j)[n - 1]
+    let index: u64 = 0
+    if !is_stack(fd, first.space) { if !is_stack(fd, last.space) { return ir.NONE }; index = n - 1 }
+    let part = if index == 0 { first } else { last }
+    // `stripJoinPiece`: the others by themselves.
+    let from: u64 = if index == 0 { 1 } else { 0 }
+    let to = if index == 0 { n - 1 } else { n - 2 }
+    let rest = fd.storage.joins.of(j)[from]
+    if from != to {
+        let list: Vec<proto.Loc> = []
+        for i in from..to + 1 { list.push(fd.storage.joins.of(j)[i]) }
+        rest = fd.storage.joins.add(env.arch.machine, list, 0) catch { proto.Bad { why } => fail ir.Lowlevel { why } }
+    }
+    let load = fd.op_stack_load(part.space, part.offset, part.size, op, ir.NONE, false)?
+    let other = fd.new_varnode(rest.size, ir.Addr { space: rest.space, offset: rest.offset })?
+    let addr = fd.op_addr(op)
+    let cat = fd.new_op(2, addr)
+    fd.op_set_opcode(cat, ir.opc.PIECE)
+    fd.op_set_input(cat, if index == 0 { load } else { other }, 0)?
+    fd.op_set_input(cat, if index == 0 { other } else { load }, 1)?
+    let out = fd.new_unique_out(size, cat)?
+    fd.op_insert_before(cat, op)
+    out
+}
+
+/// `ActionFuncLink::funcLinkOutput`.
+priv fn link_output(mut fd: ir.Fd, env: ir.Env, k: u32) fails { ir.Lowlevel } {
+    let op = fd.calls[k].op
+    let old = fd.ops[op].out
+    if old != ir.NONE {
+        // An override can turn something with an output into a call.
+        if fd.space_kind(fd.vars[old].space) == ir.sk.INTERNAL { let at = fd.show_addr(fd.op_addr(op)); fail ir.Lowlevel { why: "CALL op at $at has an unexpected output varnode" } }
+        fd.op_unset_output(op)
+    }
+    if !fd.calls[k].proto.output_locked() { fd.calls[k].output_active = true; return }
+    let at = fd.calls[k].proto.out.at
+    let size = fd.calls[k].proto.out.size
+    let meta = fd.calls[k].proto.out.meta
+    if meta == types.TYPE_VOID { return }
+    if meta == types.TYPE_BOOL && fd.is_type_recovery_on() { fd.op_mark_calculated_bool(op) }
+    // On the stack: wait until the stack pointer at the call is known.
+    if is_stack(fd, at.space) { fd.calls[k].stack_output_lock = true; return }
+    let _ = fd.new_varnode_out(size.to_u32(), ir.addr_of(at), op)?
+    let (ext, whole) = output_extension(env, fd.calls[k].proto, at, size, meta)
+    if ext == ir.opc.COPY { return }
+    let addr = fd.op_addr(op)
+    let now = fd.new_op(1, addr)
+    let _ = fd.new_varnode_out(whole.size, ir.Addr { space: whole.space, offset: whole.offset }, now)?
+    let vn = fd.new_varnode(size.to_u32(), ir.addr_of(at))?
+    fd.op_set_input(now, vn, 0)?
+    fd.op_set_opcode(now, ext)
+    fd.op_insert_after(now, op)
+}
+
+/// `ActionFuncLink`.
+pub fn func_link(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let m = ir.CallMold {}
+    for i in 0..fd.calls.len() { link_inputs(mut fd, env, i.to_u32(), mut m)?; link_output(mut fd, env, i.to_u32())? }
+    fd.note_symbols()
+    0
+}
+/// `ActionFuncLinkOutOnly`.
+pub fn func_link_out_only(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    for i in 0..fd.calls.len() { link_output(mut fd, env, i.to_u32())? }
+    fd.note_symbols()
+    0
+}

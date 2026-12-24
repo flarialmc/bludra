@@ -1,0 +1,970 @@
+namespace parts
+
+// Making packed operations simple: improvement 17 of docs/QUALITY.md. Not in the original.
+//
+// A vector instruction is one operation from the start (pkg/flow/packed.blood). But many are used for a single float, because a compiler has
+// no other instruction for it, and shuffles are spread over several instructions. So this pass, between the rounds of the main loop,
+//
+//   - follows each lane that a shuffle takes back to where it comes from, and makes one shuffle, broadcast or row of values of what it finds;
+//   - turns an operation of which only one lane is read into the plain op on floats or integers, and one of which half is read into one of 8 bytes;
+//   - knows `x ^ sign bits` as `-x`, `x & ~sign bits` as `abs(x)`, and masks that choose between two values;
+//   - removes what nobody reads.
+//
+// The anchor is an operation of ir.packed: without one the pass ends after a look at the list of user operations.
+
+/// Where the bytes of a lane come from: byte `off` on of `vn`, or if that is `NONE` the number `value`.
+@derive(Copy, Eq)
+struct Lane { vn: u32 = ir.NONE, off: u32 = 0, value: u64 = 0 }
+
+/// One round. Gives how many operations changed.
+pub fn simplify_lanes(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.found.clear()
+    let op = fd.begin_op_code(ir.opc.CALLOTHER)
+    while op != ir.NONE {
+        if !fd.ops[op].is_dead() && is_packed(fd, op) {
+            // It is a value like others and no call: it may be written into an expression, and removed if nobody reads it.
+            if fd.ops[op].is_call() { fd.op_clear_call(op) }
+            w.found.push(op)
+        }
+        op = fd.next_op_code(op)
+    }
+    if w.found.len() == 0 { return 0 }
+    let n: i32 = 0
+    for round in 0..8u32 {
+        let _ = round
+        let had = n
+        // Those that read come behind those that they read from.
+        let i = w.found.len()
+        while i > 0 {
+            i -= 1
+            let x = w.found[i]
+            if fd.ops[x].is_dead() || !is_packed(fd, x) { continue }
+            if fd.ops[x].out == ir.NONE || fd.vars[fd.ops[x].out].has_no_descend() { if fd.ops[x].out == ir.NONE || !fd.vars[fd.ops[x].out].is_addr_tied() { fd.op_destroy(x); n += 1 }; continue }
+            if w.simplify(mut fd, env, x)? { n += 1 }
+        }
+        if n == had { break }
+    }
+    n
+}
+@inline
+fn packed_id(fd: ir.Fd, op: u32) -> u64 { fd.vars[fd.input(op, 0)].off(fd) }
+@inline
+fn is_packed(fd: ir.Fd, op: u32) -> bool { fd.ops[op].code == ir.opc.CALLOTHER && ir.packed.is_one(packed_id(fd, op)) }
+
+priv fn Work.simplify(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let what = ir.packed.op_of(id)
+    let size = ir.packed.lane_size(id)
+    let out = fd.ops[op].out
+    // An operand in memory that heritage has not linked yet can have one reader only. It has its turn in the next round of the main loop.
+    for i in 1..fd.num_input(op) { let v = fd.vars[fd.input(op, i)]; if v.is_free() && !v.is_constant() { return false } }
+    if what == ir.packed.CHOOSE { return w.choice(mut fd, op)? || w.to_scalar(mut fd, env, op)? }
+    if what == ir.packed.SIGNS && w.signs(mut fd, op)? { return true }
+    if w.kinds(mut fd, op)? { return true }
+    if (what == ir.packed.SHUFFLE || what == ir.packed.SWIZZLE || what == ir.packed.MAKE || what == ir.packed.SPLAT) && w.by_fours(mut fd, op)? { return true }
+    if what == ir.packed.SHUFFLE && w.low_halves(mut fd, op)? { return true }
+    if what == ir.packed.ZIP_LOW && (w.short_zip(mut fd, op)? || w.halve(mut fd, op)?) { return true }
+    if what == ir.packed.SHUFFLE || what == ir.packed.SWIZZLE {
+        if w.pass_lanes(mut fd, env, op)? || w.halve(mut fd, op)? { return true }
+        return w.regroup(mut fd, env, op, ir.NONE, out, size, wanted(fd, out, 5))?
+    }
+    if (what == ir.packed.SPLAT || what == ir.packed.MAKE) && fd.vars[out].size == 8 && as_number(mut fd, out)? { return true }
+    if what == ir.packed.SPLAT || what == ir.packed.MAKE { return w.pass_lanes(mut fd, env, op)? || w.halve(mut fd, op)? }
+    // Inputs that are put together from pieces.
+    let changed = false
+    for slot in 1..fd.num_input(op) {
+        if what >= ir.packed.SHL && what <= ir.packed.SAR && slot == 2 { continue }
+        let vn = fd.input(op, slot)
+        let v = fd.vars[vn]
+        if v.size < 8 || v.size < 2 * size { continue }
+        let loose = v.is_constant() || v.is_written() && (fd.ops[v.def].code == ir.opc.PIECE || fd.ops[v.def].code == ir.opc.INT_ZEXT)
+        let want = if ir.packed.is_lanewise(what) { wanted(fd, out, 5) } else { ALL }
+        if loose && w.regroup(mut fd, env, op, slot.to_u32(), vn, size, want)? { changed = true }
+    }
+    if changed { return true }
+    if w.masks(mut fd, op)? { return true }
+    if ir.packed.is_lanewise(what) { return w.to_scalar(mut fd, env, op)? }
+    false
+}
+/// Moving and masking lanes is the same for floats and integers, and compilers take whichever instruction is shorter. The kind follows from
+/// the arithmetic that makes or reads the values, the makers first. Without any it stays what the instruction says, and gives no type.
+priv fn Work.kinds(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let _ = w.made
+    let id = packed_id(fd, op)
+    let what = ir.packed.op_of(id)
+    let kind = ir.packed.kind_of(id)
+    if kind == ir.packed.I1 || kind == ir.packed.I2 || !ir.packed.is_move(what) { return false }
+    let four = ir.packed.lane_size(id) == 4
+    // Bits that are no number, such as those of a mask: C has no way to write them as a float.
+    if (what == ir.packed.SPLAT || what == ir.packed.MAKE) && has_no_number(fd, op) {
+        if !ir.packed.is_float(id) { return false }
+        fd.op_set_input(op, fd.new_constant(4, (id & ~0xffu64) | (if four { ir.packed.I4 } else { ir.packed.I8 })), 0)?
+        return true
+    }
+    let floats: i32 = 0
+    let ints: i32 = 0
+    for i in 1..fd.num_input(op) {
+        if what == ir.packed.SELECT && i == 1 { continue }
+        let vn = fd.input(op, i)
+        let v = fd.vars[vn]
+        if v.is_constant() || !v.is_written() { continue }
+        let o = fd.ops[v.def]
+        if o.code >= ir.opc.FLOAT_ADD && o.code <= ir.opc.FLOAT_ROUND && o.code != ir.opc.FLOAT_TRUNC { floats += 2 }
+        if o.code == ir.opc.CALLOTHER && is_packed(fd, v.def) {
+            let from = packed_id(fd, v.def)
+            let f = ir.packed.op_of(from)
+            // Masks say nothing, nor do lanes of another size.
+            if f >= ir.packed.EQ && f <= ir.packed.GT || (ir.packed.lane_size(from) == 4) != four || ir.packed.is_move(f) && from & ir.packed.SURE == 0 { continue }
+            if f == ir.packed.TO_INT || !ir.packed.is_float(from) { ints += 2 } else { floats += 2 }
+        }
+    }
+    if floats == ints {
+        let left: i32 = 8
+        let it = fd.begin_descend(fd.ops[op].out)
+        while it != ir.NONE && left > 0 {
+            left -= 1
+            let r = fd.reader(it)
+            it = fd.next_descend(it)
+            let c = fd.ops[r].code
+            if c >= ir.opc.FLOAT_EQUAL && c <= ir.opc.FLOAT_ROUND && c != ir.opc.FLOAT_INT2FLOAT { floats += 1 }
+            if c != ir.opc.CALLOTHER || !is_packed(fd, r) { continue }
+            let by = packed_id(fd, r)
+            let f = ir.packed.op_of(by)
+            if (ir.packed.lane_size(by) == 4) != four || ir.packed.is_move(f) && by & ir.packed.SURE == 0 { continue }
+            if f == ir.packed.TO_FLOAT || !ir.packed.is_float(by) { ints += 1 } else { floats += 1 }
+        }
+    }
+    if floats == 0 && ints == 0 { return false }
+    let now = (if floats > ints { if four { ir.packed.F4 } else { ir.packed.F8 } } else if ints > floats { if four { ir.packed.I4 } else { ir.packed.I8 } } else { kind }) | ir.packed.SURE
+    if now == id & 0xff { return false }
+    fd.op_set_input(op, fd.new_constant(4, (id & ~0xffu64) | now), 0)?
+    true
+}
+/// Whether a row of lanes has a constant that is not a number as a float.
+priv fn has_no_number(fd: ir.Fd, op: u32) -> bool {
+    for i in 1..fd.num_input(op) {
+        let v = fd.vars[fd.input(op, i)]
+        if !v.is_constant() { continue }
+        if v.size == 4 && v.off(fd) & 0x7fff_ffff > 0x7f80_0000 || v.size == 8 && v.off(fd) & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 { return true }
+    }
+    false
+}
+/// Whether all bits of a value are set.
+priv fn is_all_ones(fd: ir.Fd, vn: u32) -> bool {
+    let n = fd.vars[vn].size / 4
+    if n == 0 || fd.vars[vn].size % 4 != 0 { return false }
+    for i in 0..n { let x = lane_of(fd, vn, 4 * i, 4); if x.vn != ir.NONE || x.value & 0xffff_ffff != 0xffff_ffff { return false } }
+    true
+}
+/// What the bits of masks mean: `x ^ sign bits` is `-x`, `x & ~sign bits` is `abs(x)`, and `m & x | ~m & y` chooses.
+priv fn Work.masks(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let what = ir.packed.op_of(id)
+    let kind = ir.packed.kind_of(id)
+    let size = ir.packed.lane_size(id)
+    let whole = fd.vars[fd.ops[op].out].size
+    if what == ir.packed.EQ && !ir.packed.is_float(id) && fd.input(op, 1) == fd.input(op, 2) {
+        let ones = fd.new_constant(size, num.mask(size))
+        fd.op_set_all_input(op, [fd.new_constant(4, ir.packed.id(ir.packed.SPLAT, kind)), ones])?
+        return true
+    }
+    // One truth value for all lanes is no mask but a condition.
+    if what == ir.packed.SELECT || what == ir.packed.AND || what == ir.packed.ANDN {
+        for turn in [1u64, 2] {
+            if turn == 2 && what != ir.packed.AND { continue }
+            let c = one_condition(fd, fd.input(op, turn))
+            if c == ir.NONE { continue }
+            let id_ = fd.new_constant(4, ir.packed.id(ir.packed.CHOOSE, kind))
+            if what == ir.packed.SELECT { let (a, b) = (fd.input(op, 2), fd.input(op, 3)); fd.op_set_all_input(op, [id_, c, a, b])?; return true }
+            let v = fd.input(op, 3 - turn)
+            let none = fd.new_constant(size, 0)
+            let zero = new_packed(mut fd, ir.packed.id(ir.packed.SPLAT, kind), [none], whole, op)?
+            fd.op_set_all_input(op, if what == ir.packed.AND { [id_, c, v, zero] } else { [id_, c, zero, v] })?
+            return true
+        }
+    }
+    if what < ir.packed.AND || what > ir.packed.XOR { return false }
+    // `~a & all`, `a ^ all`: that is how these instructions say `~a`.
+    if what == ir.packed.ANDN && is_all_ones(fd, fd.input(op, 2)) || what == ir.packed.XOR && is_all_ones(fd, fd.input(op, 2)) { fd.op_set_all_input(op, [fd.new_constant(4, ir.packed.id(ir.packed.NOT, kind)), fd.input(op, 1)])?; return true }
+    if what == ir.packed.XOR && is_all_ones(fd, fd.input(op, 1)) { fd.op_set_all_input(op, [fd.new_constant(4, ir.packed.id(ir.packed.NOT, kind)), fd.input(op, 2)])?; return true }
+    if what == ir.packed.OR {
+        for turn in [1u64, 2] {
+            let a = part_of(fd, fd.input(op, turn), ir.packed.AND)
+            let b = part_of(fd, fd.input(op, 3 - turn), ir.packed.ANDN)
+            // Others may read the two parts as well; then they stay for them.
+            if a == ir.NONE || b == ir.NONE { continue }
+            let mask = fd.input(b, 1)
+            let other = if fd.input(a, 1) == mask { fd.input(a, 2) } else if fd.input(a, 2) == mask { fd.input(a, 1) } else { continue }
+            let rest = fd.input(b, 2)
+            if !may_reach(fd, mask) || !may_reach(fd, other) || !may_reach(fd, rest) { continue }
+            fd.op_set_all_input(op, [fd.new_constant(4, ir.packed.id(ir.packed.SELECT, kind)), mask, other, rest])?
+            return true
+        }
+        return false
+    }
+    for turn in [1u64, 2] {
+        if what == ir.packed.ANDN && turn == 2 { continue }
+        let c = splat_value(fd, fd.input(op, turn))
+        let v = fd.input(op, 3 - turn)
+        if c is .Some(x) {
+            let sign: u64 = if x.1 == 4 { 0x8000_0000 } else if x.1 == 8 { 0x8000_0000_0000_0000 } else { continue }
+            // The numbers say of which size the lanes are, not the instruction.
+            let real = if x.1 == 4 { ir.packed.F4 } else { ir.packed.F8 }
+            let new = if what == ir.packed.XOR && x.0 == sign { ir.packed.NEG } else if what == ir.packed.AND && x.0 == sign - 1 || what == ir.packed.ANDN && x.0 == sign { ir.packed.ABS } else if what == ir.packed.XOR && x.0 == num.mask(x.1) { ir.packed.NOT } else { continue }
+            if whole % x.1 != 0 { continue }
+            fd.op_set_all_input(op, [fd.new_constant(4, ir.packed.id(new, if new == ir.packed.NOT { kind } else { real })), v])?
+            w.note(fd, fd.ops[op].out)
+            return true
+        }
+    }
+    false
+}
+/// The packed operation `what` that gives a value, or `NONE`.
+priv fn part_of(fd: ir.Fd, vn: u32, what: u64) -> u32 {
+    if !fd.vars[vn].is_written() || !is_packed(fd, fd.vars[vn].def) || ir.packed.op_of(packed_id(fd, fd.vars[vn].def)) != what { ir.NONE } else { fd.vars[vn].def }
+}
+/// The number that all lanes of a value are, and the size of the lanes.
+priv fn splat_value(fd: ir.Fd, vn: u32) -> Option<(u64, u32)> {
+    let v = fd.vars[vn]
+    if !v.is_written() || !is_packed(fd, v.def) || ir.packed.op_of(packed_id(fd, v.def)) != ir.packed.SPLAT { return .None }
+    let c = fd.vars[fd.input(v.def, 1)]
+    if c.is_constant() { .Some((c.off(fd), c.size)) } else { .None }
+}
+/// A shuffle, a broadcast or a row of values of which only one half is read has 8 bytes.
+priv fn Work.halve(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let out = fd.ops[op].out
+    let size = ir.packed.lane_size(id)
+    if fd.vars[out].size != 16 || size > 4 || fd.vars[out].is_addr_tied() { return false }
+    let half: u32 = 2
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].code != ir.opc.SUBPIECE { return false }
+        let off = fd.vars[fd.input(r, 1)].off(fd).to_u32()
+        let h = off / 8
+        if (off + fd.vars[fd.ops[r].out].size - 1) / 8 != h || (half != 2 && half != h) { return false }
+        half = h
+    }
+    let lanes = 8 / size
+    let what = ir.packed.op_of(id)
+    let args: Vec<u32> = []
+    for i in 1..fd.num_input(op) { args.push(fd.input(op, i)) }
+    // Of `zip_low` the lower half takes the lowest quarters.
+    if what == ir.packed.ZIP_LOW { if half != 0 { return false } } else if what == ir.packed.MAKE {
+        let some: Vec<u32> = []
+        for i in 0..lanes.to_u64() { some.push(args[half.to_u64() * lanes.to_u64() + i]) }
+        args = move some
+    } else if what != ir.packed.SPLAT {
+        let last = args.len() - 1
+        args[last] = fd.new_constant(8, (fd.vars[args[last]].off(fd) >> (4 * half * lanes).to_u64()) & num.mask(lanes / 2 + lanes % 2))
+    }
+    let new = new_packed(mut fd, id, args, 8, op)?
+    let r = fd.begin_descend(out)
+    while r != ir.NONE {
+        let reader = fd.reader(r)
+        r = fd.next_descend(r)
+        take(mut fd, reader, Lane { vn: new, off: fd.vars[fd.input(reader, 1)].off(fd).to_u32() - 8 * half }, fd.vars[fd.ops[reader].out].size)?
+    }
+    fd.op_destroy(op)
+    w.note(fd, new)
+    true
+}
+
+// ---- Who wants what
+
+priv const ALL: u32 = 0xffff_ffff
+priv fn bytes_at(off: u32, size: u32) -> u32 { if off >= 32 { 0 } else { (if size >= 32 { ALL } else { (1u32 << size) - 1 }) << off } }
+/// Which bytes of a value anybody reads, one bit for each; more than that if it takes too long to say.
+priv fn wanted(fd: ir.Fd, vn: u32, depth: i32) -> u32 {
+    if depth == 0 || fd.vars[vn].is_addr_tied() { return ALL }
+    let r: u32 = 0
+    let left: i32 = 12
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        left -= 1
+        if left == 0 { return ALL }
+        let o = fd.ops[op]
+        match o.code {
+            ir.opc.SUBPIECE => { r = r | bytes_at(fd.vars[fd.input(op, 1)].off(fd).to_u32(), fd.vars[o.out].size) }
+            ir.opc.COPY | ir.opc.INT_AND | ir.opc.INT_OR | ir.opc.INT_XOR | ir.opc.INT_NEGATE => { r = r | wanted(fd, o.out, depth - 1) }
+            ir.opc.PIECE => {
+                let all = wanted(fd, o.out, depth - 1)
+                let low = fd.vars[fd.input(op, 1)].size
+                if fd.input(op, 1) == vn { r = r | (all & bytes_at(0, low)) }
+                if fd.input(op, 0) == vn { r = r | (if low >= 32 { 0 } else { all >> low }) }
+            }
+            ir.opc.CALLOTHER => { if !is_packed(fd, op) { return ALL }; r = r | taken(fd, op, vn, depth) }
+            _ => return ALL,
+        }
+        if r == ALL { return ALL }
+    }
+    r
+}
+/// Which bytes of `vn` a packed operation takes.
+priv fn taken(fd: ir.Fd, op: u32, vn: u32, depth: i32) -> u32 {
+    let id = packed_id(fd, op)
+    let what = ir.packed.op_of(id)
+    let size = ir.packed.lane_size(id)
+    let out = fd.vars[fd.ops[op].out]
+    let mix = what == ir.packed.SHUFFLE || what == ir.packed.SWIZZLE
+    if !mix && !ir.packed.is_lanewise(what) { return ALL }
+    let all = wanted(fd, fd.ops[op].out, depth - 1)
+    let r: u32 = 0
+    let n = out.size / size
+    let of_x = fd.vars[fd.input(op, 1)].size / size
+    for i in 0..n {
+        if all & bytes_at(i * size, size) == 0 { continue }
+        if !mix { r = r | bytes_at(i * size, size); continue }
+        let k = ((fd.vars[fd.input(op, fd.num_input(op) - 1)].off(fd) >> (4 * i).to_u64()) & 15).to_u32()
+        if what == ir.packed.SWIZZLE { r = r | bytes_at(k * size, size); continue }
+        if k < of_x { if fd.input(op, 1) == vn { r = r | bytes_at(k * size, size) } } else if fd.input(op, 2) == vn { r = r | bytes_at((k - of_x) * size, size) }
+    }
+    r
+}
+
+// ---- Where a lane comes from
+
+/// Whether a value may be read further down than where it is now: what is tied to an address may have changed by then.
+fn may_reach(fd: ir.Fd, vn: u32) -> bool { let v = fd.vars[vn]; v.is_constant() || !v.is_free() && !v.is_addr_tied() }
+/// Go back from `size` bytes at `off` of a value through everything that only moves them.
+priv fn lane_of(fd: ir.Fd, vn: u32, off: u32, size: u32) -> Lane {
+    let x = Lane { vn, off }
+    for step in 0..40u32 {
+        let _ = step
+        let v = fd.vars[x.vn]
+        if v.is_constant() { return Lane { value: if x.off >= 8 { 0 } else { (v.off(fd) >> (8 * x.off).to_u64()) & num.mask(size) } } }
+        if !v.is_written() { return x }
+        let op = v.def
+        let to = x
+        match fd.ops[op].code {
+            ir.opc.COPY => { to.vn = fd.input(op, 0) }
+            ir.opc.SUBPIECE => { to.vn = fd.input(op, 0); to.off = x.off + fd.vars[fd.input(op, 1)].off(fd).to_u32() }
+            ir.opc.INT_ZEXT => { let from = fd.vars[fd.input(op, 0)].size; if x.off >= from { return Lane {} }; if x.off + size > from { return x }; to.vn = fd.input(op, 0) }
+            ir.opc.PIECE => {
+                let low = fd.vars[fd.input(op, 1)].size
+                if x.off >= low { to.vn = fd.input(op, 0); to.off = x.off - low } else { if x.off + size > low { return x }; to.vn = fd.input(op, 1) }
+            }
+            ir.opc.CALLOTHER => {
+                if !is_packed(fd, op) { return x }
+                let id = packed_id(fd, op)
+                let what = ir.packed.op_of(id)
+                let wide = ir.packed.lane_size(id)
+                if wide < size { return x }
+                let i = x.off / wide
+                let rest = x.off % wide
+                if what == ir.packed.SPLAT { to.vn = fd.input(op, 1); to.off = rest }
+                else if what == ir.packed.MAKE { to.vn = fd.input(op, i.to_u64() + 1); to.off = rest }
+                else if what == ir.packed.SWIZZLE || what == ir.packed.SHUFFLE {
+                    let k = ((fd.vars[fd.input(op, fd.num_input(op) - 1)].off(fd) >> (4 * i).to_u64()) & 15).to_u32()
+                    let n = fd.vars[fd.input(op, 1)].size / wide
+                    if what == ir.packed.SWIZZLE || k < n { to.vn = fd.input(op, 1) } else { to.vn = fd.input(op, 2); k -= n }
+                    to.off = k * wide + rest
+                } else { return x }
+            }
+            _ => return x,
+        }
+        if !may_reach(fd, to.vn) { return x }
+        x = to
+    }
+    x
+}
+/// The value of a lane as a varnode, right before `op`.
+priv fn lane_value(mut fd: ir.Fd, x: Lane, size: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    if x.vn == ir.NONE { return fd.new_constant(size, x.value) }
+    if x.off == 0 && fd.vars[x.vn].size == size { return x.vn }
+    let cut = fd.new_constant(4, x.off.to_u64())
+    let sub = fd.new_op_before(op, ir.opc.SUBPIECE, x.vn, cut, ir.NONE)?
+    // The output has the size of the input at first.
+    fd.op_set_output(sub, fd.new_unique(size))?
+    fd.ops[sub].out
+}
+/// A packed operation before `op`.
+priv fn new_packed(mut fd: ir.Fd, id: u64, args: [u32], size: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let new = fd.new_op(args.len() + 1, fd.op_addr(op))
+    fd.op_set_opcode(new, ir.opc.CALLOTHER)
+    fd.op_clear_call(new)
+    let out = fd.new_unique_out(size, new)?
+    fd.op_set_input(new, fd.new_constant(4, id), 0)?
+    for i in 0..args.len() { fd.op_set_input(new, args[i], i + 1)? }
+    fd.op_insert_before(new, op)
+    out
+}
+
+/// Say what `from` is, in lanes of `size` bytes, as simply as can be: the output of `op` itself, or if `slot` is not `NONE` that input of it. Only the
+/// lanes in `want` matter. False if it was that simple already.
+priv fn Work.regroup(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32, slot: u32, from: u32, size: u32, want: u32) -> bool fails { ir.Lowlevel } {
+    let _ = env.facts.base
+    let whole = fd.vars[from].size
+    let n = whole / size
+    if n < 2 || n > 16 || whole % size != 0 || want == 0 { return false }
+    let kind = packed_id(fd, op) & 0xff
+    let l: [Lane; 16] = [Lane {}; 16]
+    let used: [bool; 16] = [false; 16]
+    let first = n
+    for i in 0..n {
+        if want & bytes_at(i * size, size) == 0 { continue }
+        used[i] = true
+        l[i] = lane_of(fd, from, i * size, size)
+        // The operation itself: nothing was found.
+        if l[i].vn == from { return false }
+        if first == n { first = i }
+    }
+    if first == n { return false }
+    let same = true
+    let numbers = true
+    for i in 0..n { if used[i] { if l[i] != l[first] { same = false }; if l[i].vn != ir.NONE { numbers = false } } }
+    let mine = if slot == ir.NONE { op } else { let v = fd.vars[from]; if v.is_written() { v.def } else { ir.NONE } }
+    let now = mine != ir.NONE && is_packed(fd, mine)
+    let is = if now { ir.packed.op_of(packed_id(fd, mine)) } else { 0 }
+    let new = ir.NONE
+    if same {
+        if is == ir.packed.SPLAT { return false }
+        let v = lane_value(mut fd, l[first], size, op)?
+        new = new_packed(mut fd, ir.packed.id(ir.packed.SPLAT, kind), [v], whole, op)?
+    } else {
+        // Up to two values of several lanes that all come from.
+        let a = ir.NONE
+        let b = ir.NONE
+        let fits = !numbers
+        for i in 0..n {
+            if !used[i] { continue }
+            let x = l[i]
+            if x.vn == ir.NONE || fd.vars[x.vn].size < 2 * size || fd.vars[x.vn].size > 16 || x.off % size != 0 { fits = false; break }
+            if a == ir.NONE || a == x.vn { a = x.vn } else if b == ir.NONE || b == x.vn { b = x.vn } else { fits = false; break }
+        }
+        if fits {
+            let picks: u64 = 0
+            let of_a = fd.vars[a].size / size
+            let straight = b == ir.NONE && fd.vars[a].size == whole
+            for i in 0..n {
+                // What nobody reads stays where it is.
+                let k = if used[i] { l[i].off / size + (if l[i].vn == b { of_a } else { 0 }) } else if i * size < fd.vars[a].size { i } else { 0 }
+                if used[i] && k != i { straight = false }
+                picks = picks | (k.to_u64() << (4 * i).to_u64())
+            }
+            if of_a > 8 && b != ir.NONE { return false }
+            // Neighbouring lanes of something bigger: a part of it.
+            let part = b == ir.NONE && fd.vars[a].size > whole
+            for i in 0..n { if !used[i] || (picks >> (4 * i).to_u64()) & 15 != (picks & 15) + i.to_u64() { part = false } }
+            if straight { new = a } else if part { new = lane_value(mut fd, Lane { vn: a, off: (picks & 15).to_u32() * size }, whole, op)? } else {
+                let k = fd.new_constant(8, picks)
+                if b == ir.NONE {
+                    if is == ir.packed.SWIZZLE && fd.input(mine, 1) == a && fd.vars[fd.input(mine, 2)].off(fd) == picks { return false }
+                    new = new_packed(mut fd, ir.packed.id(ir.packed.SWIZZLE, kind), [a, k], whole, op)?
+                } else {
+                    if is == ir.packed.SHUFFLE && fd.input(mine, 1) == a && fd.input(mine, 2) == b && fd.vars[fd.input(mine, 3)].off(fd) == picks { return false }
+                    new = new_packed(mut fd, ir.packed.id(ir.packed.SHUFFLE, kind), [a, b, k], whole, op)?
+                }
+            }
+        } else {
+            if is == ir.packed.MAKE || n > 4 && !numbers { return false }
+            // Half of one value and zeros, and the like: as it is.
+            for i in 0..n { if used[i] && l[i].vn != ir.NONE && fd.vars[l[i].vn].size != size && slot != ir.NONE { return false } }
+            let args: Vec<u32> = []
+            for i in 0..n { args.push(lane_value(mut fd, if used[i] { l[i] } else { Lane {} }, size, op)?) }
+            new = new_packed(mut fd, ir.packed.id(ir.packed.MAKE, kind), args, whole, op)?
+        }
+    }
+    if new == from { return false }
+    if slot != ir.NONE { fd.op_set_input(op, new, slot.to_u64())?; w.note(fd, new); return true }
+    if fd.vars[from].is_addr_tied() {
+        // The place keeps its value: the operation becomes a copy of the new one.
+        fd.op_set_all_input(op, [new])?
+        fd.op_set_opcode(op, ir.opc.COPY)
+    } else { fd.total_replace(from, new)?; fd.op_destroy(op) }
+    w.note(fd, new)
+    true
+}
+priv fn Work.note(mut w: Work, fd: ir.Fd, vn: u32) { if fd.vars[vn].is_written() && is_packed(fd, fd.vars[vn].def) { w.found.push(fd.vars[vn].def) } }
+
+/// Whoever reads one lane, or a part of one, of a shuffle, a broadcast or a row of values reads it where it comes from.
+priv fn Work.pass_lanes(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32) -> bool fails { ir.Lowlevel } {
+    let _ = (env.facts.base, w.made)
+    let out = fd.ops[op].out
+    let size = ir.packed.lane_size(packed_id(fd, op))
+    let changed = false
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].code != ir.opc.SUBPIECE { continue }
+        let off = fd.vars[fd.input(r, 1)].off(fd).to_u32()
+        let part = fd.vars[fd.ops[r].out].size
+        if part > size || off / size != (off + part - 1) / size { continue }
+        let x = lane_of(fd, out, off, part)
+        if x.vn == out { continue }
+        take(mut fd, r, x, part)?
+        changed = true
+    }
+    changed
+}
+/// Make an op that took a part of something take the lane `x`.
+priv fn take(mut fd: ir.Fd, op: u32, x: Lane, size: u32) fails { ir.Lowlevel } {
+    if x.vn != ir.NONE && !(x.off == 0 && fd.vars[x.vn].size == size) {
+        fd.op_set_input(op, x.vn, 0)?
+        fd.op_set_input(op, fd.new_constant(4, x.off.to_u64()), 1)?
+        return
+    }
+    let v = if x.vn == ir.NONE { fd.new_constant(size, x.value) } else { x.vn }
+    fd.op_remove_input(op, 1)
+    fd.op_set_opcode(op, ir.opc.COPY)
+    fd.op_set_input(op, v, 0)?
+}
+
+// ---- One lane, or half
+
+/// An operation of which only one lane is read is the plain op; one of which only half is read has 8 bytes.
+priv fn Work.to_scalar(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let out = fd.ops[op].out
+    let size = ir.packed.lane_size(id)
+    let whole = fd.vars[out].size
+    // Two lanes that turned out to be one number of 8 bytes.
+    if whole == 8 && size == 4 && fd.num_input(op) == 3 {
+        let both = [fd.input(op, 1), fd.input(op, 2)]
+        if is_on_numbers(fd, id, out, both) {
+            let new = bits_of_8(mut fd, id, both, op)?
+            fd.total_replace(out, new)?
+            fd.op_destroy(op)
+            return true
+        }
+    }
+    if whole <= size || fd.vars[out].is_addr_tied() { return false }
+    // Every reader takes a part.
+    let from = whole
+    let to: u32 = 0
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].code != ir.opc.SUBPIECE { return false }
+        let off = fd.vars[fd.input(r, 1)].off(fd).to_u32()
+        let end = off + fd.vars[fd.ops[r].out].size
+        if off < from { from = off }
+        if end > to { to = end }
+    }
+    let base = from / size * size
+    let part = size
+    if to > base + size { if whole <= 8 || size > 4 || from / 8 != (to - 1) / 8 { return false }; base = from / 8 * 8; part = 8 }
+    let what = ir.packed.op_of(id)
+    let args: Vec<u32> = []
+    let shift = what >= ir.packed.SHL && what <= ir.packed.SAR
+    for i in 1..fd.num_input(op) {
+        let vn = fd.input(op, i)
+        if what == ir.packed.CHOOSE && i == 1 { args.push(vn); continue }
+        if shift && i == 2 { args.push(fd.new_constant(4, fd.vars[vn].off(fd))); continue }
+        let x = lane_of(fd, vn, base, part)
+        args.push(lane_value(mut fd, x, part, op)?)
+    }
+    // `andps` also works on numbers of 8 bytes: compilers take it for them because it is shorter. Then it is a plain op on 8 bytes, and the mask is no pair of floats.
+    let new = if part == size { scalar(mut fd, id, args, size, op)? } else if is_on_numbers(fd, id, out, args) { bits_of_8(mut fd, id, args, op)? } else { let n = new_packed(mut fd, id, args, 8, op)?; w.note(fd, n); n }
+    if env.options.max_implied_ref < 0 { return false }
+    let r = fd.begin_descend(out)
+    while r != ir.NONE {
+        let reader = fd.reader(r)
+        r = fd.next_descend(r)
+        let off = fd.vars[fd.input(reader, 1)].off(fd).to_u32() - base
+        take(mut fd, reader, Lane { vn: new, off }, fd.vars[fd.ops[reader].out].size)?
+    }
+    fd.op_destroy(op)
+    true
+}
+/// Whether an operation on bits, of which 8 bytes are read, works on one number of 8 bytes, floating or not: it is calculated or used as such, or the mask is one.
+priv fn is_on_numbers(fd: ir.Fd, id: u64, out: u32, args: [u32]) -> bool {
+    let what = ir.packed.op_of(id)
+    if what != ir.packed.AND && what != ir.packed.OR && what != ir.packed.XOR && what != ir.packed.ANDN { return false }
+    for x in args {
+        let v = fd.vars[x]
+        if v.size != 8 { return false }
+        if number_of(fd, x) is .Some(k) { if k == 0x7fff_ffff_ffff_ffff || k == 0x8000_0000_0000_0000 { return true }; continue }
+        if v.is_written() && is_plain_of_8(fd.ops[v.def].code) || is_number_for(fd, x) { return true }
+    }
+    // What the 8 bytes are read as.
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].out != ir.NONE && fd.vars[fd.ops[r].out].size == 8 && fd.ops[r].code == ir.opc.SUBPIECE && is_number_for(fd, fd.ops[r].out) { return true }
+    }
+    if fd.vars[out].size == 8 && is_number_for(fd, out) { return true }
+    // A mask on 8 bytes that nobody uses as lanes before or after: `x & 0xffff0000ffff`, and not `x & (u64)vec2(...)`.
+    if args.len() < 2 || fd.vars[out].size != 8 || (number_of(fd, args[0]) is .None) == (number_of(fd, args[1]) is .None) { return false }
+    let x = args[if number_of(fd, args[0]) is .None { 0 } else { 1 }]
+    if fd.vars[x].is_written() && fd.ops[fd.vars[x].def].code == ir.opc.CALLOTHER || is_lanes_for(fd, x, out) { return false }
+    !is_lanes_for(fd, out, ir.NONE)
+}
+/// Whether an operation on lanes other than the one that gives `but` reads a value, or nobody can say what does.
+priv fn is_lanes_for(fd: ir.Fd, vn: u32, but: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[r].out == but && but != ir.NONE { continue }
+        let c = fd.ops[r].code
+        if c == ir.opc.CALLOTHER || c == ir.opc.MULTIEQUAL || c == ir.opc.PIECE || c == ir.opc.SUBPIECE { return true }
+    }
+    false
+}
+/// A row of constant lanes that a plain op on 8 bytes reads is one number there, such as the mask of `andpd` for one number.
+priv fn as_number(mut fd: ir.Fd, vn: u32) -> bool fails { ir.Lowlevel } {
+    let .Some(k) = number_of(fd, vn) else { return false }
+    let some = false
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.ops[r].code
+        let bits = c == ir.opc.INT_AND || c == ir.opc.INT_OR || c == ir.opc.INT_XOR
+        if !bits && !(c >= ir.opc.FLOAT_EQUAL && c <= ir.opc.FLOAT_ROUND) { continue }
+        let slot = fd.get_slot(r, vn)
+        // Where rules look for a mask.
+        if bits && slot == 0 { let other = fd.input(r, 1); if other == vn { continue }; fd.op_set_input(r, fd.new_constant(8, k), 0)?; fd.op_swap_input(r, 0, 1) }
+        else { fd.op_set_input(r, fd.new_constant(8, k), slot)? }
+        some = true
+    }
+    some
+}
+/// 8 bytes that are known, also as a row of constant lanes: as one number.
+priv fn number_of(fd: ir.Fd, vn: u32) -> Option<u64> {
+    let v = fd.vars[vn]
+    if v.is_constant() { return .Some(v.off(fd)) }
+    if v.size != 8 || !v.is_written() || fd.ops[v.def].code != ir.opc.CALLOTHER { return .None }
+    let id = fd.vars[fd.input(v.def, 0)].off(fd)
+    if !ir.packed.is_one(id) || (ir.packed.op_of(id) != ir.packed.MAKE && ir.packed.op_of(id) != ir.packed.SPLAT) { return .None }
+    let size = ir.packed.lane_size(id)
+    let all: u64 = 0
+    for i in 0..(8 / size).to_u64() {
+        let slot = if ir.packed.op_of(id) == ir.packed.SPLAT { 1 } else { i + 1 }
+        if slot >= fd.num_input(v.def) { return .None }
+        let x = fd.vars[fd.input(v.def, slot)]
+        if !x.is_constant() || x.size != size { return .None }
+        all |= x.off(fd) << (8 * size.to_u64() * i)
+    }
+    .Some(all)
+}
+/// Whether an op with a result of 8 bytes makes one number of it: a floating one, or one that is calculated.
+priv fn is_plain_of_8(c: u8) -> bool { c >= ir.opc.FLOAT_ADD && c <= ir.opc.FLOAT_ROUND && c != ir.opc.FLOAT_TRUNC || c >= ir.opc.INT_ADD && c <= ir.opc.INT_SREM }
+/// Whether somebody calculates with 8 bytes as one number.
+priv fn is_number_for(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let c = fd.ops[fd.reader(it)].code
+        it = fd.next_descend(it)
+        if c >= ir.opc.FLOAT_EQUAL && c <= ir.opc.FLOAT_ROUND || c >= ir.opc.INT_ADD && c <= ir.opc.INT_SREM { return true }
+    }
+    false
+}
+/// An operation on bits of 8 bytes, as plain ops.
+priv fn bits_of_8(mut fd: ir.Fd, id: u64, args: [u32], op: u32) -> u32 fails { ir.Lowlevel } {
+    let a = if number_of(fd, args[0]) is .Some(k) { fd.new_constant(8, k) } else { args[0] }
+    let b = if number_of(fd, args[1]) is .Some(k) { fd.new_constant(8, k) } else { args[1] }
+    // Where rules look for a mask.
+    if ir.packed.op_of(id) != ir.packed.ANDN && fd.vars[a].is_constant() { let x = a; a = b; b = x }
+    match ir.packed.op_of(id) {
+        ir.packed.AND => new_plain(mut fd, ir.opc.INT_AND, a, b, 8, op)?,
+        ir.packed.OR => new_plain(mut fd, ir.opc.INT_OR, a, b, 8, op)?,
+        ir.packed.XOR => new_plain(mut fd, ir.opc.INT_XOR, a, b, 8, op)?,
+        _ => { let no = new_plain(mut fd, ir.opc.INT_NEGATE, a, ir.NONE, 8, op)?; new_plain(mut fd, ir.opc.INT_AND, no, b, 8, op)? }
+    }
+}
+fn new_plain(mut fd: ir.Fd, code: u8, a: u32, b: u32, size: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let new = fd.new_op(if b == ir.NONE { 1 } else { 2 }, fd.op_addr(op))
+    fd.op_set_opcode(new, code)
+    let out = fd.new_unique_out(size, new)?
+    fd.op_set_input(new, a, 0)?
+    if b != ir.NONE { fd.op_set_input(new, b, 1)? }
+    fd.op_insert_before(new, op)
+    out
+}
+/// The op that does with one lane what the operation does with all.
+priv fn scalar(mut fd: ir.Fd, id: u64, args: Vec<u32>, size: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let real = ir.packed.is_float(id)
+    let a = args[0]
+    let b = if args.len() > 1 { args[1] } else { ir.NONE }
+    let plain: u8 = match ir.packed.op_of(id) {
+        ir.packed.ADD => if real { ir.opc.FLOAT_ADD } else { ir.opc.INT_ADD },
+        ir.packed.SUB => if real { ir.opc.FLOAT_SUB } else { ir.opc.INT_SUB },
+        ir.packed.MUL => if real { ir.opc.FLOAT_MULT } else { ir.opc.INT_MULT },
+        ir.packed.DIV => ir.opc.FLOAT_DIV,
+        ir.packed.SQRT => ir.opc.FLOAT_SQRT,
+        ir.packed.TO_FLOAT => ir.opc.FLOAT_INT2FLOAT,
+        ir.packed.TO_INT => ir.opc.FLOAT_TRUNC,
+        ir.packed.NEG => ir.opc.FLOAT_NEG,
+        ir.packed.ABS => ir.opc.FLOAT_ABS,
+        ir.packed.AND => ir.opc.INT_AND,
+        ir.packed.OR => ir.opc.INT_OR,
+        ir.packed.XOR => ir.opc.INT_XOR,
+        ir.packed.NOT => ir.opc.INT_NEGATE,
+        ir.packed.SHL => ir.opc.INT_LEFT,
+        ir.packed.SHR => ir.opc.INT_RIGHT,
+        ir.packed.SAR => ir.opc.INT_SRIGHT,
+        _ => 0,
+    }
+    // A mask on one lane chooses between a value and zero.
+    if real && b != ir.NONE {
+        let zero = fd.new_constant(size, 0)
+        if ir.packed.op_of(id) == ir.packed.AND && !(is_mask(fd, a, 4) && is_mask(fd, b, 4)) {
+            if is_mask(fd, a, 4) { return choose(mut fd, id, a, b, zero, size, op)? }
+            if is_mask(fd, b, 4) { return choose(mut fd, id, b, a, zero, size, op)? }
+        }
+        if ir.packed.op_of(id) == ir.packed.ANDN && is_mask(fd, a, 4) && !is_mask(fd, b, 4) { return choose(mut fd, id, a, zero, b, size, op)? }
+    }
+    if ir.packed.op_of(id) == ir.packed.ANDN { let no = new_plain(mut fd, ir.opc.INT_NEGATE, a, ir.NONE, size, op)?; return new_plain(mut fd, ir.opc.INT_AND, no, b, size, op)? }
+    if ir.packed.op_of(id) == ir.packed.SELECT {
+        if is_mask(fd, a, 4) { return choose(mut fd, id, a, b, args[2], size, op)? }
+        let no = new_plain(mut fd, ir.opc.INT_NEGATE, a, ir.NONE, size, op)?
+        let x = new_plain(mut fd, ir.opc.INT_AND, b, a, size, op)?
+        let y = new_plain(mut fd, ir.opc.INT_AND, no, args[2], size, op)?
+        return new_plain(mut fd, ir.opc.INT_OR, y, x, size, op)?
+    }
+    if plain != 0 { return new_plain(mut fd, plain, a, b, size, op)? }
+    // A comparison gives all ones or 0: as Ghidra writes it for CMPSS, -(a < b).
+    let what = ir.packed.op_of(id)
+    if what < ir.packed.EQ || what > ir.packed.GT { return new_packed(mut fd, id, args, size, op)? }
+    if real && (what == ir.packed.UNORDERED || what == ir.packed.ORDERED) { return new_packed(mut fd, id, args, size, op)? }
+    let (code, turn, not) = match what {
+        ir.packed.EQ => (if real { ir.opc.FLOAT_EQUAL } else { ir.opc.INT_EQUAL }, false, false),
+        ir.packed.NE => (if real { ir.opc.FLOAT_NOTEQUAL } else { ir.opc.INT_NOTEQUAL }, false, false),
+        ir.packed.LT => (ir.opc.FLOAT_LESS, false, false),
+        ir.packed.LE => (ir.opc.FLOAT_LESSEQUAL, false, false),
+        ir.packed.NLT => (ir.opc.FLOAT_LESS, false, true),
+        ir.packed.NLE => (ir.opc.FLOAT_LESSEQUAL, false, true),
+        _ => (ir.opc.INT_SLESS, true, false),
+    }
+    let c = new_plain(mut fd, code, if turn { b } else { a }, if turn { a } else { b }, 1, op)?
+    if not { c = new_plain(mut fd, ir.opc.BOOL_NEGATE, c, ir.NONE, 1, op)? }
+    let z = new_plain(mut fd, ir.opc.INT_ZEXT, c, ir.NONE, size, op)?
+    let ones = fd.new_constant(size, num.mask(size))
+    new_plain(mut fd, ir.opc.INT_MULT, z, ones, size, op)?
+}
+
+// ---- Choosing on one lane
+
+/// Whether every bit of a value is the same: all ones or 0, from a comparison.
+fn is_mask(fd: ir.Fd, vn: u32, depth: i32) -> bool {
+    let v = fd.vars[vn]
+    if depth == 0 || !v.is_written() { return false }
+    let o = fd.ops[v.def]
+    match o.code {
+        ir.opc.COPY | ir.opc.INT_NEGATE => is_mask(fd, fd.input(v.def, 0), depth - 1),
+        ir.opc.SUBPIECE => {
+            // A part of a comparison of all lanes. It may not begin or end inside a lane, though that would do no harm.
+            let from = fd.vars[fd.input(v.def, 0)]
+            from.is_written() && is_packed(fd, from.def) && { let id = packed_id(fd, from.def); ir.packed.lane_size(id) == v.size && gives_mask(ir.packed.op_of(id)) }
+        }
+        ir.opc.INT_AND | ir.opc.INT_OR => is_mask(fd, fd.input(v.def, 0), depth - 1) && is_mask(fd, fd.input(v.def, 1), depth - 1),
+        ir.opc.CALLOTHER => is_packed(fd, v.def) && gives_mask(ir.packed.op_of(packed_id(fd, v.def))) && ir.packed.lane_size(packed_id(fd, v.def)) == v.size,
+        _ => condition_of(fd, vn) != ir.NONE,
+    }
+}
+priv fn gives_mask(what: u64) -> bool { what >= ir.packed.EQ && what <= ir.packed.GT }
+/// `c` if a value is `-c` for a truth value `c`, or `NONE`.
+fn condition_of(fd: ir.Fd, vn: u32) -> u32 {
+    let v = fd.vars[vn]
+    if !v.is_written() { return ir.NONE }
+    let from = fd.input(v.def, 0)
+    match fd.ops[v.def].code {
+        ir.opc.INT_MULT => { let k = fd.vars[fd.input(v.def, 1)]; if !k.is_constant() || k.off(fd) != num.mask(v.size) { return ir.NONE } }
+        ir.opc.INT_2COMP => {}
+        _ => return ir.NONE,
+    }
+    let z = fd.vars[from]
+    if !z.is_written() || fd.ops[z.def].code != ir.opc.INT_ZEXT { return ir.NONE }
+    let c = fd.input(z.def, 0)
+    if fd.vars[c].size != 1 || !may_reach(fd, c) || !fd.is_boolean_value(c) { return ir.NONE }
+    c
+}
+/// `m ? a : b` before `op`, for a mask of one lane.
+fn choose(mut fd: ir.Fd, id: u64, m: u32, a: u32, b: u32, size: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let c = condition_of(fd, m)
+    if c == ir.NONE { c = new_plain(mut fd, ir.opc.INT_NOTEQUAL, m, fd.new_constant(size, 0), 1, op)? }
+    new_packed(mut fd, ir.packed.id(ir.packed.CHOOSE, ir.packed.kind_of(id)), [c, a, b], size, op)?
+}
+/// Make a choice simpler: its condition without the mask, and `(c ? a : 0) | (c ? 0 : b)` one choice.
+priv fn Work.choice(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let c = fd.vars[fd.input(op, 1)]
+    let out = fd.ops[op].out
+    if c.is_written() && fd.ops[c.def].code == ir.opc.INT_NOTEQUAL && fd.vars[fd.input(c.def, 1)].is_constant() && fd.vars[fd.input(c.def, 1)].off(fd) == 0 {
+        let real = condition_of(fd, fd.input(c.def, 0))
+        if real != ir.NONE { fd.op_set_input(op, real, 1)?; return true }
+    }
+    // `!c ? a : b` is the other way round.
+    if c.is_written() && fd.ops[c.def].code == ir.opc.BOOL_NEGATE && may_reach(fd, fd.input(c.def, 0)) {
+        let (a, b, no) = (fd.input(op, 2), fd.input(op, 3), fd.input(c.def, 0))
+        fd.op_set_all_input(op, [fd.input(op, 0), no, b, a])?
+        return true
+    }
+    let or = fd.lone_descend(out)
+    if or == ir.NONE || fd.ops[or].code != ir.opc.INT_OR { return false }
+    let other = fd.input(or, if fd.input(or, 0) == out { 1 } else { 0 })
+    let d = part_of(fd, other, ir.packed.CHOOSE)
+    if d == ir.NONE || fd.lone_descend(other) != or || fd.input(d, 1) != fd.input(op, 1) { return false }
+    let zero: [bool; 4] = [is_zero(fd, fd.input(op, 2)), is_zero(fd, fd.input(op, 3)), is_zero(fd, fd.input(d, 2)), is_zero(fd, fd.input(d, 3))]
+    let (a, b) = if zero[1] && zero[2] { (fd.input(op, 2), fd.input(d, 3)) } else if zero[0] && zero[3] { (fd.input(d, 2), fd.input(op, 3)) } else { return false }
+    if !may_reach(fd, a) || !may_reach(fd, b) { return false }
+    let id = fd.input(op, 0)
+    let c = fd.input(op, 1)
+    fd.op_set_opcode(or, ir.opc.CALLOTHER)
+    fd.op_clear_call(or)
+    fd.op_set_all_input(or, [id, c, a, b])?
+    w.found.push(or)
+    true
+}
+priv fn is_zero(fd: ir.Fd, vn: u32) -> bool { fd.vars[vn].is_constant() && fd.vars[vn].off(fd) == 0 }
+/// `c` if all lanes of a mask are `-c` for one truth value: `ivec4((uint)c) << 31 >> 31`, or a broadcast of `-c`.
+priv fn one_condition(fd: ir.Fd, vn: u32) -> u32 {
+    let all = part_of(fd, vn, ir.packed.SPLAT)
+    if all != ir.NONE { return condition_of(fd, fd.input(all, 1)) }
+    let right = part_of(fd, vn, ir.packed.SAR)
+    if right == ir.NONE { return ir.NONE }
+    let left = part_of(fd, fd.input(right, 1), ir.packed.SHL)
+    if left == ir.NONE { return ir.NONE }
+    let size = ir.packed.lane_size(packed_id(fd, right))
+    let (m, n) = (fd.vars[fd.input(right, 2)], fd.vars[fd.input(left, 2)])
+    if ir.packed.lane_size(packed_id(fd, left)) != size || !m.is_constant() || !n.is_constant() || m.off(fd) != (8 * size - 1).to_u64() || n.off(fd) != m.off(fd) { return ir.NONE }
+    let from = part_of(fd, fd.input(left, 1), ir.packed.SPLAT)
+    if from == ir.NONE { return ir.NONE }
+    let z = fd.vars[fd.input(from, 1)]
+    if !z.is_written() || fd.ops[z.def].code != ir.opc.INT_ZEXT { return ir.NONE }
+    let c = fd.input(z.def, 0)
+    if fd.vars[c].size == 1 && may_reach(fd, c) && fd.is_boolean_value(c) { c } else { ir.NONE }
+}
+/// The signs of all lanes compared with 15, or with 0: `all(m)`, `!any(m)`.
+priv fn Work.signs(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let out = fd.ops[op].out
+    let size = ir.packed.lane_size(id)
+    let from = fd.input(op, 1)
+    let n = (fd.vars[from].size / size).to_u64()
+    if fd.vars[out].is_addr_tied() { return false }
+    let it = fd.begin_descend(out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.ops[r].code
+        if c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL || fd.input(r, 0) != out || !fd.vars[fd.input(r, 1)].is_constant() { continue }
+        let k = fd.vars[fd.input(r, 1)].off(fd)
+        if k != 0 && k != (1u64 << n) - 1 { continue }
+        let what = if k == 0 { ir.packed.ANY } else { ir.packed.ALL }
+        // Halves of 8 bytes of which only the signs count: lanes 1 and 3 of what is moved there.
+        let kind = ir.packed.kind_of(id)
+        let x = from
+        let mix = part_of(fd, from, ir.packed.SWIZZLE)
+        if size == 8 && n == 2 && mix != ir.NONE && ir.packed.lane_size(packed_id(fd, mix)) == 4 && may_reach(fd, fd.input(mix, 1)) {
+            let p = fd.vars[fd.input(mix, 2)].off(fd)
+            let picks = fd.new_constant(8, ((p >> 4) & 15) | (((p >> 12) & 15) << 4))
+            kind = ir.packed.I4
+            x = new_packed(mut fd, ir.packed.id(ir.packed.SWIZZLE, kind), [fd.input(mix, 1), picks], 8, op)?
+            w.note(fd, x)
+        }
+        let new = new_packed(mut fd, ir.packed.id(what, kind), [x], 1, op)?
+        w.note(fd, new)
+        let not = (c == ir.opc.INT_NOTEQUAL) != (k == 0)
+        fd.op_remove_input(r, 1)
+        fd.op_set_opcode(r, if not { ir.opc.BOOL_NEGATE } else { ir.opc.COPY })
+        fd.op_set_input(r, new, 0)?
+        return true
+    }
+    false
+}
+
+// ---- Moves of 8 bytes that carry two lanes of 4
+
+/// The kind of the 4-byte lanes in a value, if arithmetic says that it has some, or 99.
+priv fn fours_in(fd: ir.Fd, vn: u32) -> u64 {
+    let x = vn
+    for turn in 0..3 {
+        let _ = turn
+        let v = fd.vars[x]
+        if !v.is_written() { return 99 }
+        let c = fd.ops[v.def].code
+        if c == ir.opc.SUBPIECE || c == ir.opc.COPY { x = fd.input(v.def, 0); continue }
+        if c != ir.opc.CALLOTHER || !is_packed(fd, v.def) { return 99 }
+        let id = packed_id(fd, v.def)
+        let what = ir.packed.op_of(id)
+        if ir.packed.lane_size(id) != 4 || ir.packed.is_move(what) && id & ir.packed.SURE == 0 { return 99 }
+        return if what == ir.packed.TO_INT || what >= ir.packed.EQ && what <= ir.packed.GT { ir.packed.I4 } else if what == ir.packed.TO_FLOAT { ir.packed.F4 } else { ir.packed.kind_of(id) }
+    }
+    99
+}
+/// `movlhps` and `unpcklpd` move 8 bytes. If those are two floats, it is a move of four lanes: `vec4(a.xy, b.xy)` for `dvec2(a.x, b.x)`.
+priv fn Work.by_fours(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let what = ir.packed.op_of(id)
+    if ir.packed.lane_size(id) != 8 || fd.vars[fd.ops[op].out].size != 16 { return false }
+    let first = fd.vars[fd.input(op, 1)].is_constant()
+    if first && (what != ir.packed.MAKE || fd.vars[fd.input(op, 2)].is_constant() || fd.vars[fd.input(op, 1)].off(fd) != 0) { return false }
+    let kind = if first { 99u64 } else { fours_in(fd, fd.input(op, 1)) }
+    if (what == ir.packed.SHUFFLE || what == ir.packed.MAKE) && fd.input(op, 2) != fd.input(op, 1) {
+        let nothing = fd.vars[fd.input(op, 2)].is_constant() && what == ir.packed.MAKE && fd.vars[fd.input(op, 2)].off(fd) == 0
+        if fd.vars[fd.input(op, 2)].is_constant() && !nothing { return false }
+        let other = if nothing { 99u64 } else { fours_in(fd, fd.input(op, 2)) }
+        if kind == 99 { kind = other } else if other != 99 && other != kind { return false }
+    }
+    if kind == 99 { return false }
+    // Eight bytes of zeros are two lanes of zeros.
+    if what == ir.packed.MAKE { for slot in 1..3u64 { if fd.vars[fd.input(op, slot)].is_constant() {
+        let zeros = new_packed(mut fd, ir.packed.id(ir.packed.SPLAT, kind) | ir.packed.SURE, [fd.new_constant(4, 0)], 8, op)?
+        fd.op_set_input(op, zeros, slot)?
+    } } }
+    let new = ir.packed.SWIZZLE
+    let args: Vec<u32> = [fd.input(op, 1)]
+    let from: u64 = if what == ir.packed.SPLAT { 0 } else if what == ir.packed.MAKE { 0x10 } else { fd.vars[fd.input(op, fd.num_input(op) - 1)].off(fd) }
+    if what == ir.packed.SHUFFLE || what == ir.packed.MAKE { new = ir.packed.SHUFFLE; args.push(fd.input(op, 2)) }
+    let picks: u64 = 0
+    for i in 0..2u64 { let p = (from >> (4 * i)) & 15; picks = picks | (((2 * p) | ((2 * p + 1) << 4)) << (8 * i)) }
+    args.push(fd.new_constant(8, picks))
+    let all: Vec<u32> = [fd.new_constant(4, ir.packed.id(new, kind) | ir.packed.SURE)]
+    for a in args { all.push(a) }
+    fd.op_set_all_input(op, all)?
+    w.note(fd, fd.ops[op].out)
+    true
+}
+/// A shuffle that takes nothing from the upper half of an operand takes only its lower half, so that what makes it can be of 8 bytes too.
+priv fn Work.low_halves(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let id = packed_id(fd, op)
+    let size = ir.packed.lane_size(id)
+    if size != 4 { return false }
+    let n = fd.vars[fd.ops[op].out].size / size
+    let picks = fd.vars[fd.input(op, 3)].off(fd)
+    for slot in 1..3u64 {
+        let vn = fd.input(op, slot)
+        // Only what is worked out: a value from memory stays what it is.
+        if fd.vars[vn].size != 16 || fours_in(fd, vn) == 99 || !fd.vars[vn].is_written() || fd.ops[fd.vars[vn].def].code != ir.opc.CALLOTHER || !ir.packed.is_lanewise(ir.packed.op_of(packed_id(fd, fd.vars[vn].def))) || fd.lone_descend(vn) == ir.NONE { continue }
+        let of_x = (fd.vars[fd.input(op, 1)].size / size).to_u64()
+        let low = true
+        let now: u64 = 0
+        for i in 0..n.to_u64() {
+            let p = (picks >> (4 * i)) & 15
+            if slot == 1 { if p < of_x { if p >= 2 { low = false } } else { p -= 2 } } else if p >= of_x + 2 { low = false }
+            now = now | (p << (4 * i))
+        }
+        if !low { continue }
+        let half = lane_value(mut fd, Lane { vn, off: 0 }, 8, op)?
+        fd.op_set_input(op, half, slot)?
+        fd.op_set_input(op, fd.new_constant(8, now), 3)?
+        w.found.push(fd.vars[vn].def)
+        return true
+    }
+    false
+}
+/// `zip_low` reads the lower half of its operands: no zeros above them are needed.
+priv fn Work.short_zip(mut w: Work, mut fd: ir.Fd, op: u32) -> bool fails { ir.Lowlevel } {
+    let _ = w.made
+    for slot in 1..3u64 {
+        let v = fd.vars[fd.input(op, slot)]
+        if v.size != 16 || !v.is_written() || fd.ops[v.def].code != ir.opc.INT_ZEXT { continue }
+        let from = fd.input(v.def, 0)
+        let size = fd.vars[from].size
+        // Zeros in all lanes are `i16vec8(0)`, which says how big the lanes are.
+        if size > 8 || !may_reach(fd, from) || fd.vars[from].is_constant() { continue }
+        let half = if size == 8 { from } else { new_plain(mut fd, ir.opc.INT_ZEXT, from, ir.NONE, 8, op)? }
+        fd.op_set_input(op, half, slot)?
+        return true
+    }
+    false
+}

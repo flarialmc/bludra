@@ -1,0 +1,531 @@
+namespace flow
+
+// From the bytes of a function to raw p-code. Ported from flow.cc and the parts of funcdata_op.cc and override.cc that work on
+// ops without data flow. Everything here happens on `ir.Raw`, whose positions are the numbers the original gives, so no op or
+// varnode is made until `Flow.build` (blocks.blood) makes all of them at once.
+
+/// Bits of FlowInfo's flags.
+pub const IGNORE_OUTOFBOUNDS: u32 = 1
+pub const IGNORE_UNIMPLEMENTED: u32 = 2
+pub const ERROR_OUTOFBOUNDS: u32 = 4
+pub const ERROR_UNIMPLEMENTED: u32 = 8
+pub const ERROR_REINTERPRETED: u32 = 0x10
+pub const ERROR_TOOMANYINSTRUCTIONS: u32 = 0x20
+pub const ERROR_BADDATA: u32 = 0x40
+pub const UNIMPLEMENTED_PRESENT: u32 = 0x80
+pub const BADDATA_PRESENT: u32 = 0x100
+pub const OUTOFBOUNDS_PRESENT: u32 = 0x200
+pub const REINTERPRETED_PRESENT: u32 = 0x400
+pub const TOOMANYINSTRUCTIONS_PRESENT: u32 = 0x800
+pub const POSSIBLE_UNREACHABLE: u32 = 0x1000
+pub const FLOW_FORINLINE: u32 = 0x2000
+pub const RECORD_JUMPLOADS: u32 = 0x4000
+
+/// `Architecture::max_baddata`.
+const MAX_BADDATA: u32 = 4
+
+/// An instruction that was read: VisitStat. `op` is its first op, or `NONE` if it has none.
+@derive(Copy)
+struct Seen { at: u64 = 0, op: u32 = ir.NONE, size: u32 = 0, form: u32 = ir.NONE }
+
+/// Ghidra's FlowInfo, with the p-code of the function it follows.
+struct Flow {
+    raw: ir.Raw
+    seen: Vec<Seen> = []
+    places: Places = Places {}
+    /// Addresses that stay without p-code, and those still to be followed, as a stack.
+    unprocessed: Vec<ir.Addr> = []
+    addrs: Vec<ir.Addr> = []
+    /// BRANCHIND ops without a table, and ops to replace.
+    tables: Vec<u32> = []
+    injects: Vec<u32> = []
+    /// Edges as pairs of ops, or later of blocks.
+    edges: Vec<(u32, u32)> = []
+    count: u32 = 0
+    max: u32 = 0xffff_ffff
+    first: ir.Addr = ir.Addr {}
+    last: ir.Addr = ir.Addr {}
+    low: ir.Addr = ir.Addr {}
+    high: ir.Addr = ir.Addr {}
+    flags: u32 = 0
+    bad: u32 = 0
+    overridden: bool = false
+    /// An edge starts or ends in the middle of a block, which only overrides can bring about.
+    crossed: bool = false
+    /// The next op starts a new stretch of `raw.runs`.
+    fresh: bool = false
+    /// Functions being inlined, by address, in the outermost one.
+    inlined: Vec<ir.Addr> = []
+    /// That function's address, and whether it is inlined, returns, or is replaced by a snippet.
+    home: ir.Addr = ir.Addr {}
+    home_flags: u32 = 0
+    home_inject: i32 = -1
+    /// Ops at the address of an instruction that are not part of it.
+    extras: Vec<u32> = []
+    /// Varnodes that name a call by its position.
+    call_refs: Vec<u32> = []
+    /// Not in the original. See ends.blood.
+    ends: Ends = Ends {}
+}
+fn Flow.new() -> Flow { Flow { raw: ir.Raw.new() } }
+
+/// Start on a function. It may flow anywhere in its space.
+fn Flow.start(mut f: Flow, fd: ir.Fd, flags: u32, max: u32) {
+    f.places.clear(f.seen)
+    f.seen.clear()
+    f.raw.clear()
+    f.raw.space = fd.addr.space
+    f.unprocessed.clear()
+    f.addrs.clear()
+    f.tables.clear()
+    f.injects.clear()
+    f.edges.clear()
+    f.extras.clear()
+    f.call_refs.clear()
+    f.ends.forget()
+    f.fresh = false
+    f.count = 0
+    f.max = max
+    f.first = ir.Addr { space: fd.addr.space, offset: 0 }
+    f.last = ir.Addr { space: fd.addr.space, offset: std.u64.MAX }
+    f.low = fd.addr
+    f.high = fd.addr
+    f.flags = flags
+    f.bad = 0
+    f.crossed = false
+    f.overridden = fd.overrides.flow.len() > 0
+    f.inlined.clear()
+    f.home = fd.addr
+    f.home_flags = fd.proto.flags
+    f.home_inject = fd.proto.inject
+}
+/// Numbers of ops start here, because the function around this one has those before.
+fn Flow.skip_numbers(mut f: Flow, n: u64) {
+    for i in 0..n { let _ = i; f.raw.code.ops.push(sleigh.Op { first: 0, ins: 0, outs: 0, code: 0 }); f.raw.at.push(0); f.raw.flags.push(ir.RAW_GONE) }
+}
+priv fn low(why: str) -> ir.Lowlevel { ir.Lowlevel { why: why.clone() } }
+
+// ---- Raw ops
+
+@inline
+fn Flow.code(f: Flow, op: u32) -> u8 { f.raw.code.ops[op].code }
+@inline
+fn Flow.op_at(f: Flow, op: u32) -> ir.Addr { ir.Addr { space: f.raw.space, offset: f.raw.at[op] } }
+/// Entry of `code.vars` for an input.
+@inline
+fn Flow.arg(f: Flow, op: u32, i: u32) -> sleigh.Var {
+    if i == 0 && (f.raw.flags[op] & ir.RAW_PATCHED) != 0 { return f.raw.code.vars[f.raw.first_input(op)] }
+    let o = f.raw.code.ops[op]
+    f.raw.code.vars[o.first + o.outs.to_u32() + i]
+}
+@inline
+fn Flow.gone(f: Flow, op: u32) -> bool { (f.raw.flags[op] & ir.RAW_GONE) != 0 }
+@inline
+fn Flow.starts_block(f: Flow, op: u32) -> bool { (f.raw.flags[op] & ir.of.STARTBASIC) != 0 }
+@inline
+fn Flow.mark_block(mut f: Flow, op: u32) { f.raw.flags[op] |= ir.of.STARTBASIC }
+fn Flow.drop_from_list(mut f: Flow, op: u32) {
+    let k = ir.raw_list(f.code(op))
+    if k == 4 { return }
+    let i = f.raw.lists[k].len()
+    while i > 0 { i -= 1; if f.raw.lists[k][i] == op { let _ = try f.raw.lists[k].remove_copy(i); return } }
+}
+/// `opSetOpcode`.
+fn Flow.set_code(mut f: Flow, op: u32, code: u8) {
+    f.drop_from_list(op)
+    f.raw.code.ops[op].code = code
+    let k = ir.raw_list(code)
+    if k != 4 { f.raw.lists[k].push(op) }
+}
+/// The end of the p-code, as an op of its own: `newOp` with one input.
+fn Flow.new_op(mut f: Flow, code: u8, at: u64, v: sleigh.Var) -> u32 {
+    let op = f.raw.code.ops.len().to_u32()
+    let first = f.raw.code.vars.len().to_u32()
+    f.raw.code.vars.push(v)
+    f.raw.code.ops.push(sleigh.Op { first, ins: 1, outs: 0, code })
+    f.raw.at.push(at)
+    f.raw.flags.push(0)
+    let k = ir.raw_list(code)
+    if k != 4 { f.raw.lists[k].push(op) }
+    f.raw.append_link(op)
+    f.extras.push(op)
+    op
+}
+/// A special RETURN that ends flow. `artificialHalt`. `flag` is a bit of `of`, or 0.
+fn Flow.halt(mut f: Flow, at: ir.Addr, flag: u32) -> u32 {
+    let op = f.new_op(num.RETURN, at.offset, sleigh.Var { offset: 1, space: 0, size: 4 })
+    f.raw.flags[op] |= flag
+    op
+}
+/// `opDestroyRaw`.
+fn Flow.destroy(mut f: Flow, op: u32) {
+    f.drop_from_list(op)
+    f.raw.unlink(op)
+    f.raw.flags[op] |= ir.RAW_GONE
+}
+/// The last op at an address: `findLastOp`.
+priv fn Flow.last_at(f: Flow, op: u32) -> u32 {
+    let at = f.raw.at[op]
+    let last = op
+    let i = op + 1
+    while i < f.raw.at.len() && f.raw.at[i] == at { if !f.gone(i) { last = i }; i += 1 }
+    for x in f.extras { if x > last && f.raw.at[x] == at && !f.gone(x) { last = x } }
+    last
+}
+
+// ---- Finding targets
+
+fn Flow.seen_at(f: Flow, a: ir.Addr) -> u32 { if a.space == f.raw.space { f.places.get(a.offset) } else { ir.NONE } }
+/// The instruction whose bytes include an address, or `NONE`.
+fn Flow.around(f: Flow, at: u64) -> u32 {
+    let i = f.places.before(at)
+    if i == ir.NONE || f.seen[i].at.wrapping_add(f.seen[i].size.to_u64()) <= at { ir.NONE } else { i }
+}
+/// First op of the instruction at an address, or of the next one that has any.
+fn Flow.target(f: Flow, fd: ir.Fd, a: ir.Addr) -> u32 fails { ir.Lowlevel } {
+    let i = f.seen_at(a)
+    while i != ir.NONE {
+        let s = f.seen[i]
+        if s.op != ir.NONE { if f.gone(s.op) { break }; return s.op }
+        i = f.places.get(s.at.wrapping_add(s.size.to_u64()))
+    }
+    fail low("Could not find op at target address: (${fd.spaces[a.space].name},${fd.show_addr(a)})")
+}
+/// Where a branch inside an instruction goes: an op, or if that is `NONE` the address after the instruction. `findRelTarget`.
+priv fn Flow.relative(f: Flow, fd: ir.Fd, op: u32) -> (u32, ir.Addr) fails { ir.Lowlevel } {
+    let id = op.wrapping_add(f.arg(op, 0).offset.to_u32())
+    if id.to_u64() < f.raw.at.len() && !f.gone(id) && f.raw.at[id] == f.raw.at[op] { return (id, ir.Addr {}) }
+    let last = f.last_at(op)
+    if last < id {
+        let i = f.places.before(f.raw.at[last])
+        if i != ir.NONE {
+            let next = f.seen[i].at.wrapping_add(f.seen[i].size.to_u64())
+            if f.raw.at[op] < next { return (ir.NONE, ir.Addr { space: f.raw.space, offset: next }) }
+        }
+    }
+    let a = f.op_at(op)
+    fail low("Bad relative branch at instruction : (${fd.spaces[a.space].name},${fd.show_addr(a)})")
+}
+fn Flow.branch_target(f: Flow, fd: ir.Fd, op: u32) -> u32 fails { ir.Lowlevel } {
+    let v = f.arg(op, 0)
+    if v.space != 0 { return f.target(fd, ir.Addr { space: v.space, offset: v.offset })? }
+    if direct(v) != ir.NONE { return direct(v) }
+    let r = f.relative(fd, op)?
+    if r.0 != ir.NONE { r.0 } else { f.target(fd, r.1)? }
+}
+/// Where flow goes after an op that does not branch away. `NONE` if the instruction was never read.
+fn Flow.fall_through(f: Flow, fd: ir.Fd, op: u32) -> u32 fails { ir.Lowlevel } {
+    let next = f.raw.next(op)
+    if next != ir.NONE && (f.raw.flags[next] & ir.of.STARTMARK) == 0 { return next }
+    let i = f.around(f.raw.at[op])
+    if i == ir.NONE { return ir.NONE }
+    f.target(fd, ir.Addr { space: f.raw.space, offset: f.seen[i].at.wrapping_add(f.seen[i].size.to_u64()) })?
+}
+/// References to an op that is replaced go to the first op in its place.
+fn Flow.update_target(mut f: Flow, old: u32, now: u32) {
+    let i = f.places.get(f.raw.at[old])
+    if i != ir.NONE && f.seen[i].op == old { f.seen[i].op = now }
+}
+
+// ---- Following
+
+priv fn Flow.out_of_bounds(mut f: Flow, mut fd: ir.Fd, env: ir.Env, from: ir.Addr, to: ir.Addr) fails { ir.Lowlevel } {
+    if (f.flags & IGNORE_OUTOFBOUNDS) != 0 { return }
+    let why = "Function flow out of bounds: ${shortcut(env, from.space)}${fd.show_addr(from)} flows to ${shortcut(env, to.space)}${fd.show_addr(to)}"
+    if (f.flags & ERROR_OUTOFBOUNDS) != 0 { fail low(why) }
+    fd.warning(why, to)
+    if (f.flags & OUTOFBOUNDS_PRESENT) == 0 { f.flags |= OUTOFBOUNDS_PRESENT; fd.warning_header("Function flows out of bounds") }
+}
+/// The letter for a space: `getShortcut`.
+fn shortcut(env: ir.Env, space: u32) -> str { std.text.from_utf8_lossy([env.arch.machine.spaces[space].shortcut]) }
+/// A branch goes to `to`: follow it later, or if that is done mark the op there. `newAddress`.
+fn Flow.new_address(mut f: Flow, mut fd: ir.Fd, env: ir.Env, from: ir.Addr, to: ir.Addr) fails { ir.Lowlevel } {
+    // Not in the original: see unknown.blood.
+    if f.ends.better.whole && !f.ends.strict && to.space == f.raw.space && env.facts.is_data(to.offset) { fail low(GIVES_UP) }
+    if to.lt(f.first) || f.last.lt(to) {
+        f.out_of_bounds(mut fd, env, from, to)?
+        f.unprocessed.push(to)
+        return
+    }
+    if f.seen_at(to) != ir.NONE { let op = f.target(fd, to)?; f.mark_block(op); return }
+    f.addrs.push(to)
+}
+priv fn Flow.count_bad(mut f: Flow, why: str) fails { ir.Lowlevel } {
+    // Not in the original: the place gets a remark, and the function is not given up.
+    if f.ends.better.whole { f.count_place()?; return }
+    if f.bad >= MAX_BADDATA { fail low("Bad instruction count exceeded:\n    ...\n    $why") }
+    f.bad += 1
+}
+/// The address is in the middle of an instruction that was read before.
+priv fn Flow.reinterpreted(mut f: Flow, mut fd: ir.Fd, a: ir.Addr) fails { ir.Lowlevel } {
+    let i = f.places.before(a.offset)
+    if i == ir.NONE { return }
+    let name = fd.spaces[a.space].name.clone()
+    let why = "Instruction at ($name,${fd.show_addr(a)}) overlaps instruction at ($name,${fd.show_addr(ir.Addr { space: a.space, offset: f.seen[i].at })})\n"
+    if (f.flags & ERROR_REINTERPRETED) != 0 { fail low(why) }
+    f.count_bad(why)?
+    // The bytes of one instruction are part of another too, so an immediate can be code.
+    fd.forbid_templates()
+    if (f.flags & REINTERPRETED_PRESENT) == 0 { f.flags |= REINTERPRETED_PRESENT; fd.warning_header(why) }
+}
+/// How far flow may go from the address on top of the stack: `None` if it was read before, and then it is off the stack.
+priv fn Flow.fall_bound(mut f: Flow, mut fd: ir.Fd) -> Option<ir.Addr> fails { ir.Lowlevel } {
+    let a = f.addrs[f.addrs.len() - 1]
+    let i = f.places.before(a.offset)
+    if i != ir.NONE {
+        if f.seen[i].at == a.offset {
+            let op = f.target(fd, a)?
+            f.mark_block(op)
+            let _ = try f.addrs.pop()
+            return .None
+        }
+        if a.offset < f.seen[i].at.wrapping_add(f.seen[i].size.to_u64()) { f.reinterpreted(mut fd, a)? }
+    }
+    let next = f.places.after(a.offset)
+    .Some(if next != ir.NONE { ir.Addr { space: a.space, offset: f.seen[next].at } } else { f.last })
+}
+/// Read instructions from the address on top of the stack until flow stops. `fallthru`.
+fn Flow.fall(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Tools) fails { ir.Lowlevel } {
+    let .Some(first) = f.fall_bound(mut fd)? else { return }
+    let bound = first
+    let starts = true
+    f.new_run()
+    loop {
+        let a = f.addrs[f.addrs.len() - 1]
+        f.addrs.truncate(f.addrs.len() - 1)
+        let falls = f.instruction(mut fd, env, mut w, a, mut starts)?
+        if !falls || f.addrs.is_empty() { return }
+        let next = f.addrs[f.addrs.len() - 1]
+        if next.lt(bound) { continue }
+        if bound == f.last {
+            f.out_of_bounds(mut fd, env, f.last, next)?
+            f.unprocessed.push(next)
+            f.addrs.truncate(f.addrs.len() - 1)
+            return
+        }
+        if bound == next {
+            // The original marks it only behind a branch. Where code jumps into the middle of an instruction and both readings meet here, the way from the side then
+            // led to the beginning of the block that this place is in the middle of: `test edx, edx; je +1; inc rcx; lea eax, [rcx + 7]` always added 1.
+            if starts || f.ends.better.corrections { let op = f.target(fd, next)?; f.mark_block(op) }
+            f.addrs.truncate(f.addrs.len() - 1)
+            return
+        }
+        let .Some(again) = f.fall_bound(mut fd)? else { return }
+        bound = again
+        f.new_run()
+    }
+}
+/// From here on ops are at rising addresses again.
+@inline
+priv fn Flow.new_run(mut f: Flow) { f.fresh = true }
+
+/// One instruction: decode it and look at its branches and calls. True if flow goes on behind it. `processInstruction`.
+priv fn Flow.instruction(mut f: Flow, mut fd: ir.Fd, env: ir.Env, mut w: Tools, a: ir.Addr, mut starts: bool) -> bool fails { ir.Lowlevel } {
+    let from = f.raw.code.ops.len().to_u32()
+    // Not in the original: flow ends here.
+    let full = false
+    if f.count >= f.max {
+        // Cut short if somebody has asked for that. Otherwise it is too much for the passes after this one as well: first only its own code, and then it fails at once.
+        if f.ends.better.whole && f.max < env.options.max_instructions { full = true } else { if f.ends.better.whole && !f.ends.strict { fail low(GIVES_UP) }; if (f.flags & ERROR_TOOMANYINSTRUCTIONS) != 0 { fail low("Flow exceeded maximum allowable instructions") } }
+        if !full { let _ = f.halt(a, ir.of.BADINSTRUCTION) }
+        fd.warning("Too many instructions -- Truncating flow here", a)
+        if (f.flags & TOOMANYINSTRUCTIONS_PRESENT) == 0 {
+            f.flags |= TOOMANYINSTRUCTIONS_PRESENT
+            fd.warning_header("Exceeded maximum allowable instructions: Some flow is truncated")
+        }
+    }
+    f.count += 1
+    // Not in the original: flow ends here as well.
+    if f.ends.strict && !full && f.leaves_function(mut fd, env, a) { full = true }
+    let first = f.raw.code.ops.len().to_u32()
+    let size: u32 = 1
+    // Nothing in it branches, calls or returns.
+    let plain = false
+    // As the decoder made it: `Lifter.form` tells what it is.
+    let usual = false
+    if full { let _ = f.halt(a, ir.of.BADINSTRUCTION) }
+    let r: std.Result<u32, NoCode> = if full { .Ok(1) } else { try w.lift(env, a, mut f.raw.code) }
+    if r is .Err(e) && e is .NoBytes(at) && env.arch.machine.in_ghidra { r = .Err(.Bad("No pcode could be generated at address: ${shortcut(env, at.space)}${fd.show_addr(at)}", false)) }
+    if r is .Err(e) && f.ends.better.whole { size = f.without_code(mut fd, env, mut w, a, e)? } else { match r {
+        .Ok(n) => if !full { size = n; let fixed = f.ends.better.corrections && w.correct(env, a, mut f.raw.code, first); if w.whole.on() { let _ = w.whole.rewrite(mut f.raw.code, first) }; if env.facts.words && f.ends.better.atomics { let k = w.exclusive(env, a, mut f.raw.code, first); if k != 0 { size = k; fixed = true } }; if w.packed.on() { let _ = w.pack(env, a, mut f.raw.code, first) }; plain = !f.fill(first, f.raw.code.ops.len().to_u32(), a.offset); usual = !w.whole.on() && !w.packed.on() && !fixed }
+        .Err(e) => match e {
+            .Missing(n) => {
+                if (f.flags & IGNORE_UNIMPLEMENTED) != 0 {
+                    size = n
+                    if (f.flags & UNIMPLEMENTED_PRESENT) == 0 { f.flags |= UNIMPLEMENTED_PRESENT; fd.warning_header("Control flow ignored unimplemented instructions") }
+                } else {
+                    if (f.flags & ERROR_UNIMPLEMENTED) != 0 { fail low("Instruction not implemented in pcode") }
+                    let _ = f.halt(a, ir.of.UNIMPLEMENTED)
+                    fd.warning("Unimplemented instruction - Truncating control flow here", a)
+                    if (f.flags & UNIMPLEMENTED_PRESENT) == 0 { f.flags |= UNIMPLEMENTED_PRESENT; fd.warning_header("Control flow encountered unimplemented instructions") }
+                }
+            }
+            .Bad(what, placed) => {
+                let why = if placed { "${shortcut(env, a.space)}${fd.show_addr(a)}: $what" } else { what.clone() }
+                if (f.flags & ERROR_BADDATA) != 0 { fail low(why) }
+                f.count_bad(why)?
+                let _ = f.halt(a, ir.of.BADINSTRUCTION)
+                fd.warning("Bad instruction - Truncating control flow here", a)
+                if (f.flags & BADDATA_PRESENT) == 0 { f.flags |= BADDATA_PRESENT; fd.warning_header("Control flow encountered bad instruction data") }
+            }
+            .NoBytes(at) => fail low("Unable to load 16 bytes at ${shortcut(env, at.space)}${fd.show_addr(at)}"),
+            .Fatal(why) => fail low(why),
+        }
+    } }
+    let end = f.raw.code.ops.len().to_u32()
+    let i = f.seen.len().to_u32()
+    f.seen.push(Seen { at: a.offset, op: if first < end { first } else { ir.NONE }, size, form: if usual { w.lifter[0].form } else { ir.NONE } })
+    f.places.set(a.offset, i)
+    let next = fd.addr_add(a, size.to_i64())
+    if a.lt(f.low) { f.low = a }
+    if f.high.lt(next) { f.high = next }
+    let falls = true
+    if first < end {
+        f.raw.flags[first] |= ir.of.STARTMARK
+        if f.fresh { f.raw.runs.push((a.offset, from)); f.fresh = false }
+        if f.overridden { f.apply_override(fd, from, a)? }
+        if plain && !f.overridden { if starts { f.mark_block(first); starts = false } } else { falls = f.look(mut fd, env, first, mut starts, ir.NONE)?.1 }
+    }
+    if falls { f.addrs.push(next) }
+    falls
+}
+/// Address, flags and lists for ops that were just appended. True if one of them is for `look`.
+@inline
+fn Flow.fill(mut f: Flow, first: u32, end: u32, at: u64) -> bool {
+    let control = false
+    for op in first..end {
+        f.raw.at.push(at)
+        f.raw.flags.push(0)
+        let o = f.raw.code.ops[op]
+        let k = ir.raw_list(o.code)
+        if k != 4 { f.raw.lists[k].push(op) }
+        if o.code > num.RETURN || o.code < num.BRANCH { continue }
+        control = true
+        // `newCodeRef`: a varnode of one byte with the type of code.
+        if o.code == num.BRANCH || o.code == num.CBRANCH || o.code == num.CALL { f.raw.code.vars[o.first].size = ir.CODE_REF | 1 }
+    }
+    if f.raw.links.len() > 0 { for op in first..end { f.raw.append_link(op) } }
+    control
+}
+/// Go through new ops, from `first` to the end of the list: note blocks, calls, branches and tables. The result is the last op,
+/// and whether flow goes on behind the instruction. `call` is the call that is replaced, if one is. `xrefControlFlow`.
+fn Flow.look(mut f: Flow, mut fd: ir.Fd, env: ir.Env, first: u32, mut starts: bool, call: u32) -> (u32, bool) fails { ir.Lowlevel } {
+    let falls = false
+    // The furthest op that a branch within the instruction goes to.
+    let reach: u32 = 0
+    let op = first
+    let last = ir.NONE
+    let fresh = starts
+    while op != ir.NONE {
+        last = op
+        if starts { f.mark_block(op); starts = false }
+        let code = f.code(op)
+        if code > num.RETURN || code < num.BRANCH { op = f.raw.next(op); continue }
+        if f.ends.on && call == ir.NONE {
+            let turn = f.turn(env, op)
+            if turn is .Gone { starts = fresh; return (ir.NONE, true) }
+            code = f.code(op)
+        }
+        match code {
+            num.BRANCH | num.CBRANCH => {
+                let v = f.arg(op, 0)
+                if v.space == 0 {
+                    let r = f.relative(fd, op)?
+                    if r.0 != ir.NONE { f.mark_block(r.0); if r.0 > reach { reach = r.0 } } else { falls = true }
+                } else { f.new_address(mut fd, env, f.op_at(op), ir.Addr { space: v.space, offset: v.offset })? }
+                if code == num.BRANCH && op >= reach { f.cut_after(op) }
+                starts = true
+            }
+            num.BRANCHIND | num.RETURN => {
+                if code == num.BRANCHIND { f.tables.push(op) }
+                if op >= reach { f.cut_after(op) }
+                starts = true
+            }
+            num.CALL => f.new_call(mut fd, env, op, call)?,
+            num.CALLIND => f.new_indirect_call(mut fd, env, op, call)?,
+            _ => {
+                let id = f.arg(op, 0).offset
+                if id < env.arch.userops.len() && env.arch.userops[id].kind is .Injected { f.injects.push(op) }
+            }
+        }
+        op = f.raw.next(op)
+    }
+    if falls { starts = true } else {
+        if last == ir.NONE { falls = true } else {
+            let code = f.code(last)
+            falls = code != num.BRANCH && code != num.BRANCHIND && code != num.RETURN
+        }
+    }
+    (last, falls)
+}
+/// Ops behind this one can never run: `deleteRemainingOps`.
+priv fn Flow.cut_after(mut f: Flow, op: u32) {
+    let x = f.raw.next(op)
+    while x != ir.NONE { let n = f.raw.next(x); f.destroy(x); x = n }
+}
+
+// ---- Overrides
+
+/// `findPrimaryBranch` among the ops from `from` on, which are all at one address.
+priv fn Flow.primary_branch(f: Flow, from: u32, branch: bool, call: bool, other: bool, ret: bool) -> u32 {
+    for op in from..f.raw.at.len().to_u32() {
+        if f.gone(op) { continue }
+        let c = f.code(op)
+        if branch && ((c == num.BRANCH || c == num.CBRANCH) && f.arg(op, 0).space != 0 || c == num.BRANCHIND) { return op }
+        if call && (c == num.CALL || c == num.CALLIND) { return op }
+        if ret && c == num.RETURN { return op }
+        if other && c == num.CALLOTHER { return op }
+    }
+    ir.NONE
+}
+/// `performOverride` of what is demanded for this instruction, if anything is.
+priv fn Flow.apply_override(mut f: Flow, fd: ir.Fd, from: u32, a: ir.Addr) fails { ir.Lowlevel } {
+    let k: u64 = 0
+    while k < fd.overrides.flow.len() && fd.overrides.flow[k].at != a { k += 1 }
+    if k == fd.overrides.flow.len() { return }
+    let o = fd.overrides.flow[k]
+    let complex = "Do not currently support CBRANCH overrides"
+    let to = sleigh.Var { offset: o.to.offset, space: o.to.space, size: ir.CODE_REF | 1 }
+    match o.kind {
+        .Branch => {
+            let op = f.primary_branch(from, false, true, false, true)
+            if op == ir.NONE { fail low("Could not apply BRANCH override") }
+            f.set_code(op, if f.code(op) == num.CALL { num.BRANCH } else { num.BRANCHIND })
+        }
+        .Call | .CallReturn => {
+            let back = o.kind is .CallReturn
+            let op = f.primary_branch(from, true, back, false, true)
+            if op == ir.NONE { fail low(if back { "Could not apply CALL_RETURN override" } else { "Could not apply CALL override" }) }
+            let c = f.code(op)
+            if c == num.CBRANCH { fail low(complex) }
+            if c == num.BRANCH { f.set_code(op, num.CALL) }
+            if c == num.BRANCHIND || c == num.RETURN { f.set_code(op, num.CALLIND) }
+            if back {
+                // A RETURN right behind the call.
+                let ret = f.new_op(num.RETURN, a.offset, sleigh.Var { offset: 0, space: 0, size: 1 })
+                f.raw.move_after(ret, ret, op)
+            }
+        }
+        .Return => {
+            let op = f.primary_branch(from, true, true, false, false)
+            if op == ir.NONE { fail low("Could not apply RETURN override") }
+            let c = f.code(op)
+            if c == num.BRANCH || c == num.CBRANCH || c == num.CALL { fail low("Do not currently support complex overrides") }
+            f.set_code(op, num.RETURN)
+        }
+        .CallotherCall | .CallotherBranch => {
+            let call = o.kind is .CallotherCall
+            let op = f.primary_branch(from, false, false, true, false)
+            if op == ir.NONE { fail low(if call { "Could not apply CALLOTHER->CALL override" } else { "Could not apply CALLOTHER->BRANCH override" }) }
+            f.set_code(op, if call { num.CALL } else { num.BRANCH })
+            f.raw.set_first_input(op, to)
+        }
+        .CallCall => {
+            let op = f.primary_branch(from, false, true, false, false)
+            if op == ir.NONE { fail low("Could not apply CALL destination override") }
+            f.set_code(op, num.CALL)
+            f.raw.set_first_input(op, to)
+        }
+        .Other => fail low("an override of a kind that is not known"),
+    }
+}

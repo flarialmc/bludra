@@ -1,0 +1,241 @@
+namespace live
+
+// Varnodes that stand for something else: a value that can only be 0, read-only memory, volatile memory. Ported from
+// `ActionVarnodeProps` in coreaction.cc, `fillinReadOnly` and `replaceVolatile` in funcdata_varnode.cc.
+
+/// Ghidra's numbers of the built-in user operations.
+priv const VOLATILE_READ: u64 = 0x1000_0001
+priv const VOLATILE_WRITE: u64 = 0x1000_0002
+
+/// Simplify the readers of a varnode wider than 8 bytes that is an extended 0. The result is the number of changes.
+/// `handleExtendedZero`.
+priv fn extended_zero(mut fd: ir.Fd, vn: u32) -> i32 {
+    let def = fd.vars[vn].def
+    if fd.ops[def].code != ir.opc.INT_ZEXT || !fd.vars[fd.input(def, 0)].is_value(fd, 0) { return 0 }
+    let count: i32 = 0
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.ops[op].code
+        // The input to remove, so that a COPY is left.
+        let gone: u64 = 2
+        if c == ir.opc.INT_ADD || c == ir.opc.INT_OR || c == ir.opc.INT_XOR { gone = fd.get_slot(op, vn) }
+        else { if c == ir.opc.INT_2COMP { fd.op_set_opcode(op, ir.opc.COPY); count += 1; continue }
+        else { if c == ir.opc.INT_LEFT || c == ir.opc.INT_RIGHT || c == ir.opc.INT_SRIGHT || c == ir.opc.INT_DIV || c == ir.opc.INT_SDIV || c == ir.opc.INT_REM || c == ir.opc.INT_SREM {
+            if fd.input(op, 0) != vn { continue }
+            gone = 1
+        } else { if c == ir.opc.INT_MULT || c == ir.opc.INT_AND { gone = 1 - fd.get_slot(op, vn) } else { continue } } } }
+        fd.op_remove_input(op, gone)
+        fd.op_set_opcode(op, ir.opc.COPY)
+        it = fd.begin_descend(vn)
+        count += 1
+    }
+    count
+}
+
+/// The same for 16 bytes: two constants side by side, or one that is extended.
+priv fn fill_wide(mut fd: ir.Fd, env: ir.Env, vn: u32) -> bool fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_type_lock() || v.has_no_descend() || fd.is_big_endian(v.space) { return false }
+    if fd.recording { fd.looked.push((v.at(fd), v.size)) }
+    let .Some(low) = env.read_number(v.at(fd), 8) else { return false }
+    let .Some(high) = env.read_number(fd.addr_add(v.at(fd), 8), 8) else { return false }
+    let changed = false
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].is_marker() { continue }
+        let i = fd.get_slot(op, vn)
+        let make = fd.new_op(if high == 0 { 1 } else { 2 }, fd.op_addr(op))
+        fd.op_set_opcode(make, if high == 0 { ir.opc.INT_ZEXT } else { ir.opc.PIECE })
+        if high != 0 { fd.op_set_input(make, fd.new_constant(8, high), 0)? }
+        fd.op_set_input(make, fd.new_constant(8, low), if high == 0 { 0 } else { 1 })?
+        let out = fd.new_unique_out(16, make)?
+        fd.op_insert_before(make, op)
+        fd.op_set_input(op, out, i)?
+        changed = true
+    }
+    changed
+}
+/// Replace a varnode in read-only memory by what is there. `fillinReadOnly`.
+priv fn fill_read_only(mut fd: ir.Fd, env: ir.Env, vn: u32) -> bool fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_written() {
+        let def = v.def
+        if fd.ops[def].is_marker() { fd.op_mark_warning(def); return false }
+        if fd.op_is_warning(def) { return false }
+        fd.op_mark_warning(def)
+        if !v.is_addr_force() || !v.has_no_descend() {
+            let at = fd.op_addr(def)
+            fd.warning("Read-only address (${fd.spaces[v.space].name},${fd.show_addr(v.at(fd))}) is written", at)
+        }
+        return false
+    }
+    if v.size > 8 { return env.options.better.keeps_wide() && v.size == 16 && fill_wide(mut fd, env, vn)? }
+    if fd.recording { fd.looked.push((v.at(fd), v.size)) }
+    let .Some(value) = env.read_number(v.at(fd), v.size) else {
+        fd.clear_flags(vn, ir.vf.READONLY)
+        return true
+    }
+    let lock = if v.is_type_lock() { fd.ty(vn) } else { ir.NONE }
+    let changed = false
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let i = fd.get_slot(op, vn)
+        if fd.ops[op].is_marker() {
+            if fd.ops[op].code != ir.opc.INDIRECT || i != 0 || fd.vars[fd.ops[op].out].is_same_place(fd, v) { continue }
+            fd.op_remove_input(op, 1)
+            fd.op_set_opcode(op, ir.opc.COPY)
+        }
+        let c = fd.new_constant(v.size, value)
+        if lock != ir.NONE { let _ = fd.update_type_lock(c, lock, true, true) }
+        fd.op_set_input(op, c, i)?
+        changed = true
+    }
+    changed
+}
+
+/// Replace a read or write of volatile memory by a call to a user operation. `replaceVolatile`.
+priv fn replace_volatile(mut fd: ir.Fd, env: ir.Env, vn: u32) -> bool fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    let now = ir.NONE
+    if v.is_written() {
+        if !v.has_no_descend() { fail ir.Lowlevel { why: "Volatile memory was propagated" } }
+        now = fd.new_op(3, fd.op_addr(v.def))
+        fd.op_set_opcode(now, ir.opc.CALLOTHER)
+        fd.op_set_input(now, fd.new_constant(4, VOLATILE_WRITE), 0)?
+        let note = fd.new_code_ref(v.at(fd))
+        fd.set_flags(note, ir.vf.VOLATIL)
+        fd.op_set_input(now, note, 1)?
+        let tmp = fd.new_unique(v.size)
+        fd.op_set_output(v.def, tmp)?
+        fd.op_set_input(now, fd.ops[v.def].out, 2)?
+        fd.op_insert_after(now, v.def)
+    } else {
+        if v.has_no_descend() { return false }
+        let reader = fd.lone_descend(vn)
+        if reader == ir.NONE { fail ir.Lowlevel { why: "Volatile memory value used more than once" } }
+        now = fd.new_op(2, fd.op_addr(reader))
+        fd.op_set_opcode(now, ir.opc.CALLOTHER)
+        let tmp = fd.new_unique_out(v.size, now)?
+        fd.op_set_input(now, fd.new_constant(4, VOLATILE_READ), 0)?
+        let note = fd.new_code_ref(v.at(fd))
+        fd.set_flags(note, ir.vf.VOLATIL)
+        fd.op_set_input(now, note, 1)?
+        fd.op_set_input(reader, tmp, fd.get_slot(reader, vn))?
+        fd.op_insert_before(now, reader)
+        if !env.arch.volatile_calls { fd.op_set_hold_output(now) }
+    }
+    if v.is_type_lock() { fd.op_mark_special_prop(now) }
+    true
+}
+
+/// Look at one varnode. The result is the number of changes.
+priv fn props_of(mut fd: ir.Fd, env: ir.Env, vn: u32) -> i32 fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_annotation() { return 0 }
+    if v.is_auto_live_hold() {
+        if fd.heritage.pass <= 0 { return 0 }
+        if v.is_written() && fd.ops[v.def].code == ir.opc.LOAD {
+            // Keep a LOAD from a constant address until it is clear whether that is volatile.
+            let ptr = fd.vars[fd.input(v.def, 1)]
+            if ptr.is_constant() || ptr.is_read_only() { return 0 }
+            if ptr.is_written() && fd.ops[ptr.def].code == ir.opc.COPY {
+                let from = fd.vars[fd.input(ptr.def, 0)]
+                if from.is_constant() || from.is_read_only() { return 0 }
+            }
+        }
+        fd.clear_auto_live_hold(vn)
+        return 1
+    }
+    if v.is_read_only() || v.is_volatile() {
+        if env.options.readonlypropagate && v.is_read_only() { return if fill_read_only(mut fd, env, vn)? { 1 } else { 0 } }
+        if v.is_volatile() { return if replace_volatile(mut fd, env, vn)? { 1 } else { 0 } }
+        return 0
+    }
+    if v.is_constant() || !fd.is_unused(vn) { return 0 }
+    if v.is_written() {
+        if v.size > 8 { return extended_zero(mut fd, vn) }
+        // A copy of 0 is left to the rule that propagates constants. This would find it again and again.
+        if fd.ops[v.def].code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_value(fd, 0) { return 0 }
+    }
+    if fd.vars[vn].has_no_descend() { return 0 }
+    fd.total_replace_constant(vn, 0)?
+    1
+}
+
+/// `ActionVarnodeProps` just as the original does it.
+pub fn varnode_props_plain(mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let count: i32 = 0
+    let it = fd.begin_loc_all()
+    while it != ir.NONE {
+        let vn = it
+        it = fd.next_loc_all(it)
+        count += props_of(mut fd, env, vn)?
+    }
+    count
+}
+
+/// Whether a varnode has anything that this pass looks for. All others it leaves alone, whatever writes or reads them.
+@inline
+priv fn is_suspect(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if (v.get_flags() & (ir.vf.AUTOLIVE_HOLD | ir.vf.READONLY | ir.vf.VOLATIL)) != 0 { return !v.is_annotation() }
+    !v.is_constant() && !v.is_annotation() && v.is_live() && fd.is_unused(vn)
+}
+/// Everything from varnode `from` on that is suspect. Most have a bit that may be one and is consumed, and none of the flags.
+priv fn Work.find_suspects(mut w: Work, fd: ir.Fd, from: u32) {
+    let vars: [ir.Var] = fd.vars
+    let can: [u64] = fd.nzm
+    let used: [u64] = fd.consumed
+    for i in from.to_u64()..vars.len() {
+        let special = (vars[i].get_flags() & (ir.vf.AUTOLIVE_HOLD | ir.vf.READONLY | ir.vf.VOLATIL)) != 0
+        // With recording on, that a mask does meet what is used is an answer as well.
+        if ((can[i] & used[i]) == 0 || special || fd.is_open_mask(i.to_u32())) && is_suspect(fd, i.to_u32()) { w.suspects.push(i.to_u32()) }
+    }
+}
+/// `ActionVarnodeProps`, looking only at what changed since the last time and at what was suspect then. Nothing that it does makes
+/// another varnode suspect, so all are known before the first is changed.
+pub fn varnode_props(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let n = fd.changed(ir.on.PROPS)
+    if n == 0 && !w.always_full { w.idle += 1 }
+    if w.always_full || fd.is_first_look(ir.on.PROPS) {
+        w.full += 1
+        fd.drop_changes(ir.on.PROPS)
+        w.suspects.clear()
+        w.find_suspects(fd, 0)
+    } else { if n != 0 {
+        w.partial += 1
+        let from = fd.take_listed(ir.on.PROPS, mut w.vars)
+        for vn in w.vars { if is_suspect(fd, vn) { w.suspects.push(vn) } }
+        w.find_suspects(fd, from)
+    } }
+    if w.checking { w.check_suspects(fd)? }
+    let count: i32 = 0
+    if w.suspects.len() != 0 {
+        let list = std.mem.take(mut w.suspects)
+        if list.len() > 1 { list.sort_unstable_by { a, b => by_place(fd, a, b) } }
+        let last = ir.NONE
+        let kept: u64 = 0
+        for i in 0..list.len() {
+            let vn = list[i]
+            if vn == last || !fd.vars[vn].is_live() { continue }
+            last = vn
+            count += props_of(mut fd, env, vn)?
+            if fd.vars[vn].is_live() && is_suspect(fd, vn) { list[kept] = vn; kept += 1 }
+        }
+        list.truncate(kept)
+        w.suspects = move list
+    }
+    if w.checking { w.check_suspects(fd)? }
+    count
+}
+/// Before and after: the pass does nothing to a varnode that is not suspect, so all that are must be known.
+priv fn Work.check_suspects(w: Work, fd: ir.Fd) fails { ir.Lowlevel } {
+    let known = marks_of(w.suspects, fd.num_vars())
+    for vn in 0..fd.num_vars() { if is_suspect(fd, vn) && known[vn] == 0 { fail ir.Lowlevel { why: "check: varnode $vn (${describe(fd, vn)}) may stand for something else and was not noticed" } } }
+}

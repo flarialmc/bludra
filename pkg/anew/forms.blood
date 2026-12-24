@@ -1,0 +1,341 @@
+namespace anew
+
+// More normal forms, from docs/IDENTITIES.md: what compilers make of divisions and remainders by a number, shifts of shifts, masks that clear nothing. The
+// makers in values.blood ask here right before they would make a value; 0 means that there is no other form. **Nothing is made unless it is given back**, and
+// the first test is always on the operation of an operand, so that nearly all values pass at the cost of a comparison.
+//
+// Not everything that is true is wanted. `(v >> 1) * 2` stays: it is the index of an array of two bytes each, and `v & ~1` would hide that.
+
+// ---- Bits that a value can have
+
+/// The bits of `i` that can be set. Worked out when somebody asks, because few do.
+fn Engine.may(e: Engine, i: u32) -> u64 { e.may_have(i, 5) }
+@overflow(wrap)
+fn Engine.may_have(e: Engine, i: u32, depth: u32) -> u64 {
+    let v = e.vals[i]
+    if v.op == V_CONST { return v.number() }
+    if is_truth(v.op) { return 1 }
+    let all = ones(v.size)
+    if depth == 0 || v.op < V_ADD { return all }
+    let d = depth - 1
+    match v.op {
+        V_AND => e.may_have(v.a, d) & e.may_have(v.b, d),
+        V_OR | V_XOR => e.may_have(v.a, d) | e.may_have(v.b, d),
+        V_ZEXT => e.may_have(v.a, d),
+        V_TRUNC => if e.vals[v.a].size > 8 { all } else { e.may_have(v.a, d) & all },
+        V_SEXT => { let m = e.may_have(v.a, d); if m >> (8 * e.vals[v.a].size.to_u64() - 1) == 0 { m } else { all } }
+        V_SHR | V_SHL => if e.is_const(v.b) { let k = e.vals[v.b].number() & 63; let m = e.may_have(v.a, d); if v.op == V_SHR { m >> k } else { (m << k) & all } } else { all },
+        V_ADD => { let a = e.may_have(v.a, d); let b = e.may_have(v.b, d); if (a | b) >> 62 != 0 { all } else { below(a + b) & all } }
+        V_MUL => if e.is_const(v.b) { let a = e.may_have(v.a, d); let b = e.vals[v.b].number(); if a.leading_zeros() + b.leading_zeros() <= 64 { all } else { below(a * b) & all } } else { all },
+        V_REM => if e.is_const(v.b) { below(e.vals[v.b].number() - 1) & all } else { all },
+        V_DIV => if e.is_const(v.b) { below(e.may_have(v.a, d) / std.num.max(e.vals[v.b].number(), 1)) } else { all },
+        V_PICK => e.may_have(v.b, d) | e.may_have(v.c, d),
+        _ => all,
+    }
+}
+/// All bits that numbers up to `x` can have.
+@inline
+priv fn below(x: u64) -> u64 { if x == 0 { 0 } else { std.u64.MAX >> x.leading_zeros() } }
+
+// ---- Divisions
+
+/// `v * y / 2^s`, rounded down.
+@derive(Copy)
+priv struct Scaled {
+    /// Its low `size` bytes, or 0: it is something else.
+    v: u32 = 0
+    y: num.U128 = num.U128 {}
+    s: u32 = 0
+    signed: bool = false
+    /// `v` has to be added: the factor has one bit more than the processor can take.
+    short: bool = false
+    /// The product, and its upper half: values with the sign of `v`.
+    product: u32 = 0
+    high: u32 = 0
+}
+/// The upper half of a product with a number.
+fn Engine.upper(e: Engine, i: u32) -> Scaled {
+    let nothing = Scaled {}
+    let x = e.vals[i]
+    if x.op == V_BITS && e.is_const(x.b) {
+        let k = x.which.to_u64() >> 8
+        if (k != ir.bits.UMULH && k != ir.bits.MULH) || x.which & 255 != 8 { return nothing }
+        let c = e.vals[x.b].number()
+        return Scaled { v: x.a, y: num.U128 { lo: c }, s: 64, signed: k == ir.bits.MULH, short: k == ir.bits.MULH && c >> 63 != 0, high: i }
+    }
+    if x.op == V_TRUNC && x.size == 4 {
+        let h = e.vals[x.a]
+        if (h.op != V_SHR && h.op != V_SAR) || h.size != 8 || !e.is_const(h.b) { return nothing }
+        let k = e.vals[h.b].number().to_u32()
+        let m = e.vals[h.a]
+        if k < 32 || m.op != V_MUL || !e.is_const(m.b) { return nothing }
+        let z = e.vals[m.a]
+        let c = e.vals[m.b].number()
+        // The value may be shorter than 4 bytes: extended twice is extended once.
+        if z.op == V_ZEXT && e.vals[z.a].size <= 4 && h.op == V_SHR && c >> 32 == 0 { return Scaled { v: z.a, y: num.U128 { lo: c }, s: k, product: h.a, high: i } }
+        if z.op != V_SEXT || e.vals[z.a].size > 4 || (h.op == V_SHR && k != 32) { return nothing }
+        let r = Scaled { v: z.a, y: num.U128 { lo: c }, s: k, signed: true, product: h.a, high: i }
+        if c >> 31 == 0x1_ffff_ffff && k == 32 { r.short = true; r.y.lo = c & 0xffff_ffff; return r }
+        return if c >> 32 == 0 { r } else { nothing }
+    }
+    if x.op != V_ADD { return nothing }
+    // `v` added to it. A number that belongs to `v` stands outside by now.
+    let k: u64 = 0
+    let q = x
+    if e.is_const(x.b) { k = e.vals[x.b].number(); q = e.vals[x.a]; if q.op != V_ADD { return nothing } }
+    for turn in [false, true] {
+        let p = if turn { q.b } else { q.a }
+        let h = if turn { q.a } else { q.b }
+        let how = e.vals[h].op
+        if how == V_BITS || how == V_TRUNC {
+            let r = e.upper(h)
+            if r.short && e.is_with(r.v, p, k) { r.short = false; r.high = i; return r }
+        }
+        // Without a sign: `h + ((v - h) >> 1)`, which does the same without a carry.
+        if how == V_SHR && k == 0 && e.is_const(e.vals[h].b) && e.vals[e.vals[h].b].number() == 1 {
+            let d = e.vals[e.vals[h].a]
+            if d.op != V_SUB || d.b != p { continue }
+            let r = e.upper(p)
+            let n = 8 * x.size.to_u32()
+            if r.v == d.a && r.v != 0 && !r.signed && r.s == n { r.y = r.y.add(num.U128 { lo: 1 }.shl(n)); r.s = n + 1; r.high = i; return r }
+        }
+    }
+    nothing
+}
+/// Whether `v` is `p + k`.
+@inline
+priv fn Engine.is_with(e: Engine, v: u32, p: u32, k: u64) -> bool { if v == p { return k == 0 }; let x = e.vals[v]; x.op == V_ADD && x.a == p && e.is_const(x.b) && e.vals[x.b].number() == k }
+/// The number that it is a division by, or 0.
+priv fn Engine.divisor(e: Engine, r: Scaled) -> u64 {
+    if r.v == 0 || r.short { return 0 }
+    let bits = if r.signed { 8 * e.vals[r.v].size.to_u32() - 1 } else { 64 - e.may(r.v).leading_zeros().to_u32() }
+    if bits == 0 { return 0 }
+    let d = num.divisor_of(r.s, r.y, bits) catch { num.DivideByZero {} => 0 }
+    if d < 2 { 0 } else { d }
+}
+/// `v / d` without a sign. Of something that was shifted before, the whole.
+priv fn Engine.quotient(mut e: Engine, w: Where, v: u32, d: u64) -> u32 {
+    let x = e.vals[v]
+    if (x.op == V_SHR || x.op == V_DIV) && e.is_const(x.b) {
+        let c = e.vals[x.b].number()
+        let by = if x.op == V_DIV { c } else { 1u64 << (c & 63) }
+        // The divisor must fit, or the quotient is 0 for some other reason.
+        if by.leading_zeros() + d.leading_zeros() >= 65 && (by.wrapping_mul(d) & ones(x.size)) == by.wrapping_mul(d) { let k = e.number(w, x.size, by.wrapping_mul(d)); return e.make(w, V_DIV, x.size, x.a, k, 0) }
+    }
+    let k = e.number(w, x.size, d)
+    e.make(w, V_DIV, x.size, v, k, 0)
+}
+
+/// `x >> k` without a sign, or 0.
+fn Engine.right_form(mut e: Engine, w: Where, size: u8, a: u32, k: u64) -> u32 {
+    let x = e.vals[a]
+    match x.op {
+        V_SHR => { if !e.is_const(x.b) { return 0 }; let j = k + e.vals[x.b].number(); if j >= 8 * size.to_u64() { return e.number(w, size, 0) }; let c = e.number(w, 1, j); e.shift(w, V_SHR, size, x.a, c) }
+        V_DIV => { if !e.is_const(x.b) { return 0 }; let c = e.vals[x.b].number(); if c.leading_zeros() <= k + 64 - 8 * size.to_u64() { return 0 }; let d = e.number(w, size, c << k); e.make(w, V_DIV, size, x.a, d, 0) }
+        V_BITS | V_TRUNC | V_ADD => {
+            let r = e.upper(a)
+            if r.v == 0 || r.signed || r.short || e.vals[r.v].size > size { return 0 }
+            r.s += k.to_u32()
+            let d = e.divisor(r)
+            if d == 0 { 0 } else { let v = e.zext(w, size, r.v); e.quotient(w, v, d) }
+        }
+        V_MUL => {
+            // Of a value that is short enough for the product to be whole.
+            if !e.is_const(x.b) { return 0 }
+            let c = e.vals[x.b].number()
+            let m = e.may(x.a)
+            if c < 3 || m == 0 || m > ones(size) / c { return 0 }
+            let d = e.divisor(Scaled { v: x.a, y: num.U128 { lo: c }, s: k.to_u32() })
+            if d == 0 { return 0 }
+            let z = e.vals[x.a]
+            if z.op == V_ZEXT && size == 8 && d <= ones(4) { let v = e.zext(w, std.num.max(e.vals[z.a].size, 4), z.a); let q = e.quotient(w, v, d); return e.zext(w, size, q) }
+            e.quotient(w, x.a, d)
+        }
+        _ => 0,
+    }
+}
+/// `x >> k` with a sign, or 0.
+fn Engine.right_signed_form(mut e: Engine, w: Where, size: u8, a: u32, k: u64) -> u32 {
+    let x = e.vals[a]
+    if x.op == V_SAR && e.is_const(x.b) { let c = e.number(w, 1, std.num.min(k + e.vals[x.b].number(), 8 * size.to_u64() - 1)); return e.make(w, V_SAR, size, x.a, c, 0) }
+    if (x.op != V_ADD && x.op != V_SUB && x.op != V_PICK && x.op != V_TRUNC) || k + 1 >= 8 * size.to_u64() { return 0 }
+    let v = e.rounded(a, k)
+    if v == 0 { return 0 }
+    let d = e.number(w, size, 1u64 << k)
+    e.make(w, V_IDIV, size, v, d, 0)
+}
+/// `v` if `i` is `v`, and for a `v` below 0 the number 2^k - 1 more: what stands before a shift that is to round towards 0. Else 0.
+priv fn Engine.rounded(e: Engine, i: u32, k: u64) -> u32 {
+    let x = e.vals[i]
+    let last = 8 * x.size.to_u64() - 1
+    match x.op {
+        // `lea eax, [rcx + rdx]` adds eight bytes, of which four count.
+        V_ADD | V_TRUNC => {
+            if x.op == V_TRUNC { x = e.vals[x.a]; if x.op != V_ADD { return 0 } }
+            let v = e.round_of(x.b, k, last)
+            if v != 0 && e.is_low(v, x.a) { return v }
+            v = e.round_of(x.a, k, last)
+            if v != 0 && e.is_low(v, x.b) { v } else { 0 }
+        }
+        V_SUB => if k == 1 && e.is_sign(x.b, x.a, last) { x.a } else { 0 },
+        V_PICK => {
+            let t = e.vals[x.a]
+            let (less, v) = if t.op == V_SLT && e.is_zero(t.b) { (x.c, t.a) } else if t.op == V_SLE && e.is_zero(t.a) { (x.b, t.b) } else { return 0 }
+            let more = e.vals[less]
+            if more.op == V_TRUNC { more = e.vals[more.a] }
+            if (if less == x.c { x.b } else { x.c }) == v && more.op == V_ADD && e.is_const(more.b) && e.vals[more.b].number() == (1u64 << k) - 1 && e.is_low(v, more.a) { v } else { 0 }
+        }
+        _ => 0,
+    }
+}
+/// Whether `p` begins with the bytes of `v`.
+@inline
+priv fn Engine.is_low(e: Engine, v: u32, p: u32) -> bool { if v == p { return true }; let x = e.vals[v]; if x.op == V_TRUNC && x.a == p { return true }; let y = e.vals[p]; (y.op == V_ZEXT || y.op == V_SEXT) && y.a == v }
+@inline
+priv fn Engine.is_zero(e: Engine, i: u32) -> bool { e.is_const(i) && e.vals[i].number() == 0 }
+/// Whether `i` is -1 for a `v` below 0, else 0.
+@inline
+priv fn Engine.is_sign(e: Engine, i: u32, v: u32, last: u64) -> bool { let x = e.vals[i]; x.op == V_SAR && x.a == v && e.is_const(x.b) && e.vals[x.b].number() == last }
+/// The `v` for which `i` is 2^k - 1 if it is below 0, else 0; or 0 if there is none. `last`: number of the sign bit of `v`.
+priv fn Engine.round_of(e: Engine, i: u32, k: u64, last: u64) -> u32 {
+    let x = e.vals[i]
+    if x.op == V_ZEXT { x = e.vals[x.a] }
+    if (x.op != V_SHR && x.op != V_AND) || !e.is_const(x.b) || 8 * x.size.to_u64() != last + 1 { return 0 }
+    let c = e.vals[x.b].number()
+    if x.op == V_SHR && k == 1 && c == last { return x.a }
+    if c != (if x.op == V_AND { (1u64 << k) - 1 } else { last + 1 - k }) { return 0 }
+    let s = e.vals[x.a]
+    if s.op == V_SAR && e.is_const(s.b) && e.vals[s.b].number() == last { s.a } else { 0 }
+}
+/// What `i` is the sign bit of, as 0 or 1, or 0.
+priv fn Engine.sign_bit(e: Engine, i: u32) -> u32 {
+    let x = e.vals[i]
+    if x.op == V_ZEXT || x.op == V_TRUNC { x = e.vals[x.a] }
+    if x.op == V_SHR && e.is_const(x.b) && e.vals[x.b].number() == 8 * x.size.to_u64() - 1 { return x.a }
+    if x.op == V_SLT && e.is_zero(x.b) { x.a } else { 0 }
+}
+/// The product of a division with a sign, shifted, or a `Scaled` of nothing.
+priv fn Engine.shifted_upper(e: Engine, i: u32) -> Scaled {
+    let x = e.vals[i]
+    if x.op != V_SAR { return e.upper(i) }
+    if !e.is_const(x.b) { return Scaled {} }
+    let r = e.upper(x.a)
+    r.s += e.vals[x.b].number().to_u32()
+    r
+}
+/// `a + b`, neither a number, or 0: a division with a sign, which is one more for numbers below 0.
+fn Engine.add_form(mut e: Engine, w: Where, size: u8, a: u32, b: u32) -> u32 {
+    for turn in [false, true] {
+        let f = if turn { b } else { a }
+        let g = if turn { a } else { b }
+        let how = e.vals[g].op
+        if how != V_SHR && how != V_TRUNC && how != V_ZEXT { continue }
+        let z = e.sign_bit(g)
+        if z == 0 { continue }
+        let r = e.shifted_upper(f)
+        // The sign may be taken from any of these: they are all below 0 or none is.
+        if r.v == 0 || !r.signed || e.vals[r.v].size > size || (z != f && z != r.high && z != r.v && z != r.product) { continue }
+        let d = e.divisor(r)
+        if d != 0 { let k = e.number(w, size, d); let v = e.sext(w, size, r.v); return e.make(w, V_IDIV, size, v, k, 0) }
+    }
+    0
+}
+/// `a - b`, neither a number, or 0: a remainder, or a division with a sign.
+fn Engine.sub_form(mut e: Engine, w: Where, size: u8, a: u32, b: u32) -> u32 {
+    let y = e.vals[b]
+    if y.op == V_MUL || y.op == V_SHL {
+        // v - v / d * d
+        if !e.is_const(y.b) { return 0 }
+        let q = e.vals[y.a]
+        if (q.op != V_DIV && q.op != V_IDIV) || q.a != a || !e.is_const(q.b) { return 0 }
+        let c = e.vals[y.b].number()
+        if e.vals[q.b].number() != (if y.op == V_MUL { c } else { 1u64 << (c & 63) }) { return 0 }
+        return e.make(w, if q.op == V_DIV { V_REM } else { V_IREM }, size, a, q.b, 0)
+    }
+    let last = 8 * size.to_u64() - 1
+    if y.op == V_SAR && e.is_const(y.b) && e.vals[y.b].number() == last {
+        let r = e.shifted_upper(a)
+        if r.v == 0 || !r.signed || (y.a != a && y.a != r.high && y.a != r.v) || e.vals[r.v].size > size { return 0 }
+        let d = e.divisor(r)
+        if d == 0 { return 0 }
+        let k = e.number(w, size, d)
+        let v = e.sext(w, size, r.v)
+        return e.make(w, V_IDIV, size, v, k, 0)
+    }
+    if (y.op != V_AND && y.op != V_SHR) || !e.is_const(y.b) { return 0 }
+    let c = e.vals[y.b].number()
+    let v: u32 = 0
+    let k: u64 = 0
+    if y.op == V_AND {
+        // v - (rounded v & -2^k)
+        let up = (0u64).wrapping_sub(c) & ones(size)
+        if up.popcount() == 1 && up != 1 { k = up.trailing_zeros(); if k < last && e.rounded(y.a, k) == a { v = a } }
+    }
+    if v == 0 {
+        // ((v + r) & 2^k - 1) - r, where r rounds
+        let x = e.vals[a]
+        if x.op != V_AND || !e.is_const(x.b) { return 0 }
+        let m = e.vals[x.b].number()
+        let s = e.vals[x.a]
+        if m == 0 || m & (m + 1) != 0 || s.op != V_ADD { return 0 }
+        k = 64 - m.leading_zeros()
+        let t = if s.a == b { s.b } else if s.b == b { s.a } else { return 0 }
+        if k >= last || e.round_of(b, k, last) != t { return 0 }
+        v = t
+    }
+    let d = e.number(w, size, 1u64 << k)
+    e.make(w, V_IREM, size, v, d, 0)
+}
+
+// ---- Masks
+
+/// `-(i64)c & v` is `c ? v : 0`: compares of numbers with a point give such masks. Or 0.
+fn Engine.choice_form(mut e: Engine, w: Where, size: u8, a: u32, b: u32) -> u32 {
+    for x in [(a, b), (b, a)] {
+        let m = e.vals[x.0]
+        if m.op == V_NEG && e.vals[m.a].op == V_ZEXT && is_truth(e.vals[e.vals[m.a].a].op) { let z = e.number(w, size, 0); return e.pick(w, size, e.vals[m.a].a, x.1, z) }
+    }
+    0
+}
+/// `a & k`, or 0.
+fn Engine.mask_form(mut e: Engine, w: Where, size: u8, a: u32, b: u32) -> u32 {
+    let x = e.vals[a]
+    // `sbb` and a mask: one of two numbers.
+    if x.op == V_NEG && e.vals[x.a].op == V_ZEXT && is_truth(e.vals[e.vals[x.a].a].op) { let z = e.number(w, size, 0); return e.pick(w, size, e.vals[x.a].a, b, z) }
+    if x.op < V_ADD || x.op == V_SUB || x.op == V_NEG || x.op == V_NOT { return 0 }
+    let m = e.may(a)
+    let k = e.vals[b].number()
+    if m & ~k == 0 { return a }
+    if m & k == 0 { return e.number(w, size, 0) }
+    0
+}
+
+// ---- Divisions without a rest
+
+/// `x / n` where nothing is left, as the difference of two pointers has it: `(x >> k) * inverse(d)`, with `n = d << k` and `d` odd. The number `n`, or 0. The text says
+/// `exact_div(x, n)`, which is defined as that product. **Ask only if `is_long_product` holds**, which costs a comparison for all other products.
+@overflow(wrap)
+@inline(never)
+fn Engine.exact_divisor(e: Engine, v: Value) -> u64 {
+    let s = e.vals[v.a]
+    if v.size != 8 || (s.op != V_SAR && s.op != V_SHR) || !e.is_const(s.b) || !e.is_const(v.b) || e.fates[v.a].var_ != NONE { return 0 }
+    let k = e.vals[s.b].number()
+    let m = e.vals[v.b].number()
+    if m & 1 == 0 || k > 31 { return 0 }
+    // The inverse of an odd number: every step doubles the bits that are right.
+    let d = m
+    for i in 0..6u32 { let _ = i; d = d * (2 - m * d) }
+    if d < 3 || d > 0xffff_ffff { 0 } else { d << k }
+}
+/// Of a product: whether the second factor has more than four bytes, as every such inverse has.
+@inline(always)
+fn Engine.is_long_product(e: Engine, v: Value) -> bool { e.vals[v.b].op == V_CONST && e.vals[v.b].b != 0 }
+@inline(never)
+fn Engine.exact_text(mut e: Engine, g: Ground, v: Value) fails { Refused } {
+    let x = e.vals[v.a]
+    e.put("exact_div(")
+    e.value(g, x.a, if x.op == V_SAR { N_SIGNED } else { N_UNSIGNED }, 8, P_PICK)?
+    e.put(", ")
+    e.put_number(e.exact_divisor(v))
+    e.put(")")
+}

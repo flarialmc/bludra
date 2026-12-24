@@ -1,0 +1,178 @@
+namespace wide
+
+priv fn ram(offset: u64) -> ir.Addr { ir.Addr { space: 1, offset } }
+priv fn small() -> ir.Traced {
+    let fd = ir.Traced.new(ir.Fd.new())
+    fd.set_spaces([
+        ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+        ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+    ])
+    fd.now.unique_next = 0x1000
+    fd.now.addr = ram(0x100)
+    let b = fd.new_block_basic(fd.now.flow)
+    fd.set_basic_block_range(b, ram(0x100), ram(0x200))
+    move fd
+}
+/// An op of two inputs at the end of the block. Its output lies at `place`, or is a temporary if that is 0.
+priv fn add(mut fd: ir.Traced, at: u64, code: u8, size: u32, a: u32, b: u32, place: u64) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(2, ram(at))
+    fd.op_set_opcode(op, code)
+    let _ = if place == 0 { fd.new_unique_out(size, op)? } else { fd.new_varnode_out(size, ram(place), op)? }
+    fd.op_set_input(op, a, 0)?
+    fd.op_set_input(op, b, 1)?
+    fd.op_insert_end(op, fd.now.blocks[fd.now.flow].parts[0])
+    op
+}
+/// `x = concat(a, b)` in a big register at 0x40, and the eight bytes of `x` from `from` on.
+priv fn sample(mut fd: ir.Traced, from: u64) -> u32 fails { ir.Lowlevel } {
+    let a = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+    let b = fd.set_input_varnode(fd.new_varnode(8, ram(16))?)?
+    let x = add(mut fd, 0x100, ir.opc.PIECE, 16, a, b, 0x40)?
+    fd.now.laned.clear()
+    fd.now.laned.push(ir.Laned { place: ir.Place { space: 1, offset: 0x40, size: 16 }, whole: 16, mask: 0x110 })
+    add(mut fd, 0x104, ir.opc.SUBPIECE, 8, fd.now.ops[x].out, fd.new_constant(4, from), 0)?
+}
+
+test "lanes have borders at their starts and at the end only" {
+    let d = Lanes {}
+    d.even(16, 4)
+    assert d.count() == 4 && d.boundary(0) == 0 && d.boundary(12) == 3 && d.boundary(16) == 4
+    assert d.boundary(-4) == -1 && d.boundary(2) == -1 && d.boundary(20) == -1
+    assert d.restrict(1, 4, 8) == .Some((2, 2)) && d.restrict(1, 4, 6) == .None && d.restrict(0, 0, 0) == .None
+    assert d.extend(2, 8, 16) == .Some((4, 0)) && d.extend(1, 8, 16) == .None
+    d.two(12, 8, 4)
+    assert d.count() == 2 && d.boundary(8) == 1 && d.boundary(4) == -1 && d.boundary(12) == 2
+}
+
+test "a register used in halves is split, and one used across them stays as it is" {
+    let env = ir.Env.blank()
+    let w = Work.default()
+    for from in [8u64, 4] {
+        let fd = small()
+        let s = sample(mut fd, from)?
+        let vars = fd.now.vars.len()
+        let n = lane_divide(mut fd, env, mut w)?
+        assert n == (if from == 8 { 1 } else { 0 }) && fd.now.laned.is_empty()
+        assert fd.now.ops[s].code == (if from == 8 { ir.opc.COPY } else { ir.opc.SUBPIECE })
+        // Giving up leaves nothing.
+        if from == 4 { assert fd.now.vars.len() == vars; for v in fd.now.vars { assert !v.is_mark() } }
+    }
+}
+test "a mark that somebody left on a varnode does not make it a part of the value" {
+    let fd = small()
+    let mine = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+    let other = fd.new_varnode(8, ram(16))?
+    let s = SubFlow.default()
+    s.parts.push(Part { vn: mine, mask: 0xff })
+    let new = false
+    // The number is one of a part, and then one that no part has.
+    for i in [0u32, 7] { fd.set_mark(other); fd.set_temp(other, i); assert s.reach(mut fd, other, 0xff, mut new) == ir.NONE }
+    fd.set_mark(mine)
+    fd.set_temp(mine, 0)
+    assert s.reach(mut fd, mine, 0xff, mut new) == 0 && s.reach(mut fd, mine, 0xf, mut new) == ir.NONE
+}
+
+// ---- What a STORE may change on the stack without an INDIRECT: `quiet_calls`
+
+/// A STORE of `val` at the end of the block.
+priv fn store(mut fd: ir.Traced, at: u64, ptr: u32, val: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.new_op(3, ram(at))
+    fd.op_set_opcode(op, ir.opc.STORE)
+    fd.op_set_input(op, fd.new_varnode_space(1), 0)?
+    fd.op_set_input(op, ptr, 1)?
+    fd.op_set_input(op, val, 2)?
+    fd.op_insert_end(op, fd.now.blocks[fd.now.flow].parts[0])
+    op
+}
+/// One variable, for which each of these ops got no INDIRECT.
+priv fn leave_out(mut fd: ir.Traced, ops: [u32]) {
+    for op in ops { fd.now.heritage.left_out.push(op); fd.now.heritage.left_kinds.push(2) }
+    fd.now.heritage.quiet.push(ir.Quiet { at: ram(0x80), size: 8, first: 0, last: ops.len().to_u32() })
+}
+/// How many of `left_out` are this op, and how many name an op that is gone.
+priv fn quiet_ones(fd: ir.Traced, op: u32) -> (u32, u32) {
+    let n: u32 = 0
+    let gone: u32 = 0
+    for x in fd.now.heritage.left_out { if x == op { n += 1 }; if x != ir.NONE && fd.now.ops[x].is_dead() { gone += 1 } }
+    (n, gone)
+}
+test "one STORE in place of two has the effects of both that no INDIRECT shows" {
+    let env = ir.Env.blank()
+    let fd = small()
+    let p = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+    let whole = fd.set_input_varnode(fd.new_varnode(8, ram(16))?)?
+    let lo = fd.now.ops[add(mut fd, 0x100, ir.opc.SUBPIECE, 4, whole, fd.new_constant(4, 0), 0)?].out
+    let hi = fd.now.ops[add(mut fd, 0x101, ir.opc.SUBPIECE, 4, whole, fd.new_constant(4, 4), 0)?].out
+    fd.now.set_flags(lo, ir.vf.PRECISLO)
+    fd.now.set_flags(hi, ir.vf.PRECISHI)
+    let next = fd.now.ops[add(mut fd, 0x102, ir.opc.INT_ADD, 8, p, fd.new_constant(8, 4), 0)?].out
+    let a = store(mut fd, 0x103, p, lo)?
+    let b = store(mut fd, 0x104, next, hi)?
+    leave_out(mut fd, [a, b])
+    assert rule_doublestore(mut fd, env, mut Work.default(), a)? == 1
+    let now = fd.now.begin_op_code(ir.opc.STORE)
+    while now != ir.NONE && fd.now.ops[now].is_dead() { now = fd.now.next_op_code(now) }
+    assert now != ir.NONE && now != a && now != b && quiet_ones(fd, now) == (1, 0)
+}
+test "a STORE that is cut into lanes hands on what no INDIRECT shows, to one of them" {
+    let env = ir.Env.blank()
+    let fd = small()
+    let p = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+    let val = fd.set_input_varnode(fd.new_varnode(4, ram(16))?)?
+    let old = store(mut fd, 0x100, p, val)?
+    leave_out(mut fd, [old])
+    let plan = Plan {}
+    plan.start(false)
+    plan.keep_effects = true
+    let first = plan.replace_op(3, ir.opc.STORE, old)
+    let second = plan.replace_op(3, ir.opc.STORE, old)
+    for n in [first, second] {
+        plan.set_input(n, plan.get_existing(mut fd, fd.input(old, 0)), 0)
+        plan.set_input(n, plan.get_existing(mut fd, p), 1)
+        plan.set_input(n, plan.get_existing(mut fd, val), 2)
+    }
+    plan.apply(mut fd, env)?
+    assert fd.now.ops[old].is_dead() && quiet_ones(fd, plan.ops[first].now) == (1, 0) && quiet_ones(fd, plan.ops[second].now) == (0, 0)
+}
+test "a write of 16 bytes that only a called function reads is split where it is put together, like one with a reader" {
+    for quiet in [false, true] {
+        let env = ir.Env.blank()
+        env.options.better.whole_lanes = true
+        env.options.better.quiet_calls = quiet
+        let fd = small()
+        fd.set_spaces([
+            ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+            ir.Space { name: "ram", kind: ir.sk.SPACEBASE, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+            ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
+            ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
+        ])
+        // Two values side by side, in a place that has lanes.
+        let a = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+        let b = fd.set_input_varnode(fd.new_varnode(8, ram(16))?)?
+        let x = add(mut fd, 0x100, ir.opc.PIECE, 16, a, b, 0x40)?
+        fd.now.set_flags(fd.now.ops[x].out, ir.vf.ADDRTIED | ir.vf.ADDRFORCE)
+        fd.now.laned.push(ir.Laned { place: ir.Place { space: 1, offset: 0x40, size: 16 }, whole: 16, mask: 0x110 })
+        assert lane_divide(mut fd, env, mut Work.default())? == (if quiet { 1 } else { 0 })
+        assert fd.now.ops[x].is_dead() == quiet
+        // Both halves are kept as well.
+        let n: u32 = 0
+        for v in fd.now.vars { if v.is_live() && v.is_written() && v.is_addr_force() && v.size == 8 && (v.offset == 0x40 || v.offset == 0x48) { n += 1 } }
+        assert n == (if quiet { 2 } else { 0 })
+    }
+}
+test "some bytes written into an object whose others stay are no reason to cut it, but two values are" {
+    for quiet in [false, true] {
+        let fd = small()
+        let old = fd.set_input_varnode(fd.new_varnode(16, ram(0x40))?)?
+        let two = fd.set_input_varnode(fd.new_varnode(2, ram(8))?)?
+        let wide = fd.set_input_varnode(fd.new_varnode(16, ram(0x80))?)?
+        // The upper 14 bytes of what was there, or of something else.
+        let rest = fd.now.ops[add(mut fd, 0x100, ir.opc.SUBPIECE, 14, old, fd.new_constant(4, 2), 0)?].out
+        let other = fd.now.ops[add(mut fd, 0x101, ir.opc.SUBPIECE, 14, wide, fd.new_constant(4, 2), 0)?].out
+        let same = fd.now.ops[add(mut fd, 0x102, ir.opc.PIECE, 16, rest, two, 0x40)?].out
+        let mixed = fd.now.ops[add(mut fd, 0x103, ir.opc.PIECE, 16, other, two, 0x40)?].out
+        assert wanted(fd, same, 0x116, quiet) == (if quiet { 0 } else { 4 }) && wanted(fd, mixed, 0x116, quiet) == 4
+    }
+}

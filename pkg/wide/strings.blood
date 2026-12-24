@@ -1,0 +1,654 @@
+namespace wide
+
+// Characters written one by one to neighbouring places: replace them by one copy of a string. Ported from constseq.cc.
+
+const FEWEST: i32 = 4
+const MOST: u64 = 0x20000
+/// Numbers of Ghidra's built-in user operations.
+const STRINGDATA: u64 = 0x1000_0000
+const MEMCPY: u64 = 0x1000_0003
+const STRNCPY: u64 = 0x1000_0004
+const WCSNCPY: u64 = 0x1000_0005
+
+/// WriteNode: an op, and the place in memory it writes or reads. `slot` is where it reads the value, or -1.
+@derive(Copy)
+struct Move { off: u64 = 0, op: u32 = ir.NONE, slot: i32 = -1 }
+/// IndirectPair: a value before and after all INDIRECTs of the STOREs. Without `from` it is a duplicate.
+@derive(Copy)
+struct Across { from: u32 = ir.NONE, to: u32 = ir.NONE }
+
+/// Numbers by op, emptied at no cost: `place[op]` counts if the entry of `list` it leads to names the op.
+@derive(Default)
+struct OpMap { list: Vec<(u32, u32)> = [], place: Vec<u32> = [] }
+@inline
+fn OpMap.get(m: OpMap, op: u32) -> u32 {
+    if op.to_u64() >= m.place.len() { return ir.NONE }
+    let i = m.place[op].to_u64()
+    if i < m.list.len() && m.list[i].0 == op { m.list[i].1 } else { ir.NONE }
+}
+fn OpMap.put(mut m: OpMap, op: u32, v: u32) {
+    while m.place.len() <= op.to_u64() { m.place.push(0) }
+    m.place[op] = m.list.len().to_u32()
+    m.list.push((op, v))
+}
+
+/// ArraySequence and the two classes that come from it.
+@derive(Default)
+struct Sequence {
+    /// The op that writes the first character, and the type of one.
+    root: u32 = ir.NONE
+    ty: u32 = ir.NONE
+    size: i32 = 0
+    /// `size`, rounded up to the alignment.
+    step: i32 = 0
+    moves: Vec<Move> = []
+    bytes: Vec<u8> = []
+    used: Vec<u8> = []
+    count: i32 = 0
+    points: Vec<Move> = []
+    dead: Vec<Move> = []
+    pieces: OpMap
+    /// For STOREs: the pointer they all come from, the op that reads it on the way to `root`, and what is added on that way.
+    base: u32 = ir.NONE
+    reader: u32 = ir.NONE
+    off: u64 = 0
+    space: u32 = ir.NONE
+    mult: i32 = 0
+    adds: Vec<u32> = []
+    other_adds: Vec<u32> = []
+    offsets: Vec<u64> = []
+    list: Vec<u32> = []
+    next: Vec<u32> = []
+    stores: Vec<u32> = []
+    indirects: Vec<u32> = []
+    across: Vec<Across> = []
+    order: Vec<u32> = []
+    unions: expr.UnionWork
+}
+priv fn Sequence.start(mut s: Sequence, fd: ir.Traced, root: u32, ty: u32) {
+    s.root = root
+    s.ty = ty
+    s.size = fd.now.types.at(ty).size
+    s.step = fd.now.types.at(ty).align_size
+    s.count = 0
+    s.moves.clear()
+}
+
+/// `interfereBetween`: true if nothing between two ops of a block may read or write the memory.
+priv fn quiet_between(fd: ir.Traced, first: u32, last: u32) -> bool {
+    let op = fd.next_in_block(first)
+    while op != last {
+        // Two ops of one number, which the original can make in long blocks, and then runs over the end of the block.
+        if op == ir.NONE { return false }
+        let o = fd.o(op)
+        if o.get_eval_type() == ir.of.SPECIAL && o.code != ir.opc.INDIRECT && o.code != ir.opc.CALLOTHER && o.code != ir.opc.SEGMENTOP && o.code != ir.opc.CPOOLREF && o.code != ir.opc.NEW { return false }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// `checkInterference`: keep the ops around `root`, in order, that nothing separates.
+priv fn Sequence.cut(mut s: Sequence, fd: ir.Traced) -> bool {
+    for m in s.moves { let _ = fd.o(m.op) }
+    // unrecorded: the rule applies
+    proto.sort_exact(mut s.moves, { a, b => fd.now.ops[a.op].order < fd.now.ops[b.op].order })
+    let n = s.moves.len()
+    let at: u64 = 0
+    while at < n && s.moves[at].op != s.root { at += 1 }
+    if at == n { return false }
+    let first = at
+    while first > 0 && quiet_between(fd, s.moves[first - 1].op, s.moves[first].op) { first -= 1 }
+    let end = at + 1
+    while end < n && quiet_between(fd, s.moves[end - 1].op, s.moves[end].op) { end += 1 }
+    if end - first < FEWEST.to_u64() { return false }
+    if first > 0 { for i in first..end { s.moves[i - first] = s.moves[i] } }
+    s.moves.truncate(end - first)
+    true
+}
+/// `formByteArray`: put the characters in a row of `len` bytes, starting at offset `from`, and keep what belongs to the string
+/// up to its end. The result is its length, or 0 if that is too short.
+priv fn Sequence.fill(mut s: Sequence, fd: ir.Traced, len: i32, slot: u64, from: u64, big: bool) -> i32 {
+    s.bytes.clear()
+    s.used.clear()
+    for i in 0..len { let _ = i; s.bytes.push(0); s.used.push(0) }
+    for m in s.moves {
+        let at = m.off.wrapping_sub(from).to_i32()
+        if at < 0 || at.wrapping_add(s.size) > len { continue }
+        let val = fd.v(fd.arg(m.op, slot)).off(fd.plain())
+        s.used[at.to_u64()] = if val == 0 { 2 } else { 1 }
+        for j in 0..s.size { s.bytes[(at + j).to_u64()] = right(val, (if big { s.size - 1 - j } else { j }) * 8).to_u8() }
+    }
+    let most = s.used.len().to_i32() / s.step
+    let n: i32 = 0
+    while n < most {
+        let u = s.used[(n * s.step).to_u64()]
+        // One 0 at the end belongs to it.
+        if u != 1 { if u == 2 { n += 1 }; break }
+        n += 1
+    }
+    if n < FEWEST { return 0 }
+    if n.to_u64() != s.moves.len() {
+        let end = from.wrapping_add((n * s.step).to_i64().to_u64())
+        let k: u64 = 0
+        for i in 0..s.moves.len() { if s.moves[i].off < end { s.moves[k] = s.moves[i]; k += 1 } }
+        s.moves.truncate(k)
+    }
+    n
+}
+/// `selectStringCopyFunction`: which built-in function copies such a string, and its length for that.
+priv fn Sequence.copier(s: Sequence, fd: ir.Traced) -> (u64, i32) {
+    if s.ty == (fd.now.types.char(fd.now.types.sizes.char) ?? ir.NONE) { return (STRNCPY, s.count) }
+    if s.ty == (fd.now.types.char(fd.now.types.sizes.wchar) ?? ir.NONE) { return (WCSNCPY, s.count) }
+    (MEMCPY, s.count * s.step)
+}
+/// `Funcdata::getInternalString`: a pointer to a string that is not in the program, made before `op`, or `NONE` if the bytes are
+/// no text.
+priv fn new_string(mut fd: ir.Traced, bytes: [u8], ty: u32, op: u32) -> u32 fails { ir.Lowlevel } { fd.new_text(bytes, ty, op)? }
+/// The type of the length that all three functions take.
+priv fn length_of(mut fd: ir.Traced, n: i32) -> u32 {
+    let vn = fd.new_constant(4, n.to_i64().to_u64())
+    let int = fd.now.types.base(4, types.TYPE_INT)
+    let _ = fd.update_type(vn, int)
+    vn
+}
+
+// ---- COPYs to a variable
+
+/// The constructor of StringSequence: `count` is not 0 if there is a string. `entry` is the map entry of the variable.
+priv fn Sequence.find_copies(mut s: Sequence, mut fd: ir.Traced, env: ir.Env, entry: u32, addr: ir.Addr) fails { ir.Lowlevel } {
+    let e = fd.now.syms.entry(fd.now.base, entry)  // unrecorded: the rule has recorded the symbols
+    let off = addr.offset.wrapping_sub(e.offset).to_i64()
+    if e.space != addr.space || off >= e.size.to_i64() || fd.v(fd.arg(s.root, 0)).equals(fd.plain(), 0) { return }
+    // The array of characters in it.
+    let ty = fd.now.syms.symbol(fd.now.base, e.symbol).ty  // unrecorded: the same
+    let array = ir.NONE
+    let into: i64 = 0
+    while ty != ir.NONE && ty != s.ty {
+        array = ty
+        into = off
+        if fd.now.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+            fd.see_state()
+            fd.see_operands(s.root)
+            let .Some(c) = expr.resolve_truncation(mut fd.now, env, mut s.unions, ty, off, s.root, -1)? else { break }
+            ty = c.ty
+            off = c.off
+        } else {
+            let next = fd.now.types.sub_type(ty, off)
+            ty = next.ty
+            off = next.off
+        }
+    }
+    if ty != s.ty || array == ir.NONE || fd.now.types.at(array).meta != types.TYPE_ARRAY { return }
+    let size = fd.now.types.at(array).size
+    let start = fd.addr_add(addr, 0i64 - into)
+    if !s.collect_copies(mut fd, addr, start, size) || !s.cut(fd) { return }
+    s.count = s.fill(fd, size - addr.offset.wrapping_sub(start.offset).to_i32(), 0, addr.offset, fd.is_big_endian(addr.space))
+}
+/// `collectCopyOps`: COPYs of constants in the block of `root` to the places from its own on, without a gap.
+priv fn Sequence.collect_copies(mut s: Sequence, mut fd: ir.Traced, addr: ir.Addr, start: ir.Addr, size: i32) -> bool {
+    let bl = fd.o(s.root).block
+    // Nothing records which varnodes are at a place, and a STORE beside this one can become a COPY, so look on every pass.
+    fd.track_again()
+    let end = fd.addr_add(start, (size - 1).to_i64())
+    let from = if start == addr { start } else { fd.addr_add(addr, 0i64 - s.step.to_i64()) }
+    let reached = addr.offset.wrapping_sub(start.offset).to_i32()
+    let vn = fd.begin_loc_addr(from)
+    while vn != ir.NONE && !end.lt(fd.v(vn).at(fd.plain())) {
+        let v = fd.v(vn)
+        let now = vn
+        vn = fd.next_loc(vn)
+        if !v.is_written() || fd.o(v.def).code != ir.opc.COPY || fd.o(v.def).block != bl || !fd.v(fd.arg(v.def, 0)).is_constant() { continue }
+        if fd.v(now).size.to_i32() != s.size { return false }
+        let at = v.off(fd.plain()).wrapping_sub(start.offset).to_i32()
+        if at < reached {
+            // Then `root` is not the first.
+            if at + s.step == reached { return false }
+            continue
+        }
+        if at > reached {
+            if at - reached < s.step { continue }
+            if at - reached > s.step { break }
+            reached = at
+        }
+        s.moves.push(Move { off: v.off(fd.plain()), op: v.def })
+    }
+    s.moves.len() >= FEWEST.to_u64()
+}
+/// `constructSpacebaseInput` and `constructConstSpacebase`: a pointer to the start of a space.
+priv fn space_start(mut fd: ir.Traced, space: u32) -> u32 fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let word = fd.now.spaces[space].word_size
+    let stack = fd.space_kind(space) == ir.sk.SPACEBASE
+    if stack && fd.now.spaces[space].bases.len() == 0 { fail ir.Lowlevel { why: "Unable to construct pointer into space" } }
+    if stack { let vn = fd.find_spacebase_input(space); if vn != ir.NONE { return vn } }
+    let scope = if stack { fd.now.syms.scope(fd.now.base, fd.now.syms.local_scope()).id } else { 0 }
+    let size = if stack { fd.now.spaces[space].bases[0].size } else { fd.now.spaces[space].addr_size }
+    let inner = fd.now.types.spacebase(space, scope)
+    let ty = fd.now.types.pointer(size.to_i32(), inner, word)
+    let vn = ir.NONE
+    if stack {
+        let at = fd.now.spaces[space].bases[0]
+        vn = fd.set_input_varnode(fd.new_varnode_typed(size, ir.Addr { space: at.space, offset: at.offset }, ty)?)?
+        fd.set_flags(vn, ir.vf.SPACEBASE)
+        let _ = fd.update_type_lock(vn, ty, true, true)
+    } else {
+        vn = fd.new_constant(size, 0)
+        let _ = fd.update_type_lock(vn, ty, true, true)
+        fd.set_flags(vn, ir.vf.SPACEBASE)
+    }
+    vn
+}
+/// `constructTypedPointer`: a pointer to the characters, made before `op` step by step through the types around them.
+priv fn Sequence.pointer(mut s: Sequence, mut fd: ir.Traced, env: ir.Env, entry: u32, addr: ir.Addr, op: u32) -> u32 fails { ir.Lowlevel } {
+    // unrecorded: the rule applies
+    let word = fd.now.spaces[addr.space].word_size
+    let at = fd.op_addr(op)
+    let base = space_start(mut fd, addr.space)?
+    let e = fd.now.syms.entry(fd.now.base, entry)
+    let ty = fd.now.syms.symbol(fd.now.base, e.symbol).ty
+    let sub = fd.new_op(2, at)
+    fd.op_set_opcode(sub, ir.opc.PTRSUB)
+    fd.op_set_input(sub, base, 0)?
+    // unrecorded: the rule applies
+    fd.op_set_input(sub, fd.new_constant(fd.now.vars[base].size, e.offset / word.to_u64()), 1)?
+    let ptr = fd.new_unique_out(fd.now.vars[base].size, sub)?
+    fd.op_insert_before(sub, op)
+    let size = fd.now.vars[ptr].size
+    let to = fd.now.types.pointer_strip_array(size.to_i32(), ty, word)
+    let _ = fd.update_type(ptr, to)
+    let off = addr.offset.wrapping_sub(e.offset).to_i64()
+    while ty != s.ty {
+        let each: i32 = -1
+        if fd.now.types.at(ty).meta == types.TYPE_ARRAY { each = fd.now.types.at(fd.now.types.at(ty).elem).align_size }
+        if fd.now.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+            fd.see_state()
+            fd.see_operands(op)
+            let .Some(c) = expr.resolve_truncation(mut fd.now, env, mut s.unions, ty, off, op, -1)? else { break }
+            ty = c.ty
+            off = c.off
+            continue
+        }
+        let next = fd.now.types.sub_type(ty, off)
+        ty = next.ty
+        if ty == types.NONE { break }
+        off -= next.off
+        // For the first element the original does not even keep the offset into it.
+        if each >= 0 && off == 0 { continue }
+        let step = ir.NONE
+        if each >= 0 {
+            step = fd.new_op(3, at)
+            fd.op_set_opcode(step, ir.opc.PTRADD)
+            fd.op_set_input(step, fd.new_constant(4, (off / each.to_i64()).to_u64()), 1)?
+            fd.op_set_input(step, fd.new_constant(4, each.to_i64().to_u64()), 2)?
+        } else {
+            step = fd.new_op(2, at)
+            fd.op_set_opcode(step, ir.opc.PTRSUB)
+            fd.op_set_input(step, fd.new_constant(size, off.to_u64() / word.to_u64()), 1)?
+        }
+        fd.op_set_input(step, ptr, 0)?
+        if fd.now.types.at(to).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice_ptr(mut fd.now, to, step, 0, op, -1) }
+        ptr = fd.new_unique_out(size, step)?
+        fd.op_insert_before(step, op)
+        to = fd.now.types.pointer_strip_array(size.to_i32(), ty, word)
+        let _ = fd.update_type(ptr, to)
+        off = next.off
+    }
+    if off != 0 {
+        let add = fd.new_op(2, at)
+        fd.op_set_opcode(add, ir.opc.INT_ADD)
+        fd.op_set_input(add, ptr, 0)?
+        fd.op_set_input(add, fd.new_constant(size, off.to_u64() / word.to_u64()), 1)?
+        ptr = fd.new_unique_out(size, add)?
+        fd.op_insert_before(add, op)
+        to = fd.now.types.pointer(size.to_i32(), s.ty, word)
+        let _ = fd.update_type(ptr, to)
+    }
+    ptr
+}
+/// The CALLOTHER that copies a string, before `op`.
+priv fn new_copy(mut fd: ir.Traced, code: u64, op: u32) -> u32 fails { ir.Lowlevel } {
+    // `registerBuiltin` makes the types of its parameters, if they are not there yet.
+    let item = if code == MEMCPY { fd.now.types.void() } else { fd.now.types.char(if code == STRNCPY { fd.now.types.sizes.char } else { fd.now.types.sizes.wchar }) ?? ir.NONE }
+    let _ = fd.now.types.pointer(fd.now.types.sizes.pointer, item, fd.now.spaces[fd.now.types.arch().data].word_size)
+    let _ = fd.now.types.base(4, types.TYPE_INT)
+    let call = fd.new_op(4, fd.op_addr(op))
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, code), 0)?
+    call
+}
+/// `StringSequence::transform`.
+priv fn Sequence.replace_copies(mut s: Sequence, mut fd: ir.Traced, env: ir.Env, entry: u32, addr: ir.Addr) -> bool fails { ir.Lowlevel } {
+    let op = s.moves[0].op
+    let ty = fd.now.types.pointer(fd.now.types.sizes.pointer, s.ty, fd.now.spaces[addr.space].word_size)
+    // One length for each COPY, also if two write the same character. The original then can read behind the array: decline.
+    let len = s.moves.len() * s.size.to_u64()
+    if len > s.bytes.len() { return false }
+    let text = new_string(mut fd, s.bytes.view_of()[0..len], ty, op)?
+    if text == ir.NONE { return false }
+    let (code, count) = s.copier(fd)
+    let call = new_copy(mut fd, code, op)?
+    let to = s.pointer(mut fd, env, entry, addr, op)?
+    fd.op_set_input(call, to, 1)?
+    fd.op_set_input(call, text, 2)?
+    if fd.now.types.at(fd.ty(to)).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice_ptr(mut fd.now, fd.ty(to), call, 1, op, -1) }
+    fd.op_set_input(call, length_of(mut fd, count), 3)?
+    fd.op_insert_before(call, op)
+    // `removeCopyOps`: who reads the characters gets them from INDIRECTs of the call. PIECEs of nothing else go too.
+    s.points.clear()
+    s.dead.clear()
+    s.pieces.list.clear()
+    for i in 0..s.moves.len() { s.find_readers(fd, s.moves[i]) }
+    let k: u64 = 0
+    while k < s.dead.len() { s.find_readers(fd, s.dead[k]); k += 1 }
+    for p in s.points {
+        if p.op == ir.NONE { continue }
+        // unrecorded: the rule applies
+        let vn = fd.input(p.op, p.slot.to_u64())
+        if fd.now.ops[fd.now.vars[vn].def].code == ir.opc.INDIRECT { continue }
+        let zero = fd.new_constant(fd.now.vars[vn].size, 0)
+        let ind = fd.new_op(2, fd.op_addr(call))
+        fd.op_set_opcode(ind, ir.opc.INDIRECT)
+        fd.op_set_input(ind, zero, 0)?
+        fd.op_set_input(ind, fd.new_varnode_iop(call), 1)?
+        fd.op_set_output(ind, vn)?
+        fd.mark_indirect_creation(ind, false)?
+        fd.op_insert_before(ind, call)
+    }
+    for m in s.moves { fd.op_destroy(m.op) }
+    for m in s.dead { fd.op_destroy(m.op) }
+    true
+}
+/// `removeForward`.
+priv fn Sequence.find_readers(mut s: Sequence, fd: ir.Traced, m: Move) {
+    // unrecorded: the rule applies
+    let vn = fd.now.ops[m.op].out
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let known = s.pieces.get(op)
+        if known != ir.NONE {
+            // Both inputs of a PIECE are characters.
+            let off = s.points[known].off
+            s.points[known].op = ir.NONE
+            s.dead.push(Move { off: if m.off < off { m.off } else { off }, op })
+            continue
+        }
+        if fd.now.ops[op].code == ir.opc.PIECE { s.pieces.put(op, s.points.len().to_u32()) }
+        s.points.push(Move { off: m.off, op, slot: fd.get_slot(op, vn).to_i32() })
+    }
+}
+/// `a = 'x'; b = 'y'; ...` to `strncpy(&a, "xy...", n)`.
+pub fn rule_stringcopy(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(op, 0)).is_constant() { return 0 }
+    let out = fd.o(op).out
+    let v = fd.v(out)
+    if !v.is_addr_tied() { return 0 }
+    let ty = expr.def_type(fd, out)
+    if !is_character(fd, ty) { return 0 }
+    fd.see_symbols()
+    fd.ask(symbols.ask.SYMBOL, fd.now.syms.local_scope(), v.at(fd.plain()).to_proto(), v.size.to_i32())
+    let entry = fd.now.syms.query_container(fd.now.base, fd.now.syms.local_scope(), v.at(fd.plain()).to_proto(), v.size.to_i32(), fd.op_addr(op).to_proto())
+    if entry == ir.NONE { return 0 }
+    w.text.start(fd, op, ty)
+    w.text.find_copies(mut fd, env, entry, v.at(fd.plain()))?
+    if w.text.count != 0 && w.text.replace_copies(mut fd, env, entry, v.at(fd.plain()))? { 1 } else { 0 }
+}
+@inline
+priv fn is_character(fd: ir.Traced, ty: u32) -> bool { let t = fd.now.types.at(ty); t.is_char_print() && !t.has(types.T_OPAQUE_STRING) }
+
+// ---- STOREs through a pointer
+
+/// `findBasePointer`.
+priv fn Sequence.find_base(mut s: Sequence, fd: ir.Traced) {
+    s.base = fd.arg(s.root, 1)
+    s.reader = s.root
+    while fd.v(s.base).is_written() {
+        let op = fd.v(s.base).def
+        let c = fd.o(op).code
+        if c != ir.opc.COPY && (c != ir.opc.PTRADD || !s.is_step(fd, op)) { return }
+        s.base = fd.arg(op, 0)
+        s.reader = op
+    }
+}
+/// A PTRADD whose elements are characters.
+@inline
+priv fn Sequence.is_step(s: Sequence, fd: ir.Traced, op: u32) -> bool { fd.v(fd.arg(op, 2)).off(fd.plain()) == s.mult.to_i64().to_u64() }
+/// Whether an op adds a constant to a pointer, and how much.
+priv fn constant_step(fd: ir.Traced, op: u32) -> Option<u64> {
+    let c = fd.o(op).code
+    if (c != ir.opc.PTRSUB && c != ir.opc.INT_ADD && c != ir.opc.PTRADD) || !fd.v(fd.arg(op, 1)).is_constant() { return .None }
+    let off = fd.v(fd.arg(op, 1)).off(fd.plain())
+    .Some(if c == ir.opc.PTRADD { off.wrapping_mul(fd.v(fd.arg(op, 2)).off(fd.plain())) } else { off })
+}
+/// `findDuplicateBases`: `list` gets all varnodes computed like `base` from the same start.
+priv fn Sequence.find_bases(mut s: Sequence, fd: ir.Traced) {
+    s.offsets.clear()
+    s.list.clear()
+    let start = s.base
+    while fd.v(start).is_written() {
+        let .Some(off) = constant_step(fd, fd.v(start).def) else { break }
+        s.offsets.push(off)
+        start = fd.arg(fd.v(start).def, 0)
+    }
+    s.list.push(start)
+    let k = s.offsets.len()
+    while k > 0 {
+        k -= 1
+        s.next.clear()
+        for i in 0..s.list.len() {
+            let vn = s.list[i]
+            let it = fd.begin_descend(vn)
+            while it != ir.NONE {
+                let op = fd.reader(it)
+                it = fd.next_descend(it)
+                let .Some(off) = constant_step(fd, op) else { continue }
+                if fd.arg(op, 0) == vn && off == s.offsets[k] { s.next.push(fd.o(op).out) }
+            }
+        }
+        std.mem.swap(mut s.list, mut s.next)
+    }
+}
+/// `findInitialStores`: STOREs in the block of `root` through anything that comes from `base`.
+priv fn Sequence.find_stores(mut s: Sequence, fd: ir.Traced) {
+    s.find_bases(fd)
+    s.stores.clear()
+    let bl = fd.o(s.root).block
+    let k: u64 = 0
+    while k < s.list.len() {
+        let vn = s.list[k]
+        k += 1
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.o(op)
+            if o.code == ir.opc.PTRADD { if fd.arg(op, 0) == vn && s.is_step(fd, op) { s.list.push(o.out) } }
+            else { if o.code == ir.opc.COPY { s.list.push(o.out) }
+            else { if o.code == ir.opc.STORE && o.block == bl && op != s.root && fd.arg(op, 1) == vn { s.stores.push(op) } } }
+        }
+    }
+}
+/// `calcAddElements`: the constants of a sum, and in `list` its other terms.
+priv fn sum_terms(fd: ir.Traced, vn: u32, mut list: Vec<u32>, depth: i32) -> u64 {
+    let v = fd.v(vn)
+    if v.is_constant() { return v.off(fd.plain()) }
+    if depth == 0 || fd.def_code(vn) != ir.opc.INT_ADD { list.push(vn); return 0 }
+    sum_terms(fd, fd.arg(v.def, 0), mut list, depth - 1).wrapping_add(sum_terms(fd, fd.arg(v.def, 1), mut list, depth - 1))
+}
+/// `calcPtraddOffset`: how far a pointer is from `base` in bytes, and in `list` what is added to it besides.
+priv fn Sequence.distance(s: Sequence, fd: ir.Traced, ptr: u32, mut list: Vec<u32>) -> u64 {
+    list.clear()
+    let sum: u64 = 0
+    let vn = ptr
+    while fd.v(vn).is_written() {
+        let op = fd.v(vn).def
+        let c = fd.o(op).code
+        if c == ir.opc.PTRADD {
+            if !s.is_step(fd, op) { break }
+            sum = sum.wrapping_add(sum_terms(fd, fd.arg(op, 1), mut list, 3).wrapping_mul(s.mult.to_i64().to_u64()))
+        } else { if c != ir.opc.COPY { break } }
+        vn = fd.arg(op, 0)
+    }
+    sum.wrapping_mul(fd.now.spaces[s.space].word_size.to_u64())
+}
+/// `collectStoreOps`: those STOREs that are at or after the place of `root`.
+priv fn Sequence.collect_stores(mut s: Sequence, fd: ir.Traced) -> bool {
+    s.find_stores(fd)
+    if s.stores.len() + 1 < FEWEST.to_u64() { return false }
+    let most = MOST * s.step.to_i64().to_u64()
+    let mask = num.mask(fd.now.spaces[s.space].addr_size)
+    let adds = std.mem.take(mut s.adds)
+    let others = std.mem.take(mut s.other_adds)
+    let ptr = fd.arg(s.root, 1)
+    s.off = s.distance(fd, ptr, mut adds)
+    let good = true
+    for i in 0..s.stores.len() {
+        let op = s.stores[i]
+        let far = s.distance(fd, fd.arg(op, 1), mut others).wrapping_sub(s.off) & mask
+        if !same_list(adds, others) { continue }
+        let v = fd.v(fd.arg(op, 2))
+        // Before `root`, too far, or no single character.
+        if far >= most || !v.is_constant() || v.size.to_i32() != s.size { good = false; break }
+        s.moves.push(Move { off: far, op })
+    }
+    s.adds = move adds
+    s.other_adds = move others
+    if good { s.moves.push(Move { off: 0, op: s.root }) }
+    good
+}
+priv fn same_list(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+/// `gatherIndirectPairs`: INDIRECTs of the STOREs, and the values that go through them all and are used behind.
+priv fn Sequence.gather(mut s: Sequence, mut fd: ir.Traced) {
+    s.indirects.clear()
+    s.across.clear()
+    for m in s.moves {
+        let op = fd.prev_in_block(m.op)
+        while op != ir.NONE && fd.o(op).code == ir.opc.INDIRECT {
+            fd.op_set_mark(op)
+            s.indirects.push(op)
+            op = fd.prev_in_block(op)
+        }
+    }
+    for op in s.indirects {
+        let out = fd.o(op).out
+        let it = fd.begin_descend(out)
+        while it != ir.NONE && fd.o(fd.reader(it)).is_mark() { it = fd.next_descend(it) }
+        if it == ir.NONE { continue }
+        let from = fd.arg(op, 0)
+        while fd.v(from).is_written() && fd.o(fd.v(from).def).is_mark() { from = fd.arg(fd.v(from).def, 0) }
+        s.across.push(Across { from, to: out })
+    }
+    for op in s.indirects { fd.op_clear_mark(op) }
+}
+/// `deduplicatePairs`: of several values at one place keep one. False if two overlap without being the same.
+priv fn Sequence.merge_pairs(mut s: Sequence, mut fd: ir.Traced) -> bool fails { ir.Lowlevel } {
+    if s.across.len() == 0 { return true }
+    let order = std.mem.take(mut s.order)
+    order.clear()
+    for i in 0..s.across.len() { let _ = fd.v(s.across[i].to); order.push(i.to_u32()) }
+    // unrecorded: the rule applies
+    proto.sort_exact(mut order, { a, b => is_before(fd.now, fd.now.vars[s.across[a].to], fd.now.vars[s.across[b].to]) })
+    s.order = move order
+    let head = s.order[0]
+    let any = false
+    for k in 1..s.order.len() {
+        let i = s.order[k]
+        let same = fd.characterize_overlap(s.across[head].to, s.across[i].to)
+        if same == 1 || (same == 2 && s.across[i].from != s.across[head].from) { return false }
+        if same == 2 { s.across[i].from = ir.NONE; any = true } else { head = i }
+    }
+    if !any { return true }
+    // The rule may still decline after this. Then it is tried again, as in the original.
+    fd.track_again()
+    head = s.order[0]
+    for k in 1..s.order.len() {
+        let i = s.order[k]
+        if s.across[i].from == ir.NONE { fd.total_replace(s.across[i].to, s.across[head].to)? } else { head = i }
+    }
+    true
+}
+priv fn is_before(fd: view ir.Fd, a: ir.Var, b: ir.Var) -> bool { if a.space != b.space { a.space < b.space } else { if !a.has_offset_of(fd, b) { a.off(fd) < b.off(fd) } else { a.size < b.size } } }
+
+/// `a + b`, a number, before `op`.
+priv fn add_index(mut fd: ir.Traced, a: u32, b: u32, ty: u32, op: u32) -> u32 fails { ir.Lowlevel } {
+    let add = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(add, ir.opc.INT_ADD)
+    fd.op_set_input(add, a, 0)?
+    fd.op_set_input(add, b, 1)?
+    // unrecorded: the rule applies
+    let out = fd.new_unique_out(fd.now.vars[a].size, add)?
+    let _ = fd.update_type(out, ty)
+    fd.op_insert_before(add, op)
+    out
+}
+/// `HeapSequence::transform`.
+priv fn Sequence.replace_stores(mut s: Sequence, mut fd: ir.Traced) -> bool fails { ir.Lowlevel } {
+    s.gather(mut fd)
+    if !s.merge_pairs(mut fd)? { return false }
+    let op = s.moves[0].op
+    // unrecorded: the rule applies
+    let ty = fd.read_type(fd.input(s.root, 1), s.root)
+    let text = new_string(mut fd, s.bytes.view_of()[0..(s.count * s.size).to_u64()], ty, op)?
+    if text == ir.NONE { return false }
+    let to = s.base
+    let base_type = fd.ty(s.base)
+    let size = fd.now.vars[s.base].size
+    if s.off != 0 || s.adds.len() > 0 {
+        let int = fd.now.types.base(size.to_i32(), types.TYPE_INT)
+        let index = ir.NONE
+        if s.adds.len() > 0 { index = s.adds[0]; for i in 1..s.adds.len() { index = add_index(mut fd, index, s.adds[i], int, op)? } }
+        if s.off != 0 {
+            let c = fd.new_constant(size, s.off / s.step.to_i64().to_u64())
+            let _ = fd.update_type(c, int)
+            index = if index == ir.NONE { c } else { add_index(mut fd, index, c, int, op)? }
+        }
+        let add = fd.new_op(3, fd.op_addr(op))
+        fd.op_set_opcode(add, ir.opc.PTRADD)
+        to = fd.new_unique_out(size, add)?
+        fd.op_set_input(add, s.base, 0)?
+        fd.op_set_input(add, index, 1)?
+        fd.op_set_input(add, fd.new_constant(size, s.step.to_i64().to_u64()), 2)?
+        let _ = fd.update_type(to, ty)
+        fd.op_insert_before(add, op)
+        if fd.now.types.at(base_type).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd.now, base_type, add, 0, s.reader, fd.get_slot(s.reader, s.base).to_i32()) }
+    }
+    let (code, len) = s.copier(fd)
+    let call = new_copy(mut fd, code, op)?
+    fd.op_set_input(call, to, 1)?
+    fd.op_set_input(call, text, 2)?
+    fd.op_set_input(call, length_of(mut fd, len), 3)?
+    fd.op_insert_before(call, op)
+    // The original looks for `to` among the inputs of the op that reads `base`, and takes their number if it is not there.
+    if fd.now.types.at(fd.ty(to)).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd.now, fd.ty(to), call, 1, s.reader, fd.get_slot(s.reader, to).to_i32()) }
+    // `removeStoreOps`.
+    for x in s.across { fd.op_unset_output(fd.now.vars[x.to].def) }
+    for m in s.moves { fd.op_destroy_recursive(m.op) }
+    for ind in s.indirects { fd.op_destroy(ind) }
+    for x in s.across {
+        if x.from == ir.NONE { continue }
+        let ind = fd.new_op(2, fd.op_addr(call))
+        fd.op_set_opcode(ind, ir.opc.INDIRECT)
+        fd.op_set_output(ind, x.to)?
+        fd.op_set_input(ind, x.from, 0)?
+        fd.op_set_input(ind, fd.new_varnode_iop(call), 1)?
+        fd.op_insert_before(ind, call)
+    }
+    true
+}
+/// `p[0] = 'x'; p[1] = 'y'; ...` to `strncpy(p, "xy...", n)`.
+pub fn rule_stringstore(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(op, 2)).is_constant() { return 0 }
+    let t = fd.now.types.at(fd.read_type(fd.arg(op, 1), op))
+    if t.meta != types.TYPE_PTR || !is_character(fd, t.elem) { return 0 }
+    w.text.start(fd, op, t.elem)
+    w.text.space = fd.v(fd.arg(op, 0)).off(fd.plain()).to_u32()
+    w.text.mult = w.text.step / fd.now.spaces[w.text.space].word_size.to_i32()
+    w.text.find_base(fd)
+    if !w.text.collect_stores(fd) || !w.text.cut(fd) { return 0 }
+    w.text.count = w.text.fill(fd, w.text.moves.len().to_i32() * w.text.step, 2, 0, fd.is_big_endian(w.text.space))
+    if w.text.count != 0 && w.text.replace_stores(mut fd)? { 1 } else { 0 }
+}

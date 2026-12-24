@@ -1,0 +1,873 @@
+namespace program
+
+// One pass over all instructions: which addresses each one mentions, and how.
+
+/// In the order in which they are listed at one place.
+pub const CALL: u8 = 0
+pub const JUMP: u8 = 1
+pub const READ: u8 = 2
+pub const WRITE_TO: u8 = 3
+/// Read and written by one instruction.
+pub const UPDATE: u8 = 4
+/// The address itself is taken.
+pub const ADDRESS: u8 = 5
+/// A pointer in data.
+pub const POINTER: u8 = 6
+
+@derive(Copy)
+pub struct Ref { pub to: u32, pub from: u32, pub kind: u8 }
+
+// Ghidra's p-code operations that matter here.
+const LOAD: u8 = 2
+const STORE: u8 = 3
+const BRANCH: u8 = 4
+const CBRANCH: u8 = 5
+const BRANCHIND: u8 = 6
+const CALL_OP: u8 = 7
+const CALLIND: u8 = 8
+const RETURN: u8 = 10
+
+/// Reusable working memory for one thread.
+pub struct Reader {
+    lifter: sleigh.Lifter
+    code: sleigh.Pcode
+    /// What the last instruction mentions. `from` is its address.
+    pub found: Vec<Ref>
+    pub len: u32 = 0
+    /// Whether the last instruction calls or jumps to a place it reads or calculates.
+    pub indirect_call: bool = false
+    pub indirect_jump: bool = false
+    /// Whether the next instruction is never reached from it.
+    pub ends: bool = false
+    /// Whether it takes the page of an address of the program.
+    pub page: bool = false
+    /// What `glance` knows of each template, and the numbers that it has to look at.
+    briefs: Vec<Brief> = []
+    watched: Vec<sleigh.Hole> = []
+    before: u32 = 0
+}
+/// Of one template: nothing yet; it can mention something; or it mentions nothing, unless one of the numbers from `first` on is an address of the program.
+@derive(Copy, Eq)
+enum Says { Unknown, Loud, Quiet }
+@derive(Copy)
+struct Brief { says: Says = .Unknown, ends: bool = false, call: bool = false, jump: bool = false, count: u16 = 0, first: u32 = 0 }
+
+pub fn lifter(sla: sleigh.Sla) -> sleigh.Lifter {
+    let l = sleigh.Lifter.new(sla)
+    let _ = l.set_default(sla, "addrsize", 2)
+    let _ = l.set_default(sla, "opsize", 1)
+    let _ = l.set_default(sla, "longMode", 1)
+    move l
+}
+
+pub fn Reader.new(sla: sleigh.Sla) -> Reader { Reader { lifter: lifter(sla), code: sleigh.Pcode.new(), found: [] } }
+
+/// Sixteen bytes at `at` in `b` as little-endian words. What is past the end reads as zero.
+@inline
+pub fn window(b: [u8], at: u64) -> (u64, u64) {
+    if at + 16 <= b.len() { return (std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(b, at + 8)) }
+    let w: (u64, u64) = (0, 0)
+    for i in 0..16 {
+        if at + i >= b.len() { break }
+        let v = b[at + i].to_u64()
+        if i < 8 { w.0 = w.0 | (v << (8 * i)) } else { w.1 = w.1 | (v << (8 * (i - 8))) }
+    }
+    w
+}
+
+/// Read the instruction at `rva`, whose bytes are at `at` in `b`. False if there is none.
+pub fn Reader.step(mut r: Reader, sla: sleigh.Sla, m: Image, b: [u8], at: u64, rva: u32) -> bool {
+    r.found.clear()
+    r.code.clear()
+    r.indirect_call = false
+    r.indirect_jump = false
+    r.ends = false
+    r.page = false
+    let w = window(b, at)
+    let addr = m.base + rva.to_u64()
+    let got = try r.lifter.lift(sla, addr, w.0, w.1, mut r.code)
+    if got is .Err(f) {
+        r.len = if f is .NoPcode { r.lifter.len } else { m.unit() }
+        return f is .NoPcode
+    }
+    r.len = r.lifter.len
+    let next = addr + r.len.to_u64()
+    let ops = r.code.ops.len()
+    // ADRP only gives the page of an address; `Reach` puts the address together. That there is one is what `page` says.
+    if w.0 & 0x9f00_0000 == 0x9000_0000 && !m.is_x86() && m.unit() == 4 { r.page = true; return true }
+    for i in 0..ops {
+        let op = r.code.ops[i]
+        let first = (op.first + op.outs.to_u32()).to_u64()
+        let start: u64 = 0
+        match op.code {
+            BRANCH | CBRANCH | CALL_OP => {
+                let v = r.code.vars[first]
+                if v.space == sla.code { r.note(m, rva, v.offset, if op.code == CALL_OP { CALL } else { JUMP }) }
+                if op.code == BRANCH && v.space == sla.code && i + 1 == ops { r.ends = true }
+                start = 1
+            }
+            CALLIND => r.indirect_call = true,
+            BRANCHIND => { r.indirect_jump = true; r.ends = true }
+            RETURN => r.ends = true,
+            LOAD | STORE => {
+                let v = r.code.vars[first + 1]
+                if v.space == 0 { r.note(m, rva, v.offset, if op.code == LOAD { READ } else { WRITE_TO }) }
+                start = 2
+            }
+            _ => {}
+        }
+        for k in start..op.ins.to_u64() {
+            let v = r.code.vars[first + k]
+            if v.space == sla.code { r.note(m, rva, v.offset, READ) }
+            else if v.space == 0 && v.size == 8 && v.offset != next { r.note(m, rva, v.offset, ADDRESS) }
+        }
+        if op.outs != 0 { let v = r.code.vars[op.first]; if v.space == sla.code { r.note(m, rva, v.offset, WRITE_TO) } }
+    }
+    // Through a pointer it reads.
+    if r.indirect_call || r.indirect_jump { for f in mut r.found { if f.kind == READ { f.kind = if r.indirect_call { CALL } else { JUMP } } } }
+    true
+}
+
+/// `step` for whoever does not look at the p-code afterwards: two of three instructions mention nothing, and what these do otherwise is the same for all of
+/// one template.
+@inline
+pub fn Reader.glance(mut r: Reader, sla: sleigh.Sla, m: Image, b: [u8], at: u64, rva: u32) -> bool {
+    if !m.is_x86() { return r.step(sla, m, b, at, rva) }
+    let w = window(b, at)
+    let i = r.lifter.seek(w.0, w.1)
+    if i == sleigh.NONE { return r.step(sla, m, b, at, rva) }
+    if r.before != r.lifter.forgotten() { r.briefs.clear(); r.watched.clear(); r.before = r.lifter.forgotten() }
+    if i.to_u64() >= r.briefs.len() || r.briefs[i].says is .Unknown { r.brief(sla, m, i) }
+    let x = r.briefs[i]
+    if x.says is .Loud { return r.step(sla, m, b, at, rva) }
+    for k in x.first.to_u64()..x.first.to_u64() + x.count.to_u64() { let v = r.watched[k].of(m.base + rva.to_u64(), w.0, w.1).wrapping_sub(m.base); if v < m.end && v >= m.low { return r.step(sla, m, b, at, rva) } }
+    r.found.clear()
+    r.code.clear()
+    r.page = false
+    r.indirect_call = x.call
+    r.indirect_jump = x.jump
+    r.ends = x.ends
+    if r.lifter.fault is .Some(f) { if f is .NoPcode { r.len = r.lifter.len; return true }; r.len = m.unit(); return false }
+    r.len = r.lifter.len
+    true
+}
+/// Work out what `step` would say of all instructions of a template.
+@inline(never)
+fn Reader.brief(mut r: Reader, sla: sleigh.Sla, m: Image, i: u32) {
+    while r.briefs.len() <= i.to_u64() { r.briefs.push(Brief {}) }
+    let x = Brief { says: .Quiet, first: r.watched.len().to_u32() }
+    let ops = r.lifter.ops_of(i)
+    let vars = r.lifter.vars_of(i)
+    let holes = r.lifter.holes_of(i)
+    let loud = false
+    // Numbers that count if they are an address: a hole has to be looked at each time.
+    let look: Vec<u32> = []
+    for o in ops {
+        let first = o.first + o.outs.to_u32()
+        let start: u32 = 0
+        match o.code {
+            BRANCH | CBRANCH | CALL_OP => { if vars[first].space == sla.code { loud = true }; start = 1 }
+            CALLIND => x.call = true,
+            BRANCHIND => { x.jump = true; x.ends = true }
+            RETURN => x.ends = true,
+            LOAD | STORE => { if vars[first + 1].space == 0 { look.push(first + 1) }; start = 2 }
+            _ => {}
+        }
+        for k in start..o.ins.to_u32() { let v = vars[first + k]; if v.space == sla.code { loud = true } else if v.space == 0 && v.size == 8 { look.push(first + k) } }
+        if o.outs != 0 && vars[o.first].space == sla.code { loud = true }
+    }
+    for at in look {
+        let open = false
+        for h in holes { if h.at == at { open = true; r.watched.push(h) } }
+        if !open { let v = vars[at].offset.wrapping_sub(m.base); if v < m.end && v >= m.low { loud = true } }
+    }
+    // Which location a hole in a register or a temporary means is not looked at here.
+    for h in holes { if vars[h.at].space != 0 && vars[h.at].space != sla.code { loud = true } }
+    if loud || look.len() > 1000 { r.watched.truncate(x.first.to_u64()); r.briefs[i] = Brief { says: .Loud }; return }
+    x.count = (r.watched.len() - x.first.to_u64()).to_u16()
+    r.briefs[i] = x
+}
+
+@inline
+fn Reader.note(mut r: Reader, m: Image, from: u32, address: u64, kind: u8) {
+    let v = address.wrapping_sub(m.base)
+    if v >= m.end || v < m.low { return }
+    let to = v.to_u32()
+    for f in mut r.found {
+        // Wide operands are read in parts.
+        if to >= f.to && to - f.to < 64 {
+            if f.kind == kind || (f.kind == UPDATE && (kind == READ || kind == WRITE_TO)) { return }
+            if to == f.to && ((f.kind == READ && kind == WRITE_TO) || (f.kind == WRITE_TO && kind == READ)) { f.kind = UPDATE; return }
+        }
+    }
+    r.found.push(Ref { to, from, kind })
+}
+
+// References are collected in piles by target, so that the piles can be sorted side by side. Within one a reference is a word:
+// the low part of the target, 32 bits of the source, 4 of the kind.
+const PILES: u64 = 64
+
+fn pile_bits(end: u32) -> u32 { let s: u32 = 0; while (end.to_u64() >> s) >= PILES { s += 1 }; s }
+
+struct Piles { shift: u32, v: Vec<Vec<u64>> }
+
+fn Piles.new(shift: u32) -> Piles { let p = Piles { shift, v: [] }; for i in 0..PILES { let _ = i; p.v.push([]) }; move p }
+
+@inline
+fn Piles.push(mut p: Piles, r: Ref) {
+    let low = r.to & ((1u32 << p.shift) - 1)
+    p.v[(r.to >> p.shift).to_u64()].push((low.to_u64() << 36) | (r.from.to_u64() << 4) | r.kind.to_u64())
+}
+
+@inline
+fn ref_of(pile: u64, shift: u32, w: u64) -> Ref { Ref { to: ((pile << shift) | (w >> 36)).to_u32(), from: (w >> 4).to_u32(), kind: (w & 15).to_u8() } }
+
+/// Read all instructions from `rva` on, `size` bytes, that belong to the function `f`. Jumps inside the function do not count, `away` being
+/// its other code. True if it takes an address, so that others can go on from there.
+fn sweep(mut r: Reader, sla: sleigh.Sla, m: Image, d: [u8], f: Function, away: [(u32, u32)], rva: u32, size: u32, mut out: Piles, mut n: Counts) -> bool {
+    let takes = false
+    let b = m.bytes(d, rva)
+    let size = std.num.min(size.to_u64(), b.len())
+    let at: u64 = 0
+    let words = m.unit() == 4
+    while at < size {
+        if !(if words { r.word(m, u32_at(b, at), rva + at.to_u32()) } else { r.glance(sla, m, b, at, rva + at.to_u32()) }) { n.bad += 1 }
+        n.insns += 1
+        if r.page { takes = true }
+        for x in r.found {
+            if x.kind == ADDRESS || (x.kind == READ && is_pointer(m, d, x.to)) { takes = true }
+            if x.kind == JUMP && ((x.to >= rva && x.to - rva < size) || (x.to >= f.rva && x.to - f.rva < f.size)) { continue }
+            if x.kind == JUMP && !away.is_empty() && (for q in away { if x.to >= q.0 && x.to - q.0 < q.1 { break true } } else { false }) { continue }
+            out.push(x)
+        }
+        at += r.len.to_u64()
+    }
+    takes
+}
+
+/// Whether an address of the program lies there.
+fn is_pointer(m: Image, d: [u8], rva: u32) -> bool { in_image(m, u64_at(m.bytes(d, rva), 0)) }
+
+/// Code of functions away from their start, sorted by function: `of` says where a function has its own.
+struct Away { v: Vec<(u32, u32)>, of: Map<u32, (u64, u64)> }
+fn Away.new(pieces: [Piece]) -> Away {
+    let p: Vec<Piece> = []
+    for x in pieces { p.push(x) }
+    p.sort_by { a, b => if a.of != b.of { a.of.cmp(b.of) } else { a.rva.cmp(b.rva) } }
+    let w = Away { v: [], of: Map.new() }
+    let from: u64 = 0
+    for i in 0..p.len() { w.v.push((p[i].rva, p[i].size)); if i + 1 == p.len() || p[i + 1].of != p[i].of { w.of.insert(p[i].of, (from, i + 1)); from = i + 1 } }
+    move w
+}
+fn Away.get(w: Away, i: u32) -> [(u32, u32)] from { w } { let r = w.of.lookup(i) ?? (0, 0); w.v[r.0..r.1] }
+
+@derive(Copy)
+pub struct Counts { pub insns: u64 = 0, pub bad: u64 = 0 }
+
+/// Everything one pass over the program finds.
+pub struct Survey {
+    pub functions: Vec<Function>
+    pub pieces: Vec<Piece>
+    pub counts: Counts
+    shift: u32
+    piles: Vec<Vec<u64>>
+    /// References that take a calculation: see reach.blood.
+    derived: Vec<Vec<u64>>
+    /// Jumps through tables, by the address of the table.
+    pub tables: Vec<Table>
+}
+
+/// Work for one thread: functions `from` up to `to`.
+@derive(Copy)
+struct Span { from: u64, to: u64 }
+
+pub fn survey(m: Image, d: [u8], sla: sleigh.Sla) -> Survey needs { std.tasks.Tasks } { let c = Crew.new(sla, m, d); c.survey(m, d, sla) }
+pub fn Crew.survey(mut c: Crew, m: Image, d: [u8], sla: sleigh.Sla) -> Survey needs { std.tasks.Tasks } {
+    let fs: Vec<Function> = []
+    let pieces: Vec<Piece> = []
+    let loose: Vec<Function> = []
+    m.functions_and(d, mut fs, mut pieces, mut loose)
+    let shift = pile_bits(m.end)
+    // Spans of about equal size.
+    let total: u64 = 0
+    for f in fs { total += f.size.to_u64() }
+    let want = std.num.max(total / (std.tasks.Tasks.width() * 8), 1 << 16)
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    let sum: u64 = 0
+    for i in 0..fs.len() {
+        sum += fs[i].size.to_u64()
+        if sum >= want || i + 1 == fs.len() { spans.push(Span { from, to: i + 1 }); from = i + 1; sum = 0 }
+    }
+    let away = Away.new(pieces)
+    let turns = std.sync.Atomic.new(0u64)
+    let seats: Vec<Seat<(Piles, Counts, Vec<u32>)>> = c.sit()
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, mut seat =>
+        let r = Reader.with(mut seat[0].hand, sla)
+        loop {
+            let k = turns.fetch_add(1, .Relaxed)
+            if k >= spans.len() { break }
+            let out = Piles.new(shift)
+            let n = Counts {}
+            let takes: Vec<u32> = []
+            for i in spans[k].from..spans[k].to { if sweep(mut r, sla, m, d, fs[i], away.get(i.to_u32()), fs[i].rva, fs[i].size, mut out, mut n) { takes.push(fs[i].rva) } }
+            seat[0].out.push((k, (move out, n, move takes)))
+        }
+        r.leave(mut seat[0].hand)
+    }
+    let done = c.rise(move seats, spans.len())
+    let counts = Counts {}
+    for x in done { counts.insns += x.1.insns; counts.bad += x.1.bad }
+    let one: Vec<sleigh.Lifter> = [c.another(sla)]
+    let r = Reader.with(mut one, sla)
+    let rest = Piles.new(shift)
+    let takes: Vec<u32> = []
+    for x in done { takes.append_copy(x.2) }
+    for p in pieces { if sweep(mut r, sla, m, d, fs[p.of], away.get(p.of), p.rva, p.size, mut rest, mut counts) { takes.push(fs[p.of].rva) } }
+    let pointers: Vec<(u32, u32)> = []
+    m.pointers(d, mut pointers)
+    for (from, to) in pointers { rest.push(Ref { to, from, kind: POINTER }) }
+    // Called or pointed to, but in no function: ask for each place once.
+    let wanted: Vec<u32> = [m.entry]
+    let names: Vec<Name> = []
+    m.exports(d, mut names)
+    for n in names { wanted.push(n.rva) }
+    m.guarded(d, mut wanted)
+    m.starts(d, mut wanted)
+    let known = ranges(fs, pieces)
+    // Where something calls or jumps to from another function: a function ends there at the latest.
+    let starts: Set<u32> = Set.new()
+    let called: Vec<u32> = []
+    for x in wanted { let _ = starts.insert(x) }
+    // Which references count needs nothing else, and they are many.
+    let numbers: Vec<u64> = []
+    for i in 0..done.len() { numbers.push(i) }
+    let strays = std.tasks.par_map_dynamic(numbers, 1) { i => stray(done[i].0, m, d, known) }
+    strays.push(stray(rest, m, d, known))
+    let seen: Set<u32> = Set.new()
+    for v in strays {
+        for (to, kind) in v {
+            if kind <= JUMP { let _ = starts.insert(to) }
+            if kind == CALL && (called.is_empty() || called[called.len() - 1] != to) { called.push(to) }
+            if seen.insert(to) { wanted.push(to) }
+        }
+    }
+    let dead: Set<u32> = Set.new()
+    let hard: Vec<u32> = []
+    if m.unit() == 4 {
+        arm64_starts(m, d, known, pointers, mut starts, mut wanted)
+        m.dead_ones(d, mut dead)
+        arm64_expected(m, d, starts, mut dead)
+        for f in known { hard.push(f.0) }
+        starts.for_each { x => hard.push(x) }
+        hard.sort_unstable()
+        hard.dedup()
+        arm64_dead(m, d, hard, mut dead)
+    }
+    let leaves = leaves(mut r, sla, m, d, known, move wanted, mut starts, called, loose, move dead, hard, mut fs, mut rest, mut counts, mut takes)
+    if leaves.len() > 0 { merge(mut fs, mut pieces, leaves) }
+    let tables: Vec<Table> = []
+    let firsts: Vec<Piles> = [move rest]
+    for x in mut done { firsts.push(std.mem.replace(mut x.0, Piles.new(shift))) }
+    let piles = join_piles(firsts)
+    let far = reach(mut c, sla, m, d, fs, pieces, mut takes, fixed(m, d, piles, shift, pointers, names), shift, mut tables)
+    Survey { functions: move fs, pieces: move pieces, counts, shift, piles: move piles, derived: join_piles(far), tables: move tables }
+}
+
+/// One sorted pile from the piles of all threads.
+fn join_piles(parts: [Piles]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let numbers: Vec<u64> = []
+    for i in 0..PILES { numbers.push(i) }
+    std.tasks.par_map_dynamic(numbers, 1) { i =>
+        let n: u64 = 0
+        for x in parts { n += x.v[i].len() }
+        let all: Vec<u64> = Vec.with_capacity(n)
+        for x in parts { all.append_copy(x.v[i]) }
+        all.sort_unstable()
+        move all
+    }
+}
+
+/// Variables that hold an address from the start and keep it: code only reads them, and nobody has their address or that of something
+/// in front of them, whose member they could be. An exported one is a variable of its own; what another program does with it is not seen.
+fn fixed(m: Image, d: [u8], piles: [Vec<u64>], shift: u32, pointers: [(u32, u32)], names: [Name]) -> Vec<u32> {
+    let alone: Set<u32> = Set.new()
+    for n in names { let _ = alone.insert(n.rva) }
+    let own: Vec<u32> = []
+    for p in pointers { let s = m.section(p.0); if s != NONE && m.sections[s].flags & WRITE != 0 { own.push(p.0) } }
+    own.sort()
+    let out: Vec<u32> = []
+    let k: u64 = 0
+    // The last address that somebody has, and what the references to the present one say.
+    let taken: u32 = 0
+    let last = NONE
+    let ok = false
+    for i in 0..PILES {
+        for x in piles[i] {
+            let r = ref_of(i, shift, x)
+            if r.to != last {
+                if ok { out.push(last) }
+                last = r.to
+                while k < own.len() && own[k] < r.to { k += 1 }
+                ok = k < own.len() && own[k] == r.to && (taken == 0 || r.to - taken >= NEAR_BY || alone.contains(r.to))
+            }
+            if r.kind == ADDRESS || r.kind == POINTER { taken = r.to; ok = false }
+            if r.kind == WRITE_TO || r.kind == UPDATE { ok = false }
+        }
+    }
+    if ok { out.push(last) }
+    move out
+}
+const NEAR_BY: u32 = 1024
+
+/// Follow addresses through the registers of all functions that take one. `takes` has where these start.
+fn reach(mut c: Crew, sla: sleigh.Sla, m: Image, d: [u8], fs: [Function], pieces: [Piece], mut takes: Vec<u32>, fixed: [u32], shift: u32, mut tables: Vec<Table>) -> Vec<Piles> needs { std.tasks.Tasks } {
+    if m.language == LINUX { return reach_by(mut c, S64 {}, sla, m, d, fs, pieces, mut takes, fixed, shift, mut tables) }
+    if m.language == WINDOWS { return reach_by(mut c, X64 {}, sla, m, d, fs, pieces, mut takes, fixed, shift, mut tables) }
+    if m.language.starts_with("AARCH64") { return reach_by(mut c, A64 {}, sla, m, d, fs, pieces, mut takes, fixed, shift, mut tables) }
+    []
+}
+fn reach_by<R: Rules>(mut c: Crew, rules: R, sla: sleigh.Sla, m: Image, d: [u8], fs: [Function], pieces: [Piece], mut takes: Vec<u32>, fixed: [u32], shift: u32, mut tables: Vec<Table>) -> Vec<Piles> needs { std.tasks.Tasks } {
+    takes.sort()
+    takes.dedup()
+    let away = Away.new(pieces)
+    let total: u64 = 0
+    for t in takes { let k = find(fs, t); if k != NONE { total += fs[k].size.to_u64() } }
+    let want = std.num.max(total / (std.tasks.Tasks.width() * 8), 1 << 16)
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    let sum: u64 = 0
+    for i in 0..takes.len() {
+        let k = find(fs, takes[i])
+        if k != NONE { sum += fs[k].size.to_u64() }
+        if sum >= want || i + 1 == takes.len() { spans.push(Span { from, to: i + 1 }); from = i + 1; sum = 0 }
+    }
+    let turns = std.sync.Atomic.new(0u64)
+    let seats: Vec<Seat<(Piles, Vec<Table>)>> = c.sit()
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, mut seat =>
+        let w = Reach.new(rules, sla, m, d)
+        if seat[0].hand.try_pop() is .Some(l) { w.lifter = move l }
+        let parts: Vec<(u32, u32)> = []
+        loop {
+            let s = turns.fetch_add(1, .Relaxed)
+            if s >= spans.len() { break }
+            let out = Piles.new(shift)
+            let found: Vec<Table> = []
+            for i in spans[s].from..spans[s].to {
+                let k = find(fs, takes[i])
+                if k == NONE { continue }
+                parts.clear()
+                parts.push((fs[k].rva, fs[k].size))
+                // By address: a piece can lie in front of its function.
+                let more = away.get(k)
+                if more.len() > 0 { for q in more { parts.push(q) }; parts.sort_by { a, b => a.0.cmp(b.0) } }
+                w.function(sla, m, d, fixed, parts)
+                for x in w.found { out.push(x) }
+                found.append_copy(w.tables)
+            }
+            seat[0].out.push((s, (move out, move found)))
+        }
+        let Reach { lifter, .. } = move w
+        seat[0].hand.push(move lifter)
+    }
+    let done = c.rise(move seats, spans.len())
+    for x in done { tables.append_copy(x.1) }
+    tables.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.site.cmp(b.site) } }
+    // A table ends at the latest where the next one begins.
+    let next = NONE
+    let i = tables.len()
+    let entries = Piles.new(shift)
+    while i > 0 {
+        i -= 1
+        let t = tables[i]
+        if i + 1 < tables.len() && tables[i + 1].at != t.at { next = tables[i + 1].at }
+        tables[i].count = std.num.min(t.count, (next - t.at) / t.width())
+        // Several jumps can use one table.
+        if i > 0 && tables[i - 1].at == t.at { continue }
+        let b = m.bytes(d, t.at)
+        // Entries for numbers that cannot come lead to the end of the function: that is no reference to the next one.
+        let own = if m.unit() == 4 { covering(fs, t.site) } else { NONE }
+        for k in 0..tables[i].count { if own != NONE && t.goal(b, k) == fs[own].rva + fs[own].size { continue }; entries.push(Ref { to: t.goal(b, k), from: t.at + t.width() * k, kind: OFFSET }) }
+    }
+    let out: Vec<Piles> = [move entries]
+    for x in mut done { out.push(std.mem.replace(mut x.0, Piles.new(shift))) }
+    move out
+}
+
+/// All code that belongs to functions, by address.
+fn ranges(fs: [Function], pieces: [Piece]) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = Vec.with_capacity(fs.len() + pieces.len())
+    let k: u64 = 0
+    for f in fs {
+        while k < pieces.len() && pieces[k].rva < f.rva { v.push((pieces[k].rva, pieces[k].size)); k += 1 }
+        v.push((f.rva, f.size))
+    }
+    while k < pieces.len() { v.push((pieces[k].rva, pieces[k].size)); k += 1 }
+    move v
+}
+
+/// The last function that starts at or before a place, or `NONE`.
+fn covering(fs: [Function], rva: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = fs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if fs[mid].rva <= rva { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { NONE } else { (lo - 1).to_u32() }
+}
+/// Whether a place is code of a function.
+fn covered(fs: [Function], pieces: [Piece], rva: u32) -> bool {
+    let lo: u64 = 0
+    let hi = fs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if fs[mid].rva <= rva { lo = mid + 1 } else { hi = mid } }
+    if lo > 0 && rva - fs[lo - 1].rva < fs[lo - 1].size { return true }
+    for p in pieces { if p.rva <= rva && rva - p.rva < p.size { return true } }
+    false
+}
+
+/// The position of the last range that starts at or before `rva`, plus one.
+fn before(v: [(u32, u32)], rva: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid].0 <= rva { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+fn inside(v: [(u32, u32)], rva: u32) -> bool { let k = before(v, rva); k > 0 && rva - v[k - 1].0 < v[k - 1].1 }
+
+fn stray(p: Piles, m: Image, d: [u8], known: [(u32, u32)]) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
+    for i in 0..PILES {
+        for w in p.v[i] {
+            let r = ref_of(i, p.shift, w)
+            if r.kind == READ || r.kind == WRITE_TO || r.kind == UPDATE || !m.is_code(r.to) || inside(known, r.to) { continue }
+            // A table between functions is pointed to as well, but not called.
+            if r.kind >= ADDRESS && r.to & (if m.is_x86() { 15 } else { m.unit() - 1 }) != 0 && !(m.is_x86() && is_free(m, d, known, r.to)) { continue }
+            out.push((r.to, r.kind))
+        }
+    }
+    move out
+}
+
+/// Whether nothing runs into the code at an address from above: padding is in front of it, or the end of a function.
+fn is_free(m: Image, d: [u8], known: [(u32, u32)], rva: u32) -> bool {
+    if rva == 0 { return false }
+    if inside(known, rva - 1) { return !inside(known, rva) }
+    let b = m.bytes(d, rva - 1)
+    b.len() > 0 && b[0] == 0xcc
+}
+
+/// How many bytes of padding there are: INT3, or NOP in any of its lengths. NOPs only go up to a multiple of 16; a function can begin with one.
+fn padding(b: [u8], rva: u32) -> u32 {
+    let n: u64 = 0
+    let good: u64 = 0
+    while n < b.len() {
+        if b[n] == 0xcc { n += 1; good = n; continue }
+        let k = nop(b[n..])
+        if k == 0 { break }
+        n += k
+        if (rva.to_u64() + n) % 16 == 0 { good = n }
+    }
+    if n >= b.len() { good = b.len() }
+    good.to_u32()
+}
+
+/// The length of the NOP at the start of `c`: 90, or 0F 1F with an operand, behind any of the prefixes 66 and 2E. 0 if there is none.
+fn nop(c: [u8]) -> u64 {
+    let k: u64 = 0
+    while k < 12 && k < c.len() && (c[k] == 0x66 || c[k] == 0x2e) { k += 1 }
+    if k < c.len() && c[k] == 0x90 { return k + 1 }
+    if k + 3 > c.len() || c[k] != 0x0f || c[k + 1] != 0x1f { return 0 }
+    let rm = c[k + 2]
+    let extra: u64 = (if rm & 7 == 4 && rm < 0xc0 { 1 } else { 0 }) + (if rm < 0x40 { 0 } else { if rm < 0x80 { 1 } else { if rm < 0xc0 { 4 } else { 0 } } })
+    std.num.min(k + 3 + extra, c.len())
+}
+
+/// Follow the wanted places that are code in no function. What they call is wanted too. Then the code that is left.
+fn leaves(mut r: Reader, sla: sleigh.Sla, m: Image, d: [u8], known: [(u32, u32)], move wanted: Vec<u32>, mut starts: Set<u32>, called: [u32], loose: [Function], move dead: Set<u32>, hard: [u32], mut fs: Vec<Function>, mut out: Piles, mut n: Counts, mut takes: Vec<u32>) -> Vec<Function> {
+    if m.language == LINUX { leaves_by(S64 {}, mut r, sla, m, d, known, move wanted, mut starts, called, loose, move dead, hard, mut fs, mut out, mut n, mut takes) }
+    else if m.language.starts_with("AARCH64") { leaves_by(A64 {}, mut r, sla, m, d, known, move wanted, mut starts, called, loose, move dead, hard, mut fs, mut out, mut n, mut takes) }
+    else { leaves_by(X64 {}, mut r, sla, m, d, known, move wanted, mut starts, called, loose, move dead, hard, mut fs, mut out, mut n, mut takes) }
+}
+fn leaves_by<R: Rules>(rules: R, mut r: Reader, sla: sleigh.Sla, m: Image, d: [u8], known: [(u32, u32)], move wanted: Vec<u32>, mut starts: Set<u32>, called: [u32], loose: [Function], move dead: Set<u32>, hard: [u32], mut fs: Vec<Function>, mut out: Piles, mut n: Counts, mut takes: Vec<u32>) -> Vec<Function> {
+    let w = Reach.new(rules, sla, m, d)
+    w.lifter = r.lifter.clone()
+    w.dead = move dead
+    for x in hard { w.hard.push(x) }
+    let done: Set<u32> = Set.new()
+    let more: Vec<Function> = []
+    let kinds: Map<u32, Function> = Map.new()
+    for f in loose { if !inside(known, f.rva) { let _ = starts.insert(f.rva); if !kinds.contains(f.rva) { kinds.insert(f.rva, f); wanted.push(f.rva) } } }
+    // Functions whose first instructions are in front of their entry in the exception table.
+    let early: Vec<(u32, u32)> = []
+    // Places that something calls. A jump from another function can also go into the middle of one.
+    let calls: Set<u32> = Set.new()
+    for x in called { let _ = calls.insert(x) }
+    let left = true
+    while !wanted.is_empty() {
+        wanted.sort()
+        let next: Vec<u32> = []
+        for rva in wanted {
+            if !m.is_code(rva) || inside(known, rva) || !done.insert(rva) { continue }
+            let k = before(known, rva)
+            let limit = if k < known.len() { known[k].0 } else { NONE }
+            // Nor does one go on over a place that others call.
+            let h = lower_of(w.hard, rva + 1)
+            if h < w.hard.len() { limit = std.num.min(limit, w.hard[h]) }
+            let e = whole(mut r, mut w, sla, m, d, rva, limit, starts)
+            // In ELF the entry is right, and what lies in front of it is filling or data.
+            if e.falls && limit - rva <= PROLOGUE && !calls.contains(limit) { if m.format is .Pe { early.push((limit, rva)) }; continue }
+            // A function that is only `int3` looks like filling, but something calls it.
+            if e.size == 0 && m.is_x86() && calls.contains(rva) { let b = m.bytes(d, rva); if b.len() > 0 && b[0] == 0xcc { e.size = 1 } }
+            if e.size == 0 { continue }
+            let of = kinds.lookup(rva) ?? Function { rva, size: 0, kind: LEAF }
+            more.push(Function { rva, size: e.size, kind: of.kind, of: of.of })
+            uses(mut r, sla, m, d, more[more.len() - 1], out.shift, mut starts, mut calls, mut next)
+        }
+        wanted = move next
+        if wanted.is_empty() && left {
+            // Then the code that is left, once. What that calls is wanted again.
+            left = false
+            settle_ends(mut r, mut w, sla, m, d, calls, starts, mut more)
+            let from = more.len()
+            if m.unit() == 4 {
+                let all: Vec<(u32, u32)> = []
+                for x in known { all.push(x) }
+                for f in more { all.push((f.rva, f.size)) }
+                all.sort_by { a, b => a.0.cmp(b.0) }
+                arm64_rest(mut w, sla, m, d, all, starts, mut more)
+            } else { rest_of(mut r, mut w, sla, m, d, known, starts, mut more, mut early) }
+            for i in from..more.len() { let _ = done.insert(more[i].rva); uses(mut r, sla, m, d, more[i], out.shift, mut starts, mut calls, mut wanted) }
+        }
+    }
+    settle_ends(mut r, mut w, sla, m, d, calls, starts, mut more)
+    if m.is_x86() && m.format is .Elf { of_v8(m, d, known, mut more) }
+    more.sort_by { a, b => a.rva.cmp(b.rva) }
+    // One that starts inside another is a label of it.
+    let kept: Vec<Function> = []
+    for f in more { if kept.is_empty() || f.rva - kept[kept.len() - 1].rva >= kept[kept.len() - 1].size { kept.push(f) } }
+    for f in kept { if sweep(mut r, sla, m, d, f, [], f.rva, f.size, mut out, mut n) { takes.push(f.rva) } }
+    for (entry, rva) in early {
+        let k = find(fs, entry)
+        if k == NONE || fs[k].kind != FUNCTION || (for f in kept { if f.rva + f.size > rva && f.rva < entry { break true } } else { false }) { continue }
+        let f = Function { rva, size: entry - rva }
+        let _ = sweep(mut r, sla, m, d, f, [], rva, f.size, mut out, mut n)
+        fs[k].size += entry - rva
+        fs[k].rva = rva
+        takes.push(rva)
+    }
+    move kept
+}
+/// The code in front of the entry is no longer than this and has no jump in it: it saves registers.
+const PROLOGUE: u32 = 128
+
+/// Note where a leaf calls and jumps to.
+fn uses(mut r: Reader, sla: sleigh.Sla, m: Image, d: [u8], f: Function, shift: u32, mut starts: Set<u32>, mut calls: Set<u32>, mut next: Vec<u32>) {
+    let here = Piles.new(shift)
+    let ignored = Counts {}
+    let _ = sweep(mut r, sla, m, d, f, [], f.rva, f.size, mut here, mut ignored)
+    for i in 0..PILES { for w in here.v[i] { let x = ref_of(i, shift, w); if x.kind <= JUMP { let _ = starts.insert(x.to); next.push(x.to); if x.kind == CALL { let _ = calls.insert(x.to) } } } }
+}
+
+/// Leaves that were found late call others: where one of these begins inside of another, that one ends there.
+fn settle_ends<R: Rules>(mut r: Reader, mut w: Reach<R>, sla: sleigh.Sla, m: Image, d: [u8], calls: Set<u32>, starts: Set<u32>, mut more: Vec<Function>) {
+    let all: Vec<u32> = []
+    calls.for_each { x => all.push(x) }
+    all.sort()
+    for f in mut more {
+        let k = lower_of(all, f.rva + 1)
+        if k == all.len() || all[k] >= f.rva + f.size { continue }
+        // If it runs into it, that is a second entry of the same code.
+        let e = whole(mut r, mut w, sla, m, d, f.rva, all[k], starts)
+        if e.size != 0 { f.size = e.size }
+    }
+}
+
+/// V8 has its own functions in one block of code without unwind data, and most of them are called from nowhere that can be seen. Each begins at a multiple of 64, and at
+/// least one `int3` stands in front of it. A stretch where many more of the functions that were found begin so than chance would have it is such a block: then its functions
+/// are these, and what else was found in it are pieces behind an `int3` inside of one.
+fn of_v8(m: Image, d: [u8], known: [(u32, u32)], mut more: Vec<Function>) {
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { continue }
+        let end = s.rva + m.bytes(d, s.rva).len().to_u32()
+        let from = s.rva
+        let k = before(known, s.rva)
+        while from < end {
+            let to = if k < known.len() { std.num.min(known[k].0, end) } else { end }
+            if to > from && to - from > 0x1_0000 { stretch_of_v8(m, d, from, to, mut more) }
+            if k >= known.len() { break }
+            from = std.num.max(from, known[k].0 + known[k].1)
+            k += 1
+        }
+    }
+}
+fn stretch_of_v8(m: Image, d: [u8], from: u32, to: u32, mut more: Vec<Function>) {
+    let b = m.bytes(d, from)
+    let all: u64 = 0
+    let fit: u64 = 0
+    for f in more { if f.rva > from && f.rva < to { all += 1; if v8_begins(b, from, f.rva) { fit += 1 } } }
+    if fit < 200 || fit * 8 < all { return }
+    more.retain { f => f.rva < from || f.rva >= to }
+    let last = NONE
+    let at = (from + 63) & ~63u32
+    while at <= to {
+        if at == to || v8_begins(b, from, at) {
+            if last != NONE {
+                let e = at - from
+                while e > last - from && b[(e - 1).to_u64()] == 0xcc { e -= 1 }
+                more.push(Function { rva: last, size: e - (last - from), kind: LEAF })
+            }
+            last = at
+        }
+        if at == to { break }
+        at = std.num.min(at + 64, to)
+    }
+}
+fn v8_begins(b: [u8], from: u32, at: u32) -> bool { at > from && at & 63 == 0 && b[(at - from - 1).to_u64()] == 0xcc && b[(at - from).to_u64()] != 0xcc }
+
+/// Code between functions that nothing mentions. It has to begin behind padding or a function, and to be code up to its end.
+fn rest_of<R: Rules>(mut r: Reader, mut w: Reach<R>, sla: sleigh.Sla, m: Image, d: [u8], known: [(u32, u32)], starts: Set<u32>, mut more: Vec<Function>, mut early: Vec<(u32, u32)>) {
+    let all: Vec<(u32, u32)> = []
+    for x in known { all.push(x) }
+    for f in more { all.push((f.rva, f.size)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for s in m.sections {
+        if s.flags & EXECUTE == 0 { continue }
+        let b = m.bytes(d, s.rva)
+        let end = s.rva + b.len().to_u32()
+        let at = s.rva
+        let k: u64 = 0
+        while at < end {
+            // The next function, and past those that cover this place.
+            while k < all.len() && all[k].0 + all[k].1 <= at { k += 1 }
+            if k < all.len() && all[k].0 <= at { at = all[k].0 + all[k].1; continue }
+            let limit = if k < all.len() { std.num.min(all[k].0, end) } else { end }
+            let gap = b[(at - s.rva).to_u64()..(limit - s.rva).to_u64()]
+            let fill = padding(gap, at)
+            if fill.to_u64() >= gap.len() { at = limit; continue }
+            at += fill
+            // At an odd place behind a RET without padding hand-written code has blocks that it jumps to in ways nobody sees.
+            // Stubs of imports stand side by side.
+            let i = (at - s.rva).to_u64()
+            let placed = at % 4 == 0 || (at > s.rva && b[i - 1] == 0xcc) || (i + 6 <= b.len() && b[i] == 0xff && b[i + 1] == 0x25)
+            let e = if !placed || is_data(m, b[(at - s.rva).to_u64()..(limit - s.rva).to_u64()], at) { Extent {} } else { whole(mut r, mut w, sla, m, d, at, limit, starts) }
+            if e.falls && limit - at <= PROLOGUE && !starts.contains(limit) { early.push((limit, at)); at = limit; continue }
+            if e.size != 0 { more.push(Function { rva: at, size: e.size, kind: LEAF }); at += e.size; continue }
+            // No code: go on behind the next padding. One byte alone can be part of something else.
+            let q = (at - s.rva).to_u64() + 1
+            while s.rva + q.to_u32() < limit && !(b[q] == 0xcc && q + 1 < b.len() && b[q + 1] == 0xcc) { q += 1 }
+            at = s.rva + q.to_u32()
+        }
+    }
+}
+
+/// Whether bytes between functions are a table of addresses inside of a function in front of them, or a text.
+fn is_data(m: Image, b: [u8], rva: u32) -> bool {
+    if b.len() >= 8 && rva & 3 == 0 {
+        let x = u32_at(b, 0)
+        let y = u32_at(b, 4)
+        if x < rva && rva - x < 0x40000 && y < rva && rva - y < 0x40000 && m.is_code(x) && m.is_code(y) { return true }
+    }
+    let n: u64 = 0
+    while n < b.len() && n < 16 && readable(b[n]) { n += 1 }
+    n == 16
+}
+
+/// How long the code at an address is, up to the first instruction that ends it with no jump going further; 0 if it is not code. `falls`:
+/// it goes on into what begins at `limit`. `seen`: how far was looked where there is no end.
+@derive(Copy)
+struct Extent { size: u32 = 0, falls: bool = false, table: bool = false, seen: u32 = 0 }
+
+/// `extent`, with the cases of a `switch`: a jump through a table goes as far as the furthest entry of the table.
+fn whole<R: Rules>(mut r: Reader, mut w: Reach<R>, sla: sleigh.Sla, m: Image, d: [u8], rva: u32, limit: u32, starts: Set<u32>) -> Extent {
+    let b = m.bytes(d, rva)
+    if m.unit() == 4 { return whole_words(mut w, sla, m, d, rva, limit, starts) }
+    let e = extent(mut r, sla, m, b, rva, limit, starts, 0)
+    if !e.table || !m.is_x86() { return e }
+    let far: u32 = 0
+    for _ in 0..ROUNDS {
+        w.function(sla, m, d, [], [(rva, e.size)])
+        let most = far
+        for x in w.jumps {
+            let t = m.bytes(d, x.1)
+            let k: u64 = 0
+            while k < LONGEST.to_u64() && 4 * k + 4 <= t.len() {
+                let to = x.2.wrapping_add(u32_at(t, 4 * k))
+                if to < rva || to >= limit || to - rva >= 0x10000 || starts.contains(to) { break }
+                most = std.num.max(most, to - rva)
+                k += 1
+            }
+        }
+        if most <= far || most < e.size { break }
+        far = most
+        let next = extent(mut r, sla, m, b, rva, limit, starts, far)
+        if next.size <= e.size { break }
+        e = next
+    }
+    e
+}
+
+/// `far` is a place that is known to belong to it.
+fn extent(mut r: Reader, sla: sleigh.Sla, m: Image, b: [u8], rva: u32, limit: u32, starts: Set<u32>, far: u32) -> Extent {
+    let at: u32 = 0
+    let far = far
+    let table = false
+    let cases = false
+    // Where it ended if what follows a jump that is always taken turns out not to belong to it.
+    let ended: u32 = 0
+    let sure = far
+    while at < 0x10000 && at < limit - rva && at.to_u64() < b.len() {
+        // INT3 is padding, or where a call does not come back. Where a jump goes to it, it is the last instruction.
+        // INT3 and RET is a function when something calls it.
+        if at == 0 && m.is_x86() && b.len() > 1 && b[0] == 0xcc && b[1] == 0xc3 && starts.contains(rva) { return Extent { size: 2 } }
+        if m.is_x86() && b[at.to_u64()] == 0xcc { return Extent { table, size: if at == 0 { 0 } else if at > far { at } else if at == far { at + 1 } else { ended } } }
+        if !r.glance(sla, m, b, at.to_u64(), rva + at) { return Extent { size: ended, table } }
+        at += r.len
+        // Behind a jump that is always taken more of this function follows if there is no padding, and the jump goes to it. Behind one
+        // through a table the cases follow, each with an end of its own.
+        let more = r.ends && at.to_u64() < b.len() && at < limit - rva && !starts.contains(rva + at) && nop(b[at.to_u64()..]) == 0 && b[at.to_u64()] != 0xcc
+        if r.indirect_jump && r.found.is_empty() { table = true; if more { cases = true } }
+        if r.ends && at > sure && ended == 0 { ended = at }
+        if !r.ends { for x in r.found { if x.kind == JUMP && x.to > rva && x.to < limit && x.to - rva < 0x10000 && !starts.contains(x.to) { sure = std.num.max(sure, x.to - rva) } } }
+        if !r.ends || (more && !r.indirect_jump) { for x in r.found { if x.kind == JUMP && x.to > rva && x.to < limit && x.to - rva < 0x10000 && !starts.contains(x.to) { far = std.num.max(far, x.to - rva) } } }
+        if r.ends && at > far {
+            if !(cases && more && (rva + at) % 16 != 0) { return Extent { size: at, table } }
+        }
+    }
+    if ended != 0 && !(rva + at == limit && limit - rva <= PROLOGUE) { Extent { size: ended, table } } else { Extent { falls: far == 0 && rva + at == limit && !r.ends } }
+}
+
+fn merge(mut fs: Vec<Function>, mut pieces: Vec<Piece>, more: [Function]) {
+    // Positions move: note where each function goes.
+    let to: Vec<u32> = Vec.with_capacity(fs.len())
+    let out: Vec<Function> = Vec.with_capacity(fs.len() + more.len())
+    let k: u64 = 0
+    for f in fs {
+        while k < more.len() && more[k].rva < f.rva { out.push(more[k]); k += 1 }
+        to.push(out.len().to_u32())
+        out.push(f)
+    }
+    while k < more.len() { out.push(more[k]); k += 1 }
+    for f in mut out { if f.of != NONE { f.of = to[f.of] } }
+    for p in mut pieces { p.of = to[p.of] }
+    fs = move out
+}
+
+/// Append the instruction at `rva` as text, such as `MOV RAX,RCX`. Its bytes are at `at` in `b`. False if there is none.
+pub fn Reader.text(mut r: Reader, sla: sleigh.Sla, m: Image, b: [u8], at: u64, rva: u32, mut out: std.bytes.Bytes) -> bool {
+    let w = window(b, at)
+    let n = out.len()
+    if (try r.spell(sla, m.base + rva.to_u64(), w, mut out)).is_ok() { return true }
+    out.truncate(n)
+    false
+}
+
+fn Reader.spell(mut r: Reader, sla: sleigh.Sla, addr: u64, w: (u64, u64), mut out: std.bytes.Bytes) fails { sleigh.Fault } {
+    r.lifter.decode(sla, addr, w.0.swap_bytes(), w.1.swap_bytes())?
+    r.lifter.mnemonic(sla, mut out)?
+    let k = out.len()
+    out.push_byte(' ')
+    r.lifter.operands(sla, mut out)?
+    if out.len() == k + 1 { out.truncate(k) }
+}
+
+/// The p-code of the instruction that `step` last read.
+pub fn Reader.pcode(r: Reader) -> view sleigh.Pcode { r.code }

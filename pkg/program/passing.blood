@@ -1,0 +1,174 @@
+namespace program
+
+// Functions of the program that take a format and what belongs to it, and hand both on: `log(level, "%s: %d", name, n)` calls `vsnprintf` with
+// its own format and the address where its own next parameters lie. Whoever knows this knows what a call of it has behind the format.
+//
+// The code before such a call is short and straight, so it is read once from the start, with what each register and each place in the frame holds: a
+// parameter of the function, or an address in the frame. At a jump forward that is noted for its target. Whatever is not understood is
+// nothing, and then the function is not one of these.
+
+/// `at` is the cell with the address of an imported function, or a function of the program. Its parameter `format` is a format, and `list` the
+/// address of what belongs to it. Of what kind the format is, only the caller knows.
+@derive(Copy)
+pub struct Passes { pub at: u32, pub format: u8, pub list: u8, pub kind: u8 }
+/// The function at `rva` takes a format as parameter `format`, and from parameter `fixed` on whatever that says.
+@derive(Copy)
+pub struct Prints { pub rva: u32, pub format: u8, pub fixed: u8, pub kind: u8 }
+
+/// What a register or a place holds: nothing that matters, parameter `v`, the address `v` counted from the return address, or the number `v`.
+@derive(Copy, Eq)
+struct Held { what: u8 = 0, v: i64 = 0 }
+priv const PARAM: u8 = 1
+priv const IN_FRAME: u8 = 2
+priv const NUMBER: u8 = 3
+priv struct State { regs: [Held; 16] = [Held {}; 16], frame: Vec<(i64, Held)> = [] }
+priv const MOST_READ: u32 = 1500
+priv const MOST_FUNCTIONS: u64 = 4096
+priv const ADD: u8 = 19
+priv const SUB: u8 = 20
+priv const COPY: u8 = 1
+priv const ORDER: [str; 16] = ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
+priv const STACK_REGISTER: u64 = 4
+/// RCX, RDX, R8, R9 by their place in `ORDER`, and what a call destroys.
+priv const FIRST_FOUR: [u64; 4] = [1, 2, 8, 9]
+priv const DESTROYED: [u64; 7] = [0, 1, 2, 8, 9, 10, 11]
+
+priv struct Follow { reader: Reader, at: [u64; 16] = [0; 16], space: u32 = NONE, unique: u32, code: u32, now: State = State {}, temps: Vec<(u64, Held)> = [], ahead: Vec<(u32, State)> = [] }
+
+/// Follow the callers of `known`, and the callers of those that only pass a list on themselves. For programs of x86-64 for Windows.
+pub fn Db.who_prints(db: Db, sla: sleigh.Sla, known: Vec<Passes>) -> Vec<Prints> {
+    let out: Vec<Prints> = []
+    let f = Follow { reader: Reader.new(sla), unique: sla.unique, code: sla.code }
+    for i in 0..16u64 { let .Some(v) = sla.register_named(ORDER[i]) else { return out }; f.at[i] = v.offset; f.space = v.space }
+    let goals = known.clone()
+    let done: Map<u32, u32> = Map.new()
+    let i: u64 = 0
+    while i < goals.len() && done.len() < MOST_FUNCTIONS {
+        let (a, b) = db.refs_to(goals[i].at, goals[i].at + 1)
+        i += 1
+        for k in a..b {
+            let g = db.at(db.reference(k).0)
+            if g == NONE || done.contains(g) { continue }
+            done.insert(g, 0)
+            f.function(db, sla, db.function(g.to_u64()), mut goals, mut out)
+        }
+    }
+    out.sort_by { x, y => x.rva.cmp(y.rva) }
+    out
+}
+@inline
+priv fn Follow.which(f: Follow, v: sleigh.Var) -> u64 { if v.space != f.space { return 16 }; for i in 0..16u64 { if v.offset == f.at[i] { return i } }; 16 }
+priv fn State.place(s: State, at: i64) -> Held {
+    for x in s.frame { if x.0 == at { return x.1 } }
+    // Parameters from the fifth on lie there from the start.
+    if at >= 40 && at < 8 + 8 * 32 && at % 8 == 0 { Held { what: PARAM, v: (at - 8) / 8 } } else { Held {} }
+}
+priv fn State.put(mut s: State, at: i64, h: Held) {
+    for i in 0..s.frame.len() { if s.frame[i].0 == at { s.frame[i].1 = h; return } }
+    s.frame.push((at, h))
+}
+priv fn Follow.value(f: Follow, v: sleigh.Var) -> Held {
+    if v.space == 0 { return Held { what: NUMBER, v: v.offset.to_i64() } }
+    if v.size != 8 { return Held {} }
+    if v.space == f.unique { for x in f.temps { if x.0 == v.offset { return x.1 } }; return Held {} }
+    let r = f.which(v)
+    if r < 16 { f.now.regs[r] } else { Held {} }
+}
+priv fn Follow.set(mut f: Follow, v: sleigh.Var, h: Held) {
+    let h = if v.size == 8 { h } else { Held {} }
+    if v.space == f.unique { for i in 0..f.temps.len() { if f.temps[i].0 == v.offset { f.temps[i].1 = h; return } }; f.temps.push((v.offset, h)); return }
+    if v.space != f.space { return }
+    for i in 0..16u64 { if v.offset >= f.at[i] && v.offset < f.at[i] + 8 { f.now.regs[i] = h } }
+}
+/// Parameter `k` of a call that is about to be made, or with `jump` of a function that is jumped to.
+priv fn Follow.passed(f: Follow, k: u64, jump: bool) -> Held {
+    if k < 4 { return f.now.regs[FIRST_FOUR[k]] }
+    let s = f.now.regs[STACK_REGISTER]
+    if s.what == IN_FRAME { f.now.place(s.v + 8 * k.to_i64() + (if jump { 8 } else { 0 })) } else { Held {} }
+}
+priv fn Follow.function(mut f: Follow, db: Db, sla: sleigh.Sla, g: Function, mut goals: Vec<Passes>, mut out: Vec<Prints>) {
+    f.now = State {}
+    f.ahead.clear()
+    for i in 0..4u64 { f.now.regs[FIRST_FOUR[i]] = Held { what: PARAM, v: i.to_i64() } }
+    f.now.regs[STACK_REGISTER] = Held { what: IN_FRAME }
+    let at = g.rva
+    let lost = false
+    for _ in 0..MOST_READ {
+        if at >= g.rva + g.size { return }
+        let i: u64 = 0
+        while i < f.ahead.len() {
+            if f.ahead[i].0 != at { i += 1; continue }
+            if lost { f.now = std.mem.replace(mut f.ahead[i].1, State {}); lost = false }
+            let _ = try f.ahead.swap_remove(i)
+        }
+        let b = db.image.bytes(db.exe, at)
+        if b.len() < 2 || !f.reader.step(sla, db.image, b, 0, at) || f.reader.len == 0 { return }
+        let next = at + f.reader.len
+        let jumps = f.reader.indirect_jump
+        let calls = f.reader.indirect_call
+        let probe = false
+        if !lost {
+            for x in f.reader.found {
+                // The stack probe changes nothing.
+                if x.kind == CALL { calls = true; let g = db.at(x.to); probe = g != NONE && db.facts(g.to_u64()) & PROBE != 0 }
+                if x.kind == JUMP { if x.to > at && x.to < g.rva + g.size { f.ahead.push((x.to, f.now.clone())); continue }; jumps = true }
+                for k in 0..goals.len() {
+                    let p = goals[k]
+                    if p.at != x.to || !(calls || jumps) { continue }
+                    let text = f.passed(p.format.to_u64(), jumps)
+                    let list = f.passed(p.list.to_u64(), jumps)
+                    if text.what != PARAM || text.v > 30 { continue }
+                    if list.what == PARAM && list.v != text.v && list.v < 32 {
+                        goals.push(Passes { at: g.rva, format: text.v.to_u8(), list: list.v.to_u8(), kind: p.kind })
+                        return
+                    }
+                    // The address of a parameter: those that come in registers are saved there, all from this one on.
+                    if list.what != IN_FRAME || list.v < 16 || list.v % 8 != 0 || list.v > 8 * 31 { continue }
+                    let first = (list.v - 8) / 8
+                    let saved = true
+                    for r in first..4 { let own = Held { what: PARAM, v: r }; if f.now.place(8 + 8 * r) != own { saved = false } }
+                    if !saved || text.v >= first { continue }
+                    out.push(Prints { rva: g.rva, format: text.v.to_u8(), fixed: first.to_u8(), kind: p.kind })
+                    return
+                }
+            }
+            f.run()
+            if calls { if !probe { for r in DESTROYED { f.now.regs[r] = Held {} } }; f.now.regs[STACK_REGISTER] = f.after_call() }
+        }
+        if f.reader.ends || f.reader.indirect_jump { lost = true }
+        at = next
+    }
+}
+/// The p-code of a call takes the return address from the stack pointer, which the called function gives back.
+priv fn Follow.after_call(f: Follow) -> Held { let s = f.now.regs[STACK_REGISTER]; if s.what == IN_FRAME { Held { v: s.v + 8, ..s } } else { s } }
+/// Input `k` of an op of the last instruction.
+priv fn Follow.input(f: Follow, o: sleigh.Op, k: u64) -> sleigh.Var { f.reader.pcode().vars[o.first.to_u64() + o.outs.to_u64() + k] }
+priv fn Follow.run(mut f: Follow) {
+    f.temps.clear()
+    for i in 0..f.reader.pcode().ops.len() {
+        let o = f.reader.pcode().ops[i]
+        if o.code == STORE {
+            let to = f.value(f.input(o, 1))
+            if to.what != IN_FRAME { continue }
+            let h = f.value(f.input(o, 2))
+            let size = f.input(o, 2).size.to_i64()
+            // Whatever it writes over is gone.
+            for k in 0..f.now.frame.len() { let x = f.now.frame[k].0; if x < to.v + size && to.v < x + 8 { f.now.frame[k].1 = Held {} } }
+            f.now.put(to.v & ~7, if size == 8 && to.v & 7 == 0 { h } else { Held {} })
+            continue
+        }
+        if o.outs == 0 { continue }
+        let r = Held {}
+        if o.code == COPY { r = f.value(f.input(o, 0)) } else if o.code == LOAD {
+            let from = f.value(f.input(o, 1))
+            if from.what == IN_FRAME { r = f.now.place(from.v) }
+        } else if o.code == ADD || o.code == SUB {
+            let a = f.value(f.input(o, 0))
+            let c = f.value(f.input(o, 1))
+            if o.code == ADD && a.what == NUMBER { let x = a; a = c; c = x }
+            if a.what == IN_FRAME && c.what == NUMBER { r = Held { what: IN_FRAME, v: if o.code == ADD { a.v.wrapping_add(c.v) } else { a.v.wrapping_sub(c.v) } } }
+        }
+        let out = f.reader.pcode().vars[o.first]
+        f.set(out, r)
+    }
+}

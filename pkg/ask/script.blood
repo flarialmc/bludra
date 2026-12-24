@@ -1,0 +1,330 @@
+namespace ask
+
+// What a script can ask about programs: docs/ASKING.md has the list. The machine of pkg/guest stops at each such question, and here it is answered.
+// Everything costs steps by its size, so that asking is limited like calculating.
+
+const PROGRAM: u32 = 1
+const FUNCTION: u32 = 2
+/// `program(id)`
+const CHOOSE: u32 = 3
+
+/// A program or a function of it. Functions are known by their address; which program stands above the kind.
+fn thing_of(kind: u32, program_: u64, address: u64) -> guest.V { guest.thing(kind | (program_.to_u32() << 8), address) }
+
+pub enum Outcome { Fine, Wrong(str), Limited(str) }
+/// What went wrong can have a text of the script in it, of any length.
+fn brief(s: str) -> str { if s.len() <= 1000 { s.clone() } else { "${s[0..std.bytes.utf8_safe_prefix_len(s, 1000)]}..." } }
+
+/// Run a script about program `here`. What it prints is in `out`, also when it ended early.
+pub fn run_script(text: str, here: u64, all: [Source], pairs: [Pair], limits: guest.Limits, mut out: std.bytes.Bytes) -> Outcome needs { std.tasks.Tasks } {
+    if text.trim() == "help" || text.trim() == "help()" { out.push_str(RUN_HELP); return .Fine }
+    let names: Vec<(str, guest.V)> = [("db", thing_of(PROGRAM, here, 0)), ("program", thing_of(CHOOSE, here, 0))]
+    let g = guest.Guest.start(text, names, limits) catch { guest.Bad { line, why } => return .Wrong(brief("line $line: $why")) }
+    let until = if limits.until == 0 { std.u64.MAX } else { limits.until }
+    let a = Ground.of(all, here, pairs, until) catch { query.Stop { why, .. } => return .Wrong(brief(why)) }
+    a.learn()
+    // The other program that was asked last.
+    let b = Ground.of(all, here, pairs, until) catch { query.Stop { why, .. } => return .Wrong(brief(why)) }
+    let x = Func.new()
+    loop {
+        match g.run() {
+            .Done => { out.push_bytes(g.out); return .Fine }
+            .Failed { kind, line, why } => { out.push_bytes(g.out); let w = if kind == guest.LIMIT { "line $line: $why" } else if why.is_empty() { "line $line: $kind" } else { "line $line: $kind: $why" }; return if kind == guest.LIMIT { .Limited(brief(w)) } else { .Wrong(brief(w)) } }
+            .Ask => {
+                let p = (g.ask.what.k >> 8).to_u64()
+                let r: Result<guest.V, guest.Fault> = if p >= all.len() { .Err(wrong_of("RuntimeError", "no such program")) } else if p == a.here { try a.reply(mut g, mut x) } else {
+                    if p != b.here { if (try Ground.of(all, p, pairs, until)) is .Ok(n) { b = move n; b.learn() } }
+                    try b.reply(mut g, mut x)
+                }
+                match r { .Ok(v) => g.answer(v), .Err(e) => g.refuse(e.kind, e.why) }
+            }
+        }
+    }
+}
+
+fn wrong_of(kind: str, why: str) -> guest.Fault { guest.Fault { kind: kind.clone(), why: why.clone() } }
+fn from_stop(e: query.Stop) -> guest.Fault { guest.Fault { kind: if e.code == query.LIMIT { guest.LIMIT } else { "ValueError" }, why: e.why.clone() } }
+
+/// Argument `i`, or the one with this name.
+fn given(q: guest.Ask, i: u64, name: str) -> Option<guest.V> { if i < q.args.len() { return .Some(q.args[i]) }; for x in q.named { if x.0 == name { return .Some(x.1) } }; .None }
+fn known_names(q: guest.Ask, most: u64, names: str) fails { guest.Fault } {
+    if q.args.len() > most { fail wrong_of("TypeError", "${q.name} takes at most $most arguments") }
+    for x in q.named { let ok = false; for w in names.split(" ") { if w == x.0 { ok = true } }; if !ok { fail wrong_of("TypeError", "${q.name} has no argument `${x.0}`${if names.is_empty() { "" } else { "; there are $names" }}") } }
+}
+fn number_given(v: guest.V, what: str) -> u64 fails { guest.Fault } { if v.t == guest.INT || v.t == guest.THING { return v.x }; fail wrong_of("TypeError", "$what is a number, not ${guest.type_name(v)}") }
+
+const OF_PROGRAM: str = "id base functions function find strings refs imports classes vtable name u8 u16 u32 u64 i32 i64 f32 f64 bytes text"
+const OF_FUNCTION: str = "address name size c lines callers callees imports strings consts matches find same changed change like classes program"
+
+fn Ground.reply(g: Ground, mut s: guest.Guest, mut x: Func) -> guest.V needs { std.tasks.Tasks } fails { guest.Fault } {
+    let q = s.ask.clone()
+    match q.what.k & 255 {
+        CHOOSE => {
+            known_names(q, 1, "id")?
+            let .Some(v) = given(q, 0, "id") else { fail wrong_of("TypeError", "program takes an id") }
+            let id = s.heap.text_of(v) ?? { fail wrong_of("TypeError", "program takes an id as text") }
+            let i = g.program_named(id) catch { e => { fail from_stop(e) } }
+            thing_of(PROGRAM, i, 0)
+        }
+        PROGRAM => g.about_program(q, mut s, mut x)?
+        _ => {
+            let i = g.db.at((q.what.x - g.db.image.base).to_u32())
+            if i == program.NONE { fail wrong_of("ValueError", "there is no function at this address") }
+            g.about_function(q, i.to_u64(), mut s, mut x)?
+        }
+    }
+}
+
+fn Ground.function_thing(g: Ground, i: u64) -> guest.V { thing_of(FUNCTION, g.here, g.db.image.base + g.db.function(i).rva.to_u64()) }
+fn Ground.functions_of(g: Ground, set: Set, most: u64, mut s: guest.Guest) -> guest.V fails { guest.Fault } {
+    let v: Vec<guest.V> = []
+    let i = set.next(0)
+    while i < set.n && v.len() < most { v.push(g.function_thing(i)); i = set.next(i + 1) }
+    s.heap.work(v.len())?
+    s.heap.list(move v)?
+}
+/// An address that a script gave: a number, a function, or a text such as a name.
+fn Ground.place(g: Ground, v: guest.V, s: guest.Guest) -> u32 fails { guest.Fault } {
+    if s.heap.text_of(v) is .Some(t) { return query.resolve(g.db, t) catch { e => { fail from_stop(e) } } }
+    let a = number_given(v, "an address")?
+    let r = a.wrapping_sub(g.db.image.base)
+    if r >= g.db.image.end.to_u64() { fail wrong_of("ValueError", "0x${query.hex(a)} is outside of the program") }
+    r.to_u32()
+}
+
+/// A question as `find` has it: a pattern, or a dict.
+fn wanted_by(v: guest.V, mut s: guest.Guest) -> Wanted fails { guest.Fault } {
+    let t = s.heap.text_of(v)
+    let text = if t is .Some(w) { w } else { let b = std.bytes.Bytes.new(); s.heap.json(v, mut b, 0)?; b.to_str() ?? "" }
+    s.heap.work(text.len() * 8)?
+    Wanted.parse(text) catch { BadPattern { why } => { fail wrong_of("ValueError", why) } }
+}
+
+fn Ground.ordinary(g: Ground) -> Set { let r = Set.none(g.db.functions()); for i in 0..g.db.functions() { if g.db.function(i).kind < program.UNWIND { r.add(i) } }; r }
+
+fn Ground.text_thing(g: Ground, i: u64, mut s: guest.Guest) -> guest.V fails { guest.Fault } { let t = g.db.text(i); let b = std.bytes.Bytes.new(); program.text_of(g.db.image.bytes(g.db.exe, t.rva), t.size, t.wide, mut b); s.heap.str(b.into_vec())? }
+
+fn Ground.about_program(g: Ground, q: guest.Ask, mut s: guest.Guest, mut x: Func) -> guest.V needs { std.tasks.Tasks } fails { guest.Fault } {
+    let base = g.db.image.base
+    let n = g.db.functions()
+    match q.name {
+        "id" => return s.heap.text(g.id())?
+        "base" => return guest.address(base)
+        "functions" => {
+            known_names(q, 1, "name min_size max_size funclets")?
+            s.heap.work(n / 4)?
+            let v: Vec<guest.V> = []
+            let least = if given(q, 9, "min_size") is .Some(y) { number_given(y, "min_size")? } else { 0 }
+            let most = if given(q, 9, "max_size") is .Some(y) { number_given(y, "max_size")? } else { std.u64.MAX }
+            let part = if given(q, 0, "name") is .Some(y) { s.heap.text_of(y) ?? "" } else { "" }
+            let all = if given(q, 9, "funclets") is .Some(y) { s.heap.truth(y) } else { false }
+            for i in 0..n {
+                let f = g.db.function(i)
+                if !all && f.kind >= program.UNWIND || f.size < least || f.size > most { continue }
+                if !part.is_empty() && !has_word(query.name_of(g.db, f.rva), std.bytes.of_str(part)) { continue }
+                v.push(g.function_thing(i))
+            }
+            return s.heap.list(move v)?
+        }
+        "function" => {
+            known_names(q, 1, "at")?
+            let .Some(v) = given(q, 0, "at") else { fail wrong_of("TypeError", "function takes an address or a name") }
+            let r: Option<u32> = try g.place(v, s)
+            let .Some(a) = r else { return guest.V {} }
+            let i = g.db.at(a)
+            return if i == program.NONE { guest.V {} } else { g.function_thing(i.to_u64()) }
+        }
+        "find" => {
+            known_names(q, 2, "question limit")?
+            let .Some(v) = given(q, 0, "question") else { fail wrong_of("TypeError", "find takes a pattern or a dict of conditions") }
+            let w = wanted_by(v, mut s)?
+            let most = if given(q, 1, "limit") is .Some(y) && y.t != guest.NONE { number_given(y, "limit")? } else { std.u64.MAX }
+            let before = std.perf.now_ns()
+            let log = Log { want: if most == std.u64.MAX { .All } else { .First(most) } }
+            let r = g.eval(w.filter, w.patterns, g.ordinary(), mut log) catch { e => { fail from_stop(e) } }
+            // A step of the machine takes some nanoseconds; what the search took is taken off.
+            s.heap.work((std.perf.now_ns() - before) / 20)?
+            return g.functions_of(r, most, mut s)?
+        }
+        "strings" => {
+            known_names(q, 1, "text")?
+            let t = if given(q, 0, "text") is .Some(y) { s.heap.text_of(y) ?? "" } else { "" }
+            s.heap.work(g.db.texts() * 2)?
+            let v: Vec<guest.V> = []
+            let b = std.bytes.Bytes.new()
+            for i in 0..g.db.texts() { let y = g.db.text(i); b.clear(); program.text_of(g.db.image.bytes(g.db.exe, y.rva), y.size, y.wide, mut b); if has_word(b, std.bytes.of_str(t)) { let w = s.heap.str(b.view_of().to_vec())?; let p = s.heap.tuple([guest.address(base + y.rva.to_u64()), w])?; v.push(p) } }
+            return s.heap.list(move v)?
+        }
+        "refs" => {
+            known_names(q, 1, "address")?
+            let .Some(y) = given(q, 0, "address") else { fail wrong_of("TypeError", "refs takes an address") }
+            let a = g.place(y, s)?
+            // Of an import on all ways, see `Ground.from_doors`.
+            let all: Vec<(u32, u8)> = []
+            for d in query.doors(g.db, a) { g.each_ref(d, { from, kind => all.push((from, kind)) }) }
+            s.heap.work(all.len() * 4)?
+            let v: Vec<guest.V> = []
+            for e in all { let f = g.db.at(e.0); let w = s.heap.text(match e.1 { program.CALL => "call", program.JUMP => "jump", program.READ => "read", program.WRITE_TO => "write", program.UPDATE => "update", program.ADDRESS => "addr", _ => "ptr" })?; let p = s.heap.tuple([guest.address(base + e.0.to_u64()), w, if f == program.NONE { guest.V {} } else { g.function_thing(f.to_u64()) }])?; v.push(p) }
+            return s.heap.list(move v)?
+        }
+        "imports" => {
+            known_names(q, 1, "name")?
+            let t = if given(q, 0, "name") is .Some(y) { s.heap.text_of(y) ?? "" } else { "" }
+            let v: Vec<guest.V> = []
+            s.heap.work(g.db.names())?
+            for i in 0..g.db.names() { let y = g.db.name(i); if y.1.is_import() && y.0 != 0 && g.db.at(y.0) == program.NONE && has_word(y.2, std.bytes.of_str(t)) { let w = s.heap.str(y.2.to_vec())?; let p = s.heap.tuple([guest.address(base + y.0.to_u64()), w])?; v.push(p) } }
+            return s.heap.list(move v)?
+        }
+        "classes" | "vtable" => {
+            known_names(q, 1, "name")?
+            let t = if given(q, 0, "name") is .Some(y) { s.heap.text_of(y) ?? "" } else { "" }
+            let m = Marks.open(g.all[g.here].marks) catch { BadMarks { .. } => { fail wrong_of("ValueError", "this program has no index of its classes yet") } }
+            s.heap.work(m.slots)?
+            let v: Vec<guest.V> = []
+            let last = NONE
+            for i in 0..m.slots {
+                let y = m.slot(i)
+                if q.name == "vtable" { let k = g.db.at(y.3); if y.2 == 0 && y.0 == std.bytes.of_str(t).view_of() && k != program.NONE && y.1.to_u64() == v.len() { v.push(g.function_thing(k.to_u64())) }; continue }
+                if y.1 == 0 && y.2 == 0 && has_word(y.0, std.bytes.of_str(t)) { let w = s.heap.str(y.0.to_vec())?; v.push(w) }
+            }
+            let _ = last
+            return s.heap.list(move v)?
+        }
+        "name" => { let .Some(y) = given(q, 0, "address") else { fail wrong_of("TypeError", "name takes an address") }; let a = g.place(y, s)?; let t = query.name_of(g.db, a); return if t.is_empty() { guest.V {} } else { s.heap.str(t.to_vec())? } }
+        "text" => { let .Some(y) = given(q, 0, "address") else { fail wrong_of("TypeError", "text takes an address") }; let a = g.place(y, s)?; let i = g.db.text_at(a); return if i == program.NONE { guest.V {} } else { g.text_thing(i.to_u64(), mut s)? } }
+        "bytes" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" | "f32" | "f64" => {
+            let .Some(y) = given(q, 0, "address") else { fail wrong_of("TypeError", "${q.name} takes an address") }
+            let a = g.place(y, s)?
+            let d = g.db.image.bytes(g.db.exe, a)
+            if q.name == "bytes" {
+                let k = if given(q, 1, "n") is .Some(z) { number_given(z, "n")? } else { 16 }
+                if k > 1 << 20 { fail wrong_of("ValueError", "at most a million bytes at once") }
+                s.heap.work(k)?
+                let v: Vec<guest.V> = []
+                for c in d[0..std.num.min(k, d.len())] { v.push(guest.int(c.to_i64())) }
+                return s.heap.list(move v)?
+            }
+            let k: u64 = match q.name { "u8" => 1, "u16" => 2, "u32" | "i32" | "f32" => 4, _ => 8 }
+            if d.len() < k { return guest.V {} }
+            let w: u64 = 0
+            for i in 0..k { w = w | (d[i].to_u64() << (8 * i)) }
+            return match q.name { "i32" => guest.int(w.to_u32().to_i32().to_i64()), "f32" => guest.float(std.f32.from_bits(w.to_u32()).to_f64()), "f64" => guest.float(std.f64.from_bits(w)), _ => { if w >> 63 != 0 && q.name == "u64" { fail wrong_of("OverflowError", "the number there has 64 bits; i64 reads it with its sign") }; guest.int(w.to_i64()) } }
+        }
+        _ => {}
+    }
+    let _ = x.t.bad
+    fail wrong_of("AttributeError", "a program has no `${q.name}`. There are $OF_PROGRAM")
+}
+
+/// Read the C of function `i` into `x`; false if it has none.
+fn Ground.read_c(g: Ground, i: u64, mut s: guest.Guest, mut x: Func) -> bool fails { guest.Fault } {
+    let p = g.all[g.here]
+    let k = p.find(g.db.function(i).rva)
+    if k >= p.functions() { return false }
+    let _ = g.index() catch { e => { fail from_stop(e) } }
+    s.heap.work(p.c(k).len() * 2)?
+    x.read_as(p.c(k), g.names(), p.address(k))
+    true
+}
+
+fn Ground.about_function(g: Ground, q: guest.Ask, i: u64, mut s: guest.Guest, mut x: Func) -> guest.V needs { std.tasks.Tasks } fails { guest.Fault } {
+    let f = g.db.function(i)
+    let base = g.db.image.base
+    let p = g.all[g.here]
+    let n = g.db.functions()
+    match q.name {
+        "address" => return guest.address(base + f.rva.to_u64())
+        "size" => return guest.int(f.size.to_i64())
+        "name" => { let t = query.name_of(g.db, f.rva); return if t.is_empty() { s.heap.text("")? } else { s.heap.str(t.to_vec())? } }
+        "program" => return thing_of(PROGRAM, g.here, 0)
+        "c" | "lines" => {
+            let k = p.find(f.rva)
+            let d = if k < p.functions() { p.c(k) } else { p.text[0..0] }
+            s.heap.work(d.len() / 16)?
+            if q.name == "c" { return s.heap.str(d.to_vec())? }
+            let v: Vec<guest.V> = []
+            let at: u64 = 0
+            while at < d.len() { let e = d.find_byte(at, d.len(), '\n'); let t = s.heap.str(d[at..e].to_vec())?; v.push(t); at = e + 1 }
+            return s.heap.list(move v)?
+        }
+        "callers" => { let r = Set.none(n); g.from_doors(f.rva, true, mut r); let c = g.db.refs_to(f.rva, f.rva + 1); s.heap.work((c.1 - c.0) + n / 256)?; let o = Set.none(n); let k = r.next(0); while k < n { if g.db.function(k).kind < program.UNWIND { o.add(k) }; k = r.next(k + 1) }; return g.functions_of(o, std.u64.MAX, mut s)? }
+        "callees" | "imports" | "strings" | "consts" => {
+            let v: Vec<guest.V> = []
+            if !g.read_c(i, mut s, mut x)? { return s.heap.list(move v)? }
+            let k = p.find(f.rva)
+            let d = p.c(k)
+            let seen: std.Set<u64> = std.Set.new()
+            for y in 0..x.t.nodes.len() {
+                let e = x.t.nodes[y]
+                if e.flags & TURNED != 0 { continue }
+                match q.name {
+                    "callees" => if e.kind == CALL { let t = x.t.nodes[e.a]; if t.kind == ADDR && t.val >= base && t.val - base < g.db.image.end.to_u64() { let j = g.db.at((t.val - base).to_u32()); if j != program.NONE && seen.insert(j.to_u64()) { v.push(g.function_thing(j.to_u64())) } } }
+                    // By the program's own table: `asuint(x)` and `memset64(p, v, n)` look like calls and are the decompiler's words.
+                    "imports" => if e.kind == CALL {
+                        let t = x.t.nodes[e.a]
+                        let a = if t.kind == LOAD { x.t.nodes[t.a] } else { t }
+                        let r = if a.kind == ADDR && a.val >= base && a.val - base < g.db.image.end.to_u64() { (a.val - base).to_u32() } else if a.kind == NAME && a.flags != OPERATOR { let w: Option<u32> = try query.resolve(g.db, std.text.from_utf8_lossy(word_at(d, a.at))); w ?? program.NONE } else { program.NONE }
+                        let cell = if r == program.NONE { r } else { query.cell_behind(g.db, r) }
+                        if cell != program.NONE && seen.insert(cell.to_u64()) { let w = s.heap.str(behind_library(query.name_of(g.db, cell)).to_vec())?; v.push(w) }
+                    }
+                    "strings" => {
+                        if e.kind == TEXT && seen.insert(hash_of(d[e.at.to_u64()..e.at.to_u64() + e.val])) { let w = s.heap.str(plain_text(d[e.at.to_u64()..e.at.to_u64() + e.val]))?; v.push(w) }
+                        if e.kind == ADDR && e.val >= base && e.val - base < g.db.image.end.to_u64() { let j = g.db.text_at((e.val - base).to_u32()); if j != program.NONE && seen.insert(e.val) { let w = g.text_thing(j.to_u64(), mut s)?; v.push(w) } }
+                    }
+                    _ => if e.kind == NUM && class_of(e.ty) != T_FLOAT && seen.insert(written_number(e)) { v.push(guest.int(written_number(e).to_i64())) }
+                }
+            }
+            return s.heap.list(move v)?
+        }
+        "matches" | "find" => {
+            known_names(q, 1, "pattern")?
+            let .Some(y) = given(q, 0, "pattern") else { fail wrong_of("TypeError", "matches takes a pattern") }
+            let w = wanted_by(y, mut s)?
+            let among = Set.none(n)
+            among.add(i)
+            let log = Log {}
+            let r = g.eval(w.filter, w.patterns, among, mut log) catch { e => { fail from_stop(e) } }
+            s.heap.work(n / 64 + 2000)?
+            return guest.bool_(r.has(i))
+        }
+        "same" | "changed" | "change" => {
+            known_names(q, 1, "program")?
+            let .Some(y) = given(q, 0, "program") else { fail wrong_of("TypeError", "${q.name} takes the id of a program") }
+            let o = if s.heap.text_of(y) is .Some(t) { g.program_named(t) catch { e => { fail from_stop(e) } } } else { (y.k >> 8).to_u64() }
+            if o == g.here { return if q.name == "same" { q.what } else if q.name == "change" { s.heap.text("")? } else { guest.bool_(false) } }
+            if o >= g.all.len() { fail wrong_of("ValueError", "no such program") }
+            if q.name != "same" {
+                let c = g.beside(o) catch { e => { fail from_stop(e) } }
+                let t = c.told(i)
+                s.heap.work(2000)?
+                return if q.name == "changed" { guest.bool_(!t.is_empty() && !t.starts_with("?")) } else { s.heap.text(t)? }
+            }
+            let m = g.pair(o) catch { e => { fail from_stop(e) } }
+            if i >= m.0.functions(m.1) { return guest.V {} }
+            let a = m.0.of(m.1, i)
+            if !(a.fate is .Same) || a.of == twin.NONE { return guest.V {} }
+            let there = g.all[o].open() catch { e => { fail from_stop(e) } }
+            s.heap.work(2000)?
+            return if a.of.to_u64() < there.functions() { thing_of(FUNCTION, o, there.image.base + there.function(a.of.to_u64()).rva.to_u64()) } else { guest.V {} }
+        }
+        "like" => {
+            known_names(q, 1, "n")?
+            let k = if given(q, 0, "n") is .Some(y) { number_given(y, "n")? } else { 10 }
+            let before = std.perf.now_ns()
+            let l = g.most_alike(i, k) catch { e => { fail from_stop(e) } }
+            s.heap.work((std.perf.now_ns() - before) / 20)?
+            let v: Vec<guest.V> = []
+            for y in l { if v.len() >= k { break }; let j = g.db.at(y.1); if j == program.NONE { continue }; let t = s.heap.tuple([g.function_thing(j.to_u64()), guest.float(y.0)])?; v.push(t) }
+            return s.heap.list(move v)?
+        }
+        "classes" => {
+            let m = Marks.open(p.marks) catch { BadMarks { .. } => { fail wrong_of("ValueError", "this program has no index of its classes yet") } }
+            s.heap.work(m.slots)?
+            let v: Vec<guest.V> = []
+            for y in 0..m.slots { let e = m.slot(y); if e.3 == f.rva { let w = s.heap.str(e.0.to_vec())?; let t = s.heap.tuple([w, guest.int(e.1.to_i64())])?; v.push(t) } }
+            return s.heap.list(move v)?
+        }
+        _ => {}
+    }
+    fail wrong_of("AttributeError", "a function has no `${q.name}`. There are $OF_FUNCTION")
+}

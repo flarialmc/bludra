@@ -1,0 +1,433 @@
+namespace serve
+
+// Regular expressions over single lines. A pattern becomes a list of steps, and sets of steps become states when they are first
+// needed, so that each byte of text costs one look in a table. No pattern can make it go back: the time grows with the text, not with
+// what is in it.
+//
+// There are: characters, `.`, sets, `\d \w \s \D \W \S \b \B`, `^ $`, groups, `|`, `* + ? {m,n}`, also with a `?` behind them, which
+// changes nothing because only whether a line has a match is asked. There are no look-around and no back-references.
+
+const MOST_STEPS: u64 = 4000
+const DEEPEST: u32 = 60
+/// When a thread has made this many states it starts again with none.
+const MOST_STATES: u64 = 1000
+
+@derive(Copy)
+priv enum Do { Set(u32), Both(u32, u32), Go(u32), Start, End, Edge, Inside, Found }
+
+/// The steps of a pattern, and the groups of bytes that it treats alike.
+pub struct Regex { steps: Vec<Do>, sets: Vec<[u64; 4]>, class: [u8; 256], pub must: Vec<str> }
+
+/// A pattern as it was read.
+priv enum Node { Set(u32), Start, End, Edge, Inside, Row(Vec<Node>), Either(Vec<Node>), Repeat(Box<Node>, u32, u32) }
+
+priv const ENDLESS: u32 = 0xffffffff
+
+priv struct Reader { d: Vec<u8>, i: u64, sets: Vec<[u64; 4]>, fold: bool, deep: u32 }
+
+priv fn has(s: [u64; 4], c: u8) -> bool { s[(c >> 6).to_u64()] & (1u64 << (c & 63).to_u64()) != 0 }
+priv fn put_in(mut s: [u64; 4], c: u8) { let k = (c >> 6).to_u64(); s[k] = s[k] | (1u64 << (c & 63).to_u64()) }
+priv fn word(c: u8) -> bool { part_of_word(c) }
+
+priv fn no_regex(why: str) -> query.Stop { no("the regular expression cannot be used: $why") }
+
+priv fn Reader.set(mut r: Reader, move s: [u64; 4]) -> Node {
+    if r.fold { for c in 97u8..=122 { if has(s, c) || has(s, c - 32) { put_in(mut s, c); put_in(mut s, c - 32) } } }
+    r.sets.push(s)
+    .Set((r.sets.len() - 1).to_u32())
+}
+priv fn Reader.char(mut r: Reader, c: u8) -> Node { let s: [u64; 4] = [0; 4]; put_in(mut s, c); r.set(s) }
+
+/// `\d` and the like. False if `c` is none of them.
+priv fn letter_set(c: u8, mut s: [u64; 4]) -> bool {
+    for b in 0u32..256 {
+        let x = b.to_u8()
+        let digit = x >= '0' && x <= '9'
+        let blank = x == ' ' || (x >= 9 && x <= 13)
+        let on = match c { 'd' => digit, 'D' => !digit, 'w' => word(x), 'W' => !word(x), 's' => blank, 'S' => !blank, _ => return false }
+        if on { put_in(mut s, x) }
+    }
+    true
+}
+
+priv fn hex_of(d: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..2 {
+        if at + i >= d.len() { return 256 }
+        let c = d[at + i]
+        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { return 256 }
+        v = v * 16 + x.to_u32()
+    }
+    v
+}
+
+/// The byte behind a backslash that stands for itself.
+priv fn Reader.escaped(mut r: Reader) -> u8 fails { query.Stop } {
+    let c = r.d[r.i]
+    r.i += 1
+    match c {
+        't' => return '\t', 'n' | 'r' => { fail no_regex("a line has no line end in it") }, '0' => return 0
+        'x' => { let v = hex_of(r.d, r.i); if v > 255 { fail no_regex("\\x wants two hexadecimal digits") }; r.i += 2; return v.to_u8() }
+        _ => {}
+    }
+    if word(c) { fail no_regex("there is no \\${std.text.from_utf8_lossy([c])}") }
+    c
+}
+
+priv fn Reader.either(mut r: Reader) -> Node fails { query.Stop } {
+    r.deep += 1
+    if r.deep > DEEPEST { fail no_regex("its brackets are too deep") }
+    let all: Vec<Node> = [r.row()?]
+    while r.i < r.d.len() && r.d[r.i] == '|' { r.i += 1; all.push(r.row()?) }
+    r.deep -= 1
+    if all.len() == 1 { return all.pop() ?? .Start }
+    .Either(move all)
+}
+
+priv fn Reader.row(mut r: Reader) -> Node fails { query.Stop } {
+    let all: Vec<Node> = []
+    while r.i < r.d.len() && r.d[r.i] != '|' && r.d[r.i] != ')' {
+        let n = r.atom()?
+        while r.i < r.d.len() {
+            let c = r.d[r.i]
+            let least: u32 = 0
+            let most = ENDLESS
+            if c == '*' { r.i += 1 } else if c == '+' { r.i += 1; least = 1 } else if c == '?' { r.i += 1; most = 1 }
+            else if c == '{' { if !r.counts(mut least, mut most)? { break } } else { break }
+            if r.i < r.d.len() && r.d[r.i] == '?' { r.i += 1 }
+            r.deep += 1
+            if r.deep > DEEPEST { fail no_regex("too many repeats of repeats") }
+            n = .Repeat(Box.new(move n), least, most)
+        }
+        all.push(move n)
+        if all.len() > MOST_STEPS { fail no_regex("it is too long") }
+    }
+    .Row(move all)
+}
+
+/// `{2}`, `{2,}`, `{2,5}`. Any other bracket is a bracket: C is full of them.
+priv fn Reader.counts(mut r: Reader, mut least: u32, mut most: u32) -> bool fails { query.Stop } {
+    let k = r.i + 1
+    let v: [u32; 2] = [0, 0]
+    let digits: [bool; 2] = [false, false]
+    let part: u64 = 0
+    loop {
+        if k >= r.d.len() { return false }
+        let c = r.d[k]
+        k += 1
+        if c >= '0' && c <= '9' { digits[part] = true; v[part] = v[part] * 10 + (c - '0').to_u32(); if v[part] > 1000 { fail no_regex("a number of repeats is at most 1000") } }
+        else if c == ',' && part == 0 { part = 1 } else if c == '}' { break } else { return false }
+    }
+    if !digits[0] { return false }
+    least = v[0]
+    most = if part == 0 { v[0] } else if digits[1] { v[1] } else { ENDLESS }
+    if most < least { fail no_regex("{${v[0]},${v[1]}} has its numbers the wrong way round") }
+    r.i = k
+    true
+}
+
+priv fn Reader.atom(mut r: Reader) -> Node fails { query.Stop } {
+    let c = r.d[r.i]
+    r.i += 1
+    match c {
+        '.' => { let s: [u64; 4] = [std.u64.MAX; 4]; return r.set(s) }
+        '^' => return .Start
+        '$' => return .End
+        '*' | '+' | '?' => { fail no_regex("nothing stands before the ${std.text.from_utf8_lossy([c])} at character ${r.i}") }
+        '(' => {
+            if r.i + 1 < r.d.len() && r.d[r.i] == '?' {
+                if r.d[r.i + 1] != ':' { fail no_regex("of the brackets that begin with (? only (?: is there; look-around is not") }
+                r.i += 2
+            }
+            let n = r.either()?
+            if r.i >= r.d.len() || r.d[r.i] != ')' { fail no_regex("a ( without its )") }
+            r.i += 1
+            return n
+        }
+        '[' => return r.bracket()?
+        '\\' => {
+            if r.i >= r.d.len() { fail no_regex("it ends with a backslash") }
+            let x = r.d[r.i]
+            if x == 'b' { r.i += 1; return .Edge }
+            if x == 'B' { r.i += 1; return .Inside }
+            if x >= '1' && x <= '9' { fail no_regex("back-references are not there") }
+            let s: [u64; 4] = [0; 4]
+            if letter_set(x, mut s) { r.i += 1; return r.set(s) }
+            let e = r.escaped()?
+            return r.char(e)
+        }
+        _ => {}
+    }
+    r.char(c)
+}
+
+priv fn Reader.bracket(mut r: Reader) -> Node fails { query.Stop } {
+    let s: [u64; 4] = [0; 4]
+    let not = r.i < r.d.len() && r.d[r.i] == '^'
+    if not { r.i += 1 }
+    let first = true
+    loop {
+        if r.i >= r.d.len() { fail no_regex("a [ without its ]") }
+        let c = r.d[r.i]
+        r.i += 1
+        if c == ']' && !first { break }
+        first = false
+        if c == '\\' {
+            if r.i >= r.d.len() { fail no_regex("a [ without its ]") }
+            if letter_set(r.d[r.i], mut s) { r.i += 1; continue }
+            c = r.escaped()?
+        }
+        let to = c
+        if r.i + 1 < r.d.len() && r.d[r.i] == '-' && r.d[r.i + 1] != ']' {
+            to = r.d[r.i + 1]
+            r.i += 2
+            if to == '\\' { if r.i >= r.d.len() { fail no_regex("a [ without its ]") }; to = r.escaped()? }
+            if to < c { fail no_regex("a range in [ ] goes from the larger to the smaller") }
+        }
+        for x in c..=to { put_in(mut s, x) }
+    }
+    // Before turning it round: `[^a]` without regard to case is neither `a` nor `A`.
+    if r.fold { for x in 97u8..=122 { if has(s, x) || has(s, x - 32) { put_in(mut s, x); put_in(mut s, x - 32) } } }
+    if not { for k in 0..4 { s[k] = ~s[k] } }
+    r.sets.push(s)
+    .Set((r.sets.len() - 1).to_u32())
+}
+
+priv fn Regex.put(mut x: Regex, n: Node) fails { query.Stop } {
+    if x.steps.len() > MOST_STEPS { fail no_regex("it is too long once its repeats are written out") }
+    match n {
+        .Set(s) => x.steps.push(.Set(s))
+        .Start => x.steps.push(.Start)
+        .End => x.steps.push(.End)
+        .Edge => x.steps.push(.Edge)
+        .Inside => x.steps.push(.Inside)
+        .Row(v) => for m in v { x.put(m)? }
+        .Either(v) => {
+            let outs: Vec<u64> = []
+            for i in 0..v.len() {
+                if i + 1 == v.len() { x.put(v[i])?; break }
+                let k = x.steps.len()
+                x.steps.push(.Found)
+                x.put(v[i])?
+                outs.push(x.steps.len())
+                x.steps.push(.Found)
+                x.steps[k] = .Both(k.to_u32() + 1, x.steps.len().to_u32())
+            }
+            for o in outs { x.steps[o] = .Go(x.steps.len().to_u32()) }
+        }
+        .Repeat(m, least, most) => {
+            let inner = m.view()
+            for _ in 0..least { x.put(inner)? }
+            if most == ENDLESS {
+                let k = x.steps.len()
+                x.steps.push(.Found)
+                x.put(inner)?
+                x.steps.push(.Go(k.to_u32()))
+                x.steps[k] = .Both(k.to_u32() + 1, x.steps.len().to_u32())
+            } else {
+                let outs: Vec<u64> = []
+                for _ in least..most { outs.push(x.steps.len()); x.steps.push(.Found); x.put(inner)? }
+                for o in outs { x.steps[o] = .Both(o.to_u32() + 1, x.steps.len().to_u32()) }
+            }
+        }
+    }
+}
+
+/// The only letter of a set, in small letters, if it has one, or one in both sizes.
+priv fn only(s: [u64; 4]) -> Option<u8> {
+    let n: u32 = 0
+    for w in s { n += w.popcount().to_u32() }
+    if n == 0 || n > 2 { return .None }
+    let first: u8 = 0
+    for c in 0u32..128 { if has(s, c.to_u8()) { first = c.to_u8(); if n == 1 { return .Some(small(first)) }; if first >= 'A' && first <= 'Z' && has(s, first + 32) { return .Some(first + 32) }; return .None } }
+    .None
+}
+
+/// Texts that every match has: what is written letter by letter and not in one of several ways.
+priv fn needed(n: Node, sets: [[u64; 4]], mut now: std.bytes.Bytes, mut out: Vec<str>) {
+    match n {
+        .Set(s) => if only(sets[s]) is .Some(c) { now.push_byte(c) } else { flush(mut now, mut out) }
+        .Row(v) => for m in v { needed(m, sets, mut now, mut out) }
+        .Repeat(m, least, most) => {
+            if least == 1 && most == 1 { needed(m.view(), sets, mut now, mut out); return }
+            flush(mut now, mut out)
+            if least > 0 { needed(m.view(), sets, mut now, mut out); flush(mut now, mut out) }
+        }
+        .Either(_) => flush(mut now, mut out)
+        _ => {}
+    }
+}
+priv fn flush(mut now: std.bytes.Bytes, mut out: Vec<str>) { if now.len() >= 3 && out.len() < 16 { if (try std.bytes.to_str(now)) is .Ok(s) { out.push(s) } }; now.clear() }
+
+pub fn Regex.new(s: str, fold: bool) -> Regex fails { query.Stop } {
+    let r = Reader { d: std.bytes.of_str(s), i: 0, sets: [], fold, deep: 0 }
+    let n = r.either()?
+    if r.i < r.d.len() { fail no_regex("a ) without its (") }
+    let x = Regex { steps: [], sets: [], class: [0; 256], must: [] }
+    x.put(n)?
+    x.steps.push(.Found)
+    let now = std.bytes.Bytes.new()
+    needed(n, r.sets, mut now, mut x.must)
+    flush(mut now, mut x.must)
+    x.sets = std.mem.take(mut r.sets)
+    // Bytes that are in the same sets are one class. Whether a byte can be in a word counts too.
+    let known: Map<u64, u8> = Map.new()
+    for c in 0u32..256 {
+        let b = c.to_u8()
+        let h: u64 = if word(b) { 1 } else { 2 }
+        for k in x.sets { h = (h ^ (if has(k, b) { 1 } else { 0 })).wrapping_mul(0x9e3779b97f4a7c15); h = h ^ (h >> 29) }
+        if known.lookup(h) is .Some(i) { x.class[c] = i } else { let i = known.len().to_u8(); known.insert(h, i); x.class[c] = i }
+    }
+    move x
+}
+
+/// The states one thread has made. `next` has 256 numbers for each: where its row of the next state starts. The first row is no state:
+/// `FOUND` and `UNKNOWN` are numbers in it. A line end leads back to the start, or to `FOUND` if the line fits as a whole.
+pub struct Machine { next: Vec<u32>, steps: Vec<Vec<u32>>, known: Map<Vec<u32>, u32>, first: u32, mark: Vec<u32>, round: u32, stack: Vec<u32>, set: Vec<u32>, resets: u64 }
+
+priv const FOUND: u32 = 0
+priv const UNKNOWN: u32 = 1
+/// What was before the first byte of a state: the start of the line, a byte of a word, another one. It is the first number of its steps.
+priv const LINE: u32 = 0
+priv const WORD: u32 = 1
+priv const OTHER: u32 = 2
+
+pub fn Machine.new(x: Regex) -> Machine {
+    let m = Machine { next: [], steps: [], known: Map.new(), first: 0, mark: [], round: 0, stack: [], set: [], resets: 0 }
+    for _ in 0..x.steps.len() { m.mark.push(0) }
+    m.reset()
+    move m
+}
+
+fn Machine.reset(mut m: Machine) {
+    m.resets += 1
+    m.next.clear()
+    m.steps.clear()
+    m.known.clear()
+    let _ = m.state([99])
+    m.first = m.state([LINE, 0])
+}
+
+fn Machine.state(mut m: Machine, move s: Vec<u32>) -> u32 {
+    if m.known.lookup(s) is .Some(i) { return i }
+    let i = m.next.len().to_u32()
+    m.known.insert(s.clone(), i)
+    m.steps.push(move s)
+    for _ in 0..256 { m.next.push(UNKNOWN) }
+    i
+}
+
+/// Make the state behind `from` for a byte, and for all of its class.
+fn Machine.make(mut m: Machine, x: Regex, from: u32, c: u8) -> u32 {
+    let at_end = c == '\n'
+    let s = m.steps[from / 256].clone()
+    let before = s[0]
+    let w = word(c)
+    m.round += 1
+    m.set.clear()
+    m.stack.clear()
+    for i in 1..s.len() { m.stack.push(s[s.len() - i]) }
+    let found = false
+    while !m.stack.is_empty() {
+        let k = m.stack.pop() ?? 0
+        if m.mark[k] == m.round { continue }
+        m.mark[k] = m.round
+        match x.steps[k] {
+            .Set(t) => if !at_end && has(x.sets[t], c) { m.set.push(k + 1) }
+            .Both(a, b) => { m.stack.push(b); m.stack.push(a) }
+            .Go(a) => m.stack.push(a)
+            .Start => if before == LINE { m.stack.push(k + 1) }
+            .End => if at_end { m.stack.push(k + 1) }
+            .Edge => if (before == WORD) != w { m.stack.push(k + 1) }
+            .Inside => if (before == WORD) == w { m.stack.push(k + 1) }
+            .Found => { found = true; break }
+        }
+    }
+    let to = FOUND
+    if !found {
+        if at_end { to = m.first } else {
+            // A match can begin anywhere.
+            m.set.push(0)
+            let v = m.set.clone()
+            v.sort()
+            v.dedup()
+            let key: Vec<u32> = [if w { WORD } else { OTHER }]
+            key.append_copy(v)
+            if m.steps.len() >= MOST_STATES && !m.known.contains(key) { m.reset(); return m.state(move key) }
+            to = m.state(move key)
+        }
+    }
+    if at_end { m.next[from + c.to_u32()] = to } else {
+        let k = x.class[c]
+        for b in 0u32..256 { if x.class[b] == k && b != 10 { m.next[from + b] = to } }
+    }
+    to
+}
+
+/// Whether the pattern is in a line of `d` that starts at `at` or later: gives a place in the first such line, or `d.len()`.
+/// `at` is the start of a line, and `d` ends with a line end.
+pub fn Machine.find(mut m: Machine, x: Regex, d: [u8], at: u64) -> u64 {
+    let k = at
+    let s = m.first
+    while k < d.len() {
+        let n = m.next[s + d[k].to_u32()]
+        if n < 256 {
+            if n == UNKNOWN { n = m.make(x, s, d[k]) }
+            if n == FOUND { return k }
+        }
+        s = n
+        k += 1
+    }
+    d.len()
+}
+
+/// Whether it may be in some line of `d`, which begins and ends with whole lines. Four places are read at once: each byte has to wait for
+/// the state that the one before it leads to, and that is most of the time. True also when it gave up, which happens only with very
+/// many states.
+pub fn Machine.anywhere(mut m: Machine, x: Regex, d: [u8]) -> bool {
+    if d.len() < 4096 { return m.find(x, d, 0) < d.len() }
+    // Where each of the four begins: at the start of a line.
+    let at: [u64; 5] = [0, 0, 0, 0, d.len()]
+    for i in 1..4 { at[i] = std.num.max(at[i - 1], std.num.min(d.find_byte(d.len() / 4 * i, d.len(), '\n') + 1, d.len())) }
+    let n = std.u64.MAX
+    for i in 0..4 { n = std.num.min(n, at[i + 1] - at[i]) }
+    let before = m.resets
+    let a = d[at[0]..at[0] + n]
+    let b = d[at[1]..at[1] + n]
+    let c = d[at[2]..at[2] + n]
+    let e = d[at[3]..at[3] + n]
+    let s = m.first
+    let t = m.first
+    let u = m.first
+    let v = m.first
+    for k in 0..n {
+        let s2 = m.next[s + a[k].to_u32()]
+        let t2 = m.next[t + b[k].to_u32()]
+        let u2 = m.next[u + c[k].to_u32()]
+        let v2 = m.next[v + e[k].to_u32()]
+        if s2 < 256 || t2 < 256 || u2 < 256 || v2 < 256 {
+            if s2 == UNKNOWN { s2 = m.make(x, s, a[k]) }
+            if m.resets == before && t2 == UNKNOWN { t2 = m.make(x, t, b[k]) }
+            if m.resets == before && u2 == UNKNOWN { u2 = m.make(x, u, c[k]) }
+            if m.resets == before && v2 == UNKNOWN { v2 = m.make(x, v, e[k]) }
+            // Old states mean nothing any more.
+            if m.resets != before || s2 == FOUND || t2 == FOUND || u2 == FOUND || v2 == FOUND { return true }
+        }
+        s = s2
+        t = t2
+        u = u2
+        v = v2
+    }
+    // What is left of the longer ones, each from the start of the line it is in.
+    for i in 0..4 {
+        let k = at[i] + n
+        if k >= at[i + 1] { continue }
+        while k > at[i] && d[k - 1] != '\n' { k -= 1 }
+        let rest = d[k..at[i + 1]]
+        if m.find(x, rest, 0) < rest.len() { return true }
+    }
+    false
+}
+
+/// Whether it fits a line with nothing in it.
+fn Regex.fits_nothing(x: Regex) -> bool { let m = Machine.new(x); m.find(x, b"\n", 0) == 0 }

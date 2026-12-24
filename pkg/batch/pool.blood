@@ -1,0 +1,437 @@
+namespace batch
+
+// Workers are processes that are forked once everything is loaded. They share all of that memory, and starting one takes under a
+// millisecond. So a function that runs too long, needs too much memory or breaks the decompiler costs one process and nothing else:
+// the parent notes why, and a new process goes on with the next function. There is no lock anywhere: each worker has a pipe with
+// its work and one for its results, and only the parent writes the file.
+
+/// Limits for one function.
+@derive(Copy)
+/// `whole`: see `WHOLE_MB`.
+pub struct Limits { pub jobs: u64, pub seconds: u64, pub megabytes: u64, pub whole: bool = false }
+/// What `gb all --whole` gives to a function that was cut short, one after the other. It is the same on every machine and nobody asks how much is free, so that the C
+/// does not depend on it: a machine that has less says so, and nothing is stored.
+pub const WHOLE_MB: u64 = 4000
+pub fn Limits.for_whole(l: Limits) -> Limits { Limits { jobs: 1, seconds: l.seconds, megabytes: WHOLE_MB, whole: true } }
+
+/// Whether C that is a last resort may get whole with `WHOLE_MB`, by its first line: it took too much, and has not had as much as that.
+pub fn may_get_whole(text: [u8]) -> bool {
+    let l = std.text.from_utf8_lossy(text[0..text.find_byte(0, text.len(), '\n')])
+    if !l.starts_with("// incomplete, ") || !(l.contains("; try --memory ") || l.contains("; try --time ")) { return false }
+    // The last number before ` MB` is what it had.
+    let had: u64 = 0
+    let n: u64 = 0
+    for i in 0..l.len() {
+        let c = l.byte(i)
+        if c >= '0' && c <= '9' { n = std.num.min(n * 10 + (c - '0').to_u64(), 1 << 40) } else { if l[i..].starts_with(" MB") { had = n }; n = 0 }
+    }
+    had < WHOLE_MB
+}
+
+/// What happened, for the report.
+pub struct Tally { pub workers: u64 = 0, pub memory_kb: i64 = 0, pub cpu_ns: u64 = 0, pub whys: [u64; 64] = [0; 64], pub broke: Vec<Broken> = [] }
+/// Functions that an engine could not do because it broke or took too much, all in the same way: each costs a worker, and nobody would see it, since the function
+/// has C in the end. `kind` is one of `store`: `CRASH`, `TIME`, `MEMORY`. `place` is where it broke, or "". `at`: the first few, from the image base.
+pub struct Broken { pub new: bool, pub kind: u8, pub place: str, pub count: u64 = 0, pub at: Vec<u32> = [] }
+/// `new engine broke, bounds_check in anew:anew.f at pkg/anew/x.blood:12, 1500c9740`.
+pub fn Broken.said(b: Broken, base: u64) -> str {
+    let how = match b.kind { store.TIME => "ran out of time", store.MEMORY => "ran out of memory", _ => "broke" }
+    let v: Vec<str> = ["${if b.new { "new" } else { "old" }} engine $how"]
+    if !b.place.is_empty() { v.push(b.place.clone()) }
+    let list: Vec<str> = [query.hex(base + x.to_u64()) for x in b.at]
+    if b.count > b.at.len() { list.push("...") }
+    if !list.is_empty() { v.push(std.text.join(list, " ")) }
+    std.text.join(v, ", ")
+}
+const MOST_NOTED: u64 = 5
+const OUTSIDE_IT: str = "outside the decompiler: "
+fn Tally.note_broken(mut t: Tally, new: bool, kind: u8, why: str, rva: u32) {
+    let why = why.clone()
+    // `bounds_check in anew:anew.f at pkg/anew/x.blood:12: index 6 ...`: the place, without what is different each time.
+    if why.starts_with(OUTSIDE_IT) && kind == store.CRASH { let rest = why[OUTSIDE_IT.len()..].clone(); why = "outside the decompiler, ${if (try rest.find(": ")) is .Ok(k) { rest[..k].clone() } else { rest }}" }
+    let place = if kind != store.CRASH { "" } else if (try why.find(": ")) is .Ok(k) { why[..k].clone() } else if why.is_empty() { "without a word" } else { why.clone() }
+    for b in mut t.broke { if b.new == new && b.kind == kind && b.place == place { b.count += 1; if b.at.len() < MOST_NOTED { b.at.push(rva) }; return } }
+    if t.broke.len() < 100 { t.broke.push(Broken { new, kind, place, count: 1, at: [rva] }) }
+}
+
+struct Slot {
+    pid: i32 = 0
+    /// The parent's ends of the two pipes, and the file with what the worker says when it breaks. -1 when closed.
+    jobs: i32 = -1
+    results: i32 = -1
+    words: i32 = -1
+    got: std.bytes.Bytes
+    /// Groups the worker was given and has not sent back, oldest first; the first `skip` of the first range came back.
+    given: Vec<(u32, u32)>
+    /// Pieces of work it was given and has not finished.
+    busy: u64 = 0
+    acked: u64 = 0
+    /// Groups of a worker that is gone.
+    again: Vec<(u32, u32)>
+    killed: u8 = 0
+    /// The group that a fresh worker begins with, because the one before ran out of memory in it.
+    second: u32 = program.NONE
+    /// How often a worker ended here without getting anywhere.
+    idle: u64 = 0
+    /// How often the system killed one here, since something was finished: this machine has no memory left.
+    starved: u64 = 0
+}
+
+/// Failures the parent notes: function and kind and why.
+/// `i` is `NONE` when it was not at work on one, but on the group `g`.
+/// `mark` is with how much effort it was tried, as in `Pool.skip`.
+struct Failure { i: u32, kind: u8, why: str, g: u32 = program.NONE, quick: bool = false, mark: u8 = 0, name: bool = false }
+
+const QUEUE: u64 = 2
+/// How many varnodes and ops of a function there may be at once for each megabyte that a worker may use: `ir.Fd.most_held`. All that fit into 1,500 MB have
+/// fewer than 3,150 for each, and those that do not would mostly get past this number before memory runs out.
+const HELD: u64 = 3400
+/// How often a worker may be killed by the system before something is said to have failed.
+const STARVED: u64 = 5
+const PDEATHSIG: i32 = 1
+const RLIMIT_DATA: i32 = 2
+const RLIMIT_STACK: i32 = 3
+/// The original recurses too, and has 8 MB.
+const STACK: u64 = 256 << 20
+const NONBLOCK: i32 = 2048
+
+/// The parent's side of a plan that is worked on. Ask `next` for chunks until there are no more.
+pub struct Pool {
+    limits: Limits
+    /// Send every function at once.
+    eager: bool
+    pub tally: Tally
+    slots: Vec<Slot>
+    /// How the next worker has to do a function, if not as usual: not at all (`FAILED`), without the new engine (`PORT`), or with less effort
+    /// (`PLAIN` and up).
+    skip: Vec<u8>
+    /// Why those of the last kind failed at first.
+    before: Vec<Failure>
+    beat: i32
+    next: u64 = 0
+    /// Groups from this one on are not begun yet. Whoever wants only the first results moves it on as they are used.
+    pub until: u64 = 0xffff_ffff_ffff_ffff
+    notes: store.Chunk
+    /// Chunks that came and were not asked for yet, one behind the other, and where the next one starts.
+    ready: std.bytes.Bytes
+    read: u64 = 0
+    waiting: Vec<Waiting>
+    looked: u64 = 0
+}
+
+pub fn Pool.new(db: program.Db, limits: Limits, eager: bool) -> Pool needs { Sys } fails { query.Stop } {
+    let q = Pool { limits, eager, tally: Tally {}, slots: [], skip: [], before: [], beat: memory_file()?, notes: store.Chunk.new(), ready: std.bytes.Bytes.new(), waiting: [] }
+    q.skip.resize_u8(db.functions(), 0)
+    for _ in 0..limits.jobs { q.slots.push(Slot { got: std.bytes.Bytes.new(), given: [], again: [] }) }
+    move q
+}
+
+/// Put the next finished chunk in `chunk`; what the parent notes about failures comes as chunks too. It is empty when nothing came
+/// for a tenth of a second. False when everything is done.
+pub fn Pool.next<E: Engine>(mut q: Pool, db: program.Db, mut w: World, p: Plan, old: store.Book, mut chunk: std.bytes.Bytes) -> bool needs { Sys, std.sys.Fs } fails { query.Stop } {
+    chunk.clear()
+    if q.read == q.ready.len() {
+        q.ready.clear()
+        q.read = 0
+        let live = false
+        for k in 0..q.slots.len() {
+            if q.slots[k].results < 0 {
+                if q.slots[k].again.is_empty() && (q.next >= p.groups.len() || q.next >= q.until) { continue }
+                q.tally.workers += 1
+                q.start_worker<E>(k, db, mut w, p, old)?
+            }
+            live = true
+            q.give(k, p)
+        }
+        if live { q.listen(db, p, w.env.options.better.whole, !w.symbols.is_none(), w.port_has_types())? } else if q.next < p.groups.len() { return true } else { q.notes.seal(mut q.ready); if q.ready.is_empty() { let _ = Sys.close(q.beat); return false } }
+    }
+    if q.read < q.ready.len() {
+        let d = q.ready.view_of()[q.read..]
+        let n = store.chunk_bytes(d)
+        chunk.push_bytes(d[0..n])
+        q.read += n
+    }
+    true
+}
+
+/// Give up what is not finished.
+pub fn Pool.stop(mut q: Pool) needs { Sys } {
+    for k in 0..q.slots.len() {
+        if q.slots[k].results < 0 { continue }
+        let _ = Sys.kill(q.slots[k].pid, 9)
+        let _ = try q.slots[k].finish(k, q.beat, q.limits, mut q.tally)
+    }
+    let _ = Sys.close(q.beat)
+}
+
+/// Keep a worker busy: two pieces of work at once, so that it never waits for the parent.
+fn Pool.give(mut q: Pool, k: u64, p: Plan) needs { Sys } {
+    while q.slots[k].jobs >= 0 && q.slots[k].busy < QUEUE {
+        let r: (u32, u32) = (0, 0)
+        if !q.slots[k].again.is_empty() { r = q.slots[k].again[0]; let _ = try q.slots[k].again.remove(0) }
+        else if q.next < p.groups.len() && q.next >= q.until { break }
+        else if q.next < p.groups.len() { let n = std.num.min(p.batch(q.next), q.until - q.next); r = (q.next.to_u32(), (q.next + n).to_u32()); q.next += n }
+        else { let _ = Sys.close(q.slots[k].jobs); q.slots[k].jobs = -1; break }
+        let b: [u8; 8] = [0; 8]
+        for j in 0..4u32 { b[j.to_u64()] = (r.0 >> (8 * j)).to_u8(); b[j.to_u64() + 4] = (r.1 >> (8 * j)).to_u8() }
+        q.slots[k].given.push(r)
+        q.slots[k].busy += 1
+        // If it is gone, reading its results says so.
+        let _ = write_all(q.slots[k].jobs, b)
+    }
+}
+
+/// Wait for results, and look after workers that are gone or take too long.
+fn Pool.listen(mut q: Pool, db: program.Db, p: Plan, whole: bool, pdb: bool, typed: bool) needs { Sys, std.sys.Fs } fails { query.Stop } {
+    q.waiting.clear()
+    for s in q.slots { q.waiting.push(Waiting { fd: s.results, wants: 1, got: 0 }) }
+    let _ = try Sys.poll(mut q.waiting.view_of_mut(), 100)
+    for k in 0..q.slots.len() {
+        if q.slots[k].results < 0 || q.waiting[k].got == 0 { continue }
+        if q.slots[k].receive(mut q.ready, mut q.tally) { continue }
+        if q.slots[k].finish(k, q.beat, q.limits, mut q.tally)? is .Some(x) {
+            // There is C from the new engine.
+            if x.name { q.tally.note_broken(false, if q.slots[k].killed == store.TIME { store.TIME } else { x.kind }, x.why, db.function(x.i.to_u64()).rva); q.skip[x.i] |= VAIN; continue }
+            // The port may do better.
+            if x.quick { q.tally.note_broken(true, if q.slots[k].killed == store.TIME { store.TIME } else { x.kind }, x.why, db.function(x.i.to_u64()).rva); q.skip[x.i] = PORT; continue }
+            let i = if x.i != program.NONE { x.i } else { p.first_open(x.g, q.skip) }
+            if i == program.NONE { fail query.Stop { code: query.FAILED, why: "a worker broke with nothing left to do, again and again: ${x.why}" } }
+            // Once for each function, not again for every try with less effort.
+            if q.skip[i] & ~(UNASKED | VAIN) <= PORT { q.tally.note_broken(false, x.kind, x.why, db.function(i.to_u64()).rva) }
+            q.settle(db, p, Failure { i, kind: x.kind, why: x.why.clone(), mark: x.mark }, whole, pdb, typed)
+        }
+        if q.notes.len() > 0 && (q.eager || q.notes.size() > store.FULL) { q.notes.seal(mut q.ready) }
+    }
+    let now = std.perf.now_ns()
+    if now - q.looked > 100_000_000 { q.looked = now; for k in 0..q.slots.len() { q.slots[k].overdue(k, q.beat, q.limits) } }
+}
+
+/// The first function of a group that has not failed yet, or `NONE`.
+fn Plan.first_open(p: Plan, g: u32, skip: [u8]) -> u32 {
+    let x = p.groups[g]
+    for m in x.first.to_u64()..(x.first + x.count).to_u64() { if skip[p.members[m].to_u64()] != FAILED { return p.members[m] } }
+    program.NONE
+}
+
+fn memory_file() -> i32 needs { Sys } fails { query.Stop } {
+    Sys.memfd_create(c"gb", 1) catch { std.os.Errno { code } => { fail query.Stop { code: query.FILE, why: "no memory file: error $code" } } }
+}
+
+fn new_pipe() -> Ends needs { Sys } fails { query.Stop } {
+    let e = Ends { read: -1, write: -1 }
+    let _ = Sys.pipe(mut e) catch { std.os.Errno { code } => { fail query.Stop { code: query.FILE, why: "no pipe for a worker: error $code" } } }
+    e
+}
+
+fn Pool.start_worker<E: Engine>(mut q: Pool, k: u64, db: program.Db, mut w: World, p: Plan, old: store.Book) needs { Sys, std.sys.Fs } fails { query.Stop } {
+    let jobs = new_pipe()?
+    let results = new_pipe()?
+    let words = memory_file()?
+    let zero: [u8; 24] = [0; 24]
+    let _ = try Sys.pwrite(q.beat, zero, (k * BEAT).to_i64())
+    let me = Sys.getpid()
+    let pid = Sys.fork() catch { std.os.Errno { code } => { fail query.Stop { code: query.FILE, why: "cannot start a worker: error $code. Try fewer --jobs" } } }
+    if pid == 0 {
+        // It ends when the parent does, even in the middle of a function that never does.
+        let _ = Sys.prctl(PDEATHSIG, 9)
+        if Sys.getppid() != me { Sys._exit(NO_READER) }
+        // Only its own ends stay open: a pipe ends when nobody has its other end any more.
+        for s in q.slots { for fd in [s.jobs, s.results, s.words] { if fd >= 0 { let _ = Sys.close(fd) } } }
+        let _ = Sys.close(jobs.write)
+        let _ = Sys.close(results.read)
+        let _ = try Sys.dup2(words, 2)
+        let e = E.make(w)
+        let k2 = Desk.new(w.env.code[0])
+        // What a worker always needs does not count for a function.
+        let bytes = q.limits.megabytes << 20
+        let most = data_size() + bytes + bytes / 4
+        let _ = try Sys.setrlimit(RLIMIT_DATA, Limit { soft: most, hard: most })
+        let _ = try Sys.setrlimit(RLIMIT_STACK, Limit { soft: STACK, hard: STACK })
+        // With `whole` a function that would not fit has a part of its C. Which ones is counted, so that chance has no say in it: see `HELD`.
+        if w.env.options.better.whole { w.most_held = q.limits.megabytes * HELD }
+        let line = Line { results: results.write, beat: q.beat, slot: k, eager: q.eager, before: std.mem.take(mut q.before) }
+        Sys._exit(serve(mut e, mut k2, mut line, jobs.read, db, mut w, p, q.skip, old, bytes / 4))
+    }
+    let _ = Sys.close(jobs.read)
+    let _ = Sys.close(results.write)
+    q.slots[k].pid = pid
+    q.slots[k].jobs = jobs.write
+    q.slots[k].results = results.read
+    q.slots[k].words = words
+    q.slots[k].got.clear()
+    q.slots[k].given.clear()
+    q.slots[k].busy = 0
+    q.slots[k].acked = 0
+    q.slots[k].killed = 0
+}
+
+/// Take what a worker wrote; finished chunks go behind `ready`. False when it is gone.
+fn Slot.receive(mut s: Slot, mut ready: std.bytes.Bytes, mut t: Tally) -> bool needs { Sys } {
+    let n = s.got.len()
+    s.got.resize(n + 65536, 0)
+    let r = try Sys.read(s.results, mut s.got.slice_mut(n, n + 65536))
+    s.got.truncate(n + (r.ok() ?? 0).to_u64())
+    if s.got.len() == n { return false }
+    let at: u64 = 0
+    while s.got.len() - at >= MESSAGE {
+        let bytes = std.bytes.load_u64_le(s.got, at)
+        let groups = std.bytes.load_u64_le(s.got, at + 8)
+        let front = if bytes > 0 { MESSAGE + COUNTS } else { MESSAGE }
+        if s.got.len() - at < front + bytes { break }
+        if bytes > 0 {
+            for i in 0..way.WHYS { t.whys[i] += std.bytes.load_u32_le(s.got, at + MESSAGE + 4 * i).to_u64() }
+            ready.push_bytes(s.got.view_of()[at + front..at + front + bytes])
+        }
+        if bytes == 0 && groups == 0 { s.busy -= 1 } else if groups > s.acked { s.idle = 0; s.starved = 0; s.returned(groups - s.acked); s.acked = groups }
+        at += front + bytes
+    }
+    s.got.consume(at)
+    true
+}
+
+/// The `n` groups given first are in the file.
+fn Slot.returned(mut s: Slot, n: u64) {
+    let left = n.to_u32()
+    while left > 0 && !s.given.is_empty() {
+        let r = s.given[0]
+        let m = std.num.min(left, r.1 - r.0)
+        left -= m
+        if r.0 + m == r.1 { let _ = try s.given.remove(0) } else { s.given[0] = (r.0 + m, r.1) }
+    }
+}
+
+/// Put a group in front of what is to be done again.
+fn Slot.bring_forward(mut s: Slot, g: u32) {
+    let rest: Vec<(u32, u32)> = [(g, g + 1)]
+    for r in s.again {
+        if g < r.0 || g >= r.1 { rest.push(r); continue }
+        if r.0 < g { rest.push((r.0, g)) }
+        if g + 1 < r.1 { rest.push((g + 1, r.1)) }
+    }
+    s.again = move rest
+}
+
+/// What a worker is doing: the function, its processor time when it began, the group, whether the new engine is at work, whether it is the first thing
+/// that this worker tries, and the mark for less effort. `i` and `group` can be `NONE`.
+@derive(Copy)
+struct Beat { i: u32 = program.NONE, since: u64 = 0, group: u32 = program.NONE, quick: bool = false, alone: bool = false, name: bool = false, mark: u8 = 0 }
+fn beat_of(beat: i32, k: u64) -> Beat needs { Sys } {
+    let b: [u8; 24] = [0; 24]
+    if (try Sys.pread(beat, mut b, (k * BEAT).to_i64())).is_err() { return Beat {} }
+    let v = std.bytes.load_u64_le(b, 0)
+    Beat { i: v.to_u32().wrapping_sub(1), since: std.bytes.load_u64_le(b, 8), group: std.bytes.load_u64_le(b, 16).to_u32().wrapping_sub(1), quick: v & QUICK != 0, alone: v & ALONE != 0, name: v & NAME != 0, mark: (v >> EFFORT).to_u8() }
+}
+
+/// Stop a worker whose function had its time.
+fn Slot.overdue(mut s: Slot, k: u64, beat: i32, limits: Limits) needs { Sys, std.sys.Fs } {
+    if s.results < 0 || s.killed != 0 { return }
+    let b = beat_of(beat, k)
+    if b.i == program.NONE || cpu_of(s.pid) <= b.since + limits.seconds * 1_000_000_000 { return }
+    // It may have gone on meanwhile.
+    let c = beat_of(beat, k)
+    if c.i != b.i || c.since != b.since { return }
+    s.killed = store.TIME
+    let _ = Sys.kill(s.pid, 9)
+}
+
+/// A worker is gone. Its unfinished groups are for the next one. The failure, if a function was the reason.
+fn Slot.finish(mut s: Slot, k: u64, beat: i32, limits: Limits, mut t: Tally) -> Option<Failure> needs { Sys } fails { query.Stop } {
+    let st = Status { value: 0 }
+    let u = Usage { words: [0; 18] }
+    while (try Sys.wait4(s.pid, mut st, 0, mut u)) is .Err(e) && e.code == std.os.EINTR {}
+    t.memory_kb = std.num.max(t.memory_kb, u.words[4])
+    t.cpu_ns += ((u.words[0] + u.words[2]) * 1_000_000_000 + (u.words[1] + u.words[3]) * 1000).to_u64()
+    let said = std.bytes.Bytes.new()
+    said.resize(4096, 0)
+    let n = (try Sys.pread(s.words, mut said.slice_mut(0, 4096), 0)).ok() ?? 0
+    said.truncate(n.to_u64())
+    for fd in [s.jobs, s.results, s.words] { if fd >= 0 { let _ = Sys.close(fd) } }
+    s.jobs = -1
+    s.results = -1
+    s.words = -1
+    if st.value == DONE { s.given.clear(); return .None }
+    // What it was given comes before what was still waiting to be done again.
+    let waiting = std.mem.replace(mut s.again, std.mem.take(mut s.given))
+    s.again.append_copy(waiting)
+    if st.value == WORN << 8 { return .None }
+    let b = beat_of(beat, k)
+    if st.value == FULL_UP << 8 && b.i != program.NONE {
+        if b.name { return .Some(Failure { i: b.i, kind: store.MEMORY, why: "", name: true }) }
+        let n = limits.megabytes * HELD
+        return .Some(Failure { i: b.i, mark: b.mark, kind: store.MEMORY, why: "more than ${n / 1_000_000}.${n / 100_000 % 10} million values and operations at once, the limit for ${limits.megabytes} MB; try --memory ${limits.megabytes * 4}" })
+    }
+    if s.killed == 0 && st.value & 0x7f == 9 {
+        // Not by the parent, so by the system, because the machine has no memory left. That says nothing about the function.
+        s.starved += 1
+        if s.starved <= STARVED { let none: Vec<Waiting> = []; let _ = try Sys.poll(mut none.view_of_mut(), 300 * s.starved.to_i32()); return .None }
+        s.starved = 0
+        if limits.whole { fail query.Stop { code: query.FAILED, why: "this machine has too little memory: a function that is made whole may need $WHOLE_MB MB. Nothing was stored for it" } }
+        let why = "the system ended the worker again and again: this machine has no memory left. Try fewer --jobs"
+        if b.group == program.NONE { fail query.Stop { code: query.FAILED, why } }
+        return .Some(Failure { i: b.i, kind: store.MEMORY, why, g: b.group, name: b.name })
+    }
+    let why = complaint(said)
+    if b.i == program.NONE {
+        // Not while it worked on a function: perhaps something outside, so try again. After that its group is to blame.
+        s.idle += 1
+        if s.idle <= 3 { return .None }
+        s.idle = 0
+        if b.group == program.NONE { fail query.Stop { code: query.FAILED, why: "a worker broke before it had any work, again and again: $why (status ${st.value})" } }
+        return .Some(Failure { i: program.NONE, kind: store.CRASH, why: "$OUTSIDE_IT${if why.is_empty() { "ended with status ${st.value}" } else { why }}", g: b.group })
+    }
+    let memory = s.killed == 0 && (why.contains("out_of_memory") || why.contains("memory_limit"))
+    // Much of it may have been left over from earlier functions, whichever engine was at work. It counts only in a worker that has done nothing else.
+    if memory {
+        if s.second != b.group && !b.alone { s.second = b.group; s.bring_forward(b.group); return .None }
+        s.second = program.NONE
+    }
+    if b.name { return .Some(Failure { i: b.i, kind: store.CRASH, why, name: true }) }
+    if b.quick { return .Some(Failure { i: b.i, kind: if memory { store.MEMORY } else { store.CRASH }, why, quick: true }) }
+    if s.killed == store.TIME { return .Some(Failure { i: b.i, mark: b.mark, kind: store.TIME, why: "stopped after ${limits.seconds} s${if limits.whole { " with $WHOLE_MB MB" } else { "" }}; try --time ${limits.seconds * 4}" }) }
+    if memory { return .Some(Failure { i: b.i, mark: b.mark, kind: store.MEMORY, why: "needs more than ${limits.megabytes} MB; try --memory ${limits.megabytes * 4}" }) }
+    .Some(Failure { i: b.i, mark: b.mark, kind: store.CRASH, why: if why.is_empty() { "ended with status ${st.value}" } else { why } })
+}
+
+/// The line in which a Blood program says what broke, without its addresses.
+fn complaint(d: [u8]) -> str {
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let end = std.bytes.next_line(d, mut at)
+        let l = std.text.from_utf8_lossy(d[from..end])
+        for head in ["blood trap: ", "blood crash: "] { if l.starts_with(head) { let r = l[head.len()..].clone(); if (try r.find(" addr=")) is .Ok(cut) { let c = r[..cut].clone(); if r.contains("overflow") { c.push(" (stack overflow)") }; return c }; return r } }
+    }
+    ""
+}
+
+/// Remember that a function failed, so that nobody tries it again in the same way. The others with its code would take as much time or memory.
+/// `typed`: with the types of the whole program, which must cost no function its C, whatever broke and also without `whole`.
+fn Pool.settle(mut q: Pool, db: program.Db, p: Plan, x: Failure, whole: bool, pdb: bool, typed: bool) {
+    let was = std.num.max(q.skip[x.i] & ~(UNASKED | VAIN), x.mark)
+    let f = db.function(x.i.to_u64())
+    let much = x.kind == store.MEMORY || x.kind == store.TIME
+    let mark = if typed && was < PLAIN { PLAIN } else if !whole || was == SHORTEST { FAILED } else if was >= SHORT { was + 1 } else if pdb && was < PLAIN && much { PLAIN } else if was < STRICT && much && f.size <= MOST_STRICT { STRICT }
+        else if x.kind == store.CRASH && was != UNTYPED { UNTYPED } else { SHORT }
+    let rva = f.rva
+    q.mark(rva, x, mark)
+    if x.kind == store.CRASH { return }
+    // Only those with the same code and the same immediates; others of its group may do better.
+    let m: u64 = 0
+    while m < p.members.len() && p.members[m] != x.i { m += 1 }
+    for k in m + 1..p.members.len() {
+        if p.same[k] != p.same[m] { return }
+        let i = p.members[k]
+        let had = q.skip[i] & ~(UNASKED | VAIN)
+        if had != FAILED && had < mark || mark == FAILED && had != FAILED {
+            q.mark(db.function(i.to_u64()).rva, Failure { i, kind: x.kind, why: "as 0x${query.hex(db.image.base + rva.to_u64())}, which has the same code: ${x.why}" }, if mark != FAILED && (had == 0 || q.skip[i] & UNASKED != 0) { mark | UNASKED } else { mark })
+        }
+    }
+}
+fn Pool.mark(mut q: Pool, rva: u32, x: Failure, mark: u8) {
+    q.skip[x.i.to_u64()] = mark
+    let first: u64 = 0
+    while first < q.before.len() && q.before[first].i != x.i { first += 1 }
+    // The first reason is the one that counts, not why less effort did not help either.
+    if mark != FAILED { if first == q.before.len() { q.before.push(Failure { i: x.i, kind: x.kind, why: x.why.clone() }) } }
+    else if first == q.before.len() { let _ = q.notes.add(rva, x.kind, x.why) } else { let y = q.before[first]; let _ = q.notes.add(rva, y.kind, y.why) }
+}

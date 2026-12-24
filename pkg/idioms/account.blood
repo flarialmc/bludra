@@ -1,0 +1,169 @@
+namespace idioms
+
+// Nothing may vanish. What the finished graph does to the outside, with the names and without them, is compared: every byte that is written to the stack, every
+// STORE and every call. Whatever is there without names and not with them has to be among the ops that a match took away (keep.blood).
+//
+// This looks at the end of the whole pipeline and not at this pass alone: what it says to the local scope decides what later passes take for dead.
+
+/// What a finished function does. Bytes on the stack are counted, because they are written in pieces of any size; the rest goes by address.
+@derive(Default)
+pub struct Doings { pub bytes: Vec<u64> = [], pub stores: Vec<u64> = [], pub calls: Vec<u64> = [], loose: bool = false }
+pub fn Doings.clear(mut d: Doings) { d.bytes.clear(); d.stores.clear(); d.calls.clear() }
+priv fn Doings.add_bytes(mut d: Doings, offset: u64, n: u64) { for i in 0..std.num.min(n, 4096) { d.bytes.push(offset.wrapping_add(i)) } }
+
+/// Whether a temporary has what was in a place already, on every way.
+priv fn comes_back(fd: ir.Fd, vn: u32, to: ir.Var) -> bool {
+    let seen: Vec<u32> = [vn]
+    let i: u64 = 0
+    while i < seen.len() {
+        let v = fd.vars[seen[i]]
+        i += 1
+        if v.space == to.space && v.off(fd) == to.off(fd) && v.size == to.size { continue }
+        if v.space == to.space || !v.is_written() || v.size != to.size || seen.len() > 400 { return false }
+        let c = fd.ops[v.def].code
+        if c != ir.opc.COPY && c != ir.opc.CAST && c != ir.opc.MULTIEQUAL { return false }
+        let n = if c == ir.opc.MULTIEQUAL { fd.num_input(v.def) } else { 1 }
+        for x in 0..n { let y = fd.input(v.def, x); if !seen.contains(y) { seen.push(y) } }
+    }
+    true
+}
+/// Whether byte `i` of a value is what stands at `at` on the stack already. Whoever writes a part of a variable gives it the rest again: `old & ~0xff`, the other half.
+priv fn is_old(fd: ir.Fd, stack: u32, vn: u32, i: u64, at: u64, deep: u32) -> bool {
+    let v = fd.vars[vn]
+    if v.space == stack { return v.off(fd).wrapping_add(i) == at }
+    v.is_written() && deep > 0 && makes_old(fd, stack, v.def, i, at, deep - 1)
+}
+priv fn makes_old(fd: ir.Fd, stack: u32, op: u32, i: u64, at: u64, deep: u32) -> bool {
+    if fd.num_input(op) == 0 { return false }
+    let a = fd.input(op, 0)
+    match fd.ops[op].code {
+        ir.opc.COPY | ir.opc.CAST => is_old(fd, stack, a, i, at, deep),
+        ir.opc.INT_ZEXT => i < fd.vars[a].size.to_u64() && is_old(fd, stack, a, i, at, deep),
+        ir.opc.SUBPIECE => is_old(fd, stack, a, i.wrapping_add(fd.vars[fd.input(op, 1)].off(fd)), at, deep),
+        ir.opc.PIECE => { let low = fd.input(op, 1); let n = fd.vars[low].size.to_u64(); if i < n { is_old(fd, stack, low, i, at, deep) } else { is_old(fd, stack, a, i - n, at, deep) } }
+        ir.opc.INT_AND => { let k = fd.vars[fd.input(op, 1)]; k.is_constant() && i < 8 && (k.off(fd) >> (8 * i)) & 0xff == 0xff && is_old(fd, stack, a, i, at, deep) }
+        ir.opc.INT_OR => { let b = fd.input(op, 1); is_nothing(fd, b, i) && is_old(fd, stack, a, i, at, deep) || is_nothing(fd, a, i) && is_old(fd, stack, b, i, at, deep) }
+        _ => false
+    }
+}
+/// Whether byte `i` of a value is 0 for sure.
+priv fn is_nothing(fd: ir.Fd, vn: u32, i: u64) -> bool {
+    let v = fd.vars[vn]
+    if v.is_constant() { return i < 8 && (v.off(fd) >> (8 * i)) & 0xff == 0 }
+    v.is_written() && fd.ops[v.def].code == ir.opc.INT_ZEXT && i >= fd.vars[fd.input(v.def, 0)].size.to_u64()
+}
+/// A COPY within one variable, which the C does not show because it changes nothing.
+priv fn in_one_variable(fd: ir.Fd, op: u32) -> bool { let (a, b) = (fd.high(fd.input(op, 0)), fd.high(fd.ops[op].out)); a != ir.NONE && a == b }
+/// Note one op. `size` of a write that is no varnode comes with the operation.
+fn Doings.add(mut d: Doings, fd: ir.Fd, env: ir.Env, op: u32) {
+    let o = fd.ops[op]
+    let at = fd.op_addr(op).offset
+    let stack = env.arch.machine.stack
+    if o.is_marker() || is_passing(fd, op) { return }
+    // What the C does not show is as good as gone: at the end of the pipeline these marks are set.
+    if fd.is_high_on() && (o.not_printed() || (o.out != ir.NONE && fd.vars[o.out].is_implied() && fd.vars[o.out].has_no_descend())) && o.code != ir.opc.CALL && o.code != ir.opc.CALLIND && !(o.code == ir.opc.COPY && in_one_variable(fd, op)) { return }
+    // Back to its place from a temporary that joins what the place had.
+    if o.code == ir.opc.COPY && fd.vars[o.out].space == stack && comes_back(fd, fd.input(op, 0), fd.vars[o.out]) { return }
+    // A part of a variable is where it is: nothing is written.
+    if o.code == ir.opc.SUBPIECE && fd.vars[o.out].space == stack {
+        let from = fd.vars[fd.input(op, 0)]
+        if from.space == stack && fd.vars[o.out].off(fd) == from.off(fd).wrapping_add(fd.vars[fd.input(op, 1)].off(fd)) { return }
+    }
+    if o.code == ir.opc.STORE {
+        if stack_at(fd, env, fd.input(op, 1)) is .Some(s) { d.add_bytes(s, fd.vars[fd.input(op, 2)].size.to_u64()); return }
+        // By bytes: later passes split a write and join others.
+        for _ in 0..fd.vars[fd.input(op, 2)].size { d.stores.push(at) }
+        return
+    }
+    // Notes and questions about exceptions do nothing.
+    if o.code == ir.opc.CALLOTHER && ir.eh.is_one(fd.vars[fd.input(op, 0)].off(fd)) { return }
+    // An operation on lanes or bits is a value, also a constant such as `i64vec2(0, 0xf)`. What is written with it is seen below.
+    let is_value = o.code == ir.opc.CALLOTHER && (ir.packed.is_one(fd.vars[fd.input(op, 0)].off(fd)) || ir.bits.is_one(fd.vars[fd.input(op, 0)].off(fd)))
+    if o.code == ir.opc.CALLOTHER && fd.num_input(op) == 4 {
+        let id = fd.vars[fd.input(op, 0)].off(fd)
+        let n = fd.vars[fd.input(op, 3)]
+        if id == ir.idiom.TEXT || (id >= 0x1000_0003 && id <= 0x1000_0005) || (id >= ir.MEMSET && id <= ir.MEMMOVE) {
+            if n.is_constant() { if stack_at(fd, env, fd.input(op, 1)) is .Some(s) { d.add_bytes(s, n.off(fd)); return } }
+            if n.is_constant() { for _ in 0..std.num.min(n.off(fd), 4096) { d.stores.push(at) } } else { d.stores.push(at) }
+            return
+        }
+    }
+    if o.code == ir.opc.CALL || o.code == ir.opc.CALLIND || (o.code == ir.opc.CALLOTHER && !is_value && fd.vars[fd.input(op, 0)].off(fd) != expr.STRING_DATA) { d.calls.push(at) }
+    if o.out == ir.NONE { return }
+    if fd.vars[o.out].space == stack {
+        let to = fd.vars[o.out].off(fd)
+        for i in 0..std.num.min(fd.vars[o.out].size.to_u64(), 4096) { if !makes_old(fd, stack, op, i, to.wrapping_add(i), 8) { d.bytes.push(to.wrapping_add(i)) } }
+        return
+    }
+    // A temporary that was merged into a variable on the stack: the C writes that. Only for the run with names: without them the parts of a pattern are
+    // merged in the same way, and they are gone with it.
+    if !d.loose || !fd.is_high_on() || fd.high(o.out) == ir.NONE || fd.highs[fd.high(o.out)].vars.len() < 2 { return }
+    for x in fd.highs[fd.high(o.out)].vars { if fd.vars[x].space == stack { d.add_bytes(fd.vars[x].off(fd), fd.vars[x].size.to_u64()); return } }
+}
+/// All of a function.
+pub fn Doings.of(mut d: Doings, fd: ir.Fd, env: ir.Env, named: bool) {
+    d.clear()
+    d.loose = named
+    let op = fd.begin_op_alive()
+    while op != ir.NONE { d.add(fd, env, op); op = fd.next_in_state(op) }
+    d.bytes.sort()
+    d.stores.sort()
+    d.calls.sort()
+}
+/// The first thing in `was` that is neither in `now` nor in `taken`; all three sorted. `times`: each as often as it is there.
+priv fn first_missing(was: Vec<u64>, now: Vec<u64>, taken: Vec<u64>, times: bool) -> Option<u64> {
+    let (j, k) = (0u64, 0u64)
+    let i: u64 = 0
+    while i < was.len() {
+        let x = was[i]
+        let n: u64 = 0
+        while i < was.len() && was[i] == x { n += 1; i += 1 }
+        let have: u64 = 0
+        while j < now.len() && now[j] < x { j += 1 }
+        while j < now.len() && now[j] == x { j += 1; have += 1 }
+        while k < taken.len() && taken[k] < x { k += 1 }
+        while k < taken.len() && taken[k] == x { k += 1; have += 1 }
+        if have == 0 || (times && have < n) { return .Some(x) }
+    }
+    .None
+}
+/// The first STORE with fewer bytes now, in the finished graph or taken by a match, than before. Later passes join two writes that stand next to each other
+/// under the address of one of them, and split others: bytes that are missing at an address may be more elsewhere, but only a few instructions away.
+priv fn missing_store(was: Vec<u64>, now: Vec<u64>, taken: Vec<u64>) -> Option<u64> {
+    let list: Vec<(u64, i64)> = []
+    let (i, j, k) = (0u64, 0u64, 0u64)
+    loop {
+        let x = std.u64.MAX
+        if i < was.len() { x = std.num.min(x, was[i]) }
+        if j < now.len() { x = std.num.min(x, now[j]) }
+        if k < taken.len() { x = std.num.min(x, taken[k]) }
+        if x == std.u64.MAX { break }
+        let n: i64 = 0
+        while i < was.len() && was[i] == x { n -= 1; i += 1 }
+        while j < now.len() && now[j] == x { n += 1; j += 1 }
+        while k < taken.len() && taken[k] == x { n += 1; k += 1 }
+        if n != 0 { list.push((x, n)) }
+    }
+    for a in 0..list.len() {
+        if list[a].1 >= 0 { continue }
+        for b in 0..list.len() {
+            let (p, q) = (list[a].0, list[b].0)
+            if list[b].1 <= 0 || (if p > q { p - q } else { q - p }) > NEAR { continue }
+            let n = std.num.min(-list[a].1, list[b].1)
+            list[a] = (p, list[a].1 + n)
+            list[b] = (q, list[b].1 - n)
+            if list[a].1 == 0 { break }
+        }
+        if list[a].1 < 0 { return .Some(list[a].0) }
+    }
+    .None
+}
+/// How far apart in the code two writes may be that become one.
+priv const NEAR: u64 = 0x80
+/// What vanished: "" if nothing did. `taken` is what the matches of the run with names took away.
+pub fn Work.vanished(w: Work, was: Doings, now: Doings) -> str {
+    if first_missing(was.bytes, now.bytes, w.kept.taken.bytes, false) is .Some(x) { return "byte ${hex(x)} of the stack is written without names and not with them" }
+    if missing_store(was.stores, now.stores, w.kept.taken.stores) is .Some(x) { return "the write at ${hex(x)} is gone" }
+    if first_missing(was.calls, now.calls, w.kept.taken.calls, true) is .Some(x) { return "the call at ${hex(x)} is gone" }
+    ""
+}

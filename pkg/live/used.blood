@@ -1,0 +1,768 @@
+namespace live
+
+// The dead code pass without repeating itself. dead.blood has the original's way, with the parts both share.
+//
+// - Everything at once: one pass over the ops from the last to the first, in which most are looked at once.
+// - Only what changed: the solver of fix.blood, then remove what it touched and found dead.
+//
+// Both rely on the result being the least solution. That holds but for a SUBPIECE that cuts a value wider than 8 bytes in a
+// place where some bits of the output fall off the end of the mask: what it consumes then depends on when it was looked at.
+// `is_odd_cut` finds those, and the original's own way is taken.
+
+/// What is known about consumed bits from one run to the next.
+@derive(Default)
+struct Used {
+    /// By varnode, in bit 0: something reaches it.
+    vac: Vec<u8> = []
+    /// How many varnodes and ops there were in the last run. The vectors can be longer.
+    vars: u32 = 0
+    ops: u32 = 0
+    /// For each op, the INDIRECTs that stand for it: the first, by INDIRECT the next, and by INDIRECT whose list it is on.
+    head: Vec<u32> = []
+    next: Vec<u32> = []
+    owner: Vec<u32> = []
+    /// Ops whose INDIRECTs may have changed.
+    sources: Vec<u32> = []
+    /// Ops marked as needed by an INDIRECT. All are looked at again each time, because the INDIRECT may be gone without a trace.
+    marked: Vec<u32> = []
+    ready: bool = false
+    odd: bool = false
+    /// The spaces, a bit each, that have dead code, and those where it may be removed now. Beyond 64 it always may.
+    able: u64 = 0
+    dead: u64 = 0
+    many: bool = false
+    /// The spaces where it may not be removed yet, a bit each.
+    held: u64 = 0
+    /// What RETURNs consume, and by call and by jump table what they were like.
+    ret: u64 = 0
+    calls: Vec<(u32, u64)> = []
+    jumps: Vec<(u32, u64)> = []
+}
+/// Varnodes and ops have new numbers.
+fn Used.follow(mut u: Used, r: ir.Ranks) {
+    ir.by_var(r, mut u.vac, 0)
+    u.vars = r.seen_vars(u.vars)
+    u.ops = r.seen_ops(u.ops)
+    // The lists are made again: an INDIRECT that is gone may still be a link in one, with others behind it.
+    r.ops_by_op(mut u.owner)
+    let n = std.num.min(u.ops, u.owner.len().to_u32())
+    refill(mut u.head, n, ir.NONE)
+    refill(mut u.next, n, ir.NONE)
+    for i in 0..n { let by = u.owner[i]; if by < n { u.next[i] = u.head[by]; u.head[by] = i } }
+    for x in mut u.calls { x.0 = r.new_op(x.0) }
+    for x in mut u.jumps { x.0 = r.new_op(x.0) }
+    r.list_of_ops(mut u.marked)
+    r.list_of_ops(mut u.sources)
+}
+fn Used.reset(mut u: Used) { u.able = 0; u.ready = false; u.odd = false; u.sources.clear(); u.marked.clear() }
+
+/// A SUBPIECE for which the order of evaluation can matter, if `outc` of its output is consumed.
+@inline(always)
+priv fn is_odd_cut(fd: ir.Fd, op: u32, outc: u64) -> bool { if fd.ops[op].code != ir.opc.SUBPIECE { false } else { is_odd_now(fd, op, outc) } }
+priv fn is_odd_now(fd: ir.Fd, op: u32, outc: u64) -> bool {
+    let n = fd.vars[fd.input(op, 1)].off(fd) & 0xffff_ffff
+    if n == 0 || n >= 8 || fd.vars[fd.input(op, 0)].size <= 8 { return false }
+    let kept = outc << (8 * n)
+    (outc >> (64 - 8 * n)) != 0 && kept != 0 && (kept >> 63) == 0
+}
+/// The number of the op an INDIRECT names, live or not.
+@inline
+priv fn named_by(fd: ir.Fd, indirect: u32) -> u32 { let v = fd.vars[fd.input(indirect, 1)]; if fd.space_kind(v.space) == ir.sk.IOP { v.off(fd).to_u32() } else { ir.NONE } }
+
+/// Put an INDIRECT on the list of the op it names.
+priv fn Used.link(mut u: Used, fd: ir.Fd, indirect: u32) {
+    let by = named_by(fd, indirect)
+    let was = u.owner[indirect]
+    if was == by { return }
+    if was != ir.NONE {
+        u.sources.push(was)
+        let at = u.head[was]
+        if at == indirect { u.head[was] = u.next[indirect] } else {
+            while at != ir.NONE { if u.next[at] == indirect { u.next[at] = u.next[indirect]; break }; at = u.next[at] }
+        }
+    }
+    u.owner[indirect] = by
+    if by == ir.NONE { return }
+    u.next[indirect] = u.head[by]
+    u.head[by] = indirect
+}
+/// Whether an entry of the list of `op` still is an INDIRECT that names it.
+@inline
+priv fn stands(fd: ir.Fd, indirect: u32, op: u32) -> bool { fd.op_is_live(indirect) && fd.ops[indirect].code == ir.opc.INDIRECT && !fd.ops[indirect].is_dead() && named_by(fd, indirect) == op }
+/// Room for what was made since the last run.
+priv fn Used.grow(mut u: Used, fd: ir.Fd) {
+    for i in u.vars..fd.num_vars() { if i.to_u64() < u.vac.len() { u.vac[i] = 0 } else { u.vac.push(0) } }
+    extend(mut u.head, fd.num_ops(), ir.NONE)
+    extend(mut u.next, fd.num_ops(), ir.NONE)
+    extend(mut u.owner, fd.num_ops(), ir.NONE)
+    for i in u.ops..fd.num_ops() { u.head[i] = ir.NONE; u.next[i] = ir.NONE; u.owner[i] = ir.NONE }
+    u.vars = fd.num_vars()
+    u.ops = fd.num_ops()
+}
+/// Whether an op has to be marked as one that an INDIRECT needs.
+priv fn Used.is_source(u: Used, fd: ir.Fd, op: u32) -> bool {
+    let at = u.head[op]
+    while at != ir.NONE {
+        if stands(fd, at, op) && (u.vac[fd.ops[at].out] & 1) != 0 && holds(fd, at, op) { return true }
+        at = u.next[at]
+    }
+    false
+}
+@inline
+priv fn Used.is_held(u: Used, space: u32) -> bool { space < 64 && ((u.held >> space.to_u64()) & 1) != 0 }
+
+/// Whether an op goes when nothing reaches what it writes in this space.
+@inline(always)
+priv fn Used.dies(u: Used, fd: ir.Fd, space: u32) -> bool { if space < 64 { ((u.dead >> space.to_u64()) & 1) != 0 } else { u.many && has_dead_code(fd, space) } }
+
+/// The constant part of what is consumed of a varnode, and the varnodes it depends on.
+fn needs_of(e: Used, fd: ir.Fd, vn: u32, mut out: Vec<u32>) -> Bits {
+    let v = fd.vars[vn]
+    let all = num.mask(v.size)
+    let whole = Bits { m: all, on: true }
+    if e.is_held(v.space) { return whole }
+    if v.is_written() && !fd.ops[v.def].is_dead() {
+        if is_kept(v) || (fd.ops[v.def].is_call() && fd.op_hold_output(v.def)) { return whole }
+        // A COPY that an INDIRECT needs is consumed if that is.
+        if fd.ops[v.def].code == ir.opc.COPY {
+            let at = e.head[v.def]
+            while at != ir.NONE { if stands(fd, at, v.def) && holds(fd, at, v.def) { out.push(fd.ops[at].out) }; at = e.next[at] }
+        }
+    }
+    let from = out.len()
+    let base = Bits {}
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_dead() { continue }
+        if o.is_call() {
+            if o.is_call_without_spec() { return whole }
+            let q = fd.get_call_specs(op)
+            if q == ir.NONE { continue }
+            base.on = true
+            for i in 0..o.num_input() { if fd.input(op, i) == vn { base.m |= call_use(fd, q.to_u64(), i, vn) & all } }
+        } else { if o.out == ir.NONE {
+            base.on = true
+            base.m |= all & (if o.code == ir.opc.BRANCHIND { switch_use(fd, op) } else { if o.code == ir.opc.RETURN && fd.input(op, 0) != vn { e.ret } else { ALL } })
+        } else {
+            if is_kept(v) { return whole }
+            out.push(o.out)
+        } }
+        if base.on && base.m == all { out.truncate(from); return base }
+    }
+    base
+}
+/// What the op that writes `from` consumes of `vn`.
+fn share_of(mut e: Used, fd: ir.Fd, vn: u32, from: u32) -> Bits {
+    if (e.vac[from] & 1) == 0 || !fd.vars[from].is_written() { return Bits {} }
+    e.share_by(fd, vn, from, fd.vars[from].def)
+}
+@inline
+priv fn Used.share_by(mut e: Used, fd: ir.Fd, vn: u32, from: u32, op: u32) -> Bits {
+    let o = fd.ops[op]
+    let all = num.mask(fd.vars[vn].size)
+    if o.code == ir.opc.INDIRECT {
+        if fd.input(op, 0) == vn { return Bits { m: fd.consumed[from] & all, on: true } }
+        return if fd.vars[vn].is_written() && named_by(fd, op) == fd.vars[vn].def { Bits { m: all, on: true } } else { Bits {} }
+    }
+    if o.is_call() && (o.code == ir.opc.CALL || o.code == ir.opc.CALLIND) { return Bits {} }
+    let outc = fd.consumed[from]
+    if o.code == ir.opc.MULTIEQUAL || o.code == ir.opc.COPY { return Bits { m: outc & all, on: true } }
+    if is_odd_cut(fd, op, outc) { e.odd = true }
+    let x = Bits {}
+    for i in 0..o.num_input() { if fd.input(op, i) == vn { x.on = true; x.m |= use_of(fd, op, i, outc) & all } }
+    x
+}
+/// Both at once, until it covers `enough`.
+priv fn Used.all_of(mut e: Used, fd: ir.Fd, vn: u32, enough: Bits) -> Bits {
+    let v = fd.vars[vn]
+    let all = num.mask(v.size)
+    let whole = Bits { m: all, on: true }
+    if e.is_held(v.space) { return whole }
+    let kept = is_kept(v)
+    let acc = Bits {}
+    if v.is_written() && !fd.ops[v.def].is_dead() {
+        if kept || (fd.ops[v.def].is_call() && fd.op_hold_output(v.def)) { return whole }
+        if fd.ops[v.def].code == ir.opc.COPY {
+            let at = e.head[v.def]
+            while at != ir.NONE { if stands(fd, at, v.def) && holds(fd, at, v.def) { acc = acc.with(share_of(mut e, fd, vn, fd.ops[at].out)) }; at = e.next[at] }
+        }
+    }
+    let it = v.readers.first
+    while it != ir.NONE {
+        if acc.covers(enough) { return acc }
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_dead() { continue }
+        if o.is_call() {
+            if o.is_call_without_spec() { return whole }
+            let q = fd.get_call_specs(op)
+            if q == ir.NONE { continue }
+            acc.on = true
+            for i in 0..o.num_input() { if fd.input(op, i) == vn { acc.m |= call_use(fd, q.to_u64(), i, vn) & all } }
+        } else { if o.out == ir.NONE {
+            acc.on = true
+            acc.m |= all & (if o.code == ir.opc.BRANCHIND { switch_use(fd, op) } else { if o.code == ir.opc.RETURN && fd.input(op, 0) != vn { e.ret } else { ALL } })
+        } else {
+            if kept { return whole }
+            if (e.vac[o.out] & 1) != 0 { acc = acc.with(e.share_by(fd, vn, o.out, op)) }
+        } }
+    }
+    acc
+}
+/// Varnodes of which the op that writes `vn` consumes something.
+fn sources_of(fd: ir.Fd, vn: u32, mut out: Vec<u32>) {
+    let v = fd.vars[vn]
+    if !v.is_written() { return }
+    for x in fd.inputs_of(v.def) { if x != ir.NONE { out.push(x) } }
+    if fd.ops[v.def].code == ir.opc.INDIRECT { let by = effect_of(fd, v.def); if by != ir.NONE && fd.ops[by].code == ir.opc.COPY && fd.ops[by].out != ir.NONE { out.push(fd.ops[by].out) } }
+}
+
+impl Equations for Used {
+    @inline(always)
+    fn value(e: Self, fd: ir.Fd, vn: u32) -> Bits { Bits { m: fd.consumed[vn], on: (e.vac[vn] & 1) != 0 } }
+    @inline(always)
+    fn put(mut e: Self, mut fd: ir.Fd, vn: u32, x: Bits) { fd.put_consumed(vn, x.m); e.vac[vn] = if x.on { 1 } else { 0 } }
+    @inline(always)
+    fn is_fixed(e: Self, fd: ir.Fd, vn: u32) -> bool { let _ = e; let _ = fd; let _ = vn; false }
+    @inline(always)
+    fn is_whole(e: Self, fd: ir.Fd, vn: u32) -> bool { let _ = e; let _ = fd; let _ = vn; false }
+    fn eval(mut e: Self, fd: ir.Fd, vn: u32, first: bool, second: bool) -> Bits { let _ = e; let _ = fd; let _ = vn; let _ = first; let _ = second; Bits {} }
+    fn gather(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, mut out: Vec<u32>) -> Bits { let _ = env; needs_of(e, fd, vn, mut out) }
+    fn part(mut e: Self, fd: ir.Fd, vn: u32, from: u32) -> Bits { share_of(mut e, fd, vn, from) }
+    fn total(mut e: Self, fd: ir.Fd, env: ir.Env, vn: u32, enough: Bits) -> Bits { let _ = env; e.all_of(fd, vn, enough) }
+    @inline(always)
+    fn most(e: Self, fd: ir.Fd, vn: u32) -> Bits { let _ = e; Bits { m: num.mask(fd.vars[vn].size), on: true } }
+    fn users(e: Self, fd: ir.Fd, vn: u32, mut out: Vec<u32>) { let _ = e; sources_of(fd, vn, mut out) }
+}
+
+// ---- Everything at once
+
+// The ops are looked at from the last to the first, so what is consumed of an output is known when its op is reached, and can be
+// compared with what was there before. Only a loop brings more later: then the varnode goes on a list. The new values are in an array
+// of their own until the end. In slices, because each write would load the pointers in `fd` and
+// `w` again.
+//
+// In `seen`, bit 0 is that something reaches a varnode, bit 1 that its op has been passed, bit 2 that it is on the list.
+
+/// Kinds of ops by how they consume: all bits of the output from each input, those up to the highest, an INDIRECT, something else.
+priv const SAME: u8 = 1
+priv const COVERING: u8 = 2
+priv const EFFECT: u8 = 3
+priv const KIND: [u8; 75] = kinds_of_ops()
+priv fn kinds_of_ops() -> [u8; 75] {
+    let t: [u8; 75] = [0; 75]
+    t[ir.opc.COPY] = SAME
+    t[ir.opc.MULTIEQUAL] = SAME
+    t[ir.opc.INT_ZEXT] = SAME
+    t[ir.opc.INT_XOR] = SAME
+    t[ir.opc.INT_OR] = SAME
+    t[ir.opc.INT_NEGATE] = SAME
+    t[ir.opc.INT_ADD] = COVERING
+    t[ir.opc.INT_SUB] = COVERING
+    t[ir.opc.INDIRECT] = EFFECT
+    t
+}
+/// Add to what is consumed of a varnode. With `whole`, all of it if it is kept anyway: calls do not ask that.
+@inline(always)
+priv fn Work.add(mut w: Work, vars: [ir.Var], old: [u64], mut next: [u64], mut seen: [u8], val: u64, vn: u32, whole: bool) {
+    let v = vars[vn]
+    if (v.get_flags() & ir.vf.WRITTEN) != 0 {
+        let s = seen[vn]
+        // What is in `next` counts once something has reached the varnode.
+        let had = if (s & 1) != 0 { next[vn] } else { 0 }
+        if (s & 2) == 0 { next[vn] = had | val; seen[vn] = s | 1; return }
+        // Its op has been passed.
+        let now = had | (val & num.mask(v.size))
+        if now == had && (s & 1) != 0 { return }
+        w.raised = true
+        next[vn] = now
+        seen[vn] = s | 1
+        w.changed.push(vn)
+        if now == 0 { w.zeros.push(vn) }
+        if (s & 4) == 0 { seen[vn] = s | 5; w.list.push(vn) }
+        return
+    }
+    // Nothing comes of these. Most have one reader.
+    let more = val
+    if (v.get_flags() & (ir.vf.AUTOLIVE_HOLD | ir.vf.ADDRFORCE)) != 0 || w.used.is_held(v.space) { if w.used.is_held(v.space) || (whole && is_kept(v)) { more = ALL }; if v.is_addr_force() && !v.is_direct_write() { w.unforced.push(vn) } }
+    let now = (if seen[vn] != 0 { next[vn] } else { 0 }) | (more & num.mask(v.size))
+    next[vn] = now
+    seen[vn] = 1
+    if now != old[vn] { w.changed.push(vn) }
+}
+/// The inputs of an op that stays although nothing reaches it, because its space has no dead code. Only what nobody writes matters.
+@cold
+priv fn Work.pass_unreached(mut w: Work, vars: [ir.Var], old: [u64], mut next: [u64], mut seen: [u8], ins: [u32]) {
+    for vn in ins {
+        let v = vars[vn]
+        if (v.get_flags() & ir.vf.WRITTEN) != 0 { continue }
+        if is_kept(v) { w.add(vars, old, mut next, mut seen, ALL, vn, true) } else { if v.is_addr_force() { w.unforced.push(vn) }; if old[vn] != 0 { w.changed.push(vn) } }
+    }
+}
+/// Whether an op in a block reads a varnode, other than a call or one without an output.
+priv fn is_read_in_block(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let o = fd.ops[fd.reader(it)]; if !o.is_dead() && !o.is_call() && o.out != ir.NONE { return true }; it = fd.next_descend(it) }
+    false
+}
+/// Pass on what is consumed of an op's output, which something reaches.
+@inline
+priv fn Work.spread(mut w: Work, fd: ir.Fd, op: u32, o: ir.Op, ins: [u32], vars: [ir.Var], old: [u64], mut next: [u64], mut seen: [u8]) {
+    let outc = next[o.out]
+    let kind = KIND[o.code]
+    if kind == SAME { for x in ins { w.add(vars, old, mut next, mut seen, outc, x, true) }; return }
+    if kind == COVERING {
+        let all = num.covering_mask(outc)
+        for x in ins { w.add(vars, old, mut next, mut seen, all, x, true) }
+        return
+    }
+    if kind == EFFECT {
+        w.add(vars, old, mut next, mut seen, outc, ins[0], true)
+        let by = effect_of(fd, op)
+        if by == ir.NONE || !holds(fd, op, by) { return }
+        if fd.ops[by].code == ir.opc.COPY { w.add(vars, old, mut next, mut seen, ALL, fd.ops[by].out, true) }
+        if w.tags[by] == 0 { w.tags[by] = 1; w.used.marked.push(by) }
+        return
+    }
+    if o.code == ir.opc.CALL || o.code == ir.opc.CALLIND { return }
+    if is_odd_cut(fd, op, outc) { w.used.odd = true }
+    for i in 0..ins.len() { w.add(vars, old, mut next, mut seen, use_of(fd, op, i, outc), ins[i], true) }
+}
+priv fn Work.spread_all(mut w: Work, fd: ir.Fd, mut next: [u64], mut seen: [u8]) {
+    while w.list.try_pop() is .Some(vn) { seen[vn] &= ~4u8; let op = fd.vars[vn].def; w.spread(fd, op, fd.ops[op], fd.inputs_of(op), fd.vars.view_of(), fd.consumed.view_of(), mut next, mut seen) }
+}
+
+/// What is consumed of each varnode, in `next` and `seen`, and which ops INDIRECTs need: `used.marked`, while `ops` has those
+/// that say so now. False if the order can matter. `found` has ops that write what nothing reaches, `zeros` varnodes of which no bit
+/// matters, both with some that turned out otherwise later, and `suspended` LOADs that get a last chance.
+priv fn Work.sweep_used(mut w: Work, fd: ir.Fd) -> bool {
+    let n = fd.num_vars()
+    w.used.odd = false
+    refill(mut w.used.head, fd.num_ops(), ir.NONE)
+    refill(mut w.used.next, fd.num_ops(), ir.NONE)
+    refill(mut w.used.owner, fd.num_ops(), ir.NONE)
+    refill(mut w.tags, fd.num_ops(), 0)
+    w.found.clear()
+    w.zeros.clear()
+    w.raised = false
+    extend(mut w.next, n, 0)
+    refill(mut w.seen, n, 0)
+    w.used.marked.clear()
+    w.ops.clear()
+    w.list.clear()
+    w.changed.clear()
+    w.chances.clear()
+    w.unforced.clear()
+    let next = std.mem.take(mut w.next)
+    let seen = std.mem.take(mut w.seen)
+    w.sweep_slices(fd, mut next.items.slice_mut(0, n.to_u64()), mut seen.items.slice_mut(0, n.to_u64()))
+    w.next = move next
+    w.seen = move seen
+    !w.used.odd
+}
+priv fn Work.sweep_slices(mut w: Work, fd: ir.Fd, mut next: [u64], mut seen: [u8]) {
+    w.sweep_ops(fd, fd.vars.view_of(), fd.ops.view_of(), fd.in_block.view_of(), fd.slots.view_of(), fd.consumed.view_of(), mut next, mut seen)
+    w.spread_all(fd, mut next, mut seen)
+    if !w.used.odd { w.last_chances(fd, mut next, mut seen) }
+    for vn in fd.inputs {
+        let v = fd.vars[vn]
+        if v.is_addr_force() && !v.is_direct_write() { w.unforced.push(vn) }
+        if w.used.is_held(v.space) || (is_kept(v) && is_read_in_block(fd, vn)) { next[vn] = num.mask(v.size); seen[vn] = 1 }
+        w.changed.push(vn)
+    }
+}
+priv fn Work.sweep_ops(mut w: Work, fd: ir.Fd, vars: [ir.Var], ops: [ir.Op], links: [ir.Link], slots: [u32], old: [u64], mut next: [u64], mut seen: [u8]) {
+    let ret = return_use(fd)
+    w.used.ret = ret
+    let parts = fd.blocks[fd.flow].parts.len()
+    let iop = fd.iop_space
+    for b in 0..parts {
+        let op = fd.block_last(fd.blocks[fd.flow].parts[parts - 1 - b])
+        while op != ir.NONE {
+            let o = ops[op]
+            let n = o.count.to_u64()
+            let first = o.near[0].to_u64()
+            let ins: [u32] = if n <= 3 { ops[op].near[0..n] } else { slots[first..first + n] }
+            if o.is_indirect_source() { w.ops.push(op) }
+            let call = o.is_call()
+            if call {
+                if o.is_call_without_spec() { for vn in ins { w.add(vars, old, mut next, mut seen, ALL, vn, false) } } else {
+                    let q = fd.get_call_specs(op)
+                    if q != ir.NONE { for i in 0..n { w.add(vars, old, mut next, mut seen, call_use(fd, q.to_u64(), i, ins[i]), ins[i], false) } } else { for vn in ins { w.changed.push(vn) } }
+                }
+            }
+            if o.out == ir.NONE {
+                if !call {
+                    if o.code == ir.opc.BRANCHIND { w.add(vars, old, mut next, mut seen, switch_use(fd, op), ins[0], true) }
+                    else { for i in 0..n { w.add(vars, old, mut next, mut seen, if o.code == ir.opc.RETURN && i > 0 { ret } else { ALL }, ins[i], true) } }
+                }
+                op = links[op].prev
+                continue
+            }
+            let v = vars[o.out]
+            let s = seen[o.out]
+            let outc = if (s & 1) != 0 { next[o.out] & num.mask(v.size) } else { 0 }
+            let f = v.get_flags()
+            if (f & (ir.vf.AUTOLIVE_HOLD | ir.vf.ADDRFORCE)) != 0 {
+                if is_kept(v) { s = 1; outc = num.mask(v.size) } else { w.unforced.push(o.out) }
+            }
+            if w.used.is_held(v.space) || (call && fd.op_hold_output(op)) { s = 1; outc = num.mask(v.size) }
+            next[o.out] = outc
+            seen[o.out] = s | 2
+            if o.code == ir.opc.INDIRECT {
+                // The op it stands for has it on a list, and is needed if this is and it is not a COPY to somewhere else.
+                let e = vars[ins[1]]
+                let by = if e.space == iop { e.off(fd).to_u32() } else { ir.NONE }
+                if by != ir.NONE {
+                    w.used.owner[op] = by
+                    w.used.next[op] = w.used.head[by]
+                    w.used.head[by] = op
+                }
+                if (s & 1) == 0 && w.used.dies(fd, v.space) { w.found.push(op); op = links[op].prev; continue }
+                if (s & 1) != 0 {
+                    if outc != old[o.out] { w.changed.push(o.out) }
+                    if outc == 0 && v.size <= 8 && w.used.dies(fd, v.space) { w.zeros.push(o.out) }
+                    w.add(vars, old, mut next, mut seen, outc, ins[0], true)
+                    if by != ir.NONE && !ops[by].is_dead() && (ops[by].code != ir.opc.COPY || holds(fd, op, by)) {
+                        if ops[by].code == ir.opc.COPY { w.add(vars, old, mut next, mut seen, ALL, ops[by].out, true) }
+                        if w.tags[by] == 0 { w.tags[by] = 1; w.used.marked.push(by) }
+                    }
+                    op = links[op].prev
+                    continue
+                }
+            }
+            if (s & 1) != 0 {
+                if outc != old[o.out] { w.changed.push(o.out) }
+                if outc == 0 && v.size <= 8 && w.used.dies(fd, v.space) { w.zeros.push(o.out) }
+                w.spread(fd, op, o, ins, vars, old, mut next, mut seen)
+            } else { if w.used.dies(fd, v.space) { w.found.push(op) } else {
+                if old[o.out] != 0 { w.changed.push(o.out) }
+                w.pass_unreached(vars, old, mut next, mut seen, ins)
+            } }
+            op = links[op].prev
+        }
+    }
+}
+/// `lastChanceLoad`, see dead.blood. All LOADs that nothing uses are found before any is passed on.
+priv fn Work.last_chances(mut w: Work, fd: ir.Fd, mut next: [u64], mut seen: [u8]) {
+    if fd.heritage.pass > 1 || (fd.flags & ir.ff.JUMPTABLERECOVERY_ON) != 0 { return }
+    let at = fd.begin_op_code(ir.opc.LOAD)
+    while at != ir.NONE {
+        let op = at
+        at = fd.next_op_code(at)
+        if fd.ops[op].is_dead() { continue }
+        let vn = fd.ops[op].out
+        if (seen[vn] & 1) != 0 || !fd.is_eventual_constant(fd.input(op, 1), 3, 1) { continue }
+        w.add(fd.vars.view_of(), fd.consumed.view_of(), mut next, mut seen, ALL, vn, true)
+        w.chances.push(vn)
+    }
+    w.spread_all(fd, mut next, mut seen)
+}
+
+// ---- The pass
+
+/// The spaces where dead code may not be removed yet, a bit each.
+priv fn Used.held_spaces(u: Used, fd: ir.Fd) -> u64 {
+    let out: u64 = 0
+    let left = u.able
+    while left != 0 { let s = left.trailing_zeros(); if !fd.dead_removal_allowed(s.to_u32()) { out |= 1u64 << s }; left &= left - 1 }
+    out
+}
+priv fn Used.find_spaces(mut u: Used, fd: ir.Fd) {
+    u.many = fd.spaces.len() > 64
+    for s in 0..fd.spaces.len() { if s < 64 && has_dead_code(fd, s.to_u32()) { u.able |= 1u64 << s } }
+}
+/// Everything about a call that `call_use` reads, but its inputs.
+priv fn call_stamp(q: ir.Call) -> u64 {
+    let h = mix(if q.proto.input_locked() { 1 } else { 2 }, if q.input_active { 1 } else { 2 })
+    for x in q.consume { h = mix(h, x.to_u32().to_u64()) }
+    h
+}
+priv fn Work.remember_calls(mut w: Work, fd: ir.Fd) {
+    w.used.calls.clear()
+    for q in fd.calls { w.used.calls.push((q.op, call_stamp(q))) }
+    w.used.jumps.clear()
+    for j in fd.jumps { w.used.jumps.push((j.op, j.consume)) }
+}
+
+/// `ActionDeadCode`, looking only at what changed since the last time.
+pub fn dead_code(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    if w.used.able == 0 { w.used.find_spaces(fd) }
+    let held = w.used.held_spaces(fd)
+    let freed = w.used.held & ~held
+    let partly = w.takes(mut fd, ir.on.CONSUMED, w.used.ready && !w.used.odd && (held & ~w.used.held) == 0 && fd.heritage.pass > 1)
+    w.find_direct(mut fd, env)?
+    w.used.held = held
+    w.used.dead = w.used.able & ~held
+    w.found.clear()
+    w.zeros.clear()
+    if partly {
+        w.collect_used(mut fd, freed)
+        w.fix.begin(fd)
+        w.fix.only_once(fd, mut w.vars, 0)
+        w.fix.solve(mut w.used, mut fd, env, w.vars, w.fresh)
+        if w.used.odd { w.fix.undo(mut w.used, mut fd); partly = false }
+    }
+    if partly { w.finish_used(mut fd) } else {
+        let good = w.sweep_used(fd)
+        w.store_used(mut fd, good)
+    }
+    w.used.ready = true
+    if w.checking { w.check_used(mut fd)? }
+    w.remove_dead(mut fd, partly)?
+    if w.checking { w.check_removed(fd)? }
+    0
+}
+
+/// Everything whose equation may have changed, in `vars`.
+priv fn Work.collect_used(mut w: Work, mut fd: ir.Fd, freed: u64) {
+    w.used.grow(fd)
+    w.used.sources.clear()
+    let m = w.vars.len()
+    for i in 0..m {
+        let vn = w.vars[i]
+        let v = fd.vars[vn]
+        if !v.is_live() { continue }
+        if v.is_addr_force() && !v.is_direct_write() { fd.clear_addr_force(vn) }
+        // An INDIRECT is gone, or names something else.
+        if v.is_annotation() && fd.space_kind(v.space) == ir.sk.IOP { w.source_changed(fd, v.off(fd).to_u32()); continue }
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            // These consume by the bits that their inputs may have.
+            let c = fd.ops[op].code
+            if c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL || c == ir.opc.INT_LESS || c == ir.opc.INT_LESSEQUAL { w.vars.push(fd.input(op, 0)); w.vars.push(fd.input(op, 1)) }
+        }
+    }
+    for i in 0..w.ops.len() {
+        let op = w.ops[i]
+        if !fd.op_is_live(op) || fd.ops[op].is_dead() { continue }
+        let o = fd.ops[op]
+        for x in fd.inputs_of(op) { if x != ir.NONE { w.vars.push(x) } }
+        if o.out != ir.NONE { w.vars.push(o.out) }
+        if o.code == ir.opc.INDIRECT { w.used.link(fd, op); let by = named_by(fd, op); if by != ir.NONE { w.source_changed(fd, by) } }
+        if w.used.head[op] != ir.NONE { w.source_changed(fd, op) }
+    }
+    if freed != 0 { for vn in 0..fd.num_vars() { let v = fd.vars[vn]; if v.is_live() && v.space < 64 && ((freed >> v.space.to_u64()) & 1) != 0 { w.vars.push(vn) } } }
+    let ret = return_use(fd)
+    if ret != w.used.ret {
+        w.used.ret = ret
+        let it = fd.begin_op_code(ir.opc.RETURN)
+        while it != ir.NONE { if !fd.ops[it].is_dead() { for x in fd.inputs_of(it) { w.vars.push(x) } }; it = fd.next_op_code(it) }
+    }
+    for i in 0..fd.calls.len() {
+        let now = (fd.calls[i].op, call_stamp(fd.calls[i]))
+        if i < w.used.calls.len() && w.used.calls[i] == now { continue }
+        if fd.op_is_live(now.0) { for x in fd.inputs_of(now.0) { if x != ir.NONE { w.vars.push(x) } } }
+    }
+    for i in 0..fd.jumps.len() {
+        let now = (fd.jumps[i].op, fd.jumps[i].consume)
+        if i < w.used.jumps.len() && w.used.jumps[i] == now { continue }
+        if now.0 != ir.NONE && fd.op_is_live(now.0) { for x in fd.inputs_of(now.0) { if x != ir.NONE { w.vars.push(x) } } }
+    }
+    w.remember_calls(fd)
+}
+priv fn Work.source_changed(mut w: Work, fd: ir.Fd, op: u32) {
+    if op >= w.used.head.len().to_u32() || !fd.op_is_live(op) || fd.ops[op].is_dead() { return }
+    w.used.sources.push(op)
+    if fd.ops[op].code == ir.opc.COPY && fd.ops[op].out != ir.NONE { w.vars.push(fd.ops[op].out) }
+}
+
+/// Flags as the original leaves them once it has gone over the varnodes.
+@inline
+priv fn settle(mut fd: ir.Fd, u: Used, marks: bool, vn: u32, mut found: Vec<u32>, mut zeros: Vec<u32>) {
+    let v = fd.vars[vn]
+    let on = (u.vac[vn] & 1) != 0
+    let kept = !v.is_written() || !u.dies(fd, v.space)
+    if marks { fd.put_consume_flags(vn, on && kept, on && !v.is_written()) }
+    // Dead, by its op, or as good as.
+    if !kept { if !on { found.push(v.def) } else { if fd.consumed[vn] == 0 && v.size <= 8 { zeros.push(vn) } } }
+}
+/// After the solver: report what is different, mark ops, and note what is dead.
+priv fn Work.finish_used(mut w: Work, mut fd: ir.Fd) {
+    let given = w.vars.len()
+    for i in 0..w.fix.touched.len() {
+        let x = w.fix.touched[i]
+        if fd.consumed[x.0] != x.1.m { fd.tell_consumed(x.0) }
+        let v = fd.vars[x.0]
+        if ((w.used.vac[x.0] & 1) != 0) != x.1.on && v.is_written() && fd.ops[v.def].code == ir.opc.INDIRECT { let by = effect_of(fd, v.def); if by != ir.NONE { w.used.sources.push(by) } }
+        w.vars.push(x.0)
+    }
+    let n: u64 = 0
+    for i in 0..w.used.marked.len() {
+        let op = w.used.marked[i]
+        if !fd.op_is_live(op) || fd.ops[op].is_dead() || !fd.ops[op].is_indirect_source() { continue }
+        if w.used.is_source(fd, op) { w.used.marked[n] = op; n += 1 } else { fd.put_indirect_source(op, false); fd.tell_indirect_source(op) }
+    }
+    w.used.marked.truncate(n)
+    for i in 0..w.used.sources.len() {
+        let op = w.used.sources[i]
+        if !fd.op_is_live(op) || fd.ops[op].is_dead() || fd.ops[op].is_indirect_source() || !w.used.is_source(fd, op) { continue }
+        fd.put_indirect_source(op, true)
+        fd.tell_indirect_source(op)
+        w.used.marked.push(op)
+    }
+    w.fix.only_once(fd, mut w.vars, given)
+    for vn in w.vars { settle(mut fd, w.used, w.exact || w.checking, vn, mut w.found, mut w.zeros) }
+}
+/// After a sweep: put the new values in place, and tell what is different.
+priv fn Work.store_used(mut w: Work, mut fd: ir.Fd, good: bool) {
+    let n = fd.num_vars()
+    let checking = w.checking
+    if good {
+        // LOADs that got a last chance. Where the order matters, the original's way finds them.
+        for vn in w.chances { fd.set_auto_live_hold(vn) }
+        for op in w.ops { if w.tags[op] == 0 { fd.put_indirect_source(op, false); fd.tell_indirect_source(op) } }
+        for op in w.used.marked { if !fd.ops[op].is_indirect_source() { fd.put_indirect_source(op, true); fd.tell_indirect_source(op) } }
+        for vn in w.unforced { let v = fd.vars[vn]; if v.is_addr_force() && !v.is_direct_write() { fd.clear_addr_force(vn) } }
+        let listen = fd.is_watched() || checking
+        for vn in w.changed { let now = if (w.seen[vn] & 1) != 0 { w.next[vn] } else { 0 }; if fd.consumed[vn] != now { fd.put_consumed(vn, now); if listen { fd.tell_consumed(vn) } else { fd.list_consumed(vn) } } }
+        // What a loop reached after all.
+        let k: u64 = 0
+        if w.raised {
+            for i in 0..w.found.len() { let op = w.found[i]; if (w.seen[fd.ops[op].out] & 1) == 0 { w.found[k] = op; k += 1 } }
+            w.found.truncate(k)
+            k = 0
+            for i in 0..w.zeros.len() { let vn = w.zeros[i]; let v = fd.vars[vn]; if fd.consumed[vn] == 0 && v.size <= 8 && w.used.dies(fd, v.space) { w.zeros[k] = vn; k += 1 } }
+            w.zeros.truncate(k)
+        }
+    } else {
+        w.consume_plain(mut fd)
+        for vn in 0..n { w.seen[vn] = if fd.is_consume_vacuous(vn) { 1 } else { 0 } }
+        w.used.odd = true
+        w.used.marked.clear()
+        w.found.clear()
+        w.zeros.clear()
+        let it = fd.begin_op_alive()
+        while it != ir.NONE { if fd.ops[it].is_indirect_source() { w.used.marked.push(it) }; it = fd.next_in_state(it) }
+    }
+    w.used.sources.clear()
+    std.mem.swap(mut w.used.vac, mut w.seen)
+    w.used.vars = n
+    w.used.ops = fd.num_ops()
+    w.find_unread(fd)
+    if !good || w.exact || checking {
+        // The marks too, no bits where nothing reaches, and once more what is dead, from the varnodes.
+        w.found.clear()
+        w.zeros.clear()
+        for vn in 0..n {
+            if !fd.vars[vn].is_live() { continue }
+            if (w.used.vac[vn] & 1) == 0 && fd.consumed[vn] != 0 { fd.put_consumed(vn, 0); fd.tell_consumed(vn) }
+            settle(mut fd, w.used, true, vn, mut w.found, mut w.zeros)
+        }
+    }
+    w.remember_calls(fd)
+}
+
+/// Remove what `settle` found: ops that write what nobody uses, in `found`, and varnodes of which no bit matters, in `zeros`.
+priv fn Work.remove_dead(mut w: Work, mut fd: ir.Fd, partly: bool) fails { ir.Lowlevel } {
+    if w.zeros.len() != 0 { w.replace_zeros(mut fd)? }
+    let last = ir.NONE
+    let n: u64 = 0
+    for i in 0..w.found.len() {
+        let op = w.found[i]
+        let space = fd.vars[fd.ops[op].out].space
+        if space != last { fd.seen_dead_code(space); last = space }
+        // A call only loses its output, after those that read it.
+        if fd.ops[op].is_call() { w.zeros.push(op) } else { w.found[n] = op; n += 1 }
+    }
+    w.found.truncate(n)
+    fd.op_destroy_all(w.found, mut w.list)
+    for op in w.zeros { let out = fd.ops[op].out; fd.op_unset_output(op); fd.remove_unread(out)? }
+    w.zeros.clear()
+    // Whatever else lost its last reader since the last run is on the list of changes.
+    if partly { fd.forget_unread(w.vars)? } else {
+        fd.forget_unread(w.unread)?
+    }
+    fd.clear_dead_ops()
+}
+/// `neverConsumed` for all varnodes in `zeros`. The original does it on its way through all varnodes, by location, on which it also
+/// removes dead ops. So a reader that goes too and comes earlier does not get a 0, and that shows in the numbers of the others.
+priv fn Work.replace_zeros(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let list = std.mem.take(mut w.zeros)
+    if list.len() > 1 { list.sort_unstable_by { a, b => by_place(fd, a, b) } }
+    for vn in list {
+        let size = fd.vars[vn].size
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            if w.is_gone_before(fd, op, vn) { continue }
+            let zero = fd.new_constant(size, 0)
+            fd.op_set_input(op, zero, fd.get_slot(op, vn))?
+        }
+    }
+    for vn in list { w.found.push(fd.vars[vn].def) }
+    list.clear()
+    w.zeros = move list
+}
+/// Whether the original has removed a reader of `vn` when it comes to that.
+priv fn Work.is_gone_before(w: Work, fd: ir.Fd, op: u32, vn: u32) -> bool {
+    let out = fd.ops[op].out
+    if out == ir.NONE || fd.ops[op].is_call() || ((w.used.vac[out] & 1) != 0 && (fd.consumed(out) != 0 || fd.vars[out].size > 8)) { return false }
+    let space = fd.vars[out].space
+    w.used.dies(fd, space) && by_place(fd, out, vn) == .Less
+}
+
+// ---- Checking
+
+/// Compute what is consumed as the original does, and stop if that is different.
+priv fn Work.check_used(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let n = fd.num_vars()
+    w.next.clear()
+    w.seen.clear()
+    for vn in 0..n { w.next.push(fd.consumed(vn)); w.seen.push(w.used.vac[vn] & 1) }
+    w.ops.clear()
+    let it = fd.begin_op_alive()
+    while it != ir.NONE { if fd.ops[it].is_indirect_source() { w.ops.push(it) }; it = fd.next_in_state(it) }
+    let holds_before: Vec<u32> = []
+    for vn in 0..n { if fd.vars[vn].is_live() && fd.vars[vn].is_auto_live_hold() { holds_before.push(vn) } }
+    let held = marks_of(holds_before, n)
+    let marked = marks_of(w.ops, fd.num_ops())
+    w.consume_plain(mut fd)
+    for vn in 0..n {
+        if !fd.vars[vn].is_live() || w.goes_with_reader(fd, vn) { continue }
+        if fd.consumed(vn) != w.next[vn] || fd.is_consume_vacuous(vn) != (w.seen[vn] != 0) {
+            fail ir.Lowlevel { why: "check: consumed bits of varnode $vn (${describe(fd, vn)}): ${w.next[vn]} ${w.seen[vn]}, should be ${fd.consumed(vn)} ${fd.is_consume_vacuous(vn)}" }
+        }
+        if fd.vars[vn].is_auto_live_hold() != (held[vn] != 0) { fail ir.Lowlevel { why: "check: varnode $vn (${describe(fd, vn)}) is held or not by mistake" } }
+    }
+    let count: u64 = 0
+    it = fd.begin_op_alive()
+    while it != ir.NONE {
+        if fd.ops[it].is_indirect_source() { count += 1; if marked[it] == 0 { fail ir.Lowlevel { why: "check: op $it (${ir.opc.NAMES[fd.ops[it].code]}) should be marked as needed by an INDIRECT" } } }
+        it = fd.next_in_state(it)
+    }
+    if count != w.ops.len() { fail ir.Lowlevel { why: "check: ops marked as needed by an INDIRECT: ${w.ops.len()}, should be $count" } }
+    // The same candidates again, with flags as they should be.
+    let was = std.mem.take(mut w.found)
+    let zeros = std.mem.take(mut w.zeros)
+    for vn in 0..n { if fd.vars[vn].is_live() { settle(mut fd, w.used, true, vn, mut w.found, mut w.zeros) } }
+    let dead = marks_of(was, fd.num_ops())
+    let nought = marks_of(zeros, n)
+    for op in w.found { if dead[op] == 0 { fail ir.Lowlevel { why: "check: op $op (${ir.opc.NAMES[fd.ops[op].code]}) is dead and was not noticed" } } }
+    for vn in w.zeros { if nought[vn] == 0 { fail ir.Lowlevel { why: "check: no bit of varnode $vn (${describe(fd, vn)}) matters, and that was not noticed" } } }
+}
+/// Whether a varnode is about to be removed because nobody writes it and only a dead op reads it, or none. What is consumed of it was
+/// not worked out.
+priv fn Work.goes_with_reader(w: Work, fd: ir.Fd, vn: u32) -> bool {
+    if !fd.vars[vn].is_free() { return false }
+    if fd.no_descend(vn) { return true }
+    let op = fd.lone_descend(vn)
+    if op == ir.NONE || fd.ops[op].out == ir.NONE || fd.ops[op].is_call() { return false }
+    let out = fd.ops[op].out
+    (w.seen[out] & 1) == 0 && w.used.dies(fd, fd.vars[out].space)
+}
+/// Whether anything is left that the original would have removed.
+priv fn Work.check_removed(w: Work, fd: ir.Fd) fails { ir.Lowlevel } {
+    let _ = w
+    for vn in 0..fd.num_vars() {
+        let v = fd.vars[vn]
+        if v.is_live() && v.has_no_descend() && !v.is_written() && !(v.is_input() && fd.is_locked_input(vn)) { fail ir.Lowlevel { why: "check: varnode $vn (${describe(fd, vn)}) is unused and still there" } }
+    }
+}

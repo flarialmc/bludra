@@ -1,0 +1,156 @@
+namespace pdb_tool
+
+// What the decompiler is told, as text: the prototype of every function in the form of Ghidra's own listing (DumpProgram.java), and C.
+
+/// A type of the factory by its last names.
+fn put_type(f: types.Factory, i: u32, mut out: str) {
+    let t = f.at(i)
+    if t.meta == types.TYPE_PTR && t.typedef_of == ir.NONE { put_type(f, t.elem, mut out); out.push(" *"); if t.size != 8 { out.push_i64(8 * t.size.to_i64()) }; return () }
+    if t.meta == types.TYPE_ARRAY && t.typedef_of == ir.NONE { put_type(f, t.elem, mut out); out.push("[${t.count}]"); return () }
+    if t.name.len() > 0 { out.push(t.name) } else if t.meta == types.TYPE_CODE { out.push("code") } else { out.push("unknown${t.size}") }
+}
+fn put_place(m: proto.Machine, stack: u32, x: proto.Param, mut out: str) {
+    if x.meta == types.TYPE_VOID || x.at.space == ir.NONE { out.push("<VOID>"); return () }
+    if x.at.space == stack { let b = std.bytes.Bytes.new(); b.push_hex(x.at.offset, 1, .Lower); out.push("Stack[0x${std.text.from_utf8_lossy(b.view_of())}]:${x.size}"); return () }
+    // A structure of 3 bytes goes in a register of 4, and Ghidra calls it by that.
+    let size = x.size.to_u32()
+    while size < 8 && size & (size - 1) != 0 { size += 1 }
+    let r = m.register_at(proto.Loc { space: x.at.space, offset: x.at.offset, size })
+    out.push(if r == ir.NONE { "?" } else { m.registers[r].1 })
+    out.push(":${x.size}")
+}
+
+fn put_param(env: ir.Env, f: types.Factory, x: proto.Param, by: bool, name: str, mut out: str) {
+    put_type(f, if by && f.at(x.ty).meta == types.TYPE_PTR { f.at(x.ty).elem } else { x.ty }, mut out)
+    out.push(name)
+    out.push(" ")
+    put_place(env.arch.machine, env.arch.machine.stack, x, mut out)
+    if by { out.push(" (ptr)") }
+    out.push("\n")
+}
+fn put_prototype(env: ir.Env, f: types.Factory, at: u64, x: pdb.Item, known: Option<view proto.Func>, mut out: str) {
+    out.push(hex_address(at))
+    let .Some(q) = known else { out.push(" -${if x.no_return { " noreturn" } else { "" }} ${escape(x.name)}\n"); return () }
+    out.push(if q.model != ir.NONE { " ${env.arch.models[q.model].name}" } else { " -" })
+    if x.no_return { out.push(" noreturn") }
+    if q.has(proto.DOTDOTDOT) { out.push(" varargs") }
+    if q.has(proto.ERROR_INPUT) { out.push(" unplaced") }
+    out.push(" ${escape(x.name)}\n")
+    let hidden = false
+    for x in q.ins { if x.has(proto.HIDDEN_RETURN) { hidden = true } }
+    out.push("  return ")
+    put_param(env, f, q.out, hidden, "", mut out)
+    for x in q.ins {
+        out.push("  ")
+        put_param(env, f, x, x.has(proto.INDIRECT), " ${if x.name.len() == 0 { "-" } else { x.name }}", mut out)
+    }
+}
+
+/// `pdb variables GHIDRA EXE FILE.pdb`: for each function its frame and every variable with its places, in the order of the records.
+fn variables(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, pdb.Bad, types.Bad, symbols.Bad, ir.BadEnv, pe.Bad } {
+    let shelf = langs.Shelf.open("${a[1]}/Ghidra/Processors")
+    let i = shelf.fetch("x86:LE:64:default:windows")?
+    let exe = std.sys.Fs.read(a[2])?
+    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[3]))?
+    defer { let _ = try std.ReadMap.close(move f); () }
+    let d = std.ReadMap.view_of(f)
+    let p = pdb.Pdb.open(d)?
+    p.index(d)?
+    p.index_places(d)?
+    let code = pdb.Code.new(p, shelf.envs[i], image.base)
+    let q = pdb.Reader.new()
+    let out = std.bytes.Bytes.new()
+    for rva in p.addresses(d)? {
+        let x = q.about(p, d, rva, [])?
+        if !x.is_function || x.symbol.module == 0 { continue }
+        let b = p.body(d, x.symbol)?
+        let depth = code.stack_after(p, shelf.envs[i], b)
+        out.push_str("F ${x.symbol.module}:${x.symbol.at} frame=${b.frame} saved=${b.saved} flags=${b.flags} depth=${if depth is .Some(n) { "$n" } else { "?" }} at=${hex_address(image.base + rva.to_u64())}\n")
+        for v in b.variables {
+            out.push_str("V ${v.inlined} ${if v.parameter { "p" } else { "-" }}${if v.hidden { "h" } else { "-" }} ${v.ty} ${v.name}")
+            for h in v.homes { out.push_str(" | ${pdb.register_name(h.register)} ${h.offset.to_i64()} ${if h.is_part { "${h.part}" } else { "-" }} ${h.range.section}:${h.range.offset}+${h.range.size}") }
+            out.push_str("\n")
+        }
+        for c in b.constants { out.push_str("C ${c.ty} ${c.name}\n") }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+/// `pdb prototypes GHIDRA EXE FILE.pdb ghidra|better` and `pdb c GHIDRA EXE FILE.pdb ghidra|better|names|eager|ghidra-eager [ADDR...|every N]`.
+fn feed(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, pdb.Bad, types.Bad, symbols.Bad, proto.Bad, ir.BadEnv, pe.Bad } {
+    let a = args.clone()
+    let shelf = langs.Shelf.open("${a[1]}/Ghidra/Processors")
+    let i = shelf.fetch("x86:LE:64:default:windows")?
+    let exe = std.sys.Fs.read(a[2])?
+    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[3]))?
+    defer { let _ = try std.ReadMap.close(move f); () }
+    let d = std.ReadMap.view_of(f)
+    let p = pdb.Pdb.open(d)?
+    if !p.fits(exe)? { return pdb.bad("the PDB is not for this executable")? }
+    p.index(d)?
+    p.index_places(d)?
+    let better = !a[4].starts_with("ghidra")
+    if better { p.read_tables(d, exe)? }
+    shelf.envs[i].stock()?
+    let options = pdb.LayerOptions { better, variables: better, eager: a[4].ends_with("eager") }
+    if a[4] == "names" { options.variables = false }
+    let functions: Vec<u64> = []
+    let chosen: Vec<u64> = []
+    if a.len() > 5 && a[5] != "every" { for k in 5..a.len() { chosen.push(parse_hex(a[k])) } } else {
+        let every: u32 = if a.len() > 6 { parse(a[6]) } else { 1 }
+        let q = pdb.Reader.new()
+        for rva in p.addresses(d)? { let x = q.about(p, d, rva, [])?; if x.is_function { functions.push(image.base + rva.to_u64()) } }
+        for k in 0..functions.len() { if k.to_u32() % every == 0 { chosen.push(functions[k]) } }
+    }
+    some(p, d, mut shelf.envs[i], image.base, a, options, chosen)?
+    0
+}
+fn parse(s: str) -> u32 { let v: u32 = 0; let d: [u8] = s; for c in d { if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u32() } }; std.num.max(v, 1) }
+fn parse_hex(s: str) -> u64 { let v: u64 = 0; let d: [u8] = s; for c in d { let c = c | 32; v = v * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64() }; v }
+
+/// The text for each function.
+fn some(p: pdb.Pdb, d: [u8], mut env: ir.Env, base: u64, a: Vec<str>, options: pdb.LayerOptions, chosen: Vec<u64>) needs { std.sys.Host } fails { std.sys.IoError, types.Bad, symbols.Bad } {
+    let l = pdb.Layer.new(p, env, base, options)
+    let dc = decomp.Decompiler.new(env)
+    dc.note_questions(true)
+    let places: Vec<u32> = []
+    let out = std.bytes.Bytes.new()
+    for at in chosen {
+        let rva = (at - base).to_u32()
+        let c = a[0] == "c"
+        // On its way out before the work, so that the last one is known if it stops here.
+        if c { std.sys.Stdio.eprintln("at ${hex_address(at)}"); out.push_str("//// ${hex_address(at)}\n") }
+        try {
+            if c { l.read(p, d, env, rva, mut places)? }
+            for round in 0..200 {
+                l.prepare(p, d, env, mut dc.fd.now.types, rva, places)?
+                if !c {
+                    let text = ""
+                    if l.item(rva) is .Some(x) { if x.kind == pdb.FUNCTION { put_prototype(env, dc.fd.now.types, at, x, l.prototype(rva), mut text) } }
+                    out.push_str(text)
+                    break
+                }
+                dc.printer.out.out.clear()
+                dc.begin(env, at)?
+                l.lay(mut env, mut dc.fd.now)?
+                let why = try { dc.analyze(env)?; dc.printer.function(dc.fd.now, env)?; "" } catch { ir.Lowlevel { why } => why.clone() }
+                if l.learn(p, d, env, mut dc.fd.now)? && round < 199 { continue }
+                if why.len() > 0 { fail ir.Lowlevel { why } }
+                out.push_bytes(dc.text())
+                break
+            }
+        } catch {
+            pdb.Bad { why } => out.push_str("FAILED: $why\n")
+            types.Bad { why } => out.push_str("FAILED: $why\n")
+            symbols.Bad { why } => out.push_str("FAILED: $why\n")
+            proto.Bad { why } => out.push_str("FAILED: $why\n")
+            ir.Lowlevel { why } => out.push_str("FAILED: $why\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+    if a[0] == "c" { std.sys.Stdio.eprintln("decompiled again: ${l.again}, structures filled: ${l.filled}") }
+}

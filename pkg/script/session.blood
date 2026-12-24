@@ -1,0 +1,281 @@
+namespace script
+
+// A program and its functions, as the original's console keeps them. Everything the functions share is there once and lives as long
+// as the session: types, symbols, joined storage, strings. So all numbers are the original's, whatever was worked on before.
+// Ported from architecture.cc, loadimage_xml.cc and the class IfaceDecompData in ifacedecomp.cc.
+
+/// Ghidra's Funcdata of one function, made when it is first asked for.
+pub struct Function {
+    pub symbol: u32
+    pub at: ir.Addr
+    pub name: str
+    /// Its own scope.
+    scope: u32
+    /// Its Fd while it is not the current one.
+    fd: ir.Fd
+}
+
+/// Writes down the state of the current function when its passes are about to start, if asked to.
+@derive(Default)
+pub struct Keeper { wanted: bool = false, text: str = "" }
+impl ir.Watch for Keeper {
+    fn each_rule(w: Self) -> bool { let _ = w; false }
+    fn step(mut k: Self, fd: ir.Fd, env: ir.Env, name: str, rule: u32, op: u32, n: i32) {
+        let _ = (rule, op, n)
+        if !k.wanted || name != "begin" || fd.flags & ir.ff.JUMPTABLERECOVERY_ON != 0 { return }
+        k.wanted = false
+        k.text = std.text.from_utf8_lossy(fd.dump(env).view_of())
+    }
+}
+
+pub struct Session {
+    pub env: ir.Env
+    /// `d.fd.now` is the current function, or an empty one. It always holds what the functions share.
+    pub d: decomp.Decompiler<Keeper>
+    pub functions: Vec<Function> = []
+    /// Function symbols of the test.
+    named: Vec<u32> = []
+    /// Position in `functions`, or `NONE`.
+    pub current: u32 = ir.NONE
+    /// What the commands print, and what the console says about them.
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub log: Vec<str> = []
+    /// A command failed, which ends a script.
+    pub failed: bool = false
+    pub done: bool = false
+    /// Keep the function's state, `@arch` and `@fun` lines before each `decompile`, for comparing with the original.
+    pub keep: bool = false
+    pub kept: Vec<str> = []
+}
+
+/// The empty table below that of the program.
+fn nothing() -> symbols.Table { symbols.Table.new(false) }
+
+/// Load the program of a test into the Env of its language, which must be new.
+pub fn Session.open(move env: ir.Env, t: Test) -> Session fails { Bad } {
+    load_image(mut env, t)?
+    let named = load_symbols(mut env, t) catch { symbols.Bad { why } => fail Bad { why: why.clone() }, Bad { why } => fail Bad { why: why.clone() } }
+    let d = decomp.Decompiler.watched(env, .Decompile, Keeper {})
+    Session { env: move env, d: move d, named: move named }
+}
+priv fn space_of(env: ir.Env, name: str) -> u32 fails { Bad } {
+    let s = env.arch.machine.space_named(name)
+    if s == ir.NONE { fail Bad { why: "Unknown address space: $name" } }
+    s
+}
+/// How many zeros the original puts behind a chunk of bytes, if nothing else is there.
+priv const PAD: u64 = 512
+priv fn load_image(mut env: ir.Env, t: Test) fails { Bad } {
+    // In order of address. Of two chunks at one address the later counts.
+    let list: Vec<(u32, u64, u64)> = []
+    for i in 0..t.chunks.len() {
+        let space = space_of(env, t.chunks[i].space)?
+        let at = t.chunks[i].offset
+        let k: u64 = 0
+        while k < list.len() && (list[k].0 < space || (list[k].0 == space && list[k].1 < at)) { k += 1 }
+        if k < list.len() && list[k].0 == space && list[k].1 == at { list[k] = (space, at, i) } else { let _ = try list.insert(k, (space, at, i)) }
+    }
+    env.memory.clear()
+    for k in 0..list.len() {
+        let (space, at, i) = list[k]
+        let c = t.chunks[i]
+        if c.bytes.is_empty() { continue }
+        let room = env.arch.machine.spaces[space].highest - at
+        let n = env.memory.zones.len()
+        let joins = false
+        if n > 0 {
+            let z = env.memory.zones[n - 1]
+            if z.space == space && z.first + z.len > at { fail Bad { why: "chunks of bytes that overlap" } }
+            joins = z.space == space && z.first + z.len == at
+        }
+        if joins { env.memory.zones[n - 1].len += c.bytes.len() } else { env.memory.zones.push(ir.Zone { space, first: at, len: c.bytes.len(), at: env.memory.data.len() }) }
+        for b in c.bytes { env.memory.data.push(b) }
+        let left = if room < c.bytes.len() { 0 } else { room - c.bytes.len() + 1 }
+        if k + 1 < list.len() && list[k + 1].0 == space && list[k + 1].1 - at - c.bytes.len() < left { left = list[k + 1].1 - at - c.bytes.len() }
+        if left > PAD { left = PAD }
+        for j in 0..left { let _ = j; env.memory.data.push(0) }
+        let last = env.memory.zones.len() - 1
+        env.memory.zones[last].len += left
+    }
+}
+/// The global scope, the symbols of the processor, and the functions of the test.
+priv fn load_symbols(mut env: ir.Env, t: Test) -> Vec<u32> fails { symbols.Bad, Bad } {
+    let none = nothing()
+    let s = decomp.empty_program(env)?
+    let top = s.global_scope()
+    for i in 0..env.arch.symbols.len() {
+        let x = env.arch.symbols[i]
+        let ty = env.types.base(x.size, types.TYPE_UNKNOWN)
+        let _ = s.add_symbol(none, env.arch, env.arch.joins, env.types, top, x.name, ty, x.at, proto.Addr {})?
+    }
+    for c in t.chunks {
+        if !c.readonly || c.bytes.is_empty() { continue }
+        let space = space_of(env, c.space)?
+        s.set_property(none, env.arch.machine, ir.vf.READONLY, proto.Range { space, first: c.offset, last: c.offset + c.bytes.len() - 1 }, true)
+    }
+    let list: Vec<(u32, u64, u64)> = []
+    for i in 0..t.symbols.len() {
+        let space = space_of(env, t.symbols[i].space)?
+        let at = t.symbols[i].offset
+        let k: u64 = 0
+        while k < list.len() && (list[k].0 < space || (list[k].0 == space && list[k].1 < at)) { k += 1 }
+        if k < list.len() && list[k].0 == space && list[k].1 == at { list[k] = (space, at, i) } else { let _ = try list.insert(k, (space, at, i)) }
+    }
+    let made: Vec<u32> = []
+    for x in list {
+        let name = t.symbols[x.2].name
+        let (scope, from) = s.scope_for_name(none, name, ir.NONE, "::")?
+        made.push(s.add_function(none, env.arch, env.arch.joins, mut env.types, scope, proto.Addr { space: x.0, offset: x.1 }, name[from..])?)
+    }
+    s.seal()
+    env.symbols = move s
+    move made
+}
+
+// ---- Functions
+
+/// Give `to` what the functions share. Comments belong to each function.
+priv fn hand_over(mut from: ir.Fd, mut to: ir.Fd) {
+    from.lend_program(mut to)
+    std.mem.swap(mut from.comments, mut to.comments)
+}
+/// Make a function the current one, or none.
+pub fn Session.focus(mut s: Session, to: u32) {
+    if to == s.current { return }
+    s.d.fd.now.syms.set_aside()
+    let next = std.mem.replace(mut s.functions[if to == ir.NONE { s.current } else { to }].fd, ir.Fd.new())
+    if to == ir.NONE { next = ir.Fd.over(s.env) }
+    hand_over(mut s.d.fd.now, mut next)
+    let old = std.mem.replace(mut s.d.fd.now, move next)
+    if s.current != ir.NONE { s.functions[s.current].fd = move old }
+    s.current = to
+    if to != ir.NONE { s.d.fd.now.syms.work_on(s.functions[to].scope) }
+}
+/// The function of a symbol: `FunctionSymbol::getFunction`. The current one stays.
+pub fn Session.function_of(mut s: Session, y: u32) -> u32 fails { Bad } {
+    for i in 0..s.functions.len() { if s.functions[i].symbol == y { return i.to_u32() } }
+    let back = s.current
+    let name = s.d.fd.now.syms.name(s.d.fd.now.base, y).to_owned()
+    let e = s.d.fd.now.syms.symbol(s.d.fd.now.base, y).first
+    let at = ir.addr_of(s.d.fd.now.syms.entry(s.d.fd.now.base, e).addr())
+    let i = s.functions.len().to_u32()
+    s.functions.push(Function { symbol: y, at, name: name.clone(), scope: ir.NONE, fd: ir.Fd.over(s.env) })
+    // The constructor of Funcdata.
+    s.d.fd.now.syms.set_aside()
+    let new = std.mem.replace(mut s.functions[i].fd, ir.Fd.new())
+    hand_over(mut s.d.fd.now, mut new)
+    let r = try begin(mut new, s.env, y, name, at)
+    if r is .Ok(scope) { s.functions[i].scope = scope; new.syms.set_aside() }
+    hand_over(mut s.d.fd.now, mut new)
+    s.functions[i].fd = move new
+    if back != ir.NONE { s.d.fd.now.syms.work_on(s.functions[back].scope) }
+    match r { .Ok(_) => i, .Err(x) => fail Bad { why: x.why.clone() } }
+}
+priv fn begin(mut fd: ir.Fd, env: ir.Env, y: u32, name: str, at: ir.Addr) -> u32 fails { symbols.Bad } {
+    let (id, parent) = { let x = fd.syms.symbol(fd.base, y); (x.id, x.scope) }
+    fd.name = name.clone()
+    fd.addr = at
+    fd.unique_next = FIRST_TEMPORARY
+    fd.store.kind = .Symbols
+    fd.store.scope = id
+    fd.proto.reset(env.arch, mut fd.types, env.arch.default_model)
+    let scope = fd.syms.add_local_scope(fd.base, id, name, parent, env.arch.machine.stack)?
+    fd.reset_local_window(env)
+    fd.set_effects(env)
+    scope
+}
+/// `Translate::ANALYSIS`
+priv const FIRST_TEMPORARY: u32 = 0x1000_0000
+
+/// Tell the Env what the current function can learn about the others.
+fn Session.publish(mut s: Session) {
+    s.env.functions.clear()
+    for i in 0..s.functions.len() {
+        if i == s.current.to_u64() { continue }
+        let f = s.functions[i].fd
+        s.env.add_function(ir.KnownFunction { entry: s.functions[i].at, name: s.functions[i].name.clone(), proto: f.proto.clone(), store: f.store.clone() })
+    }
+    // Those that nobody has asked for yet are as their constructor would make them.
+    for y in s.named {
+        let made = false
+        for f in s.functions { if f.symbol == y { made = true } }
+        if made { continue }
+        let x = s.d.fd.now.syms.symbol(s.d.fd.now.base, y)
+        let entry = ir.addr_of(s.d.fd.now.syms.entry(s.d.fd.now.base, x.first).addr())
+        let store = ir.Store { kind: .Symbols, scope: x.id }
+        let p = proto.Func.new(s.env.arch, mut s.d.fd.now.types, s.env.arch.default_model)
+        s.env.add_function(ir.KnownFunction { entry, name: s.d.fd.now.syms.name(s.d.fd.now.base, y).to_owned(), proto: move p, store: move store })
+    }
+}
+/// The original makes a Funcdata for each function that is called, while it follows the flow.
+fn Session.meet_callees(mut s: Session) fails { Bad } {
+    let list: Vec<u32> = []
+    let top = s.d.fd.now.syms.local_scope()
+    for q in s.d.fd.now.calls { if q.known && !q.entry.is_invalid() { let y = s.d.fd.now.syms.query_function(s.d.fd.now.base, top, q.entry.to_proto()); if y != ir.NONE { list.push(y) } } }
+    for y in list { let _ = s.function_of(y)? }
+}
+/// Context that `globalset` has changed holds for all functions that come later. The pipeline forgets it, so that no function depends on
+/// others; the original does not, and scripts are there to do what it does.
+fn Session.keep_context(mut s: Session) {
+    let w = s.d.passes.flow.tools
+    if w.zones.len() == 1 && w.language == s.env.arch.id { s.env.arch.context = w.zones[0].clone() }
+}
+/// The current function.
+fn Session.here(s: Session) -> u32 fails { Bad } { if s.current == ir.NONE { fail Bad { why: "No function selected" } }; s.current }
+
+/// `Architecture::clearAnalysis`, then no function is current: what a LowlevelError does.
+fn Session.abort(mut s: Session) {
+    if s.current == ir.NONE { return }
+    s.log.push("Unable to proceed with function: ${s.d.fd.now.name}")
+    let _ = try s.d.fd.now.clear_analysis(s.env)
+    s.focus(ir.NONE)
+}
+
+/// All passes on the current function.
+pub fn Session.decompile(mut s: Session) fails { Bad, ir.Lowlevel } {
+    let _ = s.here()?
+    if s.d.fd.now.flags & ir.ff.NO_CODE != 0 { s.log.push("No code for ${s.d.fd.now.name}"); return }
+    if s.d.fd.now.flags & ir.ff.PROCESSING_STARTED != 0 { s.d.fd.now.clear_analysis(s.env)? }
+    s.publish()
+    if s.keep { let text = s.others(); text.push(s.settings()); s.kept.push(move text); s.d.stage.watch.wanted = true }
+    let r = try s.d.analyze(s.env)
+    s.keep_context()
+    if s.keep { let k = s.kept.len() - 1; let text = std.mem.take(mut s.d.stage.watch.text); s.kept[k].push(text) }
+    s.meet_callees()?
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+}
+/// Follow the flow of the current function, if it has no code yet: `IfaceDecompData::followFlow`.
+fn Session.load_code(mut s: Session) fails { Bad, ir.Lowlevel } {
+    if s.d.fd.now.flags & ir.ff.NO_CODE != 0 || s.d.fd.now.num_ops() != 0 { return }
+    s.publish()
+    let r = try flow.follow_flow(mut s.d.fd.now, s.env, mut s.d.passes.flow, mut s.d.stage)
+    s.keep_context()
+    s.meet_callees()?
+    if r is .Err(e) { let why = e.why.clone(); fail ir.Lowlevel { why } }
+}
+
+/// `@fun` lines of the functions in the global scope that the original has made, but the current one.
+fn Session.others(mut s: Session) -> str {
+    let out = ""
+    let back = s.current
+    for i in 0..s.functions.len() {
+        if i == back.to_u64() || s.d.fd.now.syms.symbol(s.d.fd.now.base, s.functions[i].symbol).scope != s.d.fd.now.syms.global_scope() { continue }
+        s.focus(i.to_u32())
+        let text = std.text.from_utf8_lossy(s.d.fd.now.dump(s.env).view_of())
+        for l in text.split("\n") { if l.starts_with("X - ") { out.push("@fun ${s.functions[i].at.space} ${ir.hex_of(s.functions[i].at.offset)} ${s.functions[i].name} ${l[4..]}\n") } }
+    }
+    s.focus(back)
+    move out
+}
+
+/// The options that passes read and commands can change.
+fn Session.settings(s: Session) -> str {
+    let o = s.env.options
+    let readonly = if o.readonlypropagate { "1" } else { "0" }
+    "@arch id=${s.env.arch.id} readonlypropagate=$readonly min_funcsymbol_size=${o.min_funcsymbol_size} funcptr_align=${o.funcptr_align}\n"
+}
+
+/// Run commands until one ends the script or fails.
+pub fn Session.run(mut s: Session, commands: Vec<str>) {
+    for c in commands { if s.done || s.failed { return }; s.command(c) }
+}

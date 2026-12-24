@@ -1,0 +1,285 @@
+namespace infer
+
+// Type inference exactly as the original does it, step by step. `infer_types` finds the same result in less time; this is
+// what its checking mode compares it with. The parts that both share are here too. Ported from ActionInferTypes in
+// coreaction.cc.
+
+/// Ghidra's PropagationState: a varnode, and the next of the pairs of an op around it and a slot of that op to try.
+@derive(Copy)
+struct Step { vn: u32, it: u32 = ir.NONE, op: u32 = ir.NONE, inslot: i32 = -1, slot: i32 = 0 }
+
+priv fn Step.of(fd: ir.Fd, vn: u32) -> Step {
+    let s = Step { vn, it: fd.begin_descend(vn), op: fd.vars[vn].def }
+    if s.it != ir.NONE { s.read(fd) }
+    s
+}
+priv fn Step.read(mut s: Step, fd: ir.Fd) {
+    s.op = fd.reader(s.it)
+    s.it = fd.next_descend(s.it)
+    s.slot = if fd.ops[s.op].out != ir.NONE { -1 } else { 0 }
+    s.inslot = fd.get_slot(s.op, s.vn).to_i32()
+}
+priv fn Step.next(mut s: Step, fd: ir.Fd) {
+    s.slot += 1
+    if s.slot < fd.num_input(s.op).to_i32() { return }
+    if s.it != ir.NONE { s.read(fd); return }
+    s.op = if s.inslot == -1 { ir.NONE } else { fd.vars[s.vn].def }
+    s.inslot = -1
+    s.slot = 0
+}
+
+/// Whether the pass looks at a varnode at all.
+@inline
+fn counts(fd: ir.Fd, vn: u32) -> bool { let v = fd.vars[vn]; !v.is_annotation() && (v.is_written() || !v.has_no_descend()) }
+
+/// `buildLocaltypes`: the type of `vn` as the ops around it have it, or the piece of the symbol it is.
+fn start_type(mut fd: ir.Fd, env: ir.Env, vn: u32) -> u32 fails { ir.Lowlevel } {
+    let e = fd.symbol(vn)
+    if e != ir.NONE && !fd.vars[vn].is_type_lock() && fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol).is_type_locked() {
+        let t = fd.syms.sized_type(fd.base, mut fd.types, e, fd.vars[vn].at(fd).to_proto(), fd.vars[vn].size.to_i32())
+        // With a hole there, or unknown bytes, the type is open although the symbol's is not.
+        if t != ir.NONE && fd.types.at(t).meta != types.TYPE_UNKNOWN { return t }
+    }
+    // Not in the original: what a global holds, if somebody suggests it.
+    let h = global_hint(fd, vn)
+    if h != ir.NONE && !fd.vars[vn].is_type_lock() { return h }
+    let r = expr.local_type(mut fd, env, vn)?
+    if r.1 { fd.set_stop_up_propagation(vn) }
+    r.0
+}
+
+/// The type suggested for a global that is read whole, or `NONE`.
+@inline
+fn global_hint(fd: ir.Fd, vn: u32) -> u32 { let v = fd.vars[vn]; if fd.hints.is_empty() || !v.is_persist() { ir.NONE } else { fd.hint_at(v.off(fd), v.size) } }
+
+/// `propagateTypeEdge`: pass the type in slot `inslot` of an op on to slot `slot`. True if the varnode there has to pass it on.
+fn pass(mut fd: ir.Fd, env: ir.Env, mut w: Work, op: u32, inslot: i32, slot: i32) -> bool fails { ir.Lowlevel } {
+    if inslot == slot { return false }
+    let from = at_slot(fd, op, inslot)
+    let ty = w.hot[from].ty
+    if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) {
+        // Choose the field even if nothing passes this way.
+        let r = expr.resolve_in_flow(mut fd, env, mut w.unions, ty, op, inslot)?
+        if !fd.ops[op].is_marker() { ty = r }
+    }
+    let to = at_slot(fd, op, slot)
+    if to == ir.NONE { return false }
+    let g = w.hot[to].gate
+    if g & (NOTE | LOCKED) != 0 || (slot >= 0 && g & STOPS != 0) { return false }
+    // Only a value that is 0 or 1 can be a bool.
+    if fd.types.at(ty).meta == types.TYPE_BOOL && w.is_wide(fd, to) { return false }
+    // An ADD asks what type its other side has, if that is a constant.
+    if fd.ops[op].code == ir.opc.INT_ADD { let other = at_slot(fd, op, if inslot == 0 { 1 } else { 0 }); fd.set_temp(other, w.hot[other].ty) }
+    let now = expr.pass_type(mut fd, env, mut w.unions, ty, op, from, to, inslot, slot)?
+    if now == ir.NONE || fd.types.prefer(now, w.hot[to].ty) >= 0 { return false }
+    w.put(to, now)
+    w.meet(fd, now)
+    if g & BUSY == 0 { return true }
+    // It is being worked on. What it has passed on already is not passed on again, unless its own turn is still to come.
+    w.hot[to].gate = g | DUE
+    w.set_late(to)
+    false
+}
+@inline
+fn at_slot(fd: ir.Fd, op: u32, slot: i32) -> u32 { if slot < 0 { fd.ops[op].out } else { fd.input(op, slot.to_u64()) } }
+
+/// `propagateOneType`: pass the type of `vn` on as far as it goes.
+fn spread_plain(mut fd: ir.Fd, env: ir.Env, mut w: Work, vn: u32) fails { ir.Lowlevel } {
+    let base = w.steps.len()
+    w.steps.push(Step.of(fd, vn))
+    w.hot[vn].gate |= BUSY
+    while w.steps.len() > base {
+        let top = w.steps.len() - 1
+        let s = w.steps[top]
+        if s.op == ir.NONE {
+            w.hot[s.vn].gate &= ~BUSY
+            w.steps.truncate(top)
+            continue
+        }
+        w.steps[top].next(fd)
+        if pass(mut fd, env, mut w, s.op, s.inslot, s.slot)? {
+            let to = at_slot(fd, s.op, s.slot)
+            w.steps.push(Step.of(fd, to))
+            w.hot[to].gate |= BUSY
+        }
+    }
+}
+
+/// ActionInferTypes without any shortcut. `rounds` is its `localcount`.
+pub fn infer_types_plain(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32) -> i32 fails { ir.Lowlevel } {
+    if begin(mut fd, mut w, mut rounds) { round_plain(mut fd, env, mut w, mut rounds)? }
+    0
+}
+fn round_plain(mut fd: ir.Fd, env: ir.Env, mut w: Work, mut rounds: i32) fails { ir.Lowlevel } {
+    w.settle_plain(mut fd, env)?
+    let changed = false
+    for vn in w.order { if fd.update_type(vn, w.hot[vn].ty) { changed = true } }
+    if changed { rounds += 1 }
+}
+/// All of that but writing the types back.
+fn Work.settle_plain(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    w.mode = .Plain
+    w.make_room(fd.num_vars())
+    for vn in 0..fd.num_vars() { w.clear_cell(vn) }
+    w.past.ready = false
+    fd.loc_order(mut w.order)
+    w.order.retain { vn => counts(fd, vn) }
+    for i in 0..w.order.len() { let vn = w.order[i]; w.hot[vn].ty = start_type(mut fd, env, vn)?; w.hot[vn].gate = gate_of(fd, vn) }
+    for i in 0..w.order.len() { spread_plain(mut fd, env, mut w, w.order[i])? }
+    w.past.list_ends(fd)
+    w.been.clear()
+    for i in 0..w.past.ends.len() { do_end(mut fd, env, mut w, i)? }
+}
+/// What comes first in either version. False if there is nothing to do.
+fn begin(mut fd: ir.Fd, mut w: Work, mut rounds: i32) -> bool {
+    if fd.flags & ir.ff.TYPERECOVERY_START == 0 { return false }
+    // The number of rounds is a guess that works.
+    if rounds >= 7 {
+        if rounds == 7 {
+            fd.warning_header("Type propagation algorithm not settling")
+            fd.flags |= ir.ff.TYPERECOVERY_EXCEEDED
+            rounds += 1
+        }
+        return false
+    }
+    apply_hints(mut fd, mut w)
+    true
+}
+/// `ScopeLocal::applyTypeRecommendations`: types suggested for inputs.
+priv fn apply_hints(mut fd: ir.Fd, mut w: Work) {
+    w.hinted.clear()
+    for i in 0..fd.syms.local.types.len() {
+        let at = ir.addr_of(fd.syms.local.types[i].at)
+        let ty = fd.syms.local.types[i].ty
+        let known = fd.types.at(ty).meta != types.TYPE_UNKNOWN
+        let vn = fd.find_input(fd.types.at(ty).size.to_u32(), at)
+        if vn != ir.NONE && fd.update_type_lock(vn, ty, known, false) { w.hinted.push(vn) }
+    }
+}
+
+/// `propagateAcrossReturns`: every RETURN gives the same type, the most specific one.
+fn across_returns(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    if fd.proto.output_locked() { return }
+    // `canonicalReturnOp`
+    let best = ir.NONE
+    let op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if returns_value(fd, op) {
+            let vn = fd.input(op, 1)
+            w.look(vn, RETURNED)
+            let ty = w.hot[vn].ty
+            if best == ir.NONE || fd.types.rank(ty, w.hot[fd.input(best, 1)].ty) < 0 { best = op }
+        }
+        op = fd.next_op_code(op)
+    }
+    if best == ir.NONE { return }
+    let base = fd.input(best, 1)
+    let ty = w.hot[base].ty
+    let size = fd.vars[base].size
+    let bool = fd.types.at(ty).meta == types.TYPE_BOOL
+    op = fd.begin_op_code(ir.opc.RETURN)
+    while op != ir.NONE {
+        if op != best && returns_value(fd, op) {
+            let vn = fd.input(op, 1)
+            if fd.vars[vn].size == size && !(bool && w.is_wide(fd, vn)) && w.hot[vn].ty != ty {
+                w.put(vn, ty)
+                spread(mut fd, env, mut w, vn)?
+            }
+        }
+        op = fd.next_op_code(op)
+    }
+}
+@inline
+fn returns_value(fd: ir.Fd, op: u32) -> bool { let o = fd.ops[op]; !o.is_dead() && o.get_halt_type() == 0 && o.num_input() > 1 }
+
+/// What `propagateSpacebaseRef` does for each op that adds to the stack pointer, and before that `propagateAcrossReturns`.
+fn do_end(mut fd: ir.Fd, env: ir.Env, mut w: Work, i: u64) fails { ir.Lowlevel } {
+    let e = w.past.ends[i]
+    if e.vn == ir.NONE { return across_returns(mut fd, env, mut w)? }
+    w.look(e.vn, POINTED)
+    let n = through_pointer(mut fd, env, mut w, e.vn, e.at)?
+    w.past.ends[i].size = n
+    if n > w.past.reach { w.past.reach = n }
+}
+/// Find them. A pointer to a place on the stack says what is there.
+fn Past.list_ends(mut p: Past, fd: ir.Fd) {
+    p.ends.clear()
+    p.ends.push(End {})
+    let vn = stack_pointer(fd)
+    if vn == ir.NONE { return }
+    let space = fd.types.at(fd.types.at(fd.ty(vn)).elem).space
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.code == ir.opc.COPY { p.ends.push(End { vn: o.out, at: expr.spacebase_addr(fd, space, 0) }) }
+        if o.code == ir.opc.INT_ADD || o.code == ir.opc.PTRSUB || o.code == ir.opc.PTRADD {
+            let c = fd.vars[fd.input(op, 1)]
+            if !c.is_constant() { continue }
+            let times = if o.code == ir.opc.PTRADD { fd.vars[fd.input(op, 2)].off(fd) } else { 1 }
+            p.ends.push(End { vn: o.out, at: expr.spacebase_addr(fd, space, c.off(fd).wrapping_mul(times)) })
+        }
+    }
+    p.index_ends()
+}
+/// The type that a pointer says something about, or `NONE`.
+fn pointed_at(fd: ir.Fd, ty: u32) -> u32 {
+    let p = fd.types.at(ty)
+    if p.meta != types.TYPE_PTR { return ir.NONE }
+    let m = fd.types.at(p.elem).meta
+    if m == types.TYPE_SPACEBASE || m == types.TYPE_UNKNOWN { ir.NONE } else { p.elem }
+}
+/// How many bytes of the place that a pointer leads to are of its type. A structure that `pkg/typing` made and whose size nobody knows has `ir.OPEN_SIZE`: it goes
+/// as far as its last member. With all of that every variable that lies further up on the stack would be a piece of it.
+fn extent_of(fd: ir.Fd, ty: u32) -> i32 {
+    let t = fd.types.at(ty)
+    if t.size != ir.OPEN_SIZE { return t.size }
+    let end: i32 = 0
+    for f in t.fields { end = std.num.max(end, f.offset + fd.types.at(f.ty).size) }
+    end
+}
+/// `propagateRef`: `vn` points to `addr`, so give what lies there the type it points to, or the piece of it. How many bytes from
+/// there matter; all to the end of the space if it runs past that.
+@overflow(wrap)
+priv fn through_pointer(mut fd: ir.Fd, env: ir.Env, mut w: Work, vn: u32, addr: ir.Addr) -> u64 fails { ir.Lowlevel } {
+    let whole = pointed_at(fd, w.hot[vn].ty)
+    if whole == ir.NONE { return 0 }
+    let size = extent_of(fd, whole)
+    let last = fd.addr_add(addr, size.to_i64())
+    let reach = if last.offset < addr.offset { std.u64.MAX } else { size.to_i64().to_u64() }
+    // A second time the same type finds nothing to do: types only get better.
+    if !(w.mode is .Redo) {
+        for x in w.been { if x.0 == addr.offset && x.1 == whole { return reach } }
+        w.been.push((addr.offset, whole))
+    }
+    w.there.clear()
+    // To the end of the space if that is past it.
+    fd.loc_between(addr, if last.offset < addr.offset { .None } else { .Some(last.offset) }, mut w.there)
+    let part = whole
+    let part_off: u64 = 0
+    // What is as large as the type itself is all of it. That is not what `extent_of` says.
+    let part_size = fd.types.at(whole).size
+    for i in 0..w.there.len() {
+        let to = w.there[i]
+        // `NOTE` is also for those that do not count.
+        if w.hot[to].gate & (NOTE | LOCKED) != 0 || fd.symbol(to) != ir.NONE { continue }
+        let v = fd.vars[to]
+        let off = v.off(fd) - addr.offset
+        if off + v.size.to_u64() > size.to_i64().to_u64() { continue }
+        if v.size.to_i32() != part_size || off != part_off {
+            part_off = off
+            part_size = v.size.to_i32()
+            part = fd.types.exact_piece(whole, off.to_i32(), part_size)
+        }
+        if part == ir.NONE { continue }
+        w.look(to, ABOVE)
+        let old = w.hot[to].ty
+        if part != old && w.is_better(mut fd, part, old) {
+            w.meet(fd, part)
+            w.put(to, part)
+            spread(mut fd, env, mut w, to)?
+        }
+    }
+    reach
+}

@@ -1,0 +1,299 @@
+namespace locals
+
+// Every variable gets a symbol and a name. Ported from ActionNameVars in coreaction.cc, and from
+// recoverNameRecommendationsForSymbols in varmap.cc.
+
+/// What a called function's parameter suggests for a variable: `OpRecommend`. The name is that of parameter `param` of call
+/// `call`, and `ty` its type, or `NONE` if the value goes there through a cast.
+@derive(Copy)
+struct Suggestion { high: u32 = ir.NONE, ty: u32 = ir.NONE, call: u32 = 0, param: u32 = 0 }
+
+/// `linkSpacebaseSymbol`: symbols that are only pointed to. `vn` is a pointer to the stack or to all of memory.
+priv fn link_references(mut fd: ir.Fd, env: ir.Env, vn: u32, mut unnamed: Vec<u32>) fails { ir.Lowlevel } {
+    if !fd.vars[vn].is_constant() && !fd.vars[vn].is_input() { return }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.ops[op].code != ir.opc.PTRSUB { continue }
+        let off = fd.input(op, 1)
+        let y = link_reference(mut fd, env, off)?
+        if y != ir.NONE && fd.syms.is_unnamed(fd.base, y) { unnamed.push(off) }
+    }
+}
+
+/// What orders varnodes by location: constants first, then space, offset, size and kind, and for written ones the address and number of the op.
+@derive(Copy)
+struct Turn { space: u32, offset: u64, kind: u64, pc: u64 = 0, last: u32 = 0, vn: u32 }
+priv fn Turn.is_before(a: Turn, b: Turn) -> bool {
+    if a.space != b.space { return a.space < b.space }
+    if a.offset != b.offset { return a.offset < b.offset }
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.pc != b.pc { a.pc < b.pc } else { a.last < b.last }
+}
+priv fn turn_of(fd: ir.Fd, vn: u32, constants: u32) -> Turn {
+    let v = fd.vars[vn]
+    let space = if v.space == constants { 0 } else { v.space + 1 }
+    let kind = v.size.to_u64() << 34
+    if v.is_input() { return Turn { space, offset: v.off(fd), kind, vn } }
+    if v.def == ir.NONE { return Turn { space, offset: v.off(fd), kind: kind | (2u64 << 32), last: vn, vn } }
+    let at = fd.op_addr(v.def)
+    Turn { space, offset: v.off(fd), kind: kind | (1u64 << 32) | at.space.to_u64(), pc: at.offset, last: v.def, vn }
+}
+
+/// `linkSymbols`: find or make a symbol for every variable. Those without a name go to `unnamed`.
+///
+/// The original goes through every varnode in order of location, and looks at each variable when it meets the varnode that stands for it. Most
+/// have no name, so here only those that do are put in that order.
+priv fn link_all(mut fd: ir.Fd, env: ir.Env, mut turns: Vec<Turn>, mut unnamed: Vec<u32>) fails { ir.Lowlevel } {
+    let constants = ir.NONE
+    for space in 0..fd.spaces.len().to_u32() { if fd.spaces[space].name.len() > 0 && fd.space_kind(space) == ir.sk.CONSTANT { constants = space; break } }
+    turns.clear()
+    // Every varnode belongs to a variable by now, but annotations, which are free.
+    for h in 0..fd.high_count {
+        if !fd.highs[h].live { continue }
+        let n = fd.highs[h].vars.len()
+        let vn = fd.highs[h].vars[0]
+        let v = fd.vars[vn]
+        if v.is_free() {
+            if v.space == constants && (v.is_spacebase() || fd.symbol(vn) != ir.NONE) { turns.push(turn_of(fd, vn, constants)) }
+            continue
+        }
+        let rep = fd.name_representative(h)
+        // Most are parts of expressions.
+        if n == 1 && v.is_implied() && !v.is_spacebase() { continue }
+        let named = fd.high_has_name(h)?
+        for k in 0..n { let x = fd.highs[h].vars[k]; if (x == rep && named) || fd.vars[x].is_spacebase() { turns.push(turn_of(fd, x, constants)) } }
+    }
+    if turns.len() > 1 { turns.sort_unstable_by { a, b => if a.is_before(b) { .Less } else { .Greater } } }
+    let i: u64 = 0
+    while i < turns.len() {
+        let vn = turns[i].vn
+        i += 1
+        let v = fd.vars[vn]
+        if v.space == constants {
+            if fd.symbol(vn) != ir.NONE { let _ = link_symbol(mut fd, env, vn)? } else { link_references(mut fd, env, vn, mut unnamed)? }
+            continue
+        }
+        let h = fd.high(vn)
+        if v.is_spacebase() { link_references(mut fd, env, vn, mut unnamed)? }
+        if fd.name_representative(h) != vn || !fd.high_has_name(h)? { continue }
+        let y = link_symbol(mut fd, env, vn)?
+        if y == ir.NONE { meet_again(mut fd, h, vn, i, constants, mut turns); continue }
+        if fd.highs[h].symbol_offset < 0 && fd.syms.is_unnamed(fd.base, y) { unnamed.push(vn) }
+        let (size_locked, ty, s) = { let x = fd.syms.symbol(fd.base, y); (x.is_size_locked(), x.ty, x.scope) }
+        if size_locked && v.size.to_i32() == fd.types.at(ty).size {
+            let now = fd.high_type(vn)
+            fd.syms.override_type(fd.base, fd.types, y, now) catch { symbols.Bad { why } => fail bad(why) }
+        }
+        if fd.vars[vn].is_addr_tied() && !(fd.syms.scope(fd.base, s).owner is .Nobody) { fd.finalize_datatype(h) }
+        meet_again(mut fd, h, vn, i, constants, mut turns)
+    }
+}
+/// The walk of the original comes to other varnodes of a variable after the one that stood for it. A symbol may have changed which one does: that
+/// has its turn too, if it is still ahead. `next` is where in `turns` that begins.
+priv fn meet_again(mut fd: ir.Fd, h: u32, vn: u32, next: u64, constants: u32, mut turns: Vec<Turn>) {
+    if fd.highs[h].highflags & ir.hf.NAMEREPDIRTY == 0 || fd.highs[h].vars.len() < 2 { return }
+    let here = turn_of(fd, vn, constants)
+    let ahead = false
+    for k in 0..fd.highs[h].vars.len() { let x = fd.highs[h].vars[k]; if x != vn && here.is_before(turn_of(fd, x, constants)) { ahead = true; break } }
+    if !ahead { return }
+    let now = fd.name_representative(h)
+    if now == vn { return }
+    let t = turn_of(fd, now, constants)
+    if !here.is_before(t) || fd.vars[now].is_spacebase() { return }
+    let to = next
+    while to < turns.len() && turns[to].is_before(t) { to += 1 }
+    let _ = try turns.insert_copy(to, t)
+}
+
+/// Give a symbol the name it had, or one like it.
+priv fn restore_name(mut fd: ir.Fd, y: u32, name: str, id: u64) fails { ir.Lowlevel } {
+    let free = fd.syms.unique_name(fd.base, fd.syms.local_scope(), name) catch { symbols.Bad { why } => fail bad(why) }
+    fd.syms.rename(fd.base, y, free)
+    fd.syms.set_symbol_id(fd.base, y, id)
+    fd.syms.set_attribute(fd.base, fd.types, y, symbols.flag.NAMELOCK)
+}
+
+/// `recoverNameRecommendationsForSymbols`: names that a user gave without fixing the variable. Whatever came out at the same place
+/// gets them.
+fn recover_names(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel } {
+    let entry_point = fd.addr_add(fd.addr, -1)
+    let s = fd.syms.local_scope()
+    for i in 0..fd.syms.local.names.len() {
+        let (at, using, size, id) = { let r = fd.syms.local.names[i]; (r.at, r.using, r.size, r.id) }
+        let y = ir.NONE
+        let vn = ir.NONE
+        if using.space == ir.NONE {
+            let e = fd.syms.find_overlap(fd.base, s, at, size)
+            if e == ir.NONE || fd.syms.entry(fd.base, e).addr() != at { continue }
+            y = fd.syms.entry(fd.base, e).symbol
+            if !fd.syms.symbol(fd.base, y).has(symbols.flag.ADDRTIED) { continue }
+            vn = expr.linked_varnode(mut fd, mut w.hash, e)
+        } else {
+            let place = ir.addr_of(at)
+            vn = if ir.addr_of(using) == entry_point { fd.find_input(size.to_u32(), place) } else { fd.find_written(size.to_u32(), place, ir.addr_of(using), ir.NONE) }
+            if vn == ir.NONE { continue }
+            y = fd.high_symbol(fd.high(vn))?
+            if y == ir.NONE || fd.syms.symbol(fd.base, y).has(symbols.flag.ADDRTIED) { continue }
+            if fd.syms.entry(fd.base, first_entry(fd, y)?).size != size { continue }
+        }
+        if !fd.syms.is_unnamed(fd.base, y) { continue }
+        let name = fd.syms.local.names[i].name.clone()
+        restore_name(mut fd, y, name, id)?
+        if vn != ir.NONE { remap_varnode(mut fd, env, vn, y, using)? }
+    }
+    for i in 0..fd.syms.local.hashes.len() {
+        let (using, hash, id) = { let r = fd.syms.local.hashes[i]; (r.using, r.hash, r.id) }
+        let vn = w.hash.find_varnode(fd, ir.addr_of(using), hash)
+        if vn == ir.NONE || fd.vars[vn].is_annotation() { continue }
+        let y = fd.high_symbol(fd.high(vn))?
+        if y == ir.NONE || fd.syms.symbol(fd.base, y).scope != s || !fd.syms.is_unnamed(fd.base, y) { continue }
+        let name = fd.syms.local.hashes[i].name.clone()
+        restore_name(mut fd, y, name, id)?
+        remap_dynamic_varnode(mut fd, env, vn, y, using, hash)?
+    }
+}
+
+/// `lookForBadJumpTables`: the variable that a switch nobody could follow depends on gets a name that says so.
+priv fn name_bad_switches(mut fd: ir.Fd) fails { ir.Lowlevel } {
+    for i in 0..fd.calls.len() {
+        if !fd.calls[i].bad_jump_table { continue }
+        let vn = fd.input(fd.calls[i].op, 0)
+        let v = fd.vars[vn]
+        if v.is_implied() && v.is_written() && fd.ops[v.def].code == ir.opc.CAST { vn = fd.input(v.def, 0) }
+        if fd.vars[vn].is_free() { continue }
+        let y = fd.high_symbol(fd.high(vn))?
+        if y == ir.NONE || fd.syms.symbol(fd.base, y).is_name_locked() || fd.syms.symbol(fd.base, y).scope != fd.syms.local_scope() { continue }
+        rename_like(mut fd, y, "UNRECOVERED_JUMPTABLE")?
+    }
+}
+/// Name a symbol, with a number if the function's scope has the name already.
+priv fn rename_like(mut fd: ir.Fd, y: u32, name: str) fails { ir.Lowlevel } {
+    let free = fd.syms.unique_name(fd.base, fd.syms.local_scope(), name) catch { symbols.Bad { why } => fail bad(why) }
+    fd.syms.rename(fd.base, y, free)
+}
+
+/// `isNameUndefined` of a parameter: a symbol without a name has a made-up one.
+priv fn is_unnamed(name: str) -> bool { name.len() == 0 || (name.len() == 15 && name.starts_with("$$$$undef")) }
+/// `makeRec`: note the name of a parameter for the variable that goes there.
+priv fn suggest(mut fd: ir.Fd, mut list: Vec<Suggestion>, call: u32, param: u32, input: u32) {
+    let vn = input
+    let p = fd.calls[call].proto.ins[param]
+    let made_up = p.name.starts_with("param_")
+    if !p.has(types.P_NAME_LOCK) || is_unnamed(p.name) || fd.vars[vn].size.to_i32() != p.size { return }
+    let ty = p.ty
+    let v = fd.vars[vn]
+    if v.is_implied() && v.is_written() && fd.ops[v.def].code == ir.opc.CAST { vn = fd.input(v.def, 0); ty = ir.NONE }
+    let h = fd.high(vn)
+    // Not for a variable with a fixed address.
+    if fd.high_is(h, ir.vf.ADDRTIED) || made_up { return }
+    let i = place_of(list, h)
+    if i == list.len() || list[i].high != h { let _ = try list.insert_copy(i, Suggestion { high: h, ty, call, param }); return }
+    // The parameter with the best type names it. A cast is worst.
+    if ty == ir.NONE || (list[i].ty != ir.NONE && fd.types.rank(list[i].ty, ty) <= 0) { return }
+    list[i] = Suggestion { high: h, ty, call, param }
+}
+/// Where the variable is in the list, or belongs.
+priv fn place_of(list: Vec<Suggestion>, h: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi { let mid = (lo + hi) / 2; if list[mid].high < h { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// `lookForFuncParamNames`: name variables like the parameters they are passed to.
+priv fn name_after_params(mut fd: ir.Fd, mut list: Vec<Suggestion>, unnamed: Vec<u32>) fails { ir.Lowlevel } {
+    list.clear()
+    for i in 0..fd.calls.len().to_u32() {
+        if !fd.calls[i].proto.input_locked() { continue }
+        let op = fd.calls[i].op
+        let n = fd.calls[i].proto.ins.len()
+        if n >= fd.num_input(op) { n = fd.num_input(op) - 1 }
+        for j in 0..n { let vn = fd.input(op, j + 1); suggest(mut fd, mut list, i, j.to_u32(), vn) }
+    }
+    if list.len() == 0 { return }
+    for vn in unnamed {
+        if fd.vars[vn].is_free() || fd.vars[vn].is_input() { continue }
+        let h = fd.high(vn)
+        // One that was joined on a guess does not take over a name.
+        if fd.highs[h].merge_classes > 1 { continue }
+        let y = fd.high_symbol(h)?
+        if y == ir.NONE || !fd.syms.is_unnamed(fd.base, y) { continue }
+        let i = place_of(list, h)
+        if i == list.len() || list[i].high != h { continue }
+        let name = fd.calls[list[i].call].proto.ins[list[i].param].name.clone()
+        rename_like(mut fd, y, name)?
+    }
+}
+
+/// Whether a value only goes where ways meet.
+priv fn only_joins(fd: ir.Fd, vn: u32) -> bool {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE { let code = fd.ops[fd.reader(it)].code; it = fd.next_descend(it); if code != ir.opc.MULTIEQUAL && code != ir.opc.INDIRECT { return false } }
+    true
+}
+/// Whether a variable has values of its own, and what comes from nowhere, a register as it was before the function or as a call has left it, only
+/// reaches it where ways meet. No way on which that happens uses it: a compiler does not read a register that nobody has set. The original
+/// names the whole variable after it, `unaff_RBX` or `extraout_RAX`.
+priv fn is_set_elsewhere(fd: ir.Fd, h: u32) -> bool {
+    let nowhere = false
+    let own = false
+    for vn in fd.highs[h].vars {
+        let v = fd.vars[vn]
+        if v.is_addr_tied() || v.is_persist() { return false }
+        let made = v.def != ir.NONE && fd.ops[v.def].is_indirect_creation()
+        if !v.is_input() && !made {
+            if v.def != ir.NONE && fd.ops[v.def].code != ir.opc.MULTIEQUAL && fd.ops[v.def].code != ir.opc.INDIRECT { own = true }
+            continue
+        }
+        nowhere = true
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let code = fd.ops[op].code
+            if code == ir.opc.MULTIEQUAL || code == ir.opc.INDIRECT { continue }
+            // A copy into the variable itself, made when it was put together, or into another one where ways meet.
+            if code == ir.opc.COPY && (fd.high(fd.ops[op].out) == h || only_joins(fd, fd.ops[op].out)) { continue }
+            return false
+        }
+    }
+    nowhere && own
+}
+
+/// Ghidra's ActionNameVars.
+pub fn name_vars(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    let unnamed = std.mem.take(mut w.list)
+    defer w.list = move unnamed
+    unnamed.clear()
+    link_all(mut fd, env, mut w.turns, mut unnamed)?
+    recover_names(mut fd, env, mut w)?
+    name_bad_switches(mut fd)?
+    name_after_params(mut fd, mut w.suggestions, unnamed)?
+    let stack = env.arch.models[fd.proto.model].locals
+    let next: i32 = 1
+    for vn in unnamed {
+        let h = fd.high(vn)
+        let y = fd.high_symbol(h)?
+        if !fd.syms.is_unnamed(fd.base, y) { continue }
+        let v = fd.vars[vn]
+        let example: Option<symbols.Example> = .None
+        if !v.is_constant() {
+            // A parameter counts as an input anyway. Asking for the variable's flags would bring them up to date.
+            let input = fd.syms.symbol(fd.base, y).category == symbols.cat.PARAMETER || fd.high_is(h, ir.vf.INPUT)
+            example = .Some(symbols.Example { at: v.at(fd).to_proto(), flags: v.get_flags(), input })
+            // Not in the original.
+            if env.options.better.signatures && fd.syms.symbol(fd.base, y).category != symbols.cat.PARAMETER && is_set_elsewhere(fd, h) {
+                example = .Some(symbols.Example { at: v.at(fd).to_proto(), flags: v.get_flags() & ~(ir.vf.INPUT | ir.vf.UNAFFECTED | ir.vf.INDIRECT_CREATION), input: false })
+            }
+        }
+        let name = fd.syms.default_name(fd.base, env.arch, fd.types, stack, y, mut next, example) catch { symbols.Bad { why } => fail bad(why) }
+        fd.syms.rename(fd.base, y, name)
+    }
+    let s = fd.syms.local_scope()
+    fd.syms.assign_names(fd.base, env.arch, fd.types, s, stack, mut next) catch { symbols.Bad { why } => fail bad(why) }
+    fd.note_symbols()
+    fd.refresh_params()
+    0
+}

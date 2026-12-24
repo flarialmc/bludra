@@ -1,0 +1,1090 @@
+namespace ir
+
+// Creating, destroying and relinking varnodes, and questions about how they are used.
+// Ported from varnode.cc, funcdata_varnode.cc, funcdata.cc and the parts of variable.cc they reach.
+
+priv const ALL: u64 = 0xffff_ffff_ffff_ffff
+
+/// Ghidra's `calc_mask`: the low `size` bytes, at most eight.
+@inline
+fn mask_of(size: u32) -> u64 { if size >= 8 { ALL } else { (1u64 << (8 * size.to_u64())) - 1 } }
+
+// ---- Addresses
+
+/// Reduce an offset into the space, as `AddrSpace::wrapOffset` does.
+@overflow(wrap)
+pub fn Fd.wrap(fd: Fd, space: u32, off: u64) -> u64 {
+    let highest = fd.spaces[space].highest
+    if off <= highest { return off }
+    let m = (highest + 1).to_i64()
+    let r = off.to_i64() % m
+    if r < 0 { (r + m).to_u64() } else { r.to_u64() }
+}
+pub fn Fd.addr_add(fd: Fd, a: Addr, off: i64) -> Addr { Addr { space: a.space, offset: fd.wrap(a.space, a.offset.wrapping_add(off.to_u64())) } }
+@inline
+pub fn Fd.space_kind(fd: Fd, space: u32) -> u32 { fd.spaces[space].kind }
+@inline
+pub fn Fd.is_big_endian(fd: Fd, space: u32) -> bool { (fd.spaces[space].flags & sf.BIG_ENDIAN) != 0 }
+
+/// Offset within `b` of the byte `skip` past `a`, or -1. `Address::overlap`.
+pub fn Fd.addr_overlap(fd: Fd, a: Addr, skip: i32, b: Addr, size: u32) -> i32 {
+    if a.space != b.space || fd.space_kind(a.space) == sk.CONSTANT { return -1 }
+    let dist = fd.wrap(a.space, a.offset.wrapping_add(skip.to_i64().to_u64()).wrapping_sub(b.offset))
+    if dist >= size.to_u64() { -1 } else { dist.to_i32() }
+}
+/// `Address::justifiedContain`.
+pub fn Fd.addr_justified_contain(fd: Fd, a: Addr, size: u32, b: Addr, size2: u32, force_left: bool) -> i32 {
+    if a.space != b.space || b.offset < a.offset { return -1 }
+    let end = a.offset.wrapping_add((size - 1).to_u64())
+    let end2 = b.offset.wrapping_add((size2 - 1).to_u64())
+    if end2 > end { return -1 }
+    if fd.is_big_endian(a.space) && !force_left { (end - end2).to_i32() } else { (b.offset - a.offset).to_i32() }
+}
+
+// ---- Flags. Setting one through `Fd` tells the HighVariable, as `Varnode::setFlags` does.
+
+@inline(always)
+fn Fd.high_dirty(mut fd: Fd, vn: u32, fl: u32) { if fd.is_high_on() { fd.high_dirty_now(vn, fl) } }
+fn Fd.high_dirty_now(mut fd: Fd, vn: u32, fl: u32) {
+    let h = fd.high(vn)
+    if h == NONE { return }
+    fd.highs[h].highflags |= hf.FLAGSDIRTY | hf.NAMEREPDIRTY
+    if (fl & vf.COVERDIRTY) != 0 { fd.high_cover_dirty(h) }
+}
+/// `HighVariable::coverDirty`.
+pub fn Fd.high_cover_dirty(mut fd: Fd, high: u32) {
+    fd.highs[high].highflags |= hf.COVERDIRTY
+    if fd.highs[high].piece != NONE { fd.mark_extend_cover_dirty(high) }
+}
+/// The extended covers of a variable's piece and of those that overlap it are out of date. `VariablePiece::markExtendCoverDirty`.
+pub fn Fd.mark_extend_cover_dirty(mut fd: Fd, high: u32) {
+    // When the list of overlaps is out of date, the covers will be computed again anyway.
+    if (fd.highs[high].highflags & hf.INTERSECTDIRTY) != 0 { return }
+    let p = fd.highs[high].piece
+    for i in 0..fd.merge.pieces[p].intersect.len() { let other = fd.merge.pieces[fd.merge.pieces[p].intersect[i]].high; fd.highs[other].highflags |= hf.EXTENDCOVERDIRTY }
+    fd.highs[high].highflags |= hf.EXTENDCOVERDIRTY
+}
+
+@inline(always)
+pub fn Fd.set_flags(mut fd: Fd, vn: u32, fl: u32) {
+    fd.put_flags(vn, fd.vars[vn].flags | fl)
+    fd.high_dirty(vn, fl)
+}
+@inline(always)
+pub fn Fd.clear_flags(mut fd: Fd, vn: u32, fl: u32) {
+    fd.put_flags(vn, fd.vars[vn].flags & ~fl)
+    fd.high_dirty(vn, fl)
+}
+pub fn Fd.set_addr_force(mut fd: Fd, vn: u32) { fd.set_flags(vn, vf.ADDRFORCE) }
+pub fn Fd.clear_addr_force(mut fd: Fd, vn: u32) { fd.clear_flags(vn, vf.ADDRFORCE) }
+pub fn Fd.set_implied(mut fd: Fd, vn: u32) { fd.set_flags(vn, vf.IMPLIED) }
+pub fn Fd.clear_implied(mut fd: Fd, vn: u32) { fd.clear_flags(vn, vf.IMPLIED) }
+pub fn Fd.set_explicit(mut fd: Fd, vn: u32) { fd.set_flags(vn, vf.EXPLICT) }
+pub fn Fd.clear_explicit(mut fd: Fd, vn: u32) { fd.clear_flags(vn, vf.EXPLICT) }
+pub fn Fd.set_precis_lo(mut fd: Fd, vn: u32) { fd.halves = true; fd.set_flags(vn, vf.PRECISLO) }
+pub fn Fd.clear_precis_lo(mut fd: Fd, vn: u32) { fd.clear_flags(vn, vf.PRECISLO) }
+pub fn Fd.set_precis_hi(mut fd: Fd, vn: u32) { fd.halves = true; fd.set_flags(vn, vf.PRECISHI) }
+pub fn Fd.clear_precis_hi(mut fd: Fd, vn: u32) { fd.clear_flags(vn, vf.PRECISHI) }
+
+/// `Varnode::updateType(ct)`: true if the type changed.
+pub fn Fd.update_type(mut fd: Fd, vn: u32, ty: u32) -> bool {
+    if fd.ty(vn) == ty || fd.vars[vn].is_type_lock() { return false }
+    fd.put_type(vn, ty)
+    let h = fd.high(vn)
+    if h != NONE { fd.highs[h].highflags |= hf.TYPEDIRTY }
+    true
+}
+/// `Varnode::updateType(ct,lock,override)`. The caller must pass `lock` as false for a type whose metatype is unknown.
+pub fn Fd.update_type_lock(mut fd: Fd, vn: u32, ty: u32, lock: bool, over: bool) -> bool {
+    let locked = fd.vars[vn].is_type_lock()
+    if locked && !over { return false }
+    if fd.ty(vn) == ty && locked == lock { return false }
+    fd.put_flags(vn, (fd.vars[vn].flags & ~vf.TYPELOCK) | (if lock { vf.TYPELOCK } else { 0 }))
+    fd.put_type(vn, ty)
+    let h = fd.high(vn)
+    if h != NONE { fd.highs[h].highflags |= hf.TYPEDIRTY }
+    true
+}
+/// Copy type and symbol from `from`. `Varnode::copySymbol`.
+pub fn Fd.copy_symbol(mut fd: Fd, vn: u32, from: u32) {
+    let lock = vf.TYPELOCK | vf.NAMELOCK
+    fd.put_type(vn, fd.var_more[from].ty)
+    fd.set_symbol(vn, fd.var_more[from].symbol)
+    fd.put_flags(vn, (fd.vars[vn].flags & ~lock) | (fd.vars[from].flags & lock))
+    let h = fd.high(vn)
+    if h != NONE {
+        fd.highs[h].highflags |= hf.TYPEDIRTY
+        if fd.var_more[vn].symbol != NONE { fd.take_symbol(h, vn) }
+    }
+}
+
+// ---- Readers. Walk them the way Ghidra walks `beginDescend`, stepping before the body changes anything:
+//     let it = fd.begin_descend(vn)
+//     while it != ir.NONE { let op = fd.reader(it); it = fd.next_descend(it); ... }
+
+@inline
+pub fn Fd.next_descend(fd: Fd, it: u32) -> u32 { fd.reads[it].next }
+/// The op at a position in a list of readers.
+@inline
+pub fn Fd.reader(fd: Fd, it: u32) -> u32 { fd.reads[it].op }
+
+@inline(always)
+fn Fd.push_read(mut fd: Fd, vn: u32, op: u32) {
+    let last = fd.vars[vn].readers.last
+    let node = Read { op, prev: last }
+    let at = fd.free_read
+    if at == NONE { at = fd.reads.len().to_u32(); fd.reads.push(node) } else { fd.free_read = fd.reads[at].next; fd.reads[at] = node }
+    if last == NONE { fd.vars[vn].readers.first = at } else { fd.reads[last].next = at }
+    fd.vars[vn].readers.last = at
+    if last == NONE { fd.note_var(vn, ch.READERS | ch.UNREAD) } else { fd.note_var(vn, ch.READERS) }
+}
+@inline(always)
+fn Fd.drop_read(mut fd: Fd, vn: u32, at: u32) {
+    let r = fd.reads[at]
+    if r.prev == NONE { fd.vars[vn].readers.first = r.next } else { fd.reads[r.prev].next = r.next }
+    if r.next == NONE { fd.vars[vn].readers.last = r.prev } else { fd.reads[r.next].prev = r.prev }
+    fd.reads[at] = Read { next: fd.free_read }
+    fd.free_read = at
+    if fd.vars[vn].readers.first == NONE { fd.note_var(vn, ch.READERS | ch.LOST | ch.UNREAD) } else { fd.note_var(vn, ch.READERS | ch.LOST) }
+}
+@inline(always)
+fn Fd.add_descend(mut fd: Fd, vn: u32, op: u32) fails { Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_free() && !v.is_spacebase() && !v.has_no_descend() { fail Lowlevel { why: "Free varnode has multiple descendants" } }
+    fd.push_read(vn, op)
+    if v.is_free() { fd.note_var(vn, ch.WANTED) }
+    fd.set_flags(vn, vf.COVERDIRTY)
+}
+/// `op` reads `to` instead of `vn`: the first of its places among the readers of `vn` becomes the last one of `to`.
+fn Fd.swap_descend(mut fd: Fd, vn: u32, to: u32, op: u32) fails { Lowlevel } {
+    let v = fd.vars[to]
+    if v.is_free() && !v.is_spacebase() && !v.has_no_descend() { fail Lowlevel { why: "Free varnode has multiple descendants" } }
+    let it = fd.vars[vn].readers.first
+    while fd.reads[it].op != op { it = fd.reads[it].next }
+    let r = fd.reads[it]
+    if r.prev == NONE { fd.vars[vn].readers.first = r.next } else { fd.reads[r.prev].next = r.next }
+    if r.next == NONE { fd.vars[vn].readers.last = r.prev } else { fd.reads[r.next].prev = r.prev }
+    fd.note_var(vn, if r.prev == NONE && r.next == NONE { ch.READERS | ch.LOST | ch.UNREAD } else { ch.READERS | ch.LOST })
+    fd.set_flags(vn, vf.COVERDIRTY)
+    let last = fd.vars[to].readers.last
+    fd.reads[it] = Read { op, prev: last }
+    if last == NONE { fd.vars[to].readers.first = it } else { fd.reads[last].next = it }
+    fd.vars[to].readers.last = it
+    fd.note_var(to, (if last == NONE { ch.READERS | ch.UNREAD } else { ch.READERS }) | (if v.is_free() { ch.WANTED } else { 0 }))
+    fd.set_flags(to, vf.COVERDIRTY)
+}
+/// `op_set_input` for a reader of `vn` that is at hand: `it` is its position among the readers, the first of that op, and `slot` reads `vn`.
+pub fn Fd.move_read(mut fd: Fd, it: u32, vn: u32, slot: u64, to: u32) fails { Lowlevel } {
+    let r = fd.reads[it]
+    // A constant has one reader, and what else is free has to be looked at.
+    if fd.vars[to].is_free() || to == vn { return fd.op_set_input(r.op, to, slot)? }
+    if r.prev == NONE { fd.vars[vn].readers.first = r.next } else { fd.reads[r.prev].next = r.next }
+    if r.next == NONE { fd.vars[vn].readers.last = r.prev } else { fd.reads[r.next].prev = r.prev }
+    if fd.vars[vn].readers.first == NONE { fd.note_var(vn, ch.READERS | ch.LOST | ch.UNREAD) } else { fd.note_var(vn, ch.READERS | ch.LOST) }
+    fd.set_flags(vn, vf.COVERDIRTY)
+    let last = fd.vars[to].readers.last
+    fd.reads[it] = Read { op: r.op, prev: last }
+    if last == NONE { fd.vars[to].readers.first = it } else { fd.reads[last].next = it }
+    fd.vars[to].readers.last = it
+    if last == NONE { fd.note_var(to, ch.READERS | ch.UNREAD) } else { fd.note_var(to, ch.READERS) }
+    fd.set_flags(to, vf.COVERDIRTY)
+    fd.put_input(r.op, slot, to)
+    if fd.counts_as_moved(to, r.op) { fd.note_read_moved(to, r.op) }
+}
+fn Fd.erase_descend(mut fd: Fd, vn: u32, op: u32) {
+    let at = fd.vars[vn].readers.first
+    while fd.reads[at].op != op { at = fd.reads[at].next }
+    fd.drop_read(vn, at)
+    fd.set_flags(vn, vf.COVERDIRTY)
+}
+priv fn Fd.destroy_descend(mut fd: Fd, vn: u32) {
+    while fd.vars[vn].readers.first != NONE { fd.drop_read(vn, fd.vars[vn].readers.first) }
+}
+
+// ---- HighVariables, as far as varnodes create and leave them
+
+priv fn Fd.high_position(fd: Fd, high: u32, vn: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = fd.highs[high].vars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if fd.vars[fd.highs[high].vars[mid]].at(fd).lt(fd.vars[vn].at(fd)) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// `HighVariable::remove`.
+pub fn Fd.high_remove(mut fd: Fd, high: u32, vn: u32) {
+    let at = if fd.highs[high].vars.len() == 1 { 0 } else { fd.high_position(high, vn) }
+    while at < fd.highs[high].vars.len() {
+        if fd.highs[high].vars[at] == vn {
+            let _ = try fd.highs[high].vars.remove(at)
+            fd.highs[high].highflags |= hf.FLAGSDIRTY | hf.NAMEREPDIRTY | hf.COVERDIRTY | hf.TYPEDIRTY
+            if fd.symbol(vn) != NONE { fd.highs[high].highflags |= hf.SYMBOLDIRTY }
+            if fd.highs[high].piece != NONE { fd.mark_extend_cover_dirty(high) }
+            return
+        }
+        at += 1
+    }
+}
+/// `HighVariable::insert`.
+pub fn Fd.high_insert(mut fd: Fd, high: u32, vn: u32, group: i32) {
+    let at = fd.high_position(high, vn)
+    let _ = try fd.highs[high].vars.insert(at, vn)
+    fd.set_high(vn, high, group)
+}
+fn Fd.new_high(mut fd: Fd, vn: u32) {
+    let high = fd.fresh_high()
+    fd.highs[high].vars.push(vn)
+    fd.set_high(vn, high, 0)
+    if fd.var_more[vn].symbol != NONE { fd.take_symbol(high, vn) }
+}
+@inline(always)
+fn High.renew(mut h: High) {
+    h.live = true
+    h.vars.clear()
+    h.highflags = hf.FLAGSDIRTY | hf.NAMEREPDIRTY | hf.TYPEDIRTY | hf.COVERDIRTY
+    h.flags = 0
+    h.merge_classes = 1
+    h.symbol = NONE
+    h.symbol_offset = -1
+    h.ty = NONE
+    h.name_rep = NONE
+    h.cover.clear()
+    h.piece = NONE
+    h.tests.clear()
+}
+/// A HighVariable without members, as its constructor leaves it.
+fn Fd.fresh_high(mut fd: Fd) -> u32 {
+    let high = fd.high_count
+    fd.high_count += 1
+    if high == fd.highs.len() { fd.highs.push(High {}) }
+    fd.highs[high].renew()
+    high
+}
+/// `Funcdata::assignHigh`: once HighVariables exist, every new varnode gets a cover and its own.
+@inline(always)
+fn Fd.assign_high(mut fd: Fd, vn: u32) { if fd.is_high_on() { fd.assign_high_now(vn) } }
+priv fn Fd.assign_high_now(mut fd: Fd, vn: u32) {
+    if fd.vars[vn].has_cover() { fd.calc_cover(vn) }
+    let ty = fd.var_more[vn].ty
+    if ty != NONE && fd.types.at(ty).has(types.T_WARNING) { fd.type_warning(ty) }
+    if !fd.vars[vn].is_annotation() { fd.new_high(vn) }
+}
+/// Give every varnode a HighVariable.
+pub fn Fd.set_high_level(mut fd: Fd) {
+    if fd.is_high_on() { return }
+    fd.flags |= ff.HIGHLEVEL_ON
+    fd.high_level_index = fd.vars.len().to_u32()
+    let list = std.mem.take(mut fd.work.a)
+    fd.loc_order(mut list)
+    // As `assign_high_now` for each, which nearly always asks about the same few types.
+    let fine = NONE
+    for vn in list {
+        if fd.vars[vn].has_cover() {
+            fd.cover_waste += fd.var_more[vn].cover_len
+            fd.var_more[vn].cover_len = 0
+            fd.var_more[vn].cover_at = 0
+            fd.vars[vn].flags |= vf.COVERDIRTY
+        }
+        let ty = fd.var_more[vn].ty
+        if ty != NONE && ty != fine { if fd.types.at(ty).has(types.T_WARNING) { fd.type_warning(ty) } else { fine = ty } }
+        if !fd.vars[vn].is_annotation() { fd.new_high(vn) }
+    }
+    fd.work.a = move list
+}
+/// Put `other`, alone in its HighVariable, in the place of `vn`, which takes over that HighVariable.
+fn Fd.replace_in_high(mut fd: Fd, vn: u32, other: u32) {
+    let old = fd.high(vn)
+    fd.high_remove(old, vn)
+    let fresh = fd.high(other)
+    fd.highs[fresh].vars[0] = vn
+    fd.high_insert(old, other, fd.merge_group(vn))
+    fd.set_high(vn, fresh, 0)
+}
+
+// ---- The bank
+
+/// `VarnodeBank::create`: a free varnode exactly as given, with no properties looked up.
+pub fn Fd.create_varnode(mut fd: Fd, size: u32, addr: Addr, ty: u32) -> u32 {
+    let vn = fd.make_varnode(size, addr, ty)
+    fd.loc_insert(vn)
+    vn
+}
+priv fn Fd.make_varnode(mut fd: Fd, size: u32, addr: Addr, ty: u32) -> u32 {
+    let vn = fd.vars.len().to_u32()
+    let kind = fd.space_kind(addr.space)
+    let constant = kind == sk.CONSTANT
+    let flags = if constant { vf.CONSTANT } else { if kind == sk.FSPEC || kind == sk.IOP { vf.ANNOTATION | vf.COVERDIRTY } else { vf.COVERDIRTY } }
+    fd.vars.push(Var { flags, size, space: addr.space, offset: kept(addr.offset) })
+    fd.types.see(ty)
+    fd.var_more.push(VarMore { ty })
+    fd.nzm.push(if constant { addr.offset } else { ALL })
+    fd.consumed.push(ALL)
+    fd.var_count += 1
+    fd.note_var(vn, ch.NEW)
+    vn
+}
+/// Use up the number of a varnode that would not be there for long.
+fn Fd.skip_varnode(mut fd: Fd) {
+    fd.vars.push(Var {})
+    fd.var_more.push(VarMore {})
+    fd.nzm.push(ALL)
+    fd.consumed.push(ALL)
+}
+priv fn Fd.create_def(mut fd: Fd, size: u32, addr: Addr, ty: u32, op: u32) -> u32 fails { Lowlevel } {
+    let vn = fd.make_varnode(size, addr, ty)
+    fd.set_def(vn, op)
+    fd.xref(vn)?
+}
+@inline
+fn Fd.next_unique(mut fd: Fd, size: u32) -> Addr {
+    let addr = Addr { space: fd.unique_space, offset: fd.unique_next.to_u64() }
+    fd.unique_next = fd.unique_next.wrapping_add(size)
+    addr
+}
+@inline
+priv fn Fd.set_def(mut fd: Fd, vn: u32, op: u32) {
+    fd.vars[vn].def = op
+    if op == NONE { fd.set_flags(vn, vf.COVERDIRTY); fd.clear_flags(vn, vf.WRITTEN) } else { fd.set_flags(vn, vf.COVERDIRTY | vf.WRITTEN) }
+    fd.note_var(vn, ch.DEF)
+}
+/// Forget a varnode and leave its HighVariable: the C++ destructor.
+fn Fd.delete_varnode(mut fd: Fd, vn: u32) {
+    fd.note_var(vn, ch.GONE)
+    let h = fd.high(vn)
+    if h != NONE {
+        fd.high_remove(h, vn)
+        if fd.highs[h].vars.len() == 0 { fd.highs[h].live = false }
+    }
+    fd.clear_cover(vn)
+    fd.vars[vn] = Var {}
+    fd.var_more[vn] = VarMore {}
+    fd.var_count -= 1
+}
+/// Take a varnode out of the ordered sets, before its definition or flags change.
+@inline
+fn Fd.erase_varnode(mut fd: Fd, vn: u32) {
+    fd.loc_remove(vn)
+    if fd.vars[vn].is_input() { fd.input_remove(vn) }
+}
+/// Put an input or written varnode in the sets. If one is already there, it takes over the readers and `vn` is deleted.
+priv fn Fd.xref(mut fd: Fd, vn: u32) -> u32 fails { Lowlevel } {
+    let v = fd.vars[vn]
+    let other = NONE
+    if v.is_input() { other = fd.find_input(v.size, v.at(fd)) } else {
+        // The set can only hold another varnode for the same op and place if the op has that output already.
+        let out = fd.ops[v.def].out
+        if out != NONE && out != vn && fd.vars[out].def == v.def && fd.vars[out].size == v.size && fd.vars[out].is_same_place(fd, v) { other = out }
+    }
+    if other != NONE {
+        fd.replace_varnode(vn, other)?
+        fd.destroy_descend(vn)
+        fd.delete_varnode(vn)
+        return other
+    }
+    fd.set_flags(vn, vf.INSERT)
+    fd.loc_insert(vn)
+    if fd.vars[vn].is_input() { fd.input_insert(vn) }
+    vn
+}
+/// `VarnodeBank::replace`: every reader of `old` reads `now` instead, except the op that writes `now`.
+pub fn Fd.replace_varnode(mut fd: Fd, old: u32, now: u32) fails { Lowlevel } {
+    let it = fd.begin_descend(old)
+    while it != NONE {
+        let at = it
+        let op = fd.reads[at].op
+        it = fd.reads[at].next
+        if fd.ops[op].out == now { continue }
+        let slot = fd.get_slot(op, old)
+        fd.drop_read(old, at)
+        fd.put_input(op, slot, NONE)
+        fd.add_descend(now, op)?
+        fd.put_input(op, slot, now)
+        if fd.counts_as_moved(now, op) { fd.note_read_moved(now, op) }
+    }
+    fd.set_flags(old, vf.COVERDIRTY)
+    fd.set_flags(now, vf.COVERDIRTY)
+}
+/// `VarnodeBank::makeFree`.
+pub fn Fd.make_free(mut fd: Fd, vn: u32) {
+    fd.erase_varnode(vn)
+    fd.set_def(vn, NONE)
+    fd.clear_flags(vn, vf.INSERT | vf.INPUT | vf.INDIRECT_CREATION)
+    fd.loc_insert(vn)
+}
+/// `VarnodeBank::setDef`. Returns the varnode that now holds the place.
+fn Fd.bank_set_def(mut fd: Fd, vn: u32, op: u32) -> u32 fails { Lowlevel } {
+    if !fd.vars[vn].is_free() { fail Lowlevel { why: "Defining varnode which is not free" } }
+    if fd.vars[vn].is_constant() { fail Lowlevel { why: "Assignment to constant" } }
+    fd.erase_varnode(vn)
+    fd.set_def(vn, op)
+    fd.xref(vn)?
+}
+/// `Funcdata::deleteVarnode`: remove a varnode nothing refers to.
+pub fn Fd.delete_unused(mut fd: Fd, vn: u32) fails { Lowlevel } {
+    if fd.vars[vn].def != NONE || !fd.vars[vn].has_no_descend() { fail Lowlevel { why: "Deleting integrated varnode" } }
+    fd.erase_varnode(vn)
+    fd.delete_varnode(vn)
+}
+/// `Funcdata::destroyVarnode`: cut every link and remove it. Ops that read it are left with an empty input.
+pub fn Fd.destroy_varnode(mut fd: Fd, vn: u32) {
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        let op = fd.reads[it].op
+        let slot = fd.get_slot(op, vn)
+        fd.put_input(op, slot, NONE)
+        it = fd.reads[it].next
+    }
+    fd.erase_varnode(vn)
+    let def = fd.vars[vn].def
+    if def != NONE { fd.put_out(def, NONE) }
+    fd.destroy_descend(vn)
+    fd.delete_varnode(vn)
+}
+/// Remove `vn` and everything computed only for it.
+pub fn Fd.destroy_varnode_recursive(mut fd: Fd, vn: u32) fails { Lowlevel } {
+    if fd.vars[vn].is_auto_live() || !fd.vars[vn].has_no_descend() { return }
+    if !fd.vars[vn].is_written() { return fd.delete_unused(vn)? }
+    fd.op_destroy_recursive(fd.vars[vn].def)
+}
+/// Remove varnodes nothing reads or writes.
+pub fn Fd.clear_dead_varnodes(mut fd: Fd) fails { Lowlevel } {
+    let it = fd.begin_loc_all()
+    while it != NONE {
+        let vn = it
+        it = fd.next_loc_all(it)
+        if !fd.vars[vn].has_no_descend() { continue }
+        if fd.vars[vn].is_input() && !fd.is_locked_input(vn) {
+            fd.make_free(vn)
+            fd.clear_cover(vn)
+        }
+        if fd.vars[vn].is_free() { fd.delete_unused(vn)? }
+    }
+}
+
+// ---- What the rest of the program says about a varnode
+
+/// The type of a value of this size about which nothing is known. Asking for a new size makes a type, as in Ghidra.
+@inline
+pub fn Fd.unknown_type(mut fd: Fd, size: u32) -> u32 {
+    if size <= 16 && fd.small_types[size] != NONE && size != 0 { return fd.small_types[size] }
+    fd.find_unknown_type(size)
+}
+priv fn Fd.find_unknown_type(mut fd: Fd, size: u32) -> u32 {
+    let t = fd.types.base(size.to_i32(), types.TYPE_UNKNOWN)
+    // Place 0 is for the type of code.
+    if size != 0 && size <= 16 { fd.small_types[size] = t }
+    t
+}
+/// The type of a reference to code, `getTypeCode`.
+pub fn Fd.code_type(mut fd: Fd) -> u32 {
+    if fd.small_types[0] == NONE { fd.small_types[0] = fd.types.code() }
+    fd.small_types[0]
+}
+/// `Scope::queryProperties` from the function's scope: the map entry that holds this place, or `NONE`, and flags for a varnode.
+/// `using` is the address of the op that needs it, or invalid. Whoever is the first to ask about a place says so with `Fd.ask`.
+@inline
+pub fn Fd.query_properties(fd: Fd, addr: Addr, size: u32, using: Addr) -> symbols.Found {
+    fd.syms.query_properties(fd.base, fd.syms.local_scope(), addr.to_proto(), size.to_i32(), using.to_proto())
+}
+/// Give a varnode what the table says about its place.
+@inline
+fn Fd.apply_properties(mut fd: Fd, vn: u32, addr: Addr, size: u32, using: Addr) {
+    fd.ask(symbols.ask.SYMBOL, fd.syms.local_scope(), addr.to_proto(), size.to_i32())
+    let f = fd.query_properties(addr, size, using)
+    if f.entry != NONE { let _ = fd.set_symbol_properties(vn, f.entry) } else { if f.flags != 0 { if f.flags & (vf.PRECISLO | vf.PRECISHI) != 0 { fd.halves = true }; fd.set_flags(vn, f.flags & ~vf.TYPELOCK); if (f.flags & vf.ADDRTIED) != 0 { fd.note_tied(vn) } } }
+}
+/// `Varnode::setSymbolProperties`: take flags, and if it is locked the type, from a map entry. True if something changed.
+pub fn Fd.set_symbol_properties(mut fd: Fd, vn: u32, entry: u32) -> bool {
+    let changed = false
+    if (fd.syms.symbol(fd.base, fd.syms.entry(fd.base, entry).symbol).flags & vf.TYPELOCK) != 0 {
+        // `SymbolEntry::updateType`.
+        let ty = fd.syms.sized_type(fd.base, mut fd.types, entry, fd.vars[vn].at(fd).to_proto(), fd.vars[vn].size.to_i32())
+        if ty != NONE { changed = fd.update_type_lock(vn, ty, fd.types.at(ty).meta != types.TYPE_UNKNOWN, true) }
+        if fd.var_more[vn].symbol != entry {
+            fd.set_symbol(vn, entry)
+            let h = fd.high(vn)
+            if h != NONE { fd.take_symbol(h, vn) }
+            changed = true
+        }
+    }
+    let all = fd.syms.all_flags(fd.base, entry)
+    if all & (vf.PRECISLO | vf.PRECISHI) != 0 { fd.halves = true }
+    fd.set_flags(vn, all & ~vf.TYPELOCK)
+    if (all & vf.ADDRTIED) != 0 { fd.note_tied(vn) }
+    changed
+}
+/// `Varnode::setSymbolEntry`: tie a varnode to a map entry, without its type.
+pub fn Fd.set_symbol_entry(mut fd: Fd, vn: u32, entry: u32) {
+    fd.set_symbol(vn, entry)
+    let named = (fd.syms.symbol(fd.base, fd.syms.entry(fd.base, entry).symbol).flags & vf.NAMELOCK) != 0
+    fd.set_flags(vn, if named { vf.MAPPED | vf.NAMELOCK } else { vf.MAPPED })
+    let h = fd.high(vn)
+    if h != NONE { fd.take_symbol(h, vn) }
+}
+/// `Varnode::clearSymbolLinks`: detach a varnode, and all others of its HighVariable, from their symbol.
+pub fn Fd.clear_symbol_links(mut fd: Fd, vn: u32) {
+    let none = vf.NAMELOCK | vf.TYPELOCK | vf.MAPPED
+    let h = fd.high(vn)
+    if h == NONE { fd.set_symbol(vn, NONE); fd.clear_flags(vn, none); return }
+    let found = false
+    for i in 0..fd.highs[h].vars.len() {
+        let x = fd.highs[h].vars[i]
+        if fd.var_more[x].symbol != NONE { found = true; fd.set_symbol(x, NONE) }
+        fd.clear_flags(x, none)
+    }
+    if found { fd.highs[h].highflags |= hf.SYMBOLDIRTY }
+}
+/// `Funcdata::setVarnodeProperties`: called whenever a varnode becomes an input or an output.
+pub fn Fd.set_varnode_properties(mut fd: Fd, vn: u32) {
+    if !fd.vars[vn].is_mapped() { fd.apply_properties(vn, fd.vars[vn].at(fd), fd.vars[vn].size, fd.get_use_point(vn)) }
+    if !fd.cover_set(vn) && fd.is_high_on() { fd.calc_cover(vn) }
+}
+/// Copy the side effects of the function's prototype, for `has_effect`. Call it whenever the prototype's model or effects have
+/// changed. Record `E` shows them, so a comparison notices if this was forgotten.
+pub fn Fd.set_effects(mut fd: Fd, env: Env) {
+    fd.effects.clear()
+    if fd.proto.effects.len() > 0 { for i in 0..fd.proto.effects.len() { fd.effects.push(fd.proto.effects[i]) }; return }
+    if fd.proto.model != NONE { for e in env.arch.models[fd.proto.model].effects { fd.effects.push(e) } }
+}
+/// `FuncProto::hasEffect`: what the function's own prototype says happens to this place. For a call, ask
+/// `fd.calls[i].proto.effect(env.arch, ...)`.
+pub fn Fd.has_effect(fd: Fd, addr: Addr, size: u32) -> u32 {
+    if fd.space_kind(addr.space) == sk.INTERNAL { return effect.UNAFFECTED }
+    let lo: u64 = 0
+    let hi = fd.effects.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if addr.lt(addr_of(fd.effects[mid].at.addr())) { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return effect.UNKNOWN }
+    let e = fd.effects[lo - 1]
+    if e.at.size == 0 && e.at.space == addr.space { return effect.UNAFFECTED }
+    let at = fd.addr_overlap(addr, 0, addr_of(e.at.addr()), e.at.size)
+    if at >= 0 && at + size.to_i32() <= e.at.size.to_i32() { e.kind.to_u32() } else { effect.UNKNOWN }
+}
+/// `checkForLanedRegister`: remember a varnode that may be split into lanes.
+@inline
+pub fn Fd.check_laned(mut fd: Fd, size: u32, addr: Addr) { if size >= fd.min_laned { fd.add_laned(size, addr) } }
+fn Fd.add_laned(mut fd: Fd, size: u32, addr: Addr) {
+    let mask: u32 = 0
+    let found = false
+    for l in fd.lanes { if l.0.to_u32() == size { mask = l.1; found = true } }
+    if !found { return }
+    let at = fd.laned.len()
+    while at > 0 {
+        let p = fd.laned[at - 1].place
+        if p.space == addr.space && p.offset == addr.offset && p.size == size { return }
+        let before = if p.space != addr.space { addr.space < p.space } else { if p.offset != addr.offset { addr.offset < p.offset } else { size > p.size } }
+        if !before { break }
+        at -= 1
+    }
+    let _ = try fd.laned.insert(at, Laned { place: Place { space: addr.space, offset: addr.offset, size }, whole: size.to_i32(), mask })
+}
+
+// ---- New varnodes
+
+pub fn Fd.new_constant(mut fd: Fd, size: u32, val: u64) -> u32 {
+    let ty = fd.unknown_type(size)
+    let vn = fd.create_varnode(size, Addr { space: 0, offset: val }, ty)
+    fd.assign_high(vn)
+    vn
+}
+/// A free temporary. `new_unique_typed` when the type is known.
+pub fn Fd.new_unique(mut fd: Fd, size: u32) -> u32 { let ty = fd.unknown_type(size); fd.new_unique_typed(size, ty) }
+pub fn Fd.new_unique_typed(mut fd: Fd, size: u32, ty: u32) -> u32 {
+    let addr = fd.next_unique(size)
+    let vn = fd.create_varnode(size, addr, ty)
+    fd.assign_high(vn)
+    fd.check_laned(size, addr)
+    vn
+}
+/// `AddrSpaceManager::constructWrappingAddress`: where a varnode of this size is. A range that runs past the end of its space goes on
+/// at its start, and then is a value in two pieces, which has an address in the join space.
+@inline
+fn Fd.real_place(mut fd: Fd, size: u32, addr: Addr) -> Addr fails { Lowlevel } {
+    if size == 0 || (size - 1).to_u64() <= fd.spaces[addr.space].highest.wrapping_sub(addr.offset) { return addr }
+    fd.wrapped_place(size, addr)?
+}
+@inline(never)
+priv fn Fd.wrapped_place(mut fd: Fd, size: u32, addr: Addr) -> Addr fails { Lowlevel } {
+    let s = fd.spaces[addr.space]
+    if (s.flags & sf.HERITAGED) == 0 { return addr }
+    if (s.flags & sf.ALLOWS_WRAPPED_RANGE) == 0 { fail Lowlevel { why: "Trying to construct memory range beyond end of address space: ${s.name}" } }
+    let high = (s.highest.wrapping_sub(addr.offset).wrapping_add(1)).to_u32()
+    let first = proto.Loc { space: addr.space, offset: addr.offset, size: high }
+    let rest = proto.Loc { space: addr.space, offset: 0, size: size - high }
+    let join = NONE
+    for i in 0..fd.spaces.len() { if fd.spaces[i].kind == sk.JOIN { join = i.to_u32() } }
+    let whole = fd.storage.joins.add_in(join, if fd.is_big_endian(addr.space) { [first, rest] } else { [rest, first] }, 0) catch { proto.Bad { why } => fail Lowlevel { why: why.clone() } }
+    Addr { space: whole.space, offset: whole.offset }
+}
+/// For varnodes that are made many at once, which do not wrap.
+fn Fd.valid_place(fd: Fd, size: u32, addr: Addr) fails { Lowlevel } {
+    if size == 0 { return }
+    let s = fd.spaces[addr.space]
+    if (size - 1).to_u64() <= s.highest.wrapping_sub(addr.offset) || (s.flags & sf.HERITAGED) == 0 { return }
+    fail Lowlevel { why: if (s.flags & sf.ALLOWS_WRAPPED_RANGE) == 0 { "Trying to construct memory range beyond end of address space" } else { "ir: wrapped ranges are not supported" } }
+}
+/// The output of `op`, at a given place.
+pub fn Fd.new_varnode_out(mut fd: Fd, size: u32, addr: Addr, op: u32) -> u32 fails { Lowlevel } {
+    let ty = fd.unknown_type(size)
+    let place = fd.real_place(size, addr)?
+    let vn = fd.create_def(size, place, ty, op)?
+    fd.put_out(op, vn)
+    fd.assign_high(vn)
+    fd.check_laned(size, addr)
+    fd.apply_properties(vn, addr, size, fd.op_addr(op))
+    vn
+}
+/// The output of `op`, in a new temporary.
+pub fn Fd.new_unique_out(mut fd: Fd, size: u32, op: u32) -> u32 fails { Lowlevel } {
+    let addr = fd.next_unique(size)
+    let ty = fd.unknown_type(size)
+    let vn = fd.create_def(size, addr, ty, op)?
+    fd.put_out(op, vn)
+    fd.assign_high(vn)
+    fd.check_laned(size, addr)
+    vn
+}
+/// A free varnode at a given place.
+pub fn Fd.new_varnode(mut fd: Fd, size: u32, addr: Addr) -> u32 fails { Lowlevel } { let ty = fd.unknown_type(size); fd.new_varnode_typed(size, addr, ty)? }
+pub fn Fd.new_varnode_typed(mut fd: Fd, size: u32, addr: Addr, ty: u32) -> u32 fails { Lowlevel } {
+    let place = fd.real_place(size, addr)?
+    let vn = fd.create_varnode(size, place, ty)
+    fd.assign_high(vn)
+    fd.check_laned(size, addr)
+    fd.apply_properties(vn, place, size, Addr {})
+    vn
+}
+/// A reference to an op, for an INDIRECT. Its offset is the op's index.
+pub fn Fd.new_varnode_iop(mut fd: Fd, op: u32) -> u32 {
+    let ty = fd.unknown_type(8)
+    let vn = fd.create_varnode(8, Addr { space: fd.iop_space, offset: op.to_u64() }, ty)
+    fd.assign_high(vn)
+    vn
+}
+/// A constant naming a space, for LOAD and STORE. Its offset is the space's index.
+pub fn Fd.new_varnode_space(mut fd: Fd, space: u32) -> u32 { fd.new_constant(8, space.to_u64()) }
+/// A reference to an entry of `Fd.calls`. Whoever reorders that list must renumber these.
+pub fn Fd.new_varnode_call_specs(mut fd: Fd, call: u32) -> u32 {
+    let ty = fd.unknown_type(8)
+    let vn = fd.create_varnode(8, Addr { space: fd.fspec_space, offset: call.to_u64() }, ty)
+    fd.assign_high(vn)
+    vn
+}
+pub fn Fd.new_code_ref(mut fd: Fd, addr: Addr) -> u32 {
+    let ty = fd.code_type()
+    let vn = fd.create_varnode(1, addr, ty)
+    fd.set_flags(vn, vf.ANNOTATION)
+    fd.assign_high(vn)
+    vn
+}
+/// `Funcdata::cloneVarnode`: a free copy with the flags that may be copied.
+pub fn Fd.clone_varnode(mut fd: Fd, vn: u32) -> u32 {
+    let addr = fd.vars[vn].at(fd)
+    let now = fd.create_varnode(fd.vars[vn].size, addr, fd.ty(vn))
+    fd.set_flags(now, fd.vars[vn].flags & CLONED)
+    now
+}
+/// Flags `cloneVarnode` keeps.
+pub const CLONED: u32 = 0x2070_f804
+
+/// Turn a free varnode into an input of the function. Returns the varnode that holds the place, which may be an older one.
+pub fn Fd.set_input_varnode(mut fd: Fd, vn: u32) -> u32 fails { Lowlevel } {
+    let v = fd.vars[vn]
+    if v.is_input() { return vn }
+    let size = v.size
+    let addr = v.at(fd)
+    let at = fd.input_before(fd.addr_add(addr, size.to_i64()))
+    if at != NONE && (fd.overlap(vn, at) != -1 || fd.overlap(at, vn) != -1) {
+        if fd.vars[at].size == size && fd.vars[at].is_at(fd, addr) { return at }
+        fail Lowlevel { why: "Overlapping input varnodes" }
+    }
+    if !fd.vars[vn].is_free() { fail Lowlevel { why: "Making input out of varnode which is not free" } }
+    if fd.vars[vn].is_constant() { fail Lowlevel { why: "Making input out of constant varnode" } }
+    fd.erase_varnode(vn)
+    fd.set_flags(vn, vf.INPUT | vf.COVERDIRTY)
+    fd.note_var(vn, ch.DEF)
+    let now = fd.xref(vn)?
+    fd.set_varnode_properties(now)
+    let kind = fd.has_effect(addr, size)
+    if kind == effect.UNAFFECTED { fd.set_flags(now, vf.UNAFFECTED) }
+    if kind == effect.RETURN_ADDRESS {
+        fd.set_flags(now, vf.UNAFFECTED)
+        fd.set_return_address(now)
+    }
+    now
+}
+
+// ---- Replacing one value by another
+
+/// Every reader of `vn` reads `now` instead.
+pub fn Fd.total_replace(mut fd: Fd, vn: u32, now: u32) fails { Lowlevel } {
+    if fd.tries.weak.on { fd.note_moved(vn, now) }
+    let it = fd.begin_descend(vn)
+    if (fd.vars[vn].flags & fd.vars[now].flags & vf.ADDRTIED) != 0 && fd.passes_on(vn, now) {
+        // What was noted of one goes for the other now. This one had better be gone soon.
+        fd.var_more[now].addl |= fd.var_more[vn].addl & va.OURS
+        fd.var_more[vn].addl |= va.STRANGE
+        while it != NONE {
+            let op = fd.reads[it].op
+            it = fd.reads[it].next
+            fd.op_link_known(op, now, fd.get_slot(op, vn))?
+        }
+        return
+    }
+    while it != NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        fd.op_set_input(op, now, fd.get_slot(op, vn))?
+    }
+}
+/// Every reader of `vn` reads a constant instead. Phi and indirect ops get it through a COPY.
+pub fn Fd.total_replace_constant(mut fd: Fd, vn: u32, val: u64) fails { Lowlevel } {
+    let size = fd.vars[vn].size
+    if fd.tries.weak.on { fd.note_moved(vn, fd.new_constant(size, val)) }
+    let copy = NONE
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        let slot = fd.get_slot(op, vn)
+        let now = NONE
+        if fd.ops[op].is_marker() {
+            if copy == NONE {
+                let def = fd.vars[vn].def
+                let bb = fd.blocks[fd.flow].parts.get_cloned(0) ?? NONE
+                copy = fd.new_op(1, if def != NONE { fd.op_addr(def) } else { fd.get_start(bb) })
+                fd.op_set_opcode(copy, opc.COPY)
+                now = fd.new_unique_out(size, copy)?
+                fd.op_set_input(copy, fd.new_constant(size, val), 0)?
+                if def != NONE { fd.op_insert_after(copy, def) } else { fd.op_insert_begin(copy, bb) }
+            } else { now = fd.ops[copy].out }
+        } else { now = fd.new_constant(size, val) }
+        fd.op_set_input(op, now, slot)?
+    }
+}
+/// Give each reader of `vn` its own copy of the op that computes it. `Funcdata::splitUses`.
+pub fn Fd.split_uses(mut fd: Fd, vn: u32) fails { Lowlevel } {
+    let op = fd.vars[vn].def
+    let it = fd.begin_descend(vn)
+    if it == NONE || fd.reads[it].next == NONE { return }
+    while it != NONE {
+        let user = fd.reads[it].op
+        it = fd.reads[it].next
+        let slot = fd.get_slot(user, vn)
+        let now = fd.new_op(fd.num_input(op), fd.op_addr(op))
+        let addr = fd.vars[vn].at(fd)
+        let out = fd.new_varnode_typed(fd.vars[vn].size, addr, fd.ty(vn))?
+        fd.op_set_output(now, out)?
+        out = fd.ops[now].out
+        fd.op_set_opcode(now, fd.ops[op].code)
+        for i in 0..fd.num_input(op) { fd.op_set_input(now, fd.input(op, i), i)? }
+        fd.op_set_input(user, out, slot)?
+        fd.op_insert_before(now, op)
+    }
+}
+/// Readers of `vn` in blocks that stay get an undefined constant. True if one of them can still be reached.
+pub fn Fd.descend_to_undef(mut fd: Fd, vn: u32) -> bool fails { Lowlevel } {
+    let size = fd.vars[vn].size
+    let reached = false
+    let it = fd.begin_descend(vn)
+    while it != NONE {
+        let op = fd.reads[it].op
+        it = fd.reads[it].next
+        let bb = fd.ops[op].block
+        if fd.blocks[bb].is_dead() { continue }
+        if fd.blocks[bb].ins.len() != 0 { reached = true }
+        let slot = fd.get_slot(op, vn)
+        let bad = fd.new_constant(size, 0xbaddef)
+        let code = fd.ops[op].code
+        if code == opc.MULTIEQUAL {
+            let from = fd.blocks[bb].ins[slot].block
+            let copy = fd.new_op(1, fd.get_start(from))
+            let val = fd.new_unique_out(size, copy)?
+            fd.op_set_opcode(copy, opc.COPY)
+            fd.op_set_input(copy, bad, 0)?
+            fd.op_insert_end(copy, from)
+            fd.op_set_input(op, val, slot)?
+        } else { if code == opc.INDIRECT {
+            let copy = fd.new_op(1, fd.op_addr(op))
+            let val = fd.new_unique_out(size, copy)?
+            fd.op_set_opcode(copy, opc.COPY)
+            fd.op_set_input(copy, bad, 0)?
+            fd.op_insert_before(copy, op)
+            fd.op_set_input(op, val, slot)?
+        } else { fd.op_set_input(op, bad, slot)? } }
+    }
+    reached
+}
+/// `Funcdata::transferVarnodeProperties`.
+pub fn Fd.transfer_varnode_properties(mut fd: Fd, vn: u32, now: u32, lsb: u32) {
+    let consume = ALL
+    if lsb < 8 {
+        let fill = if lsb != 0 { ALL << (8 * (8 - lsb)).to_u64() } else { 0 }
+        consume = ((fd.consumed(vn) >> (8 * lsb).to_u64()) | fill) & mask_of(fd.vars[now].size)
+    }
+    fd.set_flags(now, fd.vars[vn].flags & (vf.DIRECTWRITE | vf.ADDRFORCE))
+    fd.set_consumed(now, consume)
+}
+/// A constant that may be wider than eight bytes, built just before `op`. `val` holds the low half first.
+pub fn Fd.new_extended_constant(mut fd: Fd, size: u32, val: (u64, u64), op: u32) -> u32 fails { Lowlevel } {
+    if size <= 8 { return fd.new_constant(size, val.0) }
+    let wide = val.1 != 0
+    let now = fd.new_op(if wide { 2 } else { 1 }, fd.op_addr(op))
+    fd.op_set_opcode(now, if wide { opc.PIECE } else { opc.INT_ZEXT })
+    let out = fd.new_unique_out(size, now)?
+    if wide {
+        fd.op_set_input(now, fd.new_constant(8, val.1), 0)?
+        fd.op_set_input(now, fd.new_constant(8, val.0), 1)?
+    } else { fd.op_set_input(now, fd.new_constant(8, val.0), 0)? }
+    fd.op_insert_before(now, op)
+    out
+}
+/// Replace two adjacent inputs by one that covers both.
+pub fn Fd.combine_input_varnodes(mut fd: Fd, hi: u32, lo: u32) fails { Lowlevel } {
+    if !fd.vars[hi].is_input() || !fd.vars[lo].is_input() { fail Lowlevel { why: "Varnodes being combined are not inputs" } }
+    let hi_size = fd.vars[hi].size
+    let lo_size = fd.vars[lo].size
+    let addr = fd.vars[lo].at(fd)
+    let joined = false
+    if fd.is_big_endian(addr.space) {
+        addr = fd.vars[hi].at(fd)
+        joined = fd.addr_add(addr, hi_size.to_i64()) == fd.vars[lo].at(fd)
+    } else { joined = fd.addr_add(addr, lo_size.to_i64()) == fd.vars[hi].at(fd) }
+    if !joined { fail Lowlevel { why: "Input varnodes being combined are not contiguous" } }
+    let pieces: Vec<u32> = []
+    let more_hi = false
+    let more_lo = false
+    for op in fd.readers(hi) {
+        let o = fd.ops[op]
+        if o.code == opc.PIECE && fd.input(op, 0) == hi && fd.input(op, 1) == lo { pieces.push(op) } else { more_hi = true }
+    }
+    for op in fd.readers(lo) {
+        let o = fd.ops[op]
+        if o.code != opc.PIECE || fd.input(op, 0) != hi || fd.input(op, 1) != lo { more_lo = true }
+    }
+    for op in pieces {
+        fd.op_remove_input(op, 1)
+        fd.op_unset_input(op, 0)
+    }
+    let bb = fd.blocks[fd.flow].parts[0]
+    let sub_hi = NONE
+    let sub_lo = NONE
+    if more_hi {
+        sub_hi = fd.new_op(2, fd.get_start(bb))
+        fd.op_set_opcode(sub_hi, opc.SUBPIECE)
+        fd.op_set_input(sub_hi, fd.new_constant(4, lo_size.to_u64()), 1)?
+        let now = fd.new_varnode_out(hi_size, fd.vars[hi].at(fd), sub_hi)?
+        fd.op_insert_begin(sub_hi, bb)
+        fd.total_replace(hi, now)?
+    }
+    if more_lo {
+        sub_lo = fd.new_op(2, fd.get_start(bb))
+        fd.op_set_opcode(sub_lo, opc.SUBPIECE)
+        fd.op_set_input(sub_lo, fd.new_constant(4, 0), 1)?
+        let now = fd.new_varnode_out(lo_size, fd.vars[lo].at(fd), sub_lo)?
+        fd.op_insert_begin(sub_lo, bb)
+        fd.total_replace(lo, now)?
+    }
+    fd.delete_unused(hi)?
+    fd.delete_unused(lo)?
+    let whole = fd.set_input_varnode(fd.new_varnode(hi_size + lo_size, addr)?)?
+    for op in pieces {
+        fd.op_set_input(op, whole, 0)?
+        fd.op_set_opcode(op, opc.COPY)
+    }
+    if more_hi { fd.op_set_input(sub_hi, whole, 0)? }
+    if more_lo { fd.op_set_input(sub_lo, whole, 0)? }
+}
+/// Replace the inputs inside a range by one input for the whole range.
+pub fn Fd.adjust_input_varnodes(mut fd: Fd, addr: Addr, size: u32) fails { Lowlevel } {
+    let end = fd.addr_add(addr, (size - 1).to_i64())
+    let list: Vec<u32> = []
+    let it = fd.begin_def_addr(vf.INPUT, addr)?
+    let stop = fd.end_def_addr(vf.INPUT, end)?
+    while it != stop {
+        if fd.vars[it].off(fd) + (fd.vars[it].size - 1).to_u64() > end.offset { fail Lowlevel { why: "Cannot properly adjust input varnodes" } }
+        list.push(it)
+        it = fd.next_def(it)
+    }
+    let bb = fd.blocks[fd.flow].parts[0]
+    for i in 0..list.len() {
+        let vn = list[i]
+        let at = fd.vars[vn].at(fd)
+        let sz = fd.vars[vn].size
+        let sa = fd.addr_justified_contain(addr, size, at, sz, false)
+        if !fd.vars[vn].is_input() || sa < 0 || size <= sz { fail Lowlevel { why: "Bad adjustment to input varnode" } }
+        let sub = fd.new_op(2, fd.addr)
+        fd.op_set_opcode(sub, opc.SUBPIECE)
+        fd.op_set_input(sub, fd.new_constant(4, sa.to_u64()), 1)?
+        let now = fd.new_varnode_out(sz, at, sub)?
+        fd.op_insert_begin(sub, bb)
+        fd.total_replace(vn, now)?
+        fd.delete_unused(vn)?
+        list[i] = now
+    }
+    let whole = fd.set_input_varnode(fd.new_varnode(size, addr)?)?
+    fd.set_write_mask(whole)
+    for vn in list { fd.op_set_input(fd.vars[vn].def, whole, 0)? }
+}
+
+// ---- Overlap
+
+/// `Varnode::intersects`, against a place.
+pub fn Fd.intersects(fd: Fd, vn: u32, addr: Addr, size: u32) -> bool {
+    let v = fd.v(vn)
+    if v.space != addr.space || fd.space_kind(addr.space) == sk.CONSTANT { return false }
+    let a = v.off(fd)
+    let b = addr.offset
+    if b < a { a < b.wrapping_add(size.to_u64()) } else { b < a.wrapping_add(v.size.to_u64()) }
+}
+/// The smallest range around `vn` that no varnode crosses. `Funcdata::findDisjointCover`.
+pub fn Fd.find_disjoint_cover(mut fd: Fd, vn: u32) -> (Addr, u32) {
+    let addr = fd.vars[vn].at(fd)
+    let end = fd.addr_add(addr, fd.vars[vn].size.to_i64())
+    let it = fd.prev_loc(vn)
+    while it != NONE {
+        if fd.addr_add(fd.vars[it].at(fd), fd.vars[it].size.to_i64()).le(addr) { break }
+        addr = fd.vars[it].at(fd)
+        it = fd.prev_loc(it)
+    }
+    it = vn
+    while it != NONE {
+        if end.le(fd.vars[it].at(fd)) { break }
+        end = fd.addr_add(fd.vars[it].at(fd), fd.vars[it].size.to_i64())
+        it = fd.next_loc(it)
+    }
+    (addr, end.offset.wrapping_sub(addr.offset).to_u32())
+}
+
+// ---- Questions about values
+
+/// The first varnode up a chain of COPYs.
+priv fn Fd.skip_copies(fd: Fd, vn: u32) -> u32 {
+    let at = vn
+    while fd.def_code(at) == opc.COPY { at = fd.arg(fd.v(at).def, 0) }
+    at
+}
+/// Whether two varnodes hold the same value through COPYs.
+pub fn Fd.copy_shadow(fd: Fd, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = a
+    while fd.def_code(x) == opc.COPY {
+        x = fd.arg(fd.v(x).def, 0)
+        if x == b { return true }
+    }
+    let y = b
+    while fd.def_code(y) == opc.COPY {
+        y = fd.arg(fd.v(y).def, 0)
+        if x == y { return true }
+    }
+    false
+}
+/// Whether `vn` is the part of `whole` starting at `least`, through COPY, SUBPIECE and one level of MULTIEQUAL.
+pub fn Fd.find_subpiece_shadow(fd: Fd, vn: u32, least: i32, whole: u32, depth: i32) -> bool {
+    let at = fd.skip_copies(vn)
+    let v = fd.v(at)
+    if !v.is_written() {
+        if !v.is_constant() { return false }
+        let w = fd.v(fd.skip_copies(whole))
+        if !w.is_constant() { return false }
+        // The shift count is masked, as x86-64 does for the original.
+        return ((w.off(fd) >> ((least * 8).to_u64() & 63)) & mask_of(v.size)) == v.off(fd)
+    }
+    let o = fd.o(v.def)
+    if o.code == opc.SUBPIECE {
+        let from = fd.arg(v.def, 0)
+        if fd.v(fd.arg(v.def, 1)).off(fd).to_i32() != least || fd.v(from).size != fd.v(whole).size { return false }
+        if from == whole { return true }
+        while fd.def_code(from) == opc.COPY {
+            from = fd.arg(fd.v(from).def, 0)
+            if from == whole { return true }
+        }
+        return false
+    }
+    if o.code == opc.MULTIEQUAL {
+        if depth + 1 > 1 { return false }
+        let w = fd.skip_copies(whole)
+        if fd.def_code(w) != opc.MULTIEQUAL { return false }
+        let big = fd.o(fd.v(w).def)
+        if big.block != o.block { return false }
+        for i in 0..fd.num_input(v.def) { if !fd.find_subpiece_shadow(fd.arg(v.def, i), least, fd.arg(fd.v(w).def, i), depth + 1) { return false } }
+        return true
+    }
+    false
+}
+/// Whether `piece` is the part of `vn` starting at `least`, through COPY and PIECE.
+pub fn Fd.find_piece_shadow(fd: Fd, vn: u32, least: i32, piece: u32) -> bool {
+    let at = fd.skip_copies(vn)
+    if fd.def_code(at) != opc.PIECE { return false }
+    let o = fd.o(fd.v(at).def)
+    let part = fd.arg(fd.v(at).def, 1)
+    let skip = least
+    let size = fd.v(piece).size.to_i32()
+    if skip >= fd.v(part).size.to_i32() {
+        skip -= fd.v(part).size.to_i32()
+        part = fd.arg(fd.v(at).def, 0)
+    } else { if size + skip > fd.v(part).size.to_i32() { return false } }
+    if skip != 0 || fd.v(part).size.to_i32() != size { return fd.find_piece_shadow(part, skip, piece) }
+    if part == piece { return true }
+    while fd.def_code(part) == opc.COPY {
+        part = fd.arg(fd.v(part).def, 0)
+        if part == piece { return true }
+    }
+    false
+}
+/// Whether the smaller of two varnodes is known to be part of the larger, `off` bytes in.
+pub fn Fd.partial_copy_shadow(fd: Fd, a: u32, b: u32, off: i32) -> bool {
+    if fd.v(a).size == fd.v(b).size { return false }
+    let swap = fd.v(a).size > fd.v(b).size
+    let small = if swap { b } else { a }
+    let large = if swap { a } else { b }
+    let at = if swap { 0 - off } else { off }
+    let sz = fd.v(small).size.to_i32()
+    let total = fd.v(large).size.to_i32()
+    if at < 0 || at + sz > total { return false }
+    let least = if fd.is_big_endian(fd.v(a).space) { total - sz - at } else { at }
+    fd.find_subpiece_shadow(small, least, large, 0) || fd.find_piece_shadow(large, least, small)
+}
+/// Order of two terms of a sum: constants last, then by address.
+pub fn Fd.term_order(fd: Fd, a: u32, b: u32) -> i32 {
+    if fd.v(a).is_constant() { return if fd.v(b).is_constant() { 0 } else { 1 } }
+    if fd.v(b).is_constant() { return -1 }
+    let x = fd.v(fd.skip_scale(a)).at(fd)
+    let y = fd.v(fd.skip_scale(b)).at(fd)
+    if x.lt(y) { -1 } else { if y.lt(x) { 1 } else { 0 } }
+}
+priv fn Fd.skip_scale(fd: Fd, vn: u32) -> u32 {
+    if fd.def_code(vn) == opc.INT_MULT && fd.v(fd.arg(fd.v(vn).def, 1)).is_constant() { fd.arg(fd.v(vn).def, 0) } else { vn }
+}
+
+/// Whether an input is only used by INDIRECTs, directly or through MULTIEQUALs.
+priv fn Fd.check_indirect_use(mut fd: Fd, vn: u32) -> bool {
+    let list: Vec<u32> = [vn]
+    fd.set_mark(vn)
+    let only = true
+    let i: u64 = 0
+    while i < list.len() && only {
+        let it = fd.begin_descend(list[i])
+        i += 1
+        while it != NONE {
+            let op = fd.reads[it].op
+            it = fd.reads[it].next
+            let c = fd.ops[op].code
+            if c == opc.MULTIEQUAL || (c == opc.INDIRECT && fd.ops[op].is_indirect_store()) {
+                let out = fd.ops[op].out
+                if !fd.vars[out].is_mark() { list.push(out); fd.set_mark(out) }
+            } else { if c != opc.INDIRECT { only = false; break } }
+        }
+    }
+    for x in list { fd.clear_mark(x) }
+    only
+}
+pub fn Fd.mark_indirect_only(mut fd: Fd) {
+    for i in 0..fd.inputs.len() {
+        let vn = fd.inputs[i]
+        if fd.vars[vn].is_illegal_input() && fd.check_indirect_use(vn) { fd.set_flags(vn, vf.INDIRECTONLY) }
+    }
+}

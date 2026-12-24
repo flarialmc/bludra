@@ -1,0 +1,170 @@
+namespace anew
+
+// Where the rest of the engine asks for what only instructions of decode_more.blood need. docs/ANEW.md, "Instructions". Whole numbers are in wide.blood,
+// vectors in lanes.blood.
+
+/// What instruction `x` does.
+fn Engine.other(mut e: Engine, g: Ground, exe: [u8], w: Where, x: Ins) fails { Refused } {
+    match x.op {
+        I_SCAN => e.scan(w, x),
+        I_BIT => e.one_bit(w, x),
+        I_BSWAP => { let v = e.reg(w, x.rm.to_u32(), x.size); let r = if x.size == 2 { e.bad(w, W_INSTRUCTION, x.at) } else { e.bits(w, ir.bits.BSWAP, x.size, x.size, v, 0, 0) }; e.set_reg(w.block, x.rm.to_u32(), x.size, r) }
+        I_FUNNEL => e.funnel(w, x),
+        I_STRING => e.string(w, x)?,
+        I_STRANGE => e.strange(w, x)?,
+        I_CALLED => e.called(g, exe, w, x),
+        I_AVX | I_BMI => e.avx(g, exe, w, x)?,
+        _ => e.packed(g, exe, w, x)?,
+    }
+}
+/// INT3, INT n and UD2: the function goes no further.
+fn Engine.trap(mut e: Engine, w: Where, x: Ins, called: bool) {
+    if x.more == 1 {
+        // INT 0x29 ends the program at once; ecx says why.
+        let c = e.reg(w, 1, 4)
+        if x.imm == 0x29 && e.vals[c].op != V_BAD { let _ = e.happens(w, N_FASTFAIL, 0, [c], true) } else { let n = e.number(w, 1, x.imm.to_u64() & 255); let _ = e.happens(w, N_SWI, 0, [n], true) }
+    } else if x.more == 2 { let _ = e.happens(w, N_UD2, 0, [], true) }
+    // Behind a call that does not come back compilers put one that nobody gets to.
+    else if !called { let _ = e.happens(w, N_BREAK, 0, [], true) }
+    e.effect(Effect { kind: E_TRAP, at: x.at })
+}
+/// An address as something and a number behind it.
+priv fn Engine.base_and_step(e: Engine, i: u32) -> (u32, i64) {
+    let v = e.vals[i]
+    if v.op == V_STACK { return (0, v.a.to_i32().to_i64()) }
+    if v.op == V_ADD && e.is_const(v.b) { (v.a, e.vals[v.b].number().to_i64()) } else { (i, 0) }
+}
+/// MOVS, STOS and LODS, forwards: nobody sets the direction flag.
+priv fn Engine.string(mut e: Engine, w: Where, x: Ins) fails { Refused } {
+    let b = w.block
+    let size = x.size
+    let to = e.reg(w, 7, 8)
+    let from = e.reg(w, 6, 8)
+    let n = e.number(w, 8, 1)
+    if x.how & H_REP != 0 {
+        n = e.reg(w, 1, 8)
+        if x.more == 2 { fail Refused { why: W_REP, at: x.at } }
+        let k = e.number(w, 8, size.to_u64())
+        let bytes = e.mul(w, 8, n, k)
+        if x.more == 0 {
+            // `memcpy` is only for ranges apart. If nobody knows how far they are from each other we take it that they are: docs/status/bound.md.
+            let (p, q) = (e.base_and_step(to), e.base_and_step(from))
+            let d = if p.0 == q.0 { p.1.wrapping_sub(q.1) } else { 0 }
+            let most = if d == 0 { 0 } else { e.may(bytes) }
+            if d == 0 || d.unsigned_abs() >= most { let _ = e.happens(w, N_MEMCPY, 0, [to, from, bytes], true) }
+            else if d < 0 { let _ = e.happens(w, N_MEMMOVE, 0, [to, from, bytes], true) }
+            else { let _ = e.happens(w, N_MOVS + log2(size).to_u32(), 0, [to, from, n], true) }
+        } else {
+            let v = e.reg(w, 0, size)
+            // The same byte over and over is a memset.
+            let same = size == 1 || e.is_const(v) && { let c = e.vals[v].number(); let y = c & 255; c == (y.wrapping_mul(0x0101_0101_0101_0101) & ones(size)) }
+            if same { let y = e.trunc(w, 1, v); let _ = e.happens(w, N_MEMSET, 0, [to, y, bytes], true) } else { let _ = e.happens(w, if size == 2 { N_MEMSET16 } else if size == 4 { N_MEMSET32 } else { N_MEMSET64 }, 0, [to, v, n], true) }
+        }
+        let z = e.number(w, 8, 0)
+        e.set_reg(b, 1, 8, z)
+    } else if x.more == 0 { let v = e.load(w, from, size); e.store(w, to, size, v) }
+    else if x.more == 1 { let v = e.reg(w, 0, size); e.store(w, to, size, v) }
+    else { let v = e.load(w, from, size); e.set_reg(b, 0, size, v) }
+    let q = e.here(b)
+    let k = e.number(q, 8, size.to_u64())
+    let step = e.mul(q, 8, n, k)
+    if x.more != 2 { let t = e.add(q, 8, to, step); e.set_reg(b, 7, 8, t) }
+    if x.more != 1 { let t = e.add(q, 8, from, step); e.set_reg(b, 6, 8, t) }
+}
+
+/// Value `i` is needed: tell each operand with `e.use_(operand, at, bytes, how)`. `at` is the time at which they are read.
+fn Engine.other_uses(mut e: Engine, i: u32, v: Value, at: u32, maybe: u8) fails { Refused } {
+    match v.op {
+        V_BITS => {
+            let op = (v.which >> 8).to_u64()
+            let size = (v.which & 255).to_u8()
+            let how = if ir.bits.gives_sign(op) || op == ir.bits.MUL_OVERFLOW { U_SIGNED } else { U_UNSIGNED }
+            let n = ir.bits.operands(op)
+            e.use_(v.a, at, size, how | maybe)
+            // How far something is moved is a small number.
+            let by = op == ir.bits.ROTL || op == ir.bits.ROTR
+            if n > 1 { e.use_(v.b, at, if by { 1 } else { size }, (if by { 0 } else { how }) | maybe) }
+            if n > 2 { let far = op == ir.bits.FSHL || op == ir.bits.FSHR; e.use_(v.c, at, if far { 1 } else { size }, (if far { 0 } else { how }) | maybe) }
+        }
+        V_OVER => { let s = e.vals[v.a].size; e.use_(v.a, at, s, U_SIGNED | maybe); e.use_(v.b, at, s, U_SIGNED | maybe) }
+        _ => e.lane_uses(i, v, at, maybe)?,
+    }
+}
+/// The type of its text, `T_...`, perhaps with `LOOSE`.
+fn Engine.other_type(e: Engine, i: u32, v: Value) -> u8 {
+    match v.op {
+        V_BITS => { let op = (v.which >> 8).to_u64(); if op == ir.bits.MUL_OVERFLOW { return T_TRUTH }; let need = e.fates[i].need; let k = if ir.bits.gives_sign(op) { T_INT } else { T_UINT }; k | log2(v.size) | (if v.size > need { LOOSE } else { 0 }) }
+        V_OVER => T_TRUTH,
+        _ => e.lane_type(i, v),
+    }
+}
+/// Its text, in brackets if it binds less tightly than `least`.
+fn Engine.other_text(mut e: Engine, g: Ground, i: u32, v: Value, least: u32) fails { Refused } {
+    match v.op {
+        V_BITS => {
+            let op = (v.which >> 8).to_u64()
+            let size = (v.which & 255).to_u8()
+            let name = ir.bits.name_of(op)
+            e.put(name)
+            e.put_decimal(8 * size.to_u64())
+            e.put("(")
+            let how = if ir.bits.gives_sign(op) || op == ir.bits.MUL_OVERFLOW { N_SIGNED } else { N_UNSIGNED }
+            let n = ir.bits.operands(op)
+            e.value(g, v.a, how, size, P_PICK)?
+            if n > 1 { e.put(", "); let by = op == ir.bits.ROTL || op == ir.bits.ROTR; e.value(g, v.b, if by { N_UNSIGNED } else { how }, if by { 1 } else { size }, P_PICK)? }
+            if n > 2 { e.put(", "); let far = op == ir.bits.FSHL || op == ir.bits.FSHR; e.value(g, v.c, if far { N_UNSIGNED } else { how }, if far { 1 } else { size }, P_PICK)? }
+            e.put(")")
+        }
+        V_OVER => {
+            let s = e.vals[v.a].size
+            e.put(if v.which == 0 { "SCARRY" } else { "SBORROW" })
+            e.put_decimal(s.to_u64())
+            e.put("(")
+            e.value(g, v.a, N_SIGNED, s, P_PICK)?
+            e.put(", ")
+            e.value(g, v.b, N_SIGNED, s, P_PICK)?
+            e.put(")")
+        }
+        _ => e.lane_text(g, i, v, least)?,
+    }
+}
+/// `size` bytes of value `a`, one of ours, from byte `from` on.
+fn Engine.other_piece(mut e: Engine, w: Where, size: u8, a: u32, from: u32) -> u32 {
+    let v = e.vals[a]
+    if v.op == V_BITS || v.op == V_OVER {
+        if from == 0 { return e.make(w, V_TRUNC, size, a, 0, 0) }
+        let k = e.number(w, 1, 8 * from.to_u64())
+        let s = e.shift(w, V_SHR, v.size, a, k)
+        return e.trunc(w, size, s)
+    }
+    e.lane(w, size, a, from)
+}
+/// Registers that instruction `x` writes in any way: 0 to 15, and 16 to 31 for the vector registers. Before it is built: loops ask.
+fn other_writes(x: Ins) -> u32 {
+    let own = if x.reg == NO { 0 } else { 1u32 << x.reg.to_u32() }
+    let there = if x.how & H_MEM != 0 || x.rm == NO { 0 } else { 1u32 << x.rm.to_u32() }
+    match x.op {
+        I_SCAN | I_ROUND => own,
+        I_BIT | I_BSWAP | I_FUNNEL => there,
+        I_STRING => 0xc3,
+        I_PACKED => { let how = (x.imm >> 16) & 0xff; if how == Q_NUMBER.to_i64() { own } else if how == Q_SHIFT.to_i64() { there << 16 } else { own << 16 } }
+        I_MIX => if x.more == M_TAKE { there } else if x.more == M_WORD_OUT { own } else if x.more == M_DOWN || x.more == M_UP { there << 16 } else if x.more == M_STORE_LOW || x.more == M_STORE_HIGH { 0 } else { own << 16 },
+        I_FMASK | I_CALLED => own << 16,
+        I_AVX | I_BMI => vex_writes(x),
+        // Which registers it is about, `strange` knows. Of a loop that is enough.
+        I_STRANGE => if x.more == N_CPUID.to_u8() { 15 } else if x.more == N_COMPARED.to_u8() { 0x1_0002 } else if x.more == N_RDTSC.to_u8() || x.more == N_RDTSCP.to_u8() || x.more == N_XGETBV.to_u8() { 7 } else if x.more == N_CRC32.to_u8() { own } else if x.more == N_RDRAND.to_u8() || x.more == N_RDSEED.to_u8() { there } else { 0 },
+        _ => 0xffff_ffef,
+    }
+}
+/// How many bytes it writes to its operand in memory, or 0. Strings write where rdi leads.
+fn other_stores(x: Ins) -> u32 {
+    if x.how & H_MEM == 0 { return 0 }
+    match x.op {
+        I_BIT | I_FUNNEL => x.size.to_u32(),
+        I_MIX if x.more == M_STORE_LOW || x.more == M_STORE_HIGH => 8,
+        I_MIX if x.more == M_TAKE => x.size.to_u32(),
+        I_AVX => x.size.to_u32(),
+        I_STRANGE => if x.more == N_GETCSR.to_u8() { 4 } else { 0 },
+        _ => 0,
+    }
+}

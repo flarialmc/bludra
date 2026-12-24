@@ -1,0 +1,759 @@
+namespace ir
+
+// Raw p-code: a function's ops before they have data flow. The flow pass makes and edits it, and `Fd.take_raw` then links all
+// of it at once, each op straight into its block. The original makes every PcodeOp, puts it in a list of dead ones, and moves
+// it to its block later. The result is the same, numbers included.
+
+/// In `Raw.flags` beside bits of `of`: the op does not exist; it gets `oa.INCIDENTAL_COPY`; its first input is in `patches`.
+pub const RAW_GONE: u32 = 0x2000
+pub const RAW_INCIDENTAL: u32 = 0x8000_0000
+pub const RAW_PATCHED: u32 = 0x4000_0000
+/// With `pack`: the op is left out. It stays in the list, because ops after it have the same place in their block as with it.
+pub const RAW_LEFT: u32 = 0x400_0000
+/// In the size of an entry of `Raw.code.vars`: a reference to code, which `newCodeRef` makes. The rest of the size is 1.
+pub const CODE_REF: u32 = 0x8000_0000
+
+/// Ops and varnodes by the numbers they will have in `Fd`: position in `code.ops` is an op's time, position in `code.vars` a
+/// varnode's create index. All ops are at addresses in one space.
+pub struct Raw {
+    pub code: sleigh.Pcode
+    pub space: u32 = NONE
+    pub at: Vec<u64> = []
+    pub flags: Vec<u32> = []
+    /// Ghidra's list of dead ops. Empty as long as that is every op that is not gone, in order; see `Raw.link`.
+    pub links: Vec<Link> = []
+    pub ends: Ends = Ends {}
+    /// STORE, LOAD, RETURN and CALLOTHER ops in the order they got that opcode.
+    pub lists: [Vec<u32>; 4] = [[], [], [], []]
+    /// Varnodes that no op has any more and that still exist.
+    pub orphans: Vec<u32> = []
+    /// Address and first op of each stretch of ops at rising addresses that no other op is in between.
+    pub runs: Vec<(u64, u32)> = []
+    /// Ops whose first input is not beside their others, and where it is. In order of the ops.
+    pub patches: Vec<(u32, u32)> = []
+    /// Stretches of varnodes, from and to, that are copies of another function's. They may not be split into lanes.
+    pub copied: Vec<(u32, u32)> = []
+    /// Entries of `code.vars` whose types exist.
+    pub typed: u32 = 0
+    /// The biggest size among them.
+    widest: u32 = 0
+}
+pub fn Raw.new() -> Raw { Raw { code: sleigh.Pcode.new() } }
+/// Forget the ops and keep the memory.
+pub fn Raw.clear(mut r: Raw) {
+    r.code.clear()
+    r.at.clear()
+    r.flags.clear()
+    r.links.clear()
+    r.ends = Ends {}
+    for k in 0..4u64 { r.lists[k].clear() }
+    r.orphans.clear()
+    r.runs.clear()
+    r.patches.clear()
+    r.copied.clear()
+    r.typed = 0
+    r.widest = 0
+}
+/// Start keeping the list of dead ops, before an op is moved or an op in the middle destroyed.
+pub fn Raw.link(mut r: Raw) {
+    if r.links.len() > 0 { return }
+    let last = NONE
+    for i in 0..r.flags.len() {
+        r.links.push(Link {})
+        if (r.flags[i] & RAW_GONE) != 0 { continue }
+        let op = i.to_u32()
+        r.links[op].prev = last
+        if last == NONE { r.ends.first = op } else { r.links[last].next = op }
+        last = op
+    }
+    r.ends.last = last
+}
+@inline
+pub fn Raw.first(r: Raw) -> u32 {
+    if r.links.len() > 0 { return r.ends.first }
+    let i: u64 = 0
+    while i < r.flags.len() && (r.flags[i] & RAW_GONE) != 0 { i += 1 }
+    if i < r.flags.len() { i.to_u32() } else { NONE }
+}
+@inline
+pub fn Raw.next(r: Raw, op: u32) -> u32 {
+    if r.links.len() > 0 { return r.links[op].next }
+    let i = op.to_u64() + 1
+    while i < r.flags.len() && (r.flags[i] & RAW_GONE) != 0 { i += 1 }
+    if i < r.flags.len() { i.to_u32() } else { NONE }
+}
+@inline
+pub fn Raw.last(r: Raw) -> u32 {
+    if r.links.len() > 0 { return r.ends.last }
+    let i = r.flags.len()
+    while i > 0 && (r.flags[i - 1] & RAW_GONE) != 0 { i -= 1 }
+    if i > 0 { (i - 1).to_u32() } else { NONE }
+}
+@inline
+pub fn Raw.previous(r: Raw, op: u32) -> u32 {
+    if r.links.len() > 0 { return r.links[op].prev }
+    let i = op.to_u64()
+    while i > 0 { i -= 1; if (r.flags[i] & RAW_GONE) == 0 { return i.to_u32() } }
+    NONE
+}
+/// An op that was just added goes to the end of the list.
+@inline
+pub fn Raw.append_link(mut r: Raw, op: u32) {
+    if r.links.len() == 0 { return }
+    while r.links.len() <= op { r.links.push(Link {}) }
+    r.ends = list_insert(mut r.links, r.ends, NONE, op)
+}
+/// An op leaves the list. The caller marks it `RAW_GONE`.
+pub fn Raw.unlink(mut r: Raw, op: u32) { if r.links.len() > 0 { r.ends = list_remove(mut r.links, r.ends, op) } }
+/// Move a run of the list to just after `prev`, which is not in it. `moveSequenceDead`.
+pub fn Raw.move_after(mut r: Raw, first: u32, last: u32, prev: u32) {
+    if r.next(prev) == first { return }
+    r.link()
+    let before = r.links[first].prev
+    let after = r.links[last].next
+    if before == NONE { r.ends.first = after } else { r.links[before].next = after }
+    if after == NONE { r.ends.last = before } else { r.links[after].prev = before }
+    let next = r.links[prev].next
+    r.links[prev].next = first
+    r.links[first].prev = prev
+    r.links[last].next = next
+    if next == NONE { r.ends.last = last } else { r.links[next].prev = last }
+}
+/// Move an op to the front of the list.
+pub fn Raw.move_first(mut r: Raw, op: u32) {
+    r.link()
+    if r.ends.first == op { return }
+    r.ends = list_remove(mut r.links, r.ends, op)
+    let first = r.ends.first
+    r.links[op] = Link { next: first }
+    if first == NONE { r.ends.last = op } else { r.links[first].prev = op }
+    r.ends.first = op
+}
+/// The first entry of `patches` that is not for an op before this one.
+priv fn Raw.patch(r: Raw, op: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r.patches.len()
+    if hi > 0 && r.patches[hi - 1].0 < op { return hi }
+    while lo < hi { let mid = (lo + hi) / 2; if r.patches[mid].0 < op { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// Where the first input of an op is.
+@inline
+pub fn Raw.first_input(r: Raw, op: u32) -> u32 {
+    if (r.flags[op] & RAW_PATCHED) != 0 { return r.patches[r.patch(op)].1 }
+    r.code.ops[op].first + r.code.ops[op].outs.to_u32()
+}
+/// Give an op another first input. The old one stays, unread. `opSetInput(op, vn, 0)`.
+pub fn Raw.set_first_input(mut r: Raw, op: u32, v: sleigh.Var) {
+    r.orphans.push(r.first_input(op))
+    let now = r.code.vars.len().to_u32()
+    r.code.vars.push(v)
+    let o = r.code.ops[op]
+    if o.outs == 0 && o.ins == 1 { r.code.ops[op].first = now; return }
+    let at = r.patch(op)
+    if (r.flags[op] & RAW_PATCHED) != 0 { r.patches[at].1 = now; return }
+    r.flags[op] |= RAW_PATCHED
+    if at == r.patches.len() { r.patches.push((op, now)) } else { let _ = try r.patches.insert_copy(at, (op, now)) }
+}
+/// Which entry of `Raw.lists` an opcode belongs in, or 4.
+@inline(always)
+pub fn raw_list(code: u8) -> u64 { code_slot(code) }
+
+/// Make the types of the raw varnodes, in the order in which the original asks for them. Only before something else makes types.
+pub fn Fd.settle_types(mut fd: Fd, mut r: Raw) {
+    // A bit for each size from 1 to 16 whose type exists, and bit 0 for code.
+    let have: u32 = 0
+    for i in 0..17u64 { if fd.small_types[i] != NONE { have = have | (1u32 << i.to_u32()) } }
+    // First only whether one is missing: nearly always none is. A bit for each size below 64, and bit 33 for code.
+    let asked: u64 = 0
+    let widest = r.widest
+    for v in r.code.vars.view_of()[r.typed.to_u64()..] {
+        asked = asked | (1u64 << ((v.size ^ (v.size >> 26)) & 63).to_u64())
+        let size = v.size & ~CODE_REF
+        widest = if size > widest { size } else { widest }
+    }
+    r.widest = widest
+    let known = (have & 0x1_fffe).to_u64() | ((have & 1).to_u64() << 33)
+    if widest < 64 && (asked & ~known) == 0 { r.typed = r.code.vars.len().to_u32(); return }
+    for v in r.code.vars.view_of()[r.typed.to_u64()..] {
+        let size = v.size
+        let bit = if size > 16 { if (size & CODE_REF) != 0 { 0u32 } else { 31u32 } } else { if size == 0 { 31u32 } else { size } }
+        if (have >> bit) & 1 != 0 { continue }
+        if (size & CODE_REF) != 0 { let _ = fd.code_type() } else { let _ = fd.unknown_type(size) }
+        if bit != 31 { have = have | (1u32 << bit) }
+    }
+    r.typed = r.code.vars.len().to_u32()
+}
+
+/// Flags and types of a few places, so that nobody asks about the same register again and again.
+@derive(Copy)
+struct PlaceFlags { space: u32 = NONE, size: u32 = 0, offset: u64 = 0, flags: u32 = 0, ty: u32 = NONE }
+const PLACES: u64 = 256
+const PLACES_SHIFT: u64 = 56
+/// Empty records that are copied at once.
+const BLANKS: u64 = 256
+
+/// Scratch of `take_raw`, kept by the caller. `to` is a result: with `pack`, from an op's old number to its new one. `long_way` is for checking:
+/// without `take_straight` and `seq_whole`.
+@derive(Default)
+pub struct RawWork { pub to: Vec<u32> = [], pub long_way: bool = false, firsts: Vec<u32> = [], places: Vec<PlaceFlags> = [], kinds: Vec<(u32, u64)> = [], rare: Vec<(u32, u32)> = [], links: Vec<Link> = [], ones: Vec<u64> = [], ops: Vec<Op> = [], op_more: Vec<OpMore> = [], vars: Vec<Var> = [], var_more: Vec<VarMore> = [], nones: Vec<u32> = [], starts: Vec<u32> = [], from: Vec<sleigh.Var> = [], owner: Vec<u32> = [], sorted: Vec<u32> = [], keyed: Vec<(u64, u32)> = [], other: Vec<(u64, u32)> = [] }
+
+/// `SeqNum::order` of an op put at the end of a block, from the order of the one before it, or 0. After 533 ops all get the same
+/// one: the original means to number the block anew then, but the numbers never come close enough for that.
+@inline(always)
+fn next_order(last: u32) -> u32 {
+    let before = if last == 0 { 2 } else { last }
+    let x = before.wrapping_add(0x100_0000)
+    let after = if x <= before { NONE } else { x }
+    after / 2 + before / 2
+}
+/// Fill an empty function with raw p-code. A block starts at every op with `of.STARTBASIC`; edges are up to the caller.
+/// With `pack` only what `raw` still has gets a number; see `RawWork`.
+pub fn Fd.take_raw(mut fd: Fd, mut raw: Raw, pack: bool, mut w: RawWork) fails { Lowlevel } {
+    // From the first on: `small_types` may have been emptied since some were settled.
+    raw.typed = 0
+    fd.settle_types(mut raw)
+    if w.places.len() == 0 { w.places = Vec.filled(PLACES, PlaceFlags {}) } else { for p in mut w.places { p = PlaceFlags {} } }
+    w.to.clear()
+    w.firsts.clear()
+    let count = if pack { raw_numbers(raw, mut w.to, mut w.firsts) } else { (raw.code.ops.len(), raw.code.vars.len()) }
+    fd.raw_room(count.0, count.1, mut w)
+    // With new numbers in the order of the list each op and varnode is just the next one.
+    if pack && !w.long_way && raw.links.len() == 0 && fd.spaces.len() <= MOST_SPACES { fd.take_straight(raw, mut w)? } else { fd.take_linked(raw, pack, mut w)? }
+    fd.raw_lanes(raw)
+    fd.raw_lists(raw, pack, w.to)
+    fd.raw_order(raw, pack, mut w)
+    fd.pin_raw(raw, pack, w)
+}
+/// Ops and varnodes from a list in any order.
+priv fn Fd.take_linked(mut fd: Fd, raw: Raw, pack: bool, mut w: RawWork) fails { Lowlevel } {
+    let ops = std.mem.take(mut fd.ops)
+    let more = std.mem.take(mut fd.op_more)
+    let state = std.mem.take(mut fd.in_state)
+    let block = std.mem.take(mut fd.in_block)
+    let n = ops.len()
+    let r = try fd.fill_ops(raw, pack, w.to.view_of(), w.firsts.view_of(), mut ops.items.slice_mut(0, n), mut more.items.slice_mut(0, n), mut state.items.slice_mut(0, n), mut block.items.slice_mut(0, n))
+    fd.ops = move ops
+    fd.op_more = move more
+    fd.in_state = move state
+    fd.in_block = move block
+    if r is .Err(e) { let why = e.why.clone(); fail Lowlevel { why } }
+    fd.raw_varnodes(raw, pack, mut w)?
+}
+/// Spaces that `take_straight` counts.
+priv const MOST_SPACES: u64 = 16
+/// What `take_linked` does, for new numbers in the order of the list. One array after the other in short loops: that takes a third of the
+/// instructions, because everything fits in registers.
+priv fn Fd.take_straight(mut fd: Fd, raw: Raw, mut w: RawWork) fails { Lowlevel } {
+    let n = fd.ops.len()
+    let m = fd.vars.len()
+    while w.from.len() < m { w.from.push(sleigh.Var {}) }
+    while w.owner.len() < m { w.owner.push(0) }
+    while w.sorted.len() < m { w.sorted.push(0) }
+    let ops = std.mem.take(mut fd.ops)
+    let more = std.mem.take(mut fd.op_more)
+    let r = try fd.straight_ops(raw, mut ops.items.slice_mut(0, n), mut more.items.slice_mut(0, n), mut w.from.items.slice_mut(0, m), mut w.owner.items.slice_mut(0, m))
+    fd.ops = move ops
+    fd.op_more = move more
+    if r is .Err(e) { let why = e.why.clone(); fail Lowlevel { why } }
+    if n > 0 {
+        chain(mut fd.in_state.items.slice_mut(0, n))
+        fd.alive = Ends { first: 0, last: n.to_u32() - 1 }
+        fd.in_block.clear()
+        fd.in_block.items.copy_from_slice(0, fd.in_state.view_of(), 0, n)
+        // Blocks hold one stretch each.
+        for k in 0..fd.blocks[fd.flow].parts.len() {
+            let e = fd.blocks[fd.blocks[fd.flow].parts[k]].ops
+            fd.in_block[e.first].prev = NONE
+            fd.in_block[e.last].next = NONE
+        }
+    }
+    w.kinds.clear()
+    for s in fd.spaces { w.kinds.push((s.kind, s.highest)) }
+    w.rare.clear()
+    let vars = std.mem.take(mut fd.vars)
+    let var_more = std.mem.take(mut fd.var_more)
+    let nzm = std.mem.take(mut fd.nzm)
+    let r = try straight_vars(fd, raw, w.from.view_of()[0..m], w.owner.view_of()[0..m], w.kinds.view_of(), mut vars.items.slice_mut(0, m), mut var_more.items.slice_mut(0, m), mut nzm.items.slice_mut(0, m), mut w.places.items.slice_mut(0, PLACES), mut w.rare)
+    fd.vars = move vars
+    fd.var_more = move var_more
+    fd.nzm = move nzm
+    if r is .Err(e) { let why = e.why.clone(); fail Lowlevel { why } }
+    // All inputs in order, each with its reader.
+    for o in w.owner.view_of()[0..m] { if (o & WRITES) == 0 { fd.reads.push(Read { op: o }) } }
+    fd.var_count += m.to_u32()
+    // Varnodes by space.
+    let ends: [u32; 17] = [0; 17]
+    for v in w.from.view_of()[0..m] { ends[(v.space & 15) + 1] += 1 }
+    for i in 0..16u64 { ends[i + 1] += ends[i] }
+    let at = ends
+    by_space(w.from.view_of()[0..m], mut at, mut w.sorted.items.slice_mut(0, m))
+    for i in 0..fd.loc.len() {
+        let from = ends[i].to_u64()
+        let k = ends[i + 1].to_u64() - from
+        if k > 0 { fd.loc[i].pending.reserve(k); fd.loc[i].pending.items.copy_from_slice(fd.loc[i].pending.len(), w.sorted.view_of(), from, k) }
+    }
+    fd.raw_rare(w)
+}
+/// In an entry of `RawWork.owner`: the op writes the varnode, and does not read it.
+priv const WRITES: u32 = 0x8000_0000
+/// Each one follows the one before.
+priv fn chain(mut links: [Link]) {
+    let i: u32 = 0
+    for l in mut links { l = Link { prev: i.wrapping_sub(1), next: i.wrapping_add(1) }; i = i.wrapping_add(1) }
+    links[0].prev = NONE
+    links[links.len() - 1].next = NONE
+}
+@inline(never)
+priv fn by_space(from: [sleigh.Var], mut at: [u32; 17], mut sorted: [u32]) {
+    let vn: u32 = 0
+    for v in from { let s = v.space & 15; let k = at[s]; at[s] = k + 1; sorted[k] = vn; vn = vn.wrapping_add(1) }
+}
+/// The ops with all but their links, the blocks, and for each varnode where it is and what has it.
+@inline(never)
+priv fn Fd.straight_ops(mut fd: Fd, raw: Raw, mut ops: [Op], mut more: [OpMore], mut to: [sleigh.Var], mut owner: [u32]) fails { Lowlevel } {
+    let codes: [sleigh.Op] = raw.code.ops
+    let vars: [sleigh.Var] = raw.code.vars
+    let places: [u64] = raw.at
+    let flags_of: [u32] = raw.flags
+    let bl = NONE
+    let order: u32 = 0
+    let first: u32 = 0
+    let range = Range {}
+    let jumps = false
+    let op: u32 = 0
+    let vn: u32 = 0
+    for old in 0..codes.len() {
+        let extra = flags_of[old]
+        if (extra & RAW_GONE) != 0 { continue }
+        let at = places[old]
+        if (extra & of.STARTBASIC) != 0 {
+            if bl != NONE { fd.close_raw_block(bl, Ends { first, last: op - 1 }, range, jumps) }
+            bl = fd.new_block_basic(fd.flow)
+            first = op
+            range = Range { space: raw.space, first: at, last: at }
+            jumps = false
+            order = 0
+        }
+        if range.last < at { range.last = at }
+        order = next_order(order)
+        if (extra & RAW_LEFT) != 0 { continue }
+        let o = codes[old]
+        if bl == NONE { fail Lowlevel { why: "First op not marked as entry point" } }
+        if o.code == opc.BRANCHIND { jumps = true }
+        let ins = o.ins.to_u32()
+        let outs = o.outs.to_u32()
+        let from = vn + outs
+        let near: [u32; 3] = [if ins > 0 { from } else { NONE }, if ins > 1 { from + 1 } else { NONE }, if ins > 2 { from + 2 } else { NONE }]
+        if ins > 3 {
+            near = [fd.slots.len().to_u32(), ins, NONE]
+            for i in 0..ins { fd.slots.push(from + i) }
+        }
+        ops[op] = Op { flags: opc.FLAGS[o.code] | (extra & ~(RAW_INCIDENTAL | RAW_PATCHED)), code: o.code, count: o.ins, out: if outs == 0 { NONE } else { vn }, block: bl, order, near }
+        more[op] = OpMore { space: raw.space, offset: at, addl: if (extra & RAW_INCIDENTAL) != 0 { oa.INCIDENTAL_COPY } else { 0 } }
+        for i in 0..outs + ins { to[vn + i] = vars[o.first + i]; owner[vn + i] = op }
+        if outs != 0 { owner[vn] = op | WRITES }
+        if (extra & RAW_PATCHED) != 0 { to[from] = vars[raw.first_input(old.to_u32())] }
+        vn = from + ins
+        op += 1
+    }
+    if bl != NONE { fd.close_raw_block(bl, Ends { first, last: op - 1 }, range, jumps) }
+}
+/// The varnodes, as `fill_varnodes` leaves them.
+@inline(never)
+priv fn straight_vars(fd: Fd, raw: Raw, from: [sleigh.Var], owner: [u32], kinds: [(u32, u64)], mut vars: [Var], mut more: [VarMore], mut nzm: [u64], mut places: [PlaceFlags], mut rare: Vec<(u32, u32)>) fails { Lowlevel } {
+    let types = fd.small_types
+    let read: u32 = 0
+    for vn in 0..from.len() {
+        let v = from[vn]
+        let o = owner[vn]
+        // The same register in two sizes, and flags beside each other, get different places.
+        let k = ((v.offset ^ (v.size.to_u64() << 40)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> PLACES_SHIFT
+        let p = places[k]
+        if p.offset != v.offset || p.space != v.space || p.size != v.size {
+            // Constants and temporaries, with sizes from 1 to 16, are not kept there: they would drive out the registers.
+            let kind = kinds[v.space]
+            if v.size.wrapping_sub(1) < 16 && (kind.0 == sk.CONSTANT || kind.0 == sk.INTERNAL && (v.size - 1).to_u64() <= kind.1.wrapping_sub(v.offset)) {
+                p.ty = types[v.size]
+                p.flags = if kind.0 == sk.CONSTANT { vf.CONSTANT | vf.COVERDIRTY } else { vf.COVERDIRTY }
+            } else { p = ask_place(fd, v, kinds, types, if (o & WRITES) != 0 { Addr { space: raw.space, offset: fd.op_more[o & ~WRITES].offset } } else { Addr {} }, vn.to_u32(), mut places[k], mut rare)? }
+            if (p.flags & vf.CONSTANT) != 0 { nzm[vn] = v.offset }
+        } else { if p.ty == NONE { rare.push((vn.to_u32(), NONE)) } }
+        more[vn].ty = p.ty
+        more[vn].home = PENDING
+        if (o & WRITES) != 0 { vars[vn] = Var { flags: p.flags | vf.WRITTEN | vf.INSERT, size: v.size & ~CODE_REF, def: o & ~WRITES, space: v.space, offset: kept(v.offset) } }
+        else { vars[vn] = Var { flags: p.flags, size: v.size & ~CODE_REF, readers: Ends { first: read, last: read }, space: v.space, offset: kept(v.offset) }; read += 1 }
+    }
+}
+/// The ops, in blocks. Slices for the same reason as in `fill_varnodes`.
+@inline(never)
+priv fn Fd.fill_ops(mut fd: Fd, raw: Raw, pack: bool, to: [u32], firsts: [u32], mut ops: [Op], mut more: [OpMore], mut state: [Link], mut block: [Link]) fails { Lowlevel } {
+    let codes: [sleigh.Op] = raw.code.ops
+    let places: [u64] = raw.at
+    let flags_of: [u32] = raw.flags
+    let links: [Link] = raw.links
+    let linked = links.len() > 0
+    let bl = NONE
+    let order: u32 = 0
+    let block_ends = Ends {}
+    let last = NONE
+    let range = Range {}
+    let jumps = false
+    let next = raw.first()
+    if next != NONE && (flags_of[next] & of.STARTBASIC) == 0 { fail Lowlevel { why: "First op not marked as entry point" } }
+    while next.to_u64() < codes.len() {
+        let old = next
+        next = if linked { links[old].next } else { old + 1 }
+        let extra = flags_of[old]
+        if (extra & RAW_GONE) != 0 { continue }
+        let at = places[old]
+        if (extra & RAW_LEFT) != 0 { order = next_order(order); if range.last < at { range.last = at }; continue }
+        let o = codes[old]
+        let op = if pack { to[old] } else { old }
+        if (extra & of.STARTBASIC) != 0 {
+            if bl != NONE { fd.close_raw_block(bl, block_ends, range, jumps) }
+            bl = fd.new_block_basic(fd.flow)
+            block_ends = Ends { first: op, last: op }
+            range = Range { space: raw.space, first: at, last: at }
+            jumps = false
+            order = 0
+        } else {
+            if range.last < at { range.last = at }
+            block[op].prev = block_ends.last
+            block[block_ends.last].next = op
+            block_ends.last = op
+        }
+        if o.code == opc.BRANCHIND { jumps = true }
+        order = next_order(order)
+        let ins = o.ins.to_u32()
+        let first = if pack { firsts[old] } else { o.first }
+        let from = first + o.outs.to_u32()
+        let near: [u32; 3] = [if ins > 0 { from } else { NONE }, if ins > 1 { from + 1 } else { NONE }, if ins > 2 { from + 2 } else { NONE }]
+        if ins > 3 {
+            near = [fd.slots.len().to_u32(), ins, NONE]
+            for i in 0..ins { fd.slots.push(from + i) }
+        }
+        if (extra & RAW_PATCHED) != 0 && !pack { let x = raw.first_input(old); if ins <= 3 { near[0] = x } else { fd.slots[near[0]] = x } }
+        ops[op] = Op { flags: opc.FLAGS[o.code] | (extra & ~(RAW_INCIDENTAL | RAW_PATCHED)), code: o.code, count: o.ins, out: if o.outs == 0 { NONE } else { first }, block: bl, order, near }
+        more[op] = OpMore { space: raw.space, offset: at, addl: if (extra & RAW_INCIDENTAL) != 0 { oa.INCIDENTAL_COPY } else { 0 } }
+        state[op].prev = last
+        if last != NONE { state[last].next = op } else { fd.alive.first = op }
+        last = op
+    }
+    if bl != NONE { fd.close_raw_block(bl, block_ends, range, jumps) }
+    fd.alive.last = last
+}
+/// The varnodes of all ops, and those that no op has.
+priv fn Fd.raw_varnodes(mut fd: Fd, raw: Raw, pack: bool, mut w: RawWork) fails { Lowlevel } {
+    w.kinds.clear()
+    for s in fd.spaces { w.kinds.push((s.kind, s.highest)) }
+    w.rare.clear()
+    let vars = std.mem.take(mut fd.vars)
+    let more = std.mem.take(mut fd.var_more)
+    let nzm = std.mem.take(mut fd.nzm)
+    let reads = std.mem.take(mut fd.reads)
+    let loc = std.mem.take(mut fd.loc)
+    let n = vars.len()
+    let spaces = loc.len()
+    let r = try fill_varnodes(fd, raw, pack, w.to.view_of(), w.firsts.view_of(), w.kinds.view_of(), mut vars.items.slice_mut(0, n), mut more.items.slice_mut(0, n), mut nzm.items.slice_mut(0, n), mut reads, mut loc.items.slice_mut(0, spaces), mut w.places.items.slice_mut(0, PLACES), mut w.rare)
+    fd.vars = move vars
+    fd.var_more = move more
+    fd.nzm = move nzm
+    fd.reads = move reads
+    fd.loc = move loc
+    match r { .Ok(count) => { fd.var_count += count }, .Err(e) => { let why = e.why.clone(); fail Lowlevel { why } } }
+    fd.raw_rare(w)
+}
+/// What `ask_place` has left to do.
+priv fn Fd.raw_rare(mut fd: Fd, w: RawWork) {
+    if fd.asked.on { fd.ask_varnodes() }
+    for x in w.rare { if x.1 == NONE { let t = fd.unknown_type(fd.vars[x.0].size); fd.var_more[x.0].ty = t } else { let _ = fd.set_symbol_properties(x.0, x.1) } }
+}
+/// The work of `raw_varnodes`: each varnode as `newVarnode`, `newVarnodeOut`, `newConstant`, `newCodeRef` and `newVarnodeCallSpecs`
+/// leave it, with its definition or its one reader. Slices, because each write to a list of `fd` would load it again and check it
+/// again. `rare` gets varnodes with a symbol, and with `NONE` those of a size that has no place in `small_types`. The result is how
+/// many varnodes there are.
+@inline(never)
+priv fn fill_varnodes(fd: Fd, raw: Raw, pack: bool, to: [u32], firsts: [u32], kinds: [(u32, u64)], mut vars: [Var], mut more: [VarMore], mut nzm: [u64], mut reads: Vec<Read>, mut loc: [Chunks], mut places: [PlaceFlags], mut rare: Vec<(u32, u32)>) -> u32 fails { Lowlevel } {
+    let types = fd.small_types
+    let ops: [sleigh.Op] = raw.code.ops
+    let from: [sleigh.Var] = raw.code.vars
+    let flags_of: [u32] = raw.flags
+    let links: [Link] = raw.links
+    let linked = links.len() > 0
+    let count: u32 = 0
+    // Most varnodes are constants and temporaries, and need no table: their spaces, `NONE` if there are none.
+    let constant = NONE
+    let unique = NONE
+    let highest: u64 = 0
+    for i in 0..kinds.len() { if kinds[i].0 == sk.CONSTANT { constant = i.to_u32() }; if kinds[i].0 == sk.INTERNAL { unique = i.to_u32(); highest = kinds[i].1 } }
+    let next = raw.first()
+    let orphan: u64 = 0
+    loop {
+        let op = NONE
+        let first: u32 = 0
+        let source: u32 = 0
+        let outs: u32 = 0
+        let all: u32 = 1
+        // An input that is not beside the others: which, and where.
+        let moved = NONE
+        let away: u32 = 0
+        let using: u64 = 0
+        if next.to_u64() < ops.len() {
+            let old = next
+            next = if linked { links[old].next } else { old + 1 }
+            let extra = flags_of[old]
+            if (extra & (RAW_LEFT | RAW_GONE)) != 0 { continue }
+            let o = ops[old]
+            op = if pack { to[old] } else { old }
+            outs = o.outs.to_u32()
+            all = outs + o.ins.to_u32()
+            source = o.first
+            first = if pack { firsts[old] } else { source }
+            if (extra & RAW_PATCHED) != 0 { moved = outs; away = raw.first_input(old) }
+            using = raw.at[old]
+        } else {
+            if pack || orphan >= raw.orphans.len() { break }
+            first = raw.orphans[orphan]
+            source = first
+            orphan += 1
+        }
+        count += all
+        for i in 0..all {
+            let vn = first + i
+            let at = source + i
+            if i == moved { at = away; if !pack { vn = at } }
+            let v = from[at]
+            let flags = vf.COVERDIRTY
+            let ty = NONE
+            // Sizes from 1 to 16; one that refers to code is much bigger.
+            let small = v.size.wrapping_sub(1) < 16
+            if small && v.space == constant {
+                flags = vf.CONSTANT | vf.COVERDIRTY
+                ty = types[v.size]
+                nzm[vn] = v.offset
+            } else { if small && v.space == unique && (v.size - 1).to_u64() <= highest.wrapping_sub(v.offset) { ty = types[v.size] } else {
+                // The same register in two sizes, and flags beside each other, get different places.
+                let k = ((v.offset ^ (v.size.to_u64() << 40)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> PLACES_SHIFT
+                let p = places[k]
+                if p.offset != v.offset || p.space != v.space || p.size != v.size {
+                    p = ask_place(fd, v, kinds, types, if i < outs { Addr { space: raw.space, offset: using } } else { Addr {} }, vn, mut places[k], mut rare)?
+                    if (p.flags & vf.CONSTANT) != 0 { nzm[vn] = v.offset }
+                } else { if p.ty == NONE { rare.push((vn, NONE)) } }
+                flags = p.flags
+                ty = p.ty
+            } }
+            let def = NONE
+            let near = Ends {}
+            if i < outs { def = op; flags |= vf.WRITTEN | vf.INSERT } else { if op != NONE { let r = reads.len().to_u32(); reads.push(Read { op }); near = Ends { first: r, last: r } } }
+            loc[v.space].pending.push(vn)
+            more[vn].ty = ty
+            more[vn].home = PENDING
+            vars[vn] = Var { flags, size: v.size & ~CODE_REF, def, readers: near, space: v.space, offset: kept(v.offset) }
+        }
+    }
+    count
+}
+/// Flags and type of a varnode, which go into `place` if they are the same for all of this place.
+@inline(never)
+priv fn ask_place(fd: Fd, v: sleigh.Var, kinds: [(u32, u64)], types: [u32; 17], using: Addr, vn: u32, mut place: PlaceFlags, mut rare: Vec<(u32, u32)>) -> PlaceFlags fails { Lowlevel } {
+    let size = v.size & ~CODE_REF
+    let code = v.size != size
+    let kind = kinds[v.space]
+    let p = PlaceFlags { space: v.space, size: v.size, offset: v.offset, flags: if kind.0 == sk.CONSTANT { vf.CONSTANT | vf.COVERDIRTY } else { vf.COVERDIRTY } }
+    if kind.0 == sk.FSPEC || code { p.flags |= vf.ANNOTATION }
+    if code { p.ty = types[0] } else { if size != 0 && size <= 16 { p.ty = types[size] } else { rare.push((vn, NONE)) } }
+    if kind.0 == sk.CONSTANT || code || kind.0 == sk.FSPEC { return p }
+    if (size - 1).to_u64() > kind.1.wrapping_sub(v.offset) { fd.valid_place(size, Addr { space: v.space, offset: v.offset })? }
+    if kind.0 == sk.INTERNAL { return p }
+    let f = fd.query_properties(Addr { space: v.space, offset: v.offset }, size, using)
+    if f.entry != NONE { rare.push((vn, f.entry)); return p }
+    p.flags |= f.flags & ~vf.TYPELOCK
+    // With symbols of its own a function may have some that hold only at a few addresses.
+    if fd.syms.next_entry() <= fd.base.next_entry() + 1 { place = p }
+    p
+}
+/// Varnodes big enough to be lanes, of those that this function made itself. Copies are left out.
+priv fn Fd.raw_lanes(mut fd: Fd, raw: Raw) {
+    if raw.widest < fd.min_laned { return }
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < raw.code.vars.len() {
+        if k < raw.copied.len() && raw.copied[k].0 == i { i = raw.copied[k].1.to_u64(); k += 1; continue }
+        let v = raw.code.vars[i]
+        i += 1
+        if v.size >= fd.min_laned && v.size < CODE_REF { fd.add_laned(v.size, Addr { space: v.space, offset: v.offset }) }
+    }
+}
+/// That many ops and varnodes that are empty: numbers that were never used, which what has no op stays. Copying them in blocks and
+/// then filling in what differs takes fewer instructions than making each.
+priv fn Fd.raw_room(mut fd: Fd, ops: u64, vars: u64, mut w: RawWork) {
+    if w.links.len() == 0 {
+        w.links = Vec.filled(BLANKS, Link {})
+        w.ones = Vec.filled(BLANKS, ALL)
+        w.nones = Vec.filled(BLANKS, NONE)
+        w.ops = Vec.filled(BLANKS, Op {})
+        w.op_more = Vec.filled(BLANKS, OpMore {})
+        w.vars = Vec.filled(BLANKS, Var {})
+        w.var_more = Vec.filled(BLANKS, VarMore {})
+    }
+    append_blank(mut fd.ops, w.ops, ops)
+    append_blank(mut fd.op_more, w.op_more, ops)
+    append_blank(mut fd.in_block, w.links, ops)
+    append_blank(mut fd.in_state, w.links, ops)
+    append_blank(mut fd.by_seq, w.links, ops)
+    append_blank(mut fd.in_code, w.links, ops)
+    append_blank(mut fd.pc_of, w.nones, ops)
+    append_blank(mut fd.vars, w.vars, vars)
+    append_blank(mut fd.var_more, w.var_more, vars)
+    append_blank(mut fd.nzm, w.ones, vars)
+    append_blank(mut fd.consumed, w.ones, vars)
+    fd.reads.reserve(vars)
+}
+@inline
+priv fn append_blank<T: Copy>(mut to: Vec<T>, blank: Vec<T>, n: u64) {
+    to.reserve(n)
+    let left = n
+    while left > 0 {
+        let k = if left < BLANKS { left } else { BLANKS }
+        to.items.copy_from_slice(to.len(), blank.view_of(), 0, k)
+        left -= k
+    }
+}
+/// New numbers without gaps, in the old order, which is not that of the list: which of two varnodes was made first breaks ties. `firsts`
+/// has the first varnode of each op. The result is how many ops and varnodes that makes.
+priv fn raw_numbers(raw: Raw, mut to: Vec<u32>, mut firsts: Vec<u32>) -> (u64, u64) {
+    let ops: u32 = 0
+    let vars: u32 = 0
+    to.reserve(raw.flags.len())
+    firsts.reserve(raw.flags.len())
+    for i in 0..raw.flags.len() {
+        firsts.push(vars)
+        if (raw.flags[i] & (RAW_GONE | RAW_LEFT)) != 0 { to.push(NONE); continue }
+        to.push(ops)
+        ops += 1
+        vars += raw.code.ops[i].outs.to_u32() + raw.code.ops[i].ins.to_u32()
+    }
+    (ops.to_u64(), vars.to_u64())
+}
+@inline
+priv fn Fd.close_raw_block(mut fd: Fd, bl: u32, ends: Ends, range: Range, jumps: bool) {
+    fd.blocks[bl].ops = ends
+    fd.blocks[bl].ranges.push(range)
+    if jumps { fd.blocks[bl].flags |= bf.SWITCH_OUT }
+}
+/// The lists by opcode.
+priv fn Fd.raw_lists(mut fd: Fd, raw: Raw, pack: bool, to: Vec<u32>) {
+    for k in 0..4u64 {
+        for x in raw.lists[k] {
+            let op = if pack { to[x] } else { x }
+            if op != NONE { fd.by_code[k] = list_insert(mut fd.in_code, fd.by_code[k], NONE, op) }
+        }
+    }
+}
+/// The order by address.
+priv fn Fd.raw_order(mut fd: Fd, raw: Raw, pack: bool, mut w: RawWork) {
+    w.keyed.clear()
+    if raw.links.len() == 0 {
+        // Stretches of ops, sorted by address.
+        for i in 0..raw.runs.len() {
+            if i > 0 && raw.runs[i - 1].1 == raw.runs[i].1 { let _ = try w.keyed.pop() }
+            w.keyed.push(raw.runs[i])
+        }
+        w.starts.clear()
+        for k in 0..w.keyed.len() { w.starts.push(if k + 1 < w.keyed.len() { w.keyed[k + 1].1 } else { raw.flags.len().to_u32() }) }
+        for k in 0..w.keyed.len() { w.keyed[k].1 = k.to_u32() }
+        let rising = true
+        for i in 1..w.keyed.len() { if w.keyed[i].0 < w.keyed[i - 1].0 { rising = false; break } }
+        if rising && !w.long_way && fd.seq.last == NONE { fd.seq_whole(raw.space); return }
+        sort_keyed(mut w.keyed, mut w.other)
+        for x in w.keyed {
+            let k = x.1.to_u64()
+            let from = if k == 0 { 0 } else { w.starts[k - 1] }
+            fd.seq_append(raw, from, w.starts[k], pack, w.to)
+        }
+    } else {
+        for i in 0..raw.flags.len() { if (raw.flags[i] & (RAW_GONE | RAW_LEFT)) == 0 { w.keyed.push((raw.at[i], i.to_u32())) } }
+        sort_keyed(mut w.keyed, mut w.other)
+        for x in w.keyed { fd.seq_append(raw, x.1, x.1 + 1, pack, w.to) }
+    }
+}
+
+// ---- A second function beside the first
+
+/// Let `other` use and extend what this function has made of the program: types, joins, comments, strings, symbols. A second
+/// call gives it back. Both must be from `Fd.over` with one Env.
+pub fn Fd.lend_program(mut fd: Fd, mut other: Fd) {
+    std.mem.swap(mut fd.types, mut other.types)
+    std.mem.swap(mut fd.small_types, mut other.small_types)
+    std.mem.swap(mut fd.storage, mut other.storage)
+    std.mem.swap(mut fd.comments, mut other.comments)
+    std.mem.swap(mut fd.texts, mut other.texts)
+    std.mem.swap(mut fd.text_bytes, mut other.text_bytes)
+    std.mem.swap(mut fd.syms, mut other.syms)
+    std.mem.swap(mut fd.base, mut other.base)
+    std.mem.swap(mut fd.asked, mut other.asked)
+    fd.lend_notes(mut other)
+}
+/// The space of varnodes that name calls.
+pub fn Fd.fspec(fd: Fd) -> u32 { fd.fspec_space }
+/// Name a call after the function symbol at an address. False if there is none.
+pub fn Fd.name_function(mut fd: Fd, at: Addr, call: u32) -> bool {
+    fd.ask(symbols.ask.FUNCTION, fd.syms.local_scope(), at.to_proto(), 1)
+    let y = fd.syms.query_function(fd.base, fd.syms.local_scope(), at.to_proto())
+    if y == NONE { return false }
+    fd.calls[call].name.clear()
+    fd.calls[call].name.push(fd.syms.display(fd.base, y))
+    true
+}
+/// `JumpTable::JumpTable(const JumpTable *)`: a table without what belongs to one instance of the function.
+pub fn Jump.copy_partly(mut j: Jump, o: Jump) {
+    j.reset()
+    j.addr = o.addr
+    j.last_block = o.last_block
+    j.recover_count = o.recover_count
+    j.display = o.display
+    j.partial = o.partial
+    j.collect_loads = o.collect_loads
+    j.open = o.open
+    j.later = o.later
+    for a in o.addresses { j.addresses.push(a) }
+    for l in o.loads { j.loads.push(l) }
+    j.model.clone_from(o.model)
+}
+/// Forget which varnodes and ops a model is about, when their function goes away. Lists keep their length.
+pub fn JumpModel.detach(mut m: JumpModel) {
+    m.op = if m.kind is .Assisted { NONE } else { m.op }
+    m.normal = NONE
+    m.switch_var = NONE
+    m.range_var = NONE
+    m.range_op = NONE
+    m.extra_var = NONE
+    m.extra_op = NONE
+    m.second_var = NONE
+    m.meld.detach()
+    m.orig_meld.detach()
+    for g in mut m.guards { g.branch = NONE; g.read_op = NONE; g.var = NONE; g.base_var = NONE }
+}
+priv fn Meld.detach(mut m: Meld) { for v in mut m.common { v = NONE }; for x in mut m.ops { x.0 = NONE } }
+/// The `clone` of each JumpModel.
+pub fn JumpModel.clone_from(mut m: JumpModel, o: JumpModel) {
+    m.reset()
+    m.kind = o.kind
+    match o.kind {
+        .None => {}
+        .Trivial => m.size = o.size,
+        .Assisted => m.size = o.size,
+        // The original also copies pointers to varnodes and ops of the other function, and never looks at them.
+        .Basic | .Basic2 => { m.has_range = o.has_range; m.has_extra = o.has_extra; m.range = o.range; m.extra_value = o.extra_value }
+        .Override => {
+            for a in o.given { m.given.push(a) }
+            for v in o.values { m.values.push(v) }
+            for a in o.table { m.table.push(a) }
+            m.start = o.start
+            m.normal_at = o.normal_at
+            m.hash = o.hash
+        }
+    }
+}
+

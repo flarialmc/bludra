@@ -1,0 +1,483 @@
+namespace heritage
+
+// Making every access of a range as wide as the range, by cutting values up and putting them together again. Ported from
+// heritage.cc: removeRevisitedMarkers, normalizeReadSize, normalizeWriteSize, concatPieces, splitPieces, guardInput and the
+// functions about refinement. Everything is made in the order of the original, which decides the numbers.
+
+/// A new op at the address of `like`.
+fn op_with(mut fd: ir.Fd, inputs: u64, at: ir.Addr, code: u8) -> u32 {
+    let op = fd.new_op(inputs, at)
+    fd.op_set_opcode(op, code)
+    op
+}
+
+/// `removeRevisitedMarkers`: `removed` are values that a MULTIEQUAL, an INDIRECT or a COPY for a RETURN gave to a part of this
+/// range. They become pieces of a value of the whole range.
+fn Work.remove_markers(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    if fd.heritage.info[at.space].dead_removed > 0 {
+        bump_delay(mut fd, at.space)
+        if !fd.heritage.info[at.space].warned {
+            fd.heritage.info[at.space].warned = true
+            fd.warning_header("Heritage AFTER dead removal. Revisit: ${fd.show_addr(at)}")
+        }
+    }
+    for k in 0..w.removed.len() {
+        let vn = w.removed[k]
+        let op = fd.vars[vn].def
+        let bl = fd.ops[op].block
+        let pos = ir.NONE
+        if fd.ops[op].code == ir.opc.INDIRECT {
+            let target = fd.vars[fd.input(op, 1)].off(fd).to_u32()
+            pos = fd.next_in_block(if fd.ops[target].is_dead() { op } else { target })
+            fd.clear_addr_force(vn)
+        } else if fd.ops[op].code == ir.opc.MULTIEQUAL {
+            pos = fd.next_in_block(op)
+            while pos != ir.NONE && fd.ops[pos].code == ir.opc.MULTIEQUAL { pos = fd.next_in_block(pos) }
+        } else {
+            fd.op_unlink(op)
+            // Something else may read it. Nothing links that before the next pass.
+            if !fd.vars[vn].has_no_descend() { w.late.push(vn) }
+            continue
+        }
+        let offset = fd.overlap_place(vn, at, size)
+        fd.op_uninsert(op)
+        let big = fd.new_varnode(size, at)?
+        w.want(big)
+        let cut = fd.new_constant(4, offset.to_i64().to_u64())
+        fd.op_set_opcode(op, ir.opc.SUBPIECE)
+        w.pieces.clear()
+        w.pieces.push(big)
+        w.pieces.push(cut)
+        fd.op_set_all_input(op, w.pieces)?
+        fd.op_insert(op, bl, pos)
+        fd.set_write_mask(vn)
+    }
+}
+
+/// What new varnodes of the range have in common; looked up once for all of them.
+fn Work.shape(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) -> ir.Mold fails { ir.Lowlevel } {
+    if w.mold.size != size || w.mold.at != at {
+        while w.steady.len() <= at.space { w.steady.push(0) }
+        if w.symbols_of != at.space {
+            // The program's data has too many.
+            w.symbols_known = at.space != w.data_space && fd.space_kind(at.space) == ir.sk.PROCESSOR && fd.symbol_places(at.space, mut w.symbols)
+            w.symbols_of = at.space
+        }
+        let bare = w.symbols_known
+        if bare && wraps(fd, at, size) { bare = false }
+        if bare { let last = at.offset + (size - 1).to_u64(); for x in w.symbols { if at.offset <= x.1 && last >= x.0 { bare = false; break } } }
+        if bare { w.mold = fd.mold_bare(size, at, w.lean)? } else {
+            if w.steady[at.space] == 0 { w.steady[at.space] = if fd.answers_are_steady(at.space) { 1 } else { 2 } }
+            w.mold = fd.mold_steady(size, at, w.lean, w.steady[at.space] == 1)?
+        }
+    }
+    w.mold
+}
+/// Whether a range goes on at the start of its space.
+@inline
+fn wraps(fd: ir.Fd, at: ir.Addr, size: u32) -> bool { size == 0 || (size - 1).to_u64() > fd.spaces[at.space].highest.wrapping_sub(at.offset) }
+/// What `query_properties` says about the range.
+fn Work.known_flags(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    if wraps(fd, at, size) { fd.query_properties(at, size, ir.Addr {}).flags } else { w.shape(mut fd, at, size)?.known }
+}
+/// A free varnode for the whole range.
+fn Work.new_whole(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    if wraps(fd, at, size) { fd.new_varnode(size, at)? } else { fd.new_free_at(w.shape(mut fd, at, size)?) }
+}
+/// The same as the last input of an op.
+fn Work.append_whole(mut w: Work, mut fd: ir.Fd, op: u32, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    if !wraps(fd, at, size) { return fd.append_free(op, w.shape(mut fd, at, size)?)? }
+    let vn = fd.new_varnode(size, at)?
+    fd.op_insert_input(op, vn, fd.num_input(op))?
+    vn
+}
+/// The input of the function at a place.
+fn Work.new_input(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    if wraps(fd, at, size) { fd.set_input_varnode(fd.new_varnode(size, at)?)? } else { fd.new_input_at(w.shape(mut fd, at, size)?)? }
+}
+
+/// `normalizeReadSize`: `op` reads `vn`, a part of the range. Make it a SUBPIECE of the whole, which is the result.
+fn Work.widen_read(mut w: Work, mut fd: ir.Fd, vn: u32, op: u32, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    let whole = w.new_whole(mut fd, at, size)?
+    let over = fd.overlap_place(vn, at, size)
+    let cut = fd.new_constant(fd.spaces[at.space].addr_size, over.to_i64().to_u64())
+    let _ = fd.new_op_near(ir.opc.SUBPIECE, whole, cut, vn, op, false)?
+    fd.set_write_mask(vn)
+    whole
+}
+
+/// `callOpIndirectEffect`: whether a call may change these bytes beside its output.
+priv fn call_changes(fd: ir.Fd, env: ir.Env, at: ir.Addr, size: i32, op: u32) -> bool {
+    let code = fd.ops[op].code
+    if code != ir.opc.CALL && code != ir.opc.CALLIND { return false }
+    let c = fd.get_call_specs(op)
+    if c == ir.NONE { return true }
+    fd.call_effect(env, c, at, size.to_u32()) != ir.effect.UNAFFECTED
+}
+/// The part of a written range that the op does not write: what a call leaves there, or what was there before.
+priv fn Work.missing(mut w: Work, mut fd: ir.Fd, env: ir.Env, op: u32, part: ir.Addr, len: u32, cut: u64, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    if fd.ops[op].is_call() && call_changes(fd, env, part, len.to_i32(), op) {
+        let new = fd.new_indirect_creation(op, part, len, false)?
+        return fd.ops[new].out
+    }
+    let out = fd.new_def_near(len, part, op)?
+    let whole = w.new_whole(mut fd, at, size)?
+    w.want(whole)
+    let c = fd.new_constant(fd.spaces[at.space].addr_size, cut)
+    let _ = fd.new_op_near(ir.opc.SUBPIECE, whole, c, out, op, false)?
+    out
+}
+/// `normalizeWriteSize`: an op writes `vn`, a part of the range. Put a value of the whole together after it.
+fn Work.widen_write(mut w: Work, mut fd: ir.Fd, env: ir.Env, vn: u32, at: ir.Addr, size: u32) -> u32 fails { ir.Lowlevel } {
+    let op = fd.vars[vn].def
+    let mine = fd.vars[vn].size
+    let over = fd.overlap_place(vn, at, size)
+    let below = over.to_u32()
+    // Reached by a range that new temporaries stick out of. The original asks for a type of negative size.
+    if below + mine > size { fail ir.Lowlevel { why: "Bad data-type size" } }
+    let above = size - (below + mine)
+    let big = fd.is_big_endian(at.space)
+    let most = ir.NONE
+    let least = ir.NONE
+    if above != 0 {
+        let part = if big { at } else { fd.addr_add(at, (below + mine).to_i64()) }
+        most = w.missing(mut fd, env, op, part, above, (below + mine).to_u64(), at, size)?
+    }
+    if below != 0 {
+        let part = if big { fd.addr_add(at, (size - below).to_i64()) } else { at }
+        least = w.missing(mut fd, env, op, part, below, 0, at, size)?
+    }
+    let mid = vn
+    if below != 0 {
+        mid = fd.new_def_near(below + mine, if big { fd.vars[vn].at(fd) } else { at }, op)?
+        let _ = fd.new_op_near(ir.opc.PIECE, vn, least, mid, op, true)?
+    }
+    let out = mid
+    if above != 0 {
+        out = fd.new_def_near(size, at, op)?
+        let _ = fd.new_op_near(ir.opc.PIECE, most, mid, out, fd.vars[mid].def, true)?
+    }
+    fd.set_write_mask(vn)
+    out
+}
+
+/// `concatPieces`: put `pieces` together, in order of address, before `before` or at the start of the function. The last op
+/// writes `last`. Gives what that op writes.
+priv fn Work.join_pieces(mut w: Work, mut fd: ir.Fd, before: u32, last: u32) -> u32 fails { ir.Lowlevel } {
+    let have = w.pieces[0]
+    let big = fd.is_big_endian(fd.vars[have].space)
+    let bl = if before == ir.NONE { block_at(fd, 0) } else { fd.ops[before].block }
+    let pos = if before == ir.NONE { fd.begin_op(bl) } else { before }
+    let addr = if before == ir.NONE { fd.addr } else { fd.op_addr(before) }
+    let n = w.pieces.len()
+    for i in 1..n {
+        let vn = w.pieces[i]
+        let op = op_with(mut fd, 2, addr, ir.opc.PIECE)
+        let new = last
+        if i == n - 1 { fd.op_set_output(op, last)? } else { new = fd.new_unique_out(fd.vars[have].size + fd.vars[vn].size, op)?; w.late.push(new) }
+        fd.op_set_input(op, if big { have } else { vn }, 0)?
+        fd.op_set_input(op, if big { vn } else { have }, 1)?
+        fd.op_insert(op, bl, pos)
+        have = new
+    }
+    have
+}
+/// `splitPieces`: make each of `pieces` a SUBPIECE of `whole`, which has the given range, after `after` or at the start of the
+/// function.
+priv fn Work.cut_pieces(w: Work, mut fd: ir.Fd, after: u32, at: ir.Addr, size: u32, whole: u32) fails { ir.Lowlevel } {
+    let big = fd.is_big_endian(at.space)
+    let base = if big { at.offset.wrapping_add(size.to_u64()) } else { at.offset }
+    let bl = if after == ir.NONE { block_at(fd, 0) } else { fd.ops[after].block }
+    let pos = if after == ir.NONE { fd.begin_op(bl) } else { fd.next_in_block(after) }
+    let addr = if after == ir.NONE { fd.addr } else { fd.op_addr(after) }
+    for vn in w.pieces {
+        let op = op_with(mut fd, 2, addr, ir.opc.SUBPIECE)
+        let v = fd.vars[vn]
+        let diff = if big { base.wrapping_sub(v.off(fd).wrapping_add(v.size.to_u64())) } else { v.off(fd).wrapping_sub(base) }
+        fd.op_set_input(op, whole, 0)?
+        let cut = fd.new_constant(4, diff)
+        fd.op_set_input(op, cut, 1)?
+        fd.op_set_output(op, vn)?
+        fd.op_insert(op, bl, pos)
+    }
+}
+
+/// `guardInput`: if the inputs of the function in this range do not fill it as one, make them, so that the renaming sees a
+/// single value.
+fn Work.fill_inputs(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    if w.inputs.len() == 0 { return }
+    if w.inputs.len() == 1 && fd.vars[w.inputs[0]].size == size { return }
+    let i: u64 = 0
+    let cur = at.offset
+    let end = cur.wrapping_add(size.to_u64())
+    w.pieces.clear()
+    while cur < end {
+        let vn = ir.NONE
+        let gap = (end - cur).to_u32()
+        if i < w.inputs.len() {
+            let from = fd.vars[w.inputs[i]].off(fd)
+            if from > cur { gap = (from - cur).to_u32() } else { vn = w.inputs[i]; i += 1 }
+        }
+        if vn == ir.NONE {
+            vn = fd.new_varnode(gap, ir.Addr { space: at.space, offset: cur })?
+            vn = fd.set_input_varnode(vn)?
+        }
+        w.pieces.push(vn)
+        cur = cur.wrapping_add(fd.vars[vn].size.to_u64())
+    }
+    if w.pieces.len() == 1 { return }
+    if w.pieces.len() == 0 { fail ir.Lowlevel { why: "an input range that wraps around its space" } }
+    for vn in w.pieces { fd.set_write_mask(vn) }
+    let out = fd.new_varnode(size, at)?
+    let all = w.join_pieces(mut fd, ir.NONE, out)?
+    w.activate(all)
+}
+
+// ---- Refinement: cutting a range where all its accesses can be cut
+
+/// Mark where the accesses start and end. `buildRefinement`.
+priv fn Work.mark_ends(mut w: Work, fd: ir.Fd, at: ir.Addr, vn: u32) fails { ir.Lowlevel } {
+    let v = fd.vars[vn]
+    let diff = v.off(fd).wrapping_sub(at.offset).to_u32()
+    if diff.to_u64() + v.size.to_u64() >= w.refine.len() { fail ir.Lowlevel { why: "the original writes past an array: a varnode that reaches out of its range" } }
+    w.refine[diff] = 1
+    w.refine[diff + v.size] = 1
+}
+/// `remove13Refinement`: pieces of 1 and 3 bytes are most likely one of 4.
+fn join_13(mut refine: Vec<i32>) {
+    if refine.len() == 0 { return }
+    let last = refine[0]
+    let pos = last
+    while pos.to_u64() < refine.len() {
+        let cur = refine[pos.to_u64()]
+        if cur == 0 { break }
+        if (last == 1 && cur == 3) || (last == 3 && cur == 1) {
+            refine[(pos - last).to_u64()] = 4
+            last = 4
+            pos += cur
+        } else { last = cur; pos += last }
+    }
+}
+/// The same for 1 and 7, and 1 and 15: with `Better.whole_lanes` places are 8 and 16 bytes wide, and a byte set to 0 at their start, as in an
+/// empty string, must not cut them. Not if an access begins or ends between the two and goes on outside of them, as a move of 16 bytes to an
+/// odd address does.
+priv fn Work.join_rest(mut w: Work, fd: ir.Fd, at: ir.Addr) {
+    let i: u64 = 0
+    while i < w.refine.len() && w.refine[i] > 0 {
+        let next = i + w.refine[i].to_u64()
+        if next < w.refine.len() && w.refine[i] == 1 && (w.refine[next] == 7 || w.refine[next] == 15) && i % (w.refine[next] + 1).to_u64() == 0 {
+            let end = next + w.refine[next].to_u64()
+            if !w.is_crossed(fd, at, i, next, end) {
+                w.refine[i] = w.refine[next] + 1
+                w.refine[next] = 0
+                next = end
+            }
+        }
+        i = next
+    }
+}
+/// Whether an access begins or ends at `seam` and reaches out of `from` to `to`.
+priv fn Work.is_crossed(w: Work, fd: ir.Fd, at: ir.Addr, from: u64, seam: u64, to: u64) -> bool {
+    for list in [0u64, 1, 2] {
+        for i in 0..(if list == 0 { w.reads.len() } else if list == 1 { w.writes.len() } else { w.inputs.len() }) {
+            let v = fd.vars[if list == 0 { w.reads[i] } else if list == 1 { w.writes[i] } else { w.inputs[i] }]
+            let start = v.off(fd).wrapping_sub(at.offset)
+            let end = start + v.size.to_u64()
+            if start == seam && end > to || end == seam && start < from { return true }
+        }
+    }
+    false
+}
+/// `splitByRefinement`: new varnodes for the parts of `vn`, in `pieces`. None if it lies in one part. In the original it begins where a part does;
+/// after `cut_wide` and `keep_whole` it can begin and end inside of one.
+priv fn Work.parts_of(mut w: Work, mut fd: ir.Fd, vn: u32, at: ir.Addr) fails { ir.Lowlevel } {
+    w.pieces.clear()
+    let v = fd.vars[vn]
+    let cur = v.at(fd)
+    let left = v.size.to_i32()
+    let off = fd.wrap(cur.space, cur.offset.wrapping_sub(at.offset)).to_u32()
+    let start = off
+    while start > 0 && w.refine[start] == 0 { start -= 1 }
+    let cut = w.refine[start] - (off - start).to_i32()
+    if left <= cut { return }
+    w.pieces.push(fd.new_varnode(cut.to_u32(), cur)?)
+    left -= cut
+    while left > 0 {
+        cur = fd.addr_add(cur, cut.to_i64())
+        cut = w.refine[fd.wrap(cur.space, cur.offset.wrapping_sub(at.offset)).to_u32()]
+        if cut > left { cut = left }
+        w.pieces.push(fd.new_varnode(cut.to_u32(), cur)?)
+        left -= cut
+    }
+}
+/// A range of memory that vector moves write or read as a whole, and other ops in parts: the original cuts only if no access has all of it,
+/// because it has split vector moves before. Cut the wide accesses into halves of 8 bytes, or 4 where that is what others take, but
+/// nowhere inside of what is not wide. False if there is nothing to cut.
+fn Work.cut_wide(mut w: Work, mut fd: ir.Fd, env: ir.Env, task: Task) -> bool fails { ir.Lowlevel } {
+    let size = task.size.to_u64()
+    let kind = fd.space_kind(task.at.space)
+    if size > 1024 || kind != ir.sk.SPACEBASE && (kind != ir.sk.PROCESSOR || task.at.space != env.arch.machine.code) { return false }
+    fill(mut w.refine, size + 1, 0)
+    let small = false
+    let keep = w.keep_reads && kind == ir.sk.SPACEBASE
+    for list in [0u64, 1, 2] {
+        let n = if list == 0 { w.reads.len() } else if list == 1 { w.writes.len() } else { w.inputs.len() }
+        for i in 0..n {
+            let v = fd.vars[if list == 0 { w.reads[i] } else if list == 1 { w.writes[i] } else { w.inputs[i] }]
+            let from = v.off(fd).wrapping_sub(task.at.offset)
+            let to = from + v.size.to_u64()
+            if from >= size || to > size { return false }
+            if v.size >= 16 {
+                if v.size.to_u64() < size { small = true }
+                // 1: an end that must be a cut.
+                w.refine[from] = w.refine[from] | 1
+                w.refine[to] = w.refine[to] | 1
+                continue
+            }
+            small = true
+            // A constant goes along with any cut.
+            if keep && list == 1 && writes_constant(fd, w.writes[i]) { continue }
+            // 2: a cut if nothing speaks against it. 4: something does.
+            if v.size >= 4 && from % 4 == 0 && to % 4 == 0 { w.refine[from] = w.refine[from] | 2; w.refine[to] = w.refine[to] | 2 }
+            for k in from + 1..to { w.refine[k] = w.refine[k] | 4 }
+            // The halves of the 16 bytes around it.
+            let half = from & ~15u64
+            while half < to { if half + 8 < size { w.refine[half + 8] = w.refine[half + 8] | 2 }; if half > 0 { w.refine[half] = w.refine[half] | 2 }; half += 16 }
+        }
+    }
+    if !small { return false }
+    // 8: somebody reads all 16 bytes on the stack, and no other wide access lies across them, so they stay one variable, with fields. See
+    // `keep_whole`.
+    if keep {
+        for i in 0..w.reads.len() {
+            let v = fd.vars[w.reads[i]]
+            let from = v.off(fd).wrapping_sub(task.at.offset)
+            if v.size != 16 { continue }
+            let across = false
+            for k in from + 1..from + 16 { if w.refine[k] & 1 != 0 { across = true } }
+            if !across { for k in from + 1..from + 16 { w.refine[k] = w.refine[k] | 8 } }
+        }
+    }
+    w.refine.truncate(size)
+    let last: u64 = 0
+    for i in 1..size {
+        let r = w.refine[i]
+        w.refine[i] = 0
+        // A wide access ends inside of an ordinary one. With `keep` that one stays whole, and the wide one is cut elsewhere.
+        if (r & 5) == 5 { if keep { continue }; return false }
+        if (r & 4) == 0 && (r & 3) != 0 && (r & 8) == 0 { w.refine[last] = (i - last).to_i32(); last = i }
+    }
+    if last == 0 { return false }
+    w.refine[last] = (size - last).to_i32()
+    w.wide_cut = true
+    w.cut_accesses(mut fd, task)?
+    true
+}
+/// Whether an op writes a constant. It can be cut anywhere.
+@inline
+priv fn writes_constant(fd: ir.Fd, vn: u32) -> bool { let d = fd.vars[vn].def; d != ir.NONE && fd.ops[d].code == ir.opc.COPY && fd.vars[fd.input(d, 0)].is_constant() }
+/// Not in the original, which cuts the 8 bytes of a structure into two variables when a range around them is cut and somebody writes half of
+/// them: take back the cuts inside of what an op of up to 8 bytes reads, or writes without its being a constant, and inside of 16 bytes that are read as
+/// one. pkg/parts gives such a place fields. A constant asks for no cut: compilers write texts with constants that lie across each other, 8 bytes and
+/// then 4 at offset 7, and it is cut where the others leave a border. So an access may begin inside of a part; `parts_of` knows that.
+/// Where so many lie across each other that a part would have more than 16 bytes, it is cut every 8.
+@overflow(wrap)
+priv fn Work.keep_whole(mut w: Work, fd: ir.Fd, at: ir.Addr) {
+    let n = w.refine.len()
+    fill(mut w.uncut, n, 0)
+    let some = false
+    for list in [0u64, 1] {
+        for i in 0..(if list == 0 { w.reads.len() } else { w.writes.len() }) {
+            let vn = if list == 0 { w.reads[i] } else { w.writes[i] }
+            let v = fd.vars[vn]
+            if v.size > 16 || v.size < 2 || list == 1 && (v.size > 8 || writes_constant(fd, vn)) { continue }
+            let from = v.off(fd) - at.offset
+            for k in from + 1..from + v.size.to_u64() { if k < n { w.uncut[k] = 1; if w.refine[k] != 0 { some = true } } }
+        }
+    }
+    if !some { return }
+    let last: u64 = 0
+    for k in 1..n + 1 {
+        if k < n && (w.refine[k] == 0 || w.uncut[k] != 0) { continue }
+        if k - last > 16 { for j in last + 1..k { if (at.offset + j) % 8 == 0 { w.refine[j] = 1; w.uncut[j] = 0 } } }
+        last = k
+    }
+    for k in 1..n { if w.uncut[k] != 0 { w.refine[k] = 0 } }
+}
+/// `refinement`: cut the range where every access begins or ends, and the accesses with it. The parts are then waiting in
+/// `Work.parts`. False if there is nothing to cut.
+fn Work.refine_range(mut w: Work, mut fd: ir.Fd, task: Task) -> bool fails { ir.Lowlevel } {
+    let size = task.size.to_u64()
+    if size > 1024 { return false }
+    let at = task.at
+    fill(mut w.refine, size + 1, 0)
+    for i in 0..w.reads.len() { w.mark_ends(fd, at, w.reads[i])? }
+    for i in 0..w.writes.len() { w.mark_ends(fd, at, w.writes[i])? }
+    for i in 0..w.inputs.len() { w.mark_ends(fd, at, w.inputs[i])? }
+    w.refine.truncate(size)
+    // Above the frame lie arguments and the registers of the caller: what is there is as large as the convention says.
+    if w.keep_reads && fd.space_kind(at.space) == ir.sk.SPACEBASE && at.offset >> 63 != 0 { w.keep_whole(fd, at) }
+    let last: u64 = 0
+    for i in 1..size { if w.refine[i] != 0 { w.refine[last] = (i - last).to_i32(); last = i } }
+    if last == 0 { return false }
+    w.refine[last] = (size - last).to_i32()
+    join_13(mut w.refine)
+    if w.whole { w.join_rest(fd, at) }
+    w.cut_accesses(mut fd, task)?
+    true
+}
+/// Cut all accesses of a range where `refine` says, by the length of each part at its start.
+priv fn Work.cut_accesses(mut w: Work, mut fd: ir.Fd, task: Task) fails { ir.Lowlevel } {
+    let at = task.at
+    if w.writes.len() > 0 && fd.space_kind(at.space) == ir.sk.SPACEBASE { w.stack_cut = true }
+    let made = fd.num_vars()
+    for i in 0..w.reads.len() {
+        let vn = w.reads[i]
+        w.parts_of(mut fd, vn, at)?
+        if w.pieces.len() == 0 { continue }
+        let all = fd.new_unique(fd.vars[vn].size)
+        w.late.push(all)
+        let op = fd.lone_descend(vn)
+        if op == ir.NONE { fail ir.Lowlevel { why: "the original crashes: a varnode that is not linked has several readers" } }
+        let slot = fd.get_slot(op, vn)
+        let _ = w.join_pieces(mut fd, op, all)?
+        fd.op_set_input(op, all, slot)?
+        if !fd.vars[vn].has_no_descend() { fail ir.Lowlevel { why: "Refining non-free varnode" } }
+        fd.delete_unused(vn)?
+    }
+    for i in 0..w.writes.len() {
+        let vn = w.writes[i]
+        w.parts_of(mut fd, vn, at)?
+        if w.pieces.len() == 0 { continue }
+        let all = fd.new_unique(fd.vars[vn].size)
+        w.late.push(all)
+        // What is cut here is to be cut in the registers it comes from, too.
+        if w.whole && fd.vars[vn].size >= 16 { w.wide_cut = true }
+        // Every part of a store is one, or what a call has left in it goes as if nobody had written it.
+        if w.moves && fd.is_stack_store(vn) { for x in w.pieces { fd.set_stack_store(x) } }
+        let op = fd.vars[vn].def
+        fd.op_set_output(op, all)?
+        let from = fd.vars[vn].at(fd)
+        w.cut_pieces(mut fd, op, from, fd.vars[vn].size, all)?
+        fd.total_replace(vn, all)?
+        fd.delete_unused(vn)?
+    }
+    for i in 0..w.inputs.len() {
+        let vn = w.inputs[i]
+        w.parts_of(mut fd, vn, at)?
+        if w.pieces.len() == 0 { continue }
+        let from = fd.vars[vn].at(fd)
+        w.cut_pieces(mut fd, ir.NONE, from, fd.vars[vn].size, vn)?
+        fd.set_write_mask(vn)
+    }
+    w.split_cover(mut fd, at)
+    // Values of old markers are not cut.
+    for vn in w.removed {
+        let v = fd.vars[vn]
+        let from = v.off(fd).wrapping_sub(at.offset)
+        let cut: u64 = 0
+        while cut + w.refine[cut].to_u64() <= from { cut += w.refine[cut].to_u64() }
+        if from + v.size.to_u64() > cut + w.refine[cut].to_u64() { w.late.push(vn) }
+    }
+    w.queue_parts(fd, task, made)
+}

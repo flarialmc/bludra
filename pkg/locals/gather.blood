@@ -1,0 +1,265 @@
+namespace locals
+
+// Collecting hints about the stack from varnodes, pointers and locked symbols. Ported from MapState in varmap.cc.
+
+/// Ghidra's MapState, kept from run to run for its memory.
+@derive(Default)
+struct StackMap {
+    space: u32 = ir.NONE
+    /// Where variables may be: what the scope owns, without the parameters.
+    range: symbols.Ranges = symbols.Ranges.new()
+    ready: bool = false
+    /// The part of `range` that the last hint was in. Many are in the same.
+    first: u64 = 1
+    last: u64 = 0
+    hints: Vec<Hint> = []
+    alias: expr.AliasChecker = expr.AliasChecker {}
+    /// A pointer into the parameters was seen.
+    hit_params: bool = false
+    /// The offsets in `alias`, sorted. `alias` keeps them in the order of its bases.
+    reached: Vec<u64> = []
+    /// `settle` found something to lay out. Then `hints` is in order.
+    some: bool = false
+    spare: Vec<Hint> = []
+    keys: Vec<(u64, u32)> = []
+}
+
+@inline
+fn params_of(fd: ir.Fd, env: ir.Env) -> view proto.Ranges from { env } { env.arch.models[fd.proto.model].params }
+
+/// Start over, for the function's stack. The constructor of MapState.
+fn StackMap.begin(mut m: StackMap, fd: ir.Fd) {
+    m.space = fd.syms.local.space
+    m.hints.clear()
+    m.hit_params = false
+    m.ready = false
+}
+/// Only a hint needs to know where variables may be.
+priv fn StackMap.find_range(mut m: StackMap, fd: ir.Fd, env: ir.Env) {
+    m.ready = true
+    m.first = 1
+    m.last = 0
+    m.range.copy_from(fd.syms.scope(fd.base, fd.syms.local_scope()).ranges)
+    for r in params_of(fd, env).list { m.range.remove(r.space, r.first, r.last) }
+}
+
+/// An offset as a signed number.
+@inline
+@overflow(wrap)
+fn signed_offset(fd: ir.Fd, space: u32, off: u64) -> i64 {
+    let s = fd.spaces[space]
+    if s.word_size == 1 { return num.sext_bit(off, s.addr_size * 8 - 1) }
+    num.sext_bit(off / s.word_size.to_u64(), s.addr_size * 8 - 1) * s.word_size.to_i64()
+}
+
+/// `adjustOutOfRange`: move an array that starts outside the allowed range into it, by whole elements. The array's own offset is
+/// probably folded into the pointer.
+@overflow(wrap)
+fn StackMap.fit(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, mut off: u64, mut ty: u32, mut flags: u32) -> bool {
+    let size = fd.types.at(ty).size
+    if params_of(fd, env).has(proto.Addr { space: m.space, offset: off }, size.to_u64()) { m.hit_params = true; return false }
+    // It starts well but runs over the edge: an array of unknown bytes up to there.
+    if size > 1 && m.range.has(proto.Addr { space: m.space, offset: off }, 1) { ty = fd.unknown_type(1); return true }
+    // `annotate_stack_pointer` deals with offset 0.
+    if off == 0 { return false }
+    let .Some(near) = m.range.nearest(proto.Addr { space: m.space, offset: off }) else { return false }
+    let wide = step(fd.types, ty).to_u64()
+    if near.last < off {
+        off -= wide * ((off - near.last - 1) / wide + 1)
+        if !holds(near, off + size.to_u64() - 1) { off -= wide }
+        if !holds(near, off) { return false }
+        flags |= BACKFILL
+        return true
+    }
+    off += wide * ((near.first - off + 1) / wide + 1)
+    holds(near, off) && holds(near, off + size.to_u64() - 1)
+}
+@inline
+priv fn holds(r: proto.Range, off: u64) -> bool { r.first <= off && off <= r.last }
+
+/// Whether `size` bytes from `off` on are where the last hint was allowed.
+@inline
+@overflow(wrap)
+fn StackMap.is_inside(m: StackMap, off: u64, size: i32) -> bool { off >= m.first && off <= m.last && m.last - off >= (size - 1).to_i64().to_u64() && size > 0 }
+/// `addRange`. `ty` can be `NONE`.
+fn StackMap.add(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, start: u64, ty: u32, flags: u32, shape: Shape, top: i32) {
+    if !m.ready { m.find_range(fd, env) }
+    let t = ty
+    let size: i32 = if ty == ir.NONE { 0 } else { fd.types.at(ty).size }
+    if size == 0 { t = fd.unknown_type(1); size = 1 }
+    if m.is_inside(start, size) { m.hints.push(Hint { start, at: signed_offset(fd, m.space, start), size, ty: t, flags, shape, top }); return }
+    let off = start
+    let fl = flags
+    if m.range.has(proto.Addr { space: m.space, offset: off }, size.to_u64()) {
+        if m.range.around(proto.Addr { space: m.space, offset: off }) is .Some(r) { m.first = r.first; m.last = r.last }
+    } else {
+        if !(shape is .Open) || !m.fit(mut fd, env, mut off, mut t, mut fl) { return }
+    }
+    m.hints.push(Hint { start: off, at: signed_offset(fd, m.space, off), size: fd.types.at(t).size, ty: t, flags: fl, shape, top })
+}
+
+/// `addFixedType`: a value of this type is there. A piece of something bigger counts as a reference to the whole.
+fn StackMap.add_value(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, start: u64, ty: u32, flags: u32) {
+    let (meta, size, offset, whole) = { let t = fd.types.at(ty); (t.meta, t.size, t.offset, t.parent) }
+    if meta == types.TYPE_PARTIALSTRUCT {
+        let m2 = fd.types.at(whole).meta
+        if m2 == types.TYPE_STRUCT && offset == 0 { m.add(mut fd, env, start, whole, 0, .Open, -1) } else {
+            if m2 == types.TYPE_ARRAY { let e = fd.types.at(whole).elem; if fd.types.at(e).meta != types.TYPE_UNKNOWN { m.add(mut fd, env, start, e, 0, .Open, -1) } }
+        }
+        if flags != 0 { let u = fd.types.base(size, types.TYPE_UNKNOWN); m.add(mut fd, env, start, u, flags, .Fixed, -1) }
+        return
+    }
+    if meta == types.TYPE_PARTIALUNION { if offset == 0 { m.add(mut fd, env, start, whole, 0, .Open, -1) }; return }
+    m.add(mut fd, env, start, ty, flags, .Fixed, -1)
+}
+
+/// `isReadActive`: whether any op reads the varnode for more than keeping it where it is.
+fn is_read(fd: ir.Fd, vn: u32) -> bool {
+    let at = fd.vars[vn].at(fd)
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_marker() { if !fd.vars[o.out].is_at(fd, at) { return true }; continue }
+        if o.code == ir.opc.SUBPIECE { continue }
+        if o.code != ir.opc.PIECE { return true }
+        let to = fd.vars[o.out].at(fd)
+        let low: u64 = if fd.is_big_endian(to.space) { 0 } else { 1 }
+        let first = fd.input(op, low)
+        if first != vn { to = fd.addr_add(to, fd.vars[first].size.to_i64()) }
+        if at != to { return true }
+    }
+    false
+}
+
+/// `gatherVarnodes`: one hint, sometimes more, for each varnode on the stack that something uses.
+fn StackMap.gather_varnodes(mut m: StackMap, mut fd: ir.Fd, env: ir.Env) {
+    let it = fd.begin_loc_space(m.space)
+    while it != ir.NONE { let vn = it; it = fd.next_loc(it); m.gather_varnode(mut fd, env, vn) }
+}
+/// `is_used` for a varnode on the stack, which mostly only goes on from op to op at its place.
+fn is_used_here(fd: ir.Fd, vn: u32, v: ir.Var, space: u32) -> bool {
+    let offset = v.off(fd)
+    if v.def != ir.NONE {
+        let code = fd.ops[v.def].code
+        if code == ir.opc.INDIRECT { let x = fd.vars[fd.input(v.def, 0)]; if x.space != space || x.off(fd) != offset { return true } }
+        else if code == ir.opc.MULTIEQUAL { for i in fd.inputs_of(v.def) { let x = fd.vars[i]; if x.space != space || x.off(fd) != offset { return true } } }
+        else { return code != ir.opc.SUBPIECE || is_used(fd, vn) }
+    }
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.is_marker() { let x = fd.vars[o.out]; if x.space != space || x.off(fd) != offset { return true }; continue }
+        if o.code == ir.opc.SUBPIECE { continue }
+        return o.code != ir.opc.PIECE || is_read(fd, vn)
+    }
+    false
+}
+/// Whether what is in a varnode has a use, or a source, that is not just keeping it where it is. Not for PIECEs.
+fn is_used(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() { return is_read(fd, vn) }
+    let op = v.def
+    let at = v.at(fd)
+    match fd.ops[op].code {
+        ir.opc.INDIRECT => !fd.vars[fd.input(op, 0)].is_at(fd, at) || is_read(fd, vn),
+        ir.opc.MULTIEQUAL => {
+            for x in fd.inputs_of(op) { if !fd.vars[x].is_at(fd, at) { return true } }
+            is_read(fd, vn)
+        }
+        ir.opc.SUBPIECE => {
+            let whole = fd.vars[fd.input(op, 0)]
+            let cut = fd.vars[fd.input(op, 1)].off(fd).to_i32()
+            if fd.is_big_endian(whole.space) { cut = whole.size.to_i32().wrapping_sub(v.size.to_i32()).wrapping_sub(cut) }
+            fd.addr_add(whole.at(fd), cut.to_i64()) != at || is_read(fd, vn)
+        }
+        _ => true,
+    }
+}
+fn StackMap.gather_varnode(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, vn: u32) {
+    let v = fd.vars[vn]
+    if v.is_free() { return }
+    let flags: u32 = 0
+    if v.is_written() && fd.ops[v.def].code == ir.opc.PIECE {
+        // Two COPYs.
+        let at = v.at(fd)
+        let low: u64 = if fd.is_big_endian(at.space) { 0 } else { 1 }
+        let first = fd.input(v.def, low)
+        let second = fd.input(v.def, 1 - low)
+        if !fd.vars[first].is_at(fd, at) { let t = fd.ty(first); m.add_value(mut fd, env, at.offset, t, 0) }
+        let next = fd.addr_add(at, fd.vars[first].size.to_i64())
+        if !fd.vars[second].is_at(fd, next) { let t = fd.ty(second); m.add_value(mut fd, env, next.offset, t, 0) }
+        // More than 8 bytes are written in one statement, also if they are only read in parts: a variable of 8 would be too short for its name.
+        if !is_read(fd, vn) && !(v.size > 8 && env.options.better.keeps_wide()) { return }
+    } else {
+        if !is_used(fd, vn) { return }
+        if v.is_written() && fd.ops[v.def].code == ir.opc.COPY && fd.vars[fd.input(v.def, 0)].is_constant() { flags = CONSTANT }
+    }
+    let t = fd.ty(vn)
+    m.add_value(mut fd, env, v.off(fd), t, flags)
+}
+/// `gatherOpen`: where pointers lead there may be arrays.
+fn StackMap.gather_open(mut m: StackMap, mut fd: ir.Fd, env: ir.Env) {
+    for i in 0..m.alias.bases.len() {
+        let b = m.alias.bases[i]
+        let ty = fd.ty(b.base)
+        ty = if fd.types.at(ty).meta == types.TYPE_PTR { element(fd.types, fd.types.at(ty).elem) } else { ir.NONE }
+        // With an index, count on at least four elements.
+        m.add(mut fd, env, m.alias.alias[i], ty, 0, .Open, if b.index != ir.NONE { 3 } else { -1 })
+    }
+    for i in 0..fd.heritage.load_guards.len() { let g = fd.heritage.load_guards[i]; m.add_guard(mut fd, env, g, ir.opc.LOAD) }
+    for i in 0..fd.heritage.store_guards.len() { let g = fd.heritage.store_guards[i]; m.add_guard(mut fd, env, g, ir.opc.STORE) }
+}
+/// What an array is made of in the end.
+priv fn element(f: types.Factory, ty: u32) -> u32 { let t = ty; while f.at(t).meta == types.TYPE_ARRAY { t = f.at(t).elem }; t }
+
+/// `addGuard`: a LOAD or STORE that goes over the stack in steps.
+@overflow(wrap)
+priv fn StackMap.add_guard(mut m: StackMap, mut fd: ir.Fd, env: ir.Env, g: ir.StackGuard, code: u8) {
+    if !fd.op_is_live(g.op) || fd.ops[g.op].is_dead() || fd.ops[g.op].code != code || g.step == 0 { return }
+    let ty = fd.read_type(fd.input(g.op, 1), g.op)
+    if fd.types.at(ty).meta == types.TYPE_PTR { ty = element(fd.types, fd.types.at(ty).elem) }
+    let size = fd.vars[if code == ir.opc.STORE { fd.input(g.op, 2) } else { fd.ops[g.op].out }].size.to_i32()
+    let wide = g.step
+    if size != wide {
+        // A field in an array of structures perhaps. Take it for an array of such fields.
+        if size > wide || wide % size != 0 { return }
+        wide = size
+    }
+    if fd.types.at(ty).align_size != wide {
+        if wide > 8 { return }
+        ty = fd.types.base(wide, types.TYPE_UNKNOWN)
+    }
+    let top: i32 = if g.state == 2 { ((g.max - g.min + 1) / wide.to_i64().to_u64()).to_i32() - 1 } else { 3 }
+    m.add(mut fd, env, g.min, ty, 0, .Open, top)
+}
+
+/// `gatherSymbols`: the symbols there are, in the order of the scope's list.
+fn StackMap.gather_symbols(mut m: StackMap, mut fd: ir.Fd, env: ir.Env) {
+    let e = fd.syms.first_in(fd.base, fd.syms.local_scope(), m.space)
+    while e != ir.NONE {
+        let (start, ty, locked, stays) = { let x = fd.syms.entry(fd.base, e); let y = fd.syms.symbol(fd.base, x.symbol); (x.offset, y.ty, y.is_type_locked(), y.category >= 0) }
+        e = fd.syms.next_in(fd.base, e)
+        // The others are about to be made anew.
+        if !locked && !stays { continue }
+        m.add(mut fd, env, start, ty, if locked { LOCKED } else { 0 }, .Fixed, -1)
+    }
+}
+
+/// `initialize`: put the hints in order, with one more behind the last. True if somewhere two types rank the same, so that the order in which
+/// they were added counts.
+fn StackMap.settle(mut m: StackMap, mut fd: ir.Fd) -> bool {
+    m.some = false
+    if m.hints.len() == 0 { return false }
+    let .Some(last) = m.range.last_signed(m.space, fd.spaces[m.space].highest) else { return false }
+    m.some = true
+    let end = fd.wrap(m.space, last.last.wrapping_add(1))
+    m.hints.push(Hint { start: end, at: signed_offset(fd, m.space, end), size: 1, ty: fd.unknown_type(1), shape: .End, top: -2 })
+    sort_hints(mut m.hints, mut m.spare, mut m.keys)
+    let tie = settle_types(mut m.hints, mut fd.types)
+    if m.hints[0].flags & BACKFILL != 0 && m.range.around(proto.Addr { space: m.space, offset: m.hints[0].start }) is .Some(r) { m.hints[0].fill_open(r, 127, fd.types) }
+    tie
+}

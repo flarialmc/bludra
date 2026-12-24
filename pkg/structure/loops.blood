@@ -1,0 +1,449 @@
+namespace structure
+
+// Loops of the graph being collapsed, and which edge to make a goto when no rule applies. Ported from LoopBody, FloatingEdge
+// and the second half of CollapseStructure in blockaction.cc.
+
+/// Ghidra's LoopBody. All blocks are places. They are the first ones until `update_loop` moves them up to what holds them now.
+@derive(Copy)
+priv struct Loop {
+    head: u32 = NO
+    depth: i32 = 0
+    /// Number of different heads and tails.
+    unique: u64 = 0
+    exit: u32 = NO
+    /// The loop just outside this one: an index in `loops`.
+    container: u32 = NO
+    /// Its slices of `tails` and `exits`.
+    tail: u64 = 0
+    tail_end: u64 = 0
+    out: u64 = 0
+    out_end: u64 = 0
+    /// What `find_base` found: its slice of `bases`.
+    base: u64 = 0
+    base_end: u64 = 0
+}
+@derive(Default)
+struct LoopWork {
+    /// `Work.meet`.
+    meet: bool = false
+    /// `Work.asks`, and the answer: a loop would go on somewhere else with `meet`.
+    asks: bool = false
+    differs: bool = false
+    loops: Vec<Loop> = []
+    /// The loops, deepest first, and how many of them are done with.
+    order: Vec<u32> = []
+    done: u64 = 0
+    tails: Vec<u32> = []
+    /// Edges that leave a loop, as pairs of blocks.
+    exits: Vec<(u32, u32)> = []
+    /// Edges to make gotos of, best first, and the next to try.
+    likely: Vec<(u32, u32)> = []
+    likely_at: u64 = 0
+    /// Whether `likely` belongs to the current loop.
+    full: bool = false
+    /// Whether a trace of the whole graph found nothing.
+    last_trace: bool = false
+    /// By block: in the set being built; edges counted so far.
+    mark: Vec<bool> = []
+    count: Vec<u32> = []
+    /// Loop by the index of its head.
+    by_head: Vec<u32> = []
+    body: Vec<u32> = []
+    bases: Vec<u32> = []
+    trial: Vec<u32> = []
+    extension: Vec<u32> = []
+    buckets: Vec<u32> = []
+}
+
+fn fill<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    v.clear()
+    v.reserve(n)
+    for i in 0..n { let _ = i; v.push(x.clone()) }
+}
+@inline
+priv fn LoopWork.add(mut l: LoopWork, bl: u32, extension: bool) {
+    if l.mark[bl] { return }
+    l.mark[bl] = true
+    if extension { l.extension.push(bl) } else { l.body.push(bl) }
+}
+priv fn LoopWork.clear_body(mut l: LoopWork) {
+    for bl in l.body { l.mark[bl] = false }
+    l.body.clear()
+}
+@inline
+priv fn LoopWork.add_before(mut l: LoopWork, pl: [Place], ar: [ir.Arc], bl: u32, extension: bool) {
+    let e = pl[bl].first_in
+    while e != NO { let a = ar[e]; if (a.label_in & GOTO) == 0 { l.add(a.from, extension) }; e = a.next_in }
+}
+/// Collect the blocks that reach a tail without passing the head. `findBase`.
+priv fn LoopWork.find_base(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    l.add(l.loops[x].head, false)
+    for j in l.loops[x].tail..l.loops[x].tail_end { l.add(l.tails[j], false) }
+    l.loops[x].unique = l.body.len()
+    let i: u64 = 1
+    while i < l.body.len() { l.add_before(pl, ar, l.body[i], false); i += 1 }
+}
+/// Collect what else the loop around this one holds. `extendToContainer`. The original starts at the ends of that loop and goes back again. What it
+/// finds is what `find_base` found for that loop.
+priv fn LoopWork.find_extension(mut l: LoopWork, x: u64) {
+    let c = l.loops[l.loops[x].container]
+    for i in c.base..c.base_end { let bl = l.bases[i]; if !l.mark[bl] { l.mark[bl] = true; l.extension.push(bl) } }
+}
+/// Choose the block the loop may leave to: from a tail if possible, then from the head, and inside the loop around it.
+priv fn LoopWork.find_exit(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    // Not in the original: see better.blood.
+    if l.meet || l.asks {
+        let to = l.find_meeting(pl, ar, x)
+        if l.meet && to != NO { l.loops[x].exit = to; return }
+        l.usual_exit(pl, ar, x)
+        if to != NO && l.loops[x].exit != to { l.differs = true }
+        return
+    }
+    l.usual_exit(pl, ar, x)
+}
+/// Where the ways out of a loop meet, or `NO`.
+priv fn LoopWork.find_meeting(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) -> u32 {
+    let me = l.loops[x]
+    let to = NO
+    l.trial.clear()
+    for bl in l.body {
+        let e = pl[bl].first_out
+        while e != NO { let a = ar[e]; e = a.next_out; if (a.label & GOTO) == 0 && !l.mark[a.to] && !l.trial.contains(a.to) && l.trial.len() < 16 { l.trial.push(a.to) } }
+    }
+    if l.trial.len() > 1 {
+        let targets = std.mem.take(mut l.trial)
+        if me.container != NO {
+            // Inside the loop around this one.
+            l.find_extension(x)
+            targets.retain { t => l.mark[t] }
+            for bl in l.extension { l.mark[bl] = false }
+            l.extension.clear()
+        }
+        to = l.meeting_place(pl, ar, targets)
+        l.trial = move targets
+    }
+    l.trial.clear()
+    to
+}
+priv fn LoopWork.usual_exit(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    let me = l.loops[x]
+    l.loops[x].exit = NO
+    l.trial.clear()
+    let tails = me.tail_end - me.tail
+    // The tails, then the body without them.
+    for i in 0..tails + l.body.len() {
+        if i > tails && i - tails < me.unique { continue }
+        let e = pl[if i < tails { l.tails[me.tail + i] } else { l.body[i - tails] }].first_out
+        while e != NO {
+            let a = ar[e]
+            e = a.next_out
+            if (a.label & GOTO) != 0 || l.mark[a.to] { continue }
+            if me.container == NO { l.loops[x].exit = a.to; return }
+            l.trial.push(a.to)
+        }
+    }
+    if l.trial.len() == 0 { return }
+    l.find_extension(x)
+    for bl in l.trial { if l.mark[bl] { l.loops[x].exit = bl; break } }
+    for bl in l.extension { l.mark[bl] = false }
+    l.extension.clear()
+}
+/// Put a tail that leads to the exit first.
+priv fn LoopWork.order_tails(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    let me = l.loops[x]
+    if me.tail_end - me.tail <= 1 || me.exit == NO { return }
+    for j in me.tail..me.tail_end {
+        if find_out(pl, ar, l.tails[j], me.exit) == NO { continue }
+        l.tails.swap(me.tail, j)
+        return
+    }
+}
+/// Add blocks that can only be reached from the body, without the exit.
+priv fn LoopWork.extend(mut l: LoopWork, pl: [Place], ar: [ir.Arc], exit: u32, gotos: bool) {
+    l.trial.clear()
+    let i: u64 = 0
+    while i < l.body.len() {
+        let e = pl[l.body[i]].first_out
+        i += 1
+        while e != NO {
+            let a = ar[e]
+            e = a.next_out
+            if (!gotos && (a.label & GOTO) != 0) || l.mark[a.to] || a.to == exit { continue }
+            if l.count[a.to] == 0 { l.trial.push(a.to) }
+            l.count[a.to] += 1
+            if l.count[a.to] == pl[a.to].ins { l.add(a.to, false) }
+        }
+    }
+    for bl in l.trial { l.count[bl] = 0 }
+}
+/// List the edges out of the body, those to make gotos of first: from the middle, the head, then the tails, and last those to
+/// the exit. `labelExitEdges`.
+priv fn LoopWork.label_exits(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    let me = l.loops[x]
+    l.loops[x].out = l.exits.len()
+    l.trial.clear()
+    for i in me.unique..l.body.len() { l.exits_of(pl, ar, l.body[i], me.exit) }
+    l.exits_of(pl, ar, me.head, me.exit)
+    let j = me.tail_end
+    while j > me.tail {
+        j -= 1
+        if l.tails[j] != me.head { l.exits_of(pl, ar, l.tails[j], me.exit) }
+    }
+    for bl in l.trial { l.exits.push((bl, me.exit)) }
+    l.loops[x].out_end = l.exits.len()
+}
+priv fn LoopWork.exits_of(mut l: LoopWork, pl: [Place], ar: [ir.Arc], bl: u32, exit: u32) {
+    let e = pl[bl].first_out
+    while e != NO {
+        let a = ar[e]
+        e = a.next_out
+        if (a.label & GOTO) != 0 { continue }
+        if a.to == exit { l.trial.push(bl) } else { if !l.mark[a.to] { l.exits.push((bl, a.to)) } }
+    }
+}
+/// Find all loops, how they are nested and where they leave. `labelLoops` and `orderLoopBodies`.
+///
+/// The original sorts back edges by the index of head and tail, joins those with one head, and later finds a loop by its head
+/// with a binary search. Indices are unique, so collecting the tails block by block gives the same. Equal back edges, which
+/// `std::sort` may exchange, are the same tail twice.
+fn Work.order_loops(mut w: Work, pl: [Place], ar: [ir.Arc]) {
+    let l = std.mem.take(mut w.loops)
+    l.loops.clear()
+    l.order.clear()
+    l.tails.clear()
+    l.exits.clear()
+    l.likely.clear()
+    l.likely_at = 0
+    l.done = 0
+    l.full = false
+    l.last_trace = false
+    let n = pl.len()
+    // What an error left behind.
+    l.body.clear()
+    l.extension.clear()
+    fill(mut l.mark, n, false)
+    fill(mut l.count, n, 0u32)
+    l.meet = w.meet
+    l.asks = w.asks
+    l.differs = false
+    if w.net.loops { l.collect(pl, ar) }
+    w.loops = move l
+}
+priv fn LoopWork.collect(mut l: LoopWork, pl: [Place], ar: [ir.Arc]) {
+    let n = pl.len()
+    fill(mut l.by_head, n, NO)
+    for at in 0..n {
+        let bl = at.to_u32()
+        let start = l.tails.len()
+        let e = pl[bl].first_in
+        while e != NO {
+            let a = ar[e]
+            e = a.next_in
+            if (a.label_in & ir.ef.BACK_EDGE) == 0 { continue }
+            let k = l.tails.len()
+            l.tails.push(a.from)
+            while k > start && pl[l.tails[k - 1]].index > pl[a.from].index { l.tails[k] = l.tails[k - 1]; k -= 1 }
+            l.tails[k] = a.from
+        }
+        if l.tails.len() == start { continue }
+        l.by_head[bl] = l.loops.len().to_u32()
+        l.loops.push(Loop { head: bl, tail: start, tail_end: l.tails.len() })
+    }
+    let count = l.loops.len()
+    l.bases.clear()
+    for x in 0..count {
+        l.find_base(pl, ar, x)
+        l.loops[x].base = l.bases.len()
+        for bl in l.body { l.bases.push(bl) }
+        l.loops[x].base_end = l.bases.len()
+        // First count all loops inside as one deeper, then become the container of those whose container is less deep.
+        for pass in 0..2u32 {
+            for i in 1..l.body.len() {
+                let inner = l.by_head[l.body[i]]
+                if inner == NO { continue }
+                if pass == 0 { l.loops[inner].depth += 1; continue }
+                let c = l.loops[inner].container
+                if c == NO || l.loops[c].depth < l.loops[x].depth { l.loops[inner].container = x.to_u32() }
+            }
+        }
+        l.clear_body()
+    }
+    // Deepest first, otherwise in the order found.
+    let deepest: i32 = 0
+    for x in l.loops { if x.depth > deepest { deepest = x.depth } }
+    fill(mut l.buckets, deepest.to_u64() + 2, 0u32)
+    for x in l.loops { l.buckets[(deepest - x.depth).to_u64() + 1] += 1 }
+    for i in 0..deepest.to_u64() + 1 { l.buckets[i + 1] += l.buckets[i] }
+    fill(mut l.order, count, 0u32)
+    for x in 0..count {
+        let b = (deepest - l.loops[x].depth).to_u64()
+        l.order[l.buckets[b]] = x.to_u32()
+        l.buckets[b] += 1
+    }
+    for i in 0..count {
+        let x = l.order[i].to_u64()
+        for k in l.loops[x].base..l.loops[x].base_end { let bl = l.bases[k]; l.mark[bl] = true; l.body.push(bl) }
+        l.find_exit(pl, ar, x)
+        l.order_tails(pl, ar, x)
+        l.extend(pl, ar, l.loops[x].exit, false)
+        l.label_exits(pl, ar, x)
+        l.clear_body()
+    }
+}
+
+// ---- Later, when blocks have been grouped
+
+/// The place that holds `p` now.
+@inline
+priv fn holder(pl: [Place], p: u32) -> u32 {
+    let at = p
+    while pl[at].up != at { at = pl[at].up }
+    at
+}
+/// The edge that these two blocks have now, or `NO` if they are in one block. `FloatingEdge::getCurrentEdge`.
+fn current_edge(pl: [Place], ar: [ir.Arc], mut edge: (u32, u32)) -> u32 {
+    edge.0 = holder(pl, edge.0)
+    edge.1 = holder(pl, edge.1)
+    find_out(pl, ar, edge.0, edge.1)
+}
+/// The first tail that is not in the head yet, the head if it leads to itself, or `NO` if the loop is gone.
+priv fn LoopWork.update_loop(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) -> u32 {
+    let head = holder(pl, l.loops[x].head)
+    l.loops[x].head = head
+    for j in l.loops[x].tail..l.loops[x].tail_end {
+        let t = holder(pl, l.tails[j])
+        l.tails[j] = t
+        if t != head { return t }
+    }
+    if find_out(pl, ar, head, head) != NO { head } else { NO }
+}
+/// Add a loop's exits and back edges to the likely gotos. `emitLikelyEdges`.
+priv fn LoopWork.emit_likely(mut l: LoopWork, pl: [Place], ar: [ir.Arc], x: u64) {
+    let me = l.loops[x]
+    me.head = holder(pl, me.head)
+    if me.exit != NO { me.exit = holder(pl, me.exit) }
+    for j in me.tail..me.tail_end {
+        l.tails[j] = holder(pl, l.tails[j])
+        if l.tails[j] == me.exit { me.exit = NO }
+    }
+    l.loops[x] = me
+    // The last exit, if it is the official one, comes just before the last back edge.
+    let held: (u32, u32) = (NO, NO)
+    for i in me.out..me.out_end {
+        if current_edge(pl, ar, mut l.exits[i]) == NO { continue }
+        let e = l.exits[i]
+        if i + 1 == me.out_end && e.1 == me.exit { held = e; break }
+        l.likely.push(e)
+    }
+    let j = me.tail_end
+    while j > me.tail {
+        j -= 1
+        if held.0 != NO && j == me.tail { l.likely.push(held) }
+        let e = pl[l.tails[j]].first_out
+        while e != NO { if ar[e].to == me.head { l.likely.push((l.tails[j], me.head)) }; e = ar[e].next_out }
+    }
+}
+priv fn LoopWork.mark_exits(mut l: LoopWork, mut pl: [Place], mut ar: [ir.Arc], x: u64, on: bool) {
+    for i in l.loops[x].out..l.loops[x].out_end {
+        let e = current_edge(pl, ar, mut l.exits[i])
+        if e == NO { continue }
+        if on { ar[e].label |= ir.ef.LOOP_EXIT_EDGE; ar[e].label_in |= ir.ef.LOOP_EXIT_EDGE } else { ar[e].label &= ~ir.ef.LOOP_EXIT_EDGE; ar[e].label_in &= ~ir.ef.LOOP_EXIT_EDGE }
+    }
+}
+/// Make sure `likely` is right for the innermost loop left, or for the whole graph. False if there is no edge to give.
+fn Work.update_loop_body(mut w: Work, mut l: LoopWork, mut pl: [Place], mut ar: [ir.Arc]) -> bool fails { ir.Lowlevel } {
+    if l.last_trace { return false }
+    let bottom = NO
+    let x: u64 = 0
+    while l.done < l.order.len() {
+        x = l.order[l.done].to_u64()
+        bottom = l.update_loop(pl, ar, x)
+        if bottom != NO {
+            if bottom == l.loops[x].head {
+                // One block that leads to itself and could not be collapsed is likely a switch.
+                l.likely.clear()
+                l.likely.push((bottom, bottom))
+                l.likely_at = 0
+                l.full = true
+                return true
+            }
+            if !l.full || l.likely_at < l.likely.len() { break }
+        }
+        l.done += 1
+        l.full = false
+        bottom = NO
+    }
+    if l.full && l.likely_at < l.likely.len() { return true }
+    l.likely.clear()
+    l.likely_at = 0
+    w.dag.start(pl.len(), w.net.used.to_u64())
+    w.dag.answer = w.better
+    if bottom != NO {
+        w.dag.finish = bottom
+        l.mark_exits(mut pl, mut ar, x, true)
+        w.dag.add_root(l.loops[x].head)
+    } else {
+        let at = next_live(w.marks, 0)
+        while at != NO {
+            let p = w.net.list[at]
+            if pl[p].ins == 0 { w.dag.add_root(p) }
+            at = next_live(w.marks, at + 1)
+        }
+    }
+    w.dag.push_branches(pl, ar, mut l.likely)?
+    l.full = true
+    if bottom != NO {
+        l.emit_likely(pl, ar, x)
+        l.mark_exits(mut pl, mut ar, x, false)
+    } else { if l.likely.len() == 0 { l.last_trace = true; return false } }
+    true
+}
+/// Make a goto of the most likely edge and return the place it leaves, or `NO` if extra roots were cut off instead.
+fn Work.select_goto(mut w: Work, mut pl: [Place], mut ar: [ir.Arc]) -> u32 fails { ir.Lowlevel } {
+    let l = std.mem.take(mut w.loops)
+    let r = try w.select_from(mut l, mut pl, mut ar)
+    w.loops = move l
+    r?
+}
+priv fn Work.select_from(mut w: Work, mut l: LoopWork, mut pl: [Place], mut ar: [ir.Arc]) -> u32 fails { ir.Lowlevel } {
+    while w.update_loop_body(mut l, mut pl, mut ar)? {
+        while l.likely_at < l.likely.len() {
+            let e = current_edge(pl, ar, mut l.likely[l.likely_at])
+            l.likely_at += 1
+            if e != NO { w.goto_edge(mut pl, mut ar, e); return ar[e].from }
+        }
+    }
+    if !w.clip_extra_roots(mut l, mut pl, mut ar) {
+        // Not in the original: any edge that is left. Each round takes one, so this ends.
+        if w.whole {
+            let at = next_live(w.marks, 0)
+            while at != NO {
+                let p = w.net.list[at]
+                let e = pl[p].first_out
+                while e != NO { if (ar[e].label & GOTO) == 0 { w.goto_edge(mut pl, mut ar, e); return p }; e = ar[e].next_out }
+                at = next_live(w.marks, at + 1)
+            }
+        }
+        fail ir.Lowlevel { why: "Could not finish collapsing block structure" }
+    }
+    NO
+}
+/// Make gotos of the edges that lead from what only one extra root reaches to the rest.
+priv fn Work.clip_extra_roots(mut w: Work, mut l: LoopWork, mut pl: [Place], mut ar: [ir.Arc]) -> bool {
+    let at = next_live(w.marks, next_live(w.marks, 0) + 1)
+    while at != NO {
+        let root = w.net.list[at]
+        at = next_live(w.marks, at + 1)
+        if pl[root].ins != 0 { continue }
+        l.add(root, false)
+        l.extend(pl, ar, NO, true)
+        let found = false
+        for bl in l.body {
+            let e = pl[bl].first_out
+            while e != NO { let a = ar[e]; if !l.mark[a.to] { w.goto_edge(mut pl, mut ar, e); found = true }; e = a.next_out }
+        }
+        l.clear_body()
+        if found { return true }
+    }
+    false
+}

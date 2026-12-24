@@ -1,0 +1,240 @@
+namespace expr
+
+// Names for varnodes and reads that survive a new decompilation: a hash of the operations around them. Ported from DynamicHash
+// in dynamic.cc; the arithmetic is in pkg/num.
+//
+// `DynamicHash::uniqueHash` for an op always gives 0 in the original, because it empties its list of candidates before going
+// through it. So nothing here makes hashes of methods 4 to 6, although `find_op` understands them.
+
+/// Ghidra's ToOpEdge: an op next to the root, `slot` -1 for its output. The rest orders the edges.
+@derive(Copy)
+struct HashEdge { op: u32 = ir.NONE, slot: i32 = 0, order: u32 = 0, at: ir.Addr }
+
+/// Ghidra's DynamicHash. Keep one and use it again, for any function: it only allocates to grow.
+@derive(Default)
+pub struct DynamicHash {
+    /// The last result, `getHash` and `getAddress`. 0 and an invalid address if there is none.
+    pub hash: u64 = 0
+    pub addr: ir.Addr = ir.Addr {}
+    edges: Vec<HashEdge> = []
+    down: Vec<HashEdge> = []
+    ops: Seen = Seen {}
+    vars: Seen = Seen {}
+    list: Vec<u32> = []
+    equal: Vec<u32> = []
+    best: Vec<u32> = []
+}
+
+/// A set of varnodes or ops in the order they came. Emptying it costs nothing, whatever the size of the function: `at[x]` only
+/// counts if `list` has `x` there.
+@derive(Default)
+struct Seen { list: Vec<u32> = [], at: Vec<u32> = [] }
+@inline
+fn Seen.has(s: Seen, x: u32) -> bool {
+    if x.to_u64() >= s.at.len() { return false }
+    let i = s.at[x].to_u64()
+    i < s.list.len() && s.list[i] == x
+}
+/// Add `x`. False if it was there.
+fn Seen.add(mut s: Seen, x: u32) -> bool {
+    if s.has(x) { return false }
+    while s.at.len() <= x { s.at.push(0) }
+    s.at[x] = s.list.len().to_u32()
+    s.list.push(x)
+    true
+}
+
+priv fn skipped(fd: ir.Fd, op: u32) -> bool { num.hash_class(fd.ops[op].code) == 0 }
+priv fn edge(fd: ir.Fd, op: u32, slot: i32) -> HashEdge { HashEdge { op, slot, order: fd.ops[op].order, at: fd.op_addr(op) } }
+
+/// `buildVnUp`: the op that writes `vn`, looking through casts.
+priv fn DynamicHash.up(mut h: DynamicHash, fd: ir.Fd, from: u32) {
+    let vn = from
+    while fd.vars[vn].is_written() {
+        let op = fd.vars[vn].def
+        if !skipped(fd, op) { h.edges.push(edge(fd, op, -1)); return }
+        vn = fd.input(op, 0)
+    }
+}
+/// `buildVnDown`: the ops that read `vn`, looking through casts that have one reader. They are sorted among themselves.
+priv fn DynamicHash.down(mut h: DynamicHash, fd: ir.Fd, from: u32) {
+    h.down.clear()
+    let it = fd.begin_descend(from)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let vn = from
+        while op != ir.NONE && skipped(fd, op) {
+            vn = fd.ops[op].out
+            op = if vn == ir.NONE { ir.NONE } else { fd.lone_descend(vn) }
+        }
+        if op != ir.NONE { h.down.push(edge(fd, op, fd.get_slot(op, vn).to_i32())) }
+    }
+    // Ops of one instruction in different blocks can be equal here.
+    proto.sort_exact(mut h.down, { a, b =>
+        if a.at != b.at { a.at.lt(b.at) } else { if a.order != b.order { a.order < b.order } else { a.slot < b.slot } }
+    })
+    for e in h.down { h.edges.push(e) }
+}
+/// `gatherUnmarkedOp`: note the ops of edges from `first` on.
+priv fn DynamicHash.note_ops(mut h: DynamicHash, first: u64) { for i in first..h.edges.len() { let _ = h.ops.add(h.edges[i].op) } }
+priv fn DynamicHash.note_inputs(mut h: DynamicHash, fd: ir.Fd) {
+    for op in h.ops.list { for vn in fd.inputs_of(op) { let _ = h.vars.add(vn) } }
+}
+priv fn DynamicHash.note_outputs(mut h: DynamicHash, fd: ir.Fd) {
+    for op in h.ops.list { if fd.ops[op].out != ir.NONE { let _ = h.vars.add(fd.ops[op].out) } }
+}
+priv fn DynamicHash.start(mut h: DynamicHash) {
+    h.edges.clear()
+    h.ops.list.clear()
+    h.vars.list.clear()
+    h.hash = 0
+    h.addr = ir.Addr {}
+}
+
+/// `calcHash` for a varnode. Method 0 takes in the ops that write and read it, 1 also what writes their inputs, 2 what reads
+/// their outputs, 3 what reads their inputs.
+pub fn DynamicHash.of_varnode(mut h: DynamicHash, fd: ir.Fd, root: u32, method: u32) {
+    h.start()
+    let _ = h.vars.add(root)
+    h.up(fd, root)
+    h.down(fd, root)
+    if method >= 1 && method <= 3 {
+        h.note_ops(0)
+        if method == 2 { h.note_outputs(fd) } else { h.note_inputs(fd) }
+        for i in 1..h.vars.list.len() { let vn = h.vars.list[i]; if method == 1 { h.up(fd, vn) } else { h.down(fd, vn) } }
+    }
+    h.finish(fd, root, method)
+}
+/// `calcHash` for input `slot` of an op, or its output if that is -1. Method 4 takes in the op alone, 5 also what writes its
+/// inputs, 6 what reads its output.
+pub fn DynamicHash.of_read(mut h: DynamicHash, fd: ir.Fd, op: u32, slot: i32, method: u32) {
+    h.start()
+    let root = if slot < 0 { fd.ops[op].out } else { if slot.to_u64() < fd.num_input(op) { fd.input(op, slot.to_u64()) } else { ir.NONE } }
+    if root == ir.NONE { return }
+    h.edges.push(edge(fd, op, slot))
+    if method == 5 || method == 6 {
+        h.note_ops(0)
+        if method == 5 { h.note_inputs(fd) } else { h.note_outputs(fd) }
+        for i in 0..h.vars.list.len() { let vn = h.vars.list[i]; if method == 5 { h.up(fd, vn) } else { h.down(fd, vn) } }
+    }
+    h.finish(fd, root, method)
+}
+/// `pieceTogetherHash`.
+priv fn DynamicHash.finish(mut h: DynamicHash, fd: ir.Fd, root: u32, method: u32) {
+    if h.edges.len() == 0 { return }
+    let v = fd.vars[root]
+    let reg = num.hash_root(v.size, if v.is_constant() { .Some(v.off(fd)) } else { .None })
+    let direct: u64 = h.edges.len()
+    for i in 0..h.edges.len() {
+        let e = h.edges[i]
+        reg = num.hash_edge(reg, e.slot, fd.ops[e.op].code, e.at.offset, fd.spaces[e.at.space].addr_size)
+        // The op the hash is filed under is the first that touches the root itself, not through a cast.
+        if direct == h.edges.len() && (if e.slot < 0 { fd.ops[e.op].out } else { fd.input(e.op, e.slot.to_u64()) }) == root { direct = i }
+    }
+    let attached = direct < h.edges.len()
+    let e = h.edges[if attached { direct } else { 0 }]
+    h.hash = num.hash_pack(reg, method, fd.ops[e.op].code, e.slot, attached)
+    h.addr = e.at
+}
+
+/// `uniqueHash` for a varnode: the first method whose hash no other varnode at the same instruction has. If all of them clash,
+/// the hash says which one of up to 8 it is.
+pub fn DynamicHash.unique(mut h: DynamicHash, fd: ir.Fd, root: u32) {
+    let best = std.mem.take(mut h.best)
+    let equal = std.mem.take(mut h.equal)
+    let list = std.mem.take(mut h.list)
+    best.clear()
+    let hash: u64 = 0
+    let addr = ir.Addr {}
+    for method in 0..4u32 {
+        h.of_varnode(fd, root, method)
+        hash = h.hash
+        addr = h.addr
+        if hash == 0 { break }
+        h.first_level(fd, addr, hash, mut list)
+        equal.clear()
+        for vn in list {
+            // Only the low half is compared.
+            if vn != root { h.of_varnode(fd, vn, method) }
+            if vn == root || h.hash.to_u32() == hash.to_u32() { equal.push(vn); if equal.len() > 8 { break } }
+        }
+        if equal.len() <= 8 && (best.len() == 0 || equal.len() < best.len()) {
+            std.mem.swap(mut best, mut equal)
+            if best.len() == 1 { break }
+        }
+    }
+    h.hash = 0
+    h.addr = ir.Addr {}
+    if hash != 0 {
+        // The position is that among the clashes of the best method, but the hash is that of the last one tried.
+        for i in 0..best.len() {
+            if best[i] == root { h.hash = num.hash_with_position(hash, i.to_u32(), best.len().to_u32()); h.addr = addr; break }
+        }
+    }
+    h.best = move best
+    h.equal = move equal
+    h.list = move list
+}
+/// `findVarnode`: the varnode `unique` gave this hash and address, or `NONE`.
+pub fn DynamicHash.find_varnode(mut h: DynamicHash, fd: ir.Fd, addr: ir.Addr, hash: u64) -> u32 {
+    let list = std.mem.take(mut h.list)
+    let plain = num.hash_without_position(hash)
+    h.first_level(fd, addr, plain, mut list)
+    let n: u32 = 0
+    let found = ir.NONE
+    for vn in list {
+        h.of_varnode(fd, vn, num.hash_method(hash))
+        if h.hash.to_u32() != hash.to_u32() { continue }
+        if n == num.hash_position(hash) { found = vn }
+        n += 1
+    }
+    h.list = move list
+    if n == num.hash_total(hash) { found } else { ir.NONE }
+}
+/// `findOp`: the op whose read (`num.hash_slot`) has this hash, or `NONE`.
+pub fn DynamicHash.find_op(mut h: DynamicHash, fd: ir.Fd, addr: ir.Addr, hash: u64) -> u32 {
+    let slot = num.hash_slot(hash)
+    let n: u32 = 0
+    let found = ir.NONE
+    let op = fd.begin_op_addr(addr)
+    let end = fd.end_op_addr(addr)
+    while op != end {
+        let at = op
+        op = fd.next_op_all(op)
+        if fd.ops[at].is_dead() || slot >= fd.num_input(at).to_i32() { continue }
+        h.of_read(fd, at, slot, num.hash_method(hash))
+        if h.hash.to_u32() != hash.to_u32() { continue }
+        if n == num.hash_position(hash) { found = at }
+        n += 1
+    }
+    if n == num.hash_total(hash) { found } else { ir.NONE }
+}
+/// `gatherFirstLevelVars`: the varnodes that could have this hash, going by operation and slot alone.
+priv fn DynamicHash.first_level(mut h: DynamicHash, fd: ir.Fd, addr: ir.Addr, hash: u64, mut list: Vec<u32>) {
+    let class = num.hash_op(hash)
+    let slot = num.hash_slot(hash)
+    let detached = num.hash_is_detached(hash)
+    list.clear()
+    h.vars.list.clear()
+    let next = fd.begin_op_addr(addr)
+    let end = fd.end_op_addr(addr)
+    while next != end {
+        let op = next
+        next = fd.next_op_all(op)
+        if fd.ops[op].is_dead() || num.hash_class(fd.ops[op].code) != class { continue }
+        let vn = ir.NONE
+        if slot < 0 {
+            vn = fd.ops[op].out
+            if vn != ir.NONE && detached {
+                let user = fd.lone_descend(vn)
+                if user != ir.NONE && skipped(fd, user) { vn = fd.ops[user].out }
+            }
+        } else { if slot.to_u64() < fd.num_input(op) {
+            vn = fd.input(op, slot.to_u64())
+            let def = fd.vars[vn].def
+            if detached && def != ir.NONE && skipped(fd, def) { vn = fd.input(def, 0) }
+        } }
+        if vn != ir.NONE && h.vars.add(vn) { list.push(vn) }
+    }
+}

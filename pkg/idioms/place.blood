@@ -1,0 +1,281 @@
+namespace idioms
+
+// Where in memory a value was read, and whether that memory is still the same further on.
+
+/// Something in memory: a varnode on the stack or a global, or what a pointer leads to.
+@derive(Copy)
+struct Where {
+    /// For a varnode: its space; `NONE` for a pointer.
+    space: u32 = ir.NONE
+    offset: u64 = 0
+    /// The pointer.
+    at: Sum = Sum {}
+    size: u32 = 0
+    /// What was read: the varnode, or up to four if it is in pieces, low one first; or the LOAD.
+    parts: [u32; 4] = [ir.NONE, ir.NONE, ir.NONE, ir.NONE]
+    load: u32 = ir.NONE
+}
+
+/// An address as a place of its own: on the stack, or a global.
+fn storage_at(fd: ir.Fd, env: ir.Env, at: Sum) -> Option<(u32, u64)> {
+    if at.bad { return .None }
+    if at.n == 0 { return if at.k == 0 { .None } else { .Some((env.arch.machine.data, at.k)) } }
+    if at.n == 1 && at.times[0] == 1 && fd.vars[at.vars[0]].is_spacebase() && fd.vars[at.vars[0]].is_input() { return .Some((env.arch.machine.stack, at.k)) }
+    .None
+}
+/// Whether the stack pointer is part of a sum. Without it no constant has to be read to know that the sum is not on the stack.
+priv fn has_frame(fd: ir.Fd, vn: u32, depth: i32) -> bool {
+    let v = fd.vars[vn]
+    if !v.is_written() || depth == 0 { return v.is_spacebase() && v.is_input() }
+    if v.size != 8 { return false }
+    let c = fd.ops[v.def].code
+    if c == ir.opc.INT_ADD || c == ir.opc.INT_SUB || c == ir.opc.PTRSUB || c == ir.opc.PTRADD { return has_frame(fd, fd.input(v.def, 0), depth - 1) || has_frame(fd, fd.input(v.def, 1), depth - 1) }
+    if c == ir.opc.INT_MULT || c == ir.opc.INT_LEFT || c == ir.opc.INT_OR || c == ir.opc.INT_2COMP || c == ir.opc.COPY || c == ir.opc.CAST { return has_frame(fd, fd.input(v.def, 0), depth - 1) }
+    false
+}
+/// Whether a value is the address of a varnode in the program's data.
+fn is_address_of(fd: ir.Fd, env: ir.Env, vn: u32, u: ir.Var) -> bool {
+    let at = vn
+    // A constant, or `&symbol`: then nobody has to know which address it is, only that it is this one.
+    while fd.vars[at].is_written() {
+        let op = fd.vars[at].def
+        let c = fd.ops[op].code
+        if c == ir.opc.COPY || c == ir.opc.CAST { at = fd.input(op, 0) } else if c == ir.opc.PTRSUB && fd.vars[fd.input(op, 0)].is_value(fd, 0) { at = fd.input(op, 1) } else { break }
+    }
+    let v = fd.vars[at]
+    if v.is_constant() { return v.size == 8 && u.space == env.arch.machine.data && v.is_place_of(fd, u) && !v.equals(fd, 0) }
+    if storage_at(fd, env, sum_of(fd, vn)) is .Some(s) { s.0 == u.space && s.1 == u.off(fd) } else { false }
+}
+/// Where on the stack an address is.
+fn stack_at(fd: ir.Fd, env: ir.Env, vn: u32) -> Option<u64> {
+    if !has_frame(fd, vn, 8) { return .None }
+    if storage_at(fd, env, sum_of(fd, vn)) is .Some(s) { if s.0 == env.arch.machine.stack { return .Some(s.1) } }
+    .None
+}
+fn is_storage(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    v.is_addr_tied() && (fd.space_kind(v.space) == ir.sk.SPACEBASE || fd.space_kind(v.space) == ir.sk.PROCESSOR) && fd.spaces[v.space].name != "register"
+}
+/// The place that a temporary has the value of: where Ghidra joined blocks it reads the same place on every way in.
+fn joined(fd: ir.Fd, vn: u32) -> Option<(u32, u64)> {
+    let v = fd.vars[vn]
+    if !v.is_written() || fd.space_kind(v.space) != ir.sk.INTERNAL || fd.ops[v.def].code != ir.opc.MULTIEQUAL { return .None }
+    let a = fd.vars[fd.input(v.def, 0)]
+    for i in 0..fd.num_input(v.def) {
+        let x = fd.input(v.def, i)
+        if !is_storage(fd, x) || fd.vars[x].space != a.space || !fd.vars[x].has_offset_of(fd, a) { return .None }
+    }
+    .Some((a.space, a.off(fd)))
+}
+/// The pieces of a value from the low end: neighbours in memory, each read as it is.
+priv fn collect_parts(fd: ir.Fd, vn: u32, mut x: Where, mut n: u32, depth: i32) -> bool {
+    let v = fd.vars[vn]
+    if !is_storage(fd, vn) && v.is_written() && fd.ops[v.def].code == ir.opc.PIECE && depth > 0 {
+        return collect_parts(fd, fd.input(v.def, 1), mut x, mut n, depth - 1) && collect_parts(fd, fd.input(v.def, 0), mut x, mut n, depth - 1)
+    }
+    if n == 4 { return false }
+    let (space, offset) = if joined(fd, vn) is .Some(s) { s } else { if !is_storage(fd, vn) { return false }; (v.space, v.off(fd)) }
+    if n == 0 { x.space = space; x.offset = offset } else {
+        let sum = x.offset
+        for i in 0..n.to_u64() { sum = sum.wrapping_add(fd.vars[x.parts[i]].size.to_u64()) }
+        if space != x.space || offset != sum { return false }
+    }
+    x.parts[n] = vn
+    n += 1
+    true
+}
+/// Where a value was read. `None` if it was computed, or has been in a register all the time.
+fn where_is(fd: ir.Fd, env: ir.Env, value: u32) -> Option<Where> {
+    let vn = value
+    let left: i32 = 3
+    while left > 0 && fd.vars[vn].is_written() && !is_storage(fd, vn) && fd.ops[fd.vars[vn].def].code == ir.opc.COPY { vn = fd.input(fd.vars[vn].def, 0); left -= 1 }
+    let v = fd.vars[vn]
+    if joined(fd, vn) is .Some(s) { return .Some(Where { space: s.0, offset: s.1, size: v.size, parts: [vn, ir.NONE, ir.NONE, ir.NONE] }) }
+    if is_storage(fd, vn) { return .Some(Where { space: v.space, offset: v.off(fd), size: v.size, parts: [vn, ir.NONE, ir.NONE, ir.NONE] }) }
+    if !v.is_written() { return .None }
+    let c = fd.ops[v.def].code
+    if c == ir.opc.PIECE {
+        let x = Where { size: v.size }
+        let n: u32 = 0
+        if !collect_parts(fd, vn, mut x, mut n, 3) { return .None }
+        return .Some(x)
+    }
+    if c != ir.opc.LOAD { return .None }
+    let at = sum_of(fd, fd.input(v.def, 1))
+    if at.bad { return .None }
+    if storage_at(fd, env, at) is .Some(s) { return .Some(Where { space: s.0, offset: s.1, size: v.size, load: v.def }) }
+    .Some(Where { at, size: v.size, load: v.def })
+}
+/// Whether `b` is `k` bytes behind `a`.
+fn Where.is_before(a: Where, b: Where, k: u64) -> bool {
+    if a.space != b.space { return false }
+    if a.space != ir.NONE { a.offset.wrapping_add(k) == b.offset } else { a.at.is_before(b.at, k) }
+}
+
+/// Whether two ranges of bytes have one in common. Offsets on the stack are negative, and a range may end at 0.
+fn touches(a: u64, a_size: u32, b: u64, b_size: u32) -> bool { let d = b.wrapping_sub(a).to_i64(); d < a_size.to_i64() && d > -b_size.to_i64() }
+/// The first varnode of a space that may reach to `offset`, in order of place: none has more than 64 bytes.
+fn near_stack(mut fd: ir.Fd, space: u32, offset: u64) -> u32 { fd.begin_loc_addr(ir.Addr { space, offset: if offset < 64 { 0u64 } else { offset - 64 } }) }
+/// Whether a place lies behind `size` bytes from `offset`, so that nothing that follows in order touches them.
+fn is_behind(at: u64, offset: u64, size: u64) -> bool { at >= offset && at - offset >= size }
+/// Whether a call gets the address of what may be a string on the stack that has `offset` in it, or of the text of one. As long as the string is not one object no
+/// INDIRECT says that the call may change its size.
+priv fn gets(fd: ir.Fd, env: ir.Env, op: u32, offset: u64) -> bool {
+    let c = fd.ops[op].code
+    if c != ir.opc.CALL && c != ir.opc.CALLIND { return false }
+    for i in 1..fd.num_input(op) {
+        let vn = fd.input(op, i)
+        for turn in 0..5 {
+            let _ = turn
+            if !fd.vars[vn].is_written() { break }
+            let d = fd.vars[vn].def
+            // Its register holds the whole address, also if the parameter is thought to be smaller.
+            let low = fd.ops[d].code == ir.opc.SUBPIECE && fd.vars[fd.input(d, 1)].is_value(fd, 0)
+            if low || fd.ops[d].code == ir.opc.COPY || fd.ops[d].code == ir.opc.CAST { vn = fd.input(d, 0) } else if is_named(fd, d, ir.idiom.STRING_DATA) || is_named(fd, d, ir.idiom.WSTRING_DATA) { vn = fd.input(d, 1) } else { break }
+        }
+        if fd.vars[vn].size == 8 && stack_at(fd, env, vn) is .Some(at) { if offset.wrapping_sub(at) < 32 { return true } }
+    }
+    false
+}
+/// Whether what was read is what `op` left there.
+priv fn makes(fd: ir.Fd, x: Where, op: u32) -> bool {
+    let ind = fd.prev_in_block(op)
+    while ind != ir.NONE && is_effect_of(fd, ind, op) { for p in x.parts { if p != ir.NONE && fd.ops[ind].out == p { return true } }; ind = fd.prev_in_block(ind) }
+    false
+}
+/// Whether an op may write to what was read. `mine` are its parts, which do not count.
+priv fn may_change(fd: ir.Fd, env: ir.Env, x: Where, op: u32) -> bool {
+    let o = fd.ops[op]
+    if is_passing(fd, op) { return false }
+    if x.load == ir.NONE {
+        if x.space == env.arch.machine.stack && gets(fd, env, op, x.offset) { return !makes(fd, x, op) }
+        if o.out == ir.NONE { return false }
+        for p in x.parts { if o.out == p { return false } }
+        let v = fd.vars[o.out]
+        return v.space == x.space && touches(v.off(fd), v.size, x.offset, x.size)
+    }
+    if o.is_call() { return true }
+    if o.code == ir.opc.STORE { return !is_apart(fd, env, x, fd.input(op, 1), fd.vars[fd.input(op, 2)].size) }
+    // A varnode of the same place, written directly.
+    if x.space == ir.NONE || o.out == ir.NONE || o.code == ir.opc.INDIRECT { return false }
+    let v = fd.vars[o.out]
+    v.space == x.space && touches(v.off(fd), v.size, x.offset, x.size)
+}
+/// Whether `ind` is an INDIRECT that says what `op` may change.
+fn is_effect_of(fd: ir.Fd, ind: u32, op: u32) -> bool {
+    if fd.ops[ind].code != ir.opc.INDIRECT { return false }
+    let by = fd.vars[fd.input(ind, 1)]
+    fd.space_kind(by.space) == ir.sk.IOP && by.off(fd) == op.to_u64()
+}
+/// A MULTIEQUAL, or a COPY of a varnode to its own place: no memory is written.
+fn is_passing(fd: ir.Fd, op: u32) -> bool {
+    let c = fd.ops[op].code
+    if c == ir.opc.MULTIEQUAL { return true }
+    if c != ir.opc.COPY { return false }
+    let (a, b) = (fd.vars[fd.input(op, 0)], fd.vars[fd.ops[op].out])
+    a.space == b.space && a.has_offset_of(fd, b) && a.size == b.size
+}
+/// Whether `size` bytes at a pointer surely are not in a place: both are at known distances from one value.
+fn is_apart(fd: ir.Fd, env: ir.Env, x: Where, ptr: u32, size: u32) -> bool {
+    let to = sum_of(fd, ptr)
+    if x.space != ir.NONE {
+        return if storage_at(fd, env, to) is .Some(s) { s.0 != x.space || !touches(s.1, size, x.offset, x.size) } else { false }
+    }
+    if x.at.to(to) is .Some(d) { let far = d.to_i64(); far >= x.size.to_i64() || far <= -size.to_i64() } else { false }
+}
+/// Whether nothing between where a value was read and `op` may have written to its place, on any way.
+fn Work.is_still(mut w: Work, mut fd: ir.Fd, env: ir.Env, x: Where, op: u32) -> bool {
+    if x.load != ir.NONE { return w.quiet_since(mut fd, env, x, x.load, op) }
+    let offset = x.offset
+    for vn in x.parts {
+        if vn == ir.NONE { continue }
+        let one = x
+        one.parts = [vn, ir.NONE, ir.NONE, ir.NONE]
+        one.offset = offset
+        one.size = fd.vars[vn].size
+        offset = offset.wrapping_add(one.size.to_u64())
+        if !w.quiet_since(mut fd, env, one, fd.vars[vn].def, op) { return false }
+        if fd.space_kind(fd.vars[vn].space) != ir.sk.INTERNAL { continue }
+        // On every way to where they were joined it is what the place had last.
+        let phi = fd.vars[vn].def
+        for i in 0..fd.num_input(phi) {
+            let y = fd.input(phi, i)
+            one.parts[0] = y
+            let bl = fd.blocks[fd.ops[phi].block].get_in(i)
+            if !w.quiet_before(mut fd, env, one, fd.vars[y].def, bl, fd.block_last(bl)) { return false }
+        }
+    }
+    true
+}
+fn Work.quiet_since(mut w: Work, mut fd: ir.Fd, env: ir.Env, x: Where, from: u32, op: u32) -> bool {
+    let at = fd.prev_in_block(op)
+    // What `op` itself may change does not count. But it says which value the place has in front of `op`.
+    while at != ir.NONE && is_effect_of(fd, at, op) {
+        if x.load == ir.NONE {
+            let v = fd.vars[fd.ops[at].out]
+            if v.space == x.space && v.off(fd) == x.offset && v.size == x.size {
+                let vn = fd.input(at, 0)
+                while vn != x.parts[0] && fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.COPY && is_passing(fd, fd.vars[vn].def) { vn = fd.input(fd.vars[vn].def, 0) }
+                if vn == x.parts[0] { return true }
+            }
+        }
+        at = fd.prev_in_block(at)
+    }
+    w.quiet_before(mut fd, env, x, from, fd.ops[op].block, at)
+}
+/// The same up to `last`, an op of `bl` or NONE.
+fn Work.quiet_before(mut w: Work, mut fd: ir.Fd, env: ir.Env, x: Where, from: u32, bl0: u32, last: u32) -> bool {
+    w.walk.clear()
+    let bl = bl0
+    let at = last
+    let next: u64 = 0
+    let good = false
+    loop {
+        let found = false
+        let changed = false
+        while at != ir.NONE {
+            if at == from { found = true; break }
+            if may_change(fd, env, x, at) { w.changer = at; changed = true; break }
+            at = fd.prev_in_block(at)
+        }
+        if changed { break }
+        if !found {
+            for i in 0..fd.blocks[bl].size_in() {
+                let p = fd.blocks[bl].get_in(i)
+                if !fd.blocks[p].is_mark() { fd.block_set_mark(p); w.walk.push(p) }
+            }
+        }
+        if w.walk.len() > MOST_BLOCKS { break }
+        if next == w.walk.len() { good = true; break }
+        bl = w.walk[next]
+        next += 1
+        at = fd.block_last(bl)
+    }
+    for p in w.walk { fd.block_clear_mark(p) }
+    good
+}
+priv const MOST_BLOCKS: u64 = 256
+
+/// The address of a place, for `op`, computed before it if it is not there already.
+fn address_of(mut fd: ir.Fd, env: ir.Env, x: Where, op: u32) -> u32 fails { ir.Lowlevel } {
+    if x.space == ir.NONE { return fd.input(x.load, 1) }
+    if x.space == env.arch.machine.stack { return stack_address(mut fd, x.space, x.offset, op)? }
+    fd.new_constant(8, x.offset)
+}
+priv fn stack_address(mut fd: ir.Fd, space: u32, off: u64, op: u32) -> u32 fails { ir.Lowlevel } {
+    let base = fd.find_spacebase_input(space)
+    if base == ir.NONE {
+        base = fd.new_spacebase_ptr(space)?
+        base = fd.set_input_varnode(base)?
+        fd.set_flags(base, ir.vf.SPACEBASE)
+        let ty = fd.types.spacebase(space, fd.syms.scope(fd.base, fd.syms.local_scope()).id)
+        let _ = fd.update_type(base, fd.types.pointer(8, ty, 1))
+    }
+    let sub = fd.new_op(2, fd.op_addr(op))
+    fd.op_set_opcode(sub, ir.opc.PTRSUB)
+    fd.op_set_input(sub, base, 0)?
+    fd.op_set_input(sub, fd.new_constant(8, off), 1)?
+    let out = fd.new_unique_out(8, sub)?
+    fd.op_insert_before(sub, op)
+    out
+}

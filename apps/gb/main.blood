@@ -1,0 +1,167 @@
+namespace gb
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    let json = argv.contains("--json")
+    let r = provide { std.tasks.PoolTasks, batch.Sys, image.Pages } { try start(argv) }
+    let .Err(e) = r else { return 0 }
+    if e.why.is_empty() { return e.code }
+    if e.code == 0 { let _ = try std.sys.Stdio.write_out("${e.why}\n"); return 0 }
+    // A name that several places have: which one? The list is for whoever asks again, so it goes where the question's answer would.
+    if e.code == query.MANY {
+        let b = std.bytes.Bytes.new()
+        if !json { std.sys.Stdio.eprintln("gb: ${e.why}") }
+        e.put_places(json, mut b)
+        let _ = try std.sys.Stdio.write_out(b)
+        return e.code
+    }
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"error\":")
+        query.quote(mut b, e.why, true)
+        std.sys.Stdio.eprintln("${b.to_str() ?? ""},\"code\":${e.code}}")
+    } else { std.sys.Stdio.eprintln("gb: ${e.why}") }
+    e.code
+}
+
+fn start(argv: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    let a = query.Args.parse_with(argv, ask.commands())?
+    let .Some(name) = (if a.has("p") { a.get("p") } else { std.sys.Env.var("GB_PROGRAM") }) else { fail query.Stop { code: query.USAGE, why: "which program? Give -p query.FILE, or set GB_PROGRAM" } }
+    let st = std.sys.Fs.stat(std.sys.Fs.resolve(name) ?? name.clone()) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "$name: ${kind.message()}" } } }
+    let exe = map(name)?
+    let r = if elf.is_loaded(exe.view_of()) { try with_loaded(a, name, st) } else { try with_program(a, name, exe.view_of(), st) }
+    let _ = try exe.close()
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// A program that the system changes when it loads it: the same is done here to a copy that shares what does not change.
+fn with_loaded(a: query.Args, name: str, st: std.sys.Stat) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    let f = image.File.open(name, 0) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "$name: ${kind.message()}" } } }
+    let m = program.Image.parse(f.data.view_of()[f.at..f.at + f.len]) catch { pe.Bad { why } => { fail query.Stop { code: query.FILE, why: "not a program gb can read: $why" } } }
+    {
+        let all = f.data.view_of_mut()
+        let _ = m.relocate(mut all[f.at..f.at + f.len])
+    }
+    with_program(a, name, f.data.view_of()[f.at..f.at + f.len], st)?
+}
+
+fn with_program(a: query.Args, name: str, exe: [u8], st: std.sys.Stat) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    let folder = paths(a, exe, name)
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "cannot make $folder: ${kind.message()}. Set GB_DIR to a folder that can be written" } } }
+    let path = "$folder/index"
+    let sla = std.sys.Env.var("GB_GHIDRA")
+    let code = a.command == "all" || a.command == "check" || a.command == "c" || a.command == "index"
+    let how = if code { recipe_of(a)? } else { batch.Recipe {} }
+    if ensure_index(path, exe, st, sla, a.command == "index", Wanted { signs: how.better.signatures || how.anew, types: how.better.whole_types })? { batch.give_back() }
+    let a = with_pdb(a, exe, name, folder)?
+    if a.has("source") && !a.has("pdb-file") { fail query.Stop { code: query.USAGE, why: "--source wants a PDB, and gb knows of none for this program. Name it with --pdb FILE" } }
+    let ix = map(path)?
+    let r = try named_index(a, exe, ix.view_of(), sla, folder, name)
+    let _ = try ix.close()
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// The index together with the names that are not in the program: see names.blood.
+fn named_index(a: query.Args, exe: [u8], ix: [u8], sla: Option<str>, folder: str, name: str) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    ensure_pdb_names(a, folder, exe, ix)?
+    // Without a PDB it goes at once, as the names do; with one it takes some seconds, so only these make it.
+    if a.command == "index" || a.command == "all" || !a.has("pdb-file") { ensure_lines(a, folder, ix)?; ensure_members(a, folder, exe)? }
+    let path = ensure_names(folder, exe, ix, sla, a.command == "index")?
+    if a.command == "index" { return }
+    if path.is_empty() { with_index(a, open_db(exe, ix)?, ix, sla, folder, name)?; return }
+    let m = map(path)?
+    let r = try {
+        let db = program.Db.open_named(exe, ix, m.view_of()) catch { _ => { fail query.Stop { code: query.FILE, why: "$path is damaged. Delete it" } } }
+        with_index(a, db, ix, sla, folder, name)?
+    }
+    let _ = try m.close()
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn with_index(a: query.Args, db: program.Db, ix: [u8], sla: Option<str>, folder: str, name: str) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    let o = query.Out.new(if a.has("json") { .Json } else { .Text })
+    if a.command == "lines" {
+        if !a.has("pdb-file") { fail query.Stop { code: query.NOTHING, why: "the program has no PDB that gb knows of. Name it with --pdb FILE" } }
+        ensure_lines(a, folder, ix)?
+        let m = map("$folder/lines")?
+        let r = try {
+            let stamp = query.lines_stamp(stamp_of(ix)?)
+            let l = lines.Lines.open(m.view_of(), stamp) catch { lines.Bad { why } => { fail query.Stop { code: query.FILE, why } } }
+            query.show_lines(a, l, db, mut o)?
+        }
+        let _ = try m.close()
+        if r is .Err(e) { fail e.clone() }
+        flush(mut o)?
+        return
+    }
+    if is_asked(a.command) { by_structure(a, db.exe, ix, folder, mut o)?; flush(mut o)?; return }
+    let own = a.command == "all" || a.command == "check" || a.command == "c"
+    if own { with_code(a, db, stamp_of(ix)?, sla, folder, name, mut o)? } else {
+        let code: Vec<sleigh.Sla> = []
+        if query.needs_code(a) { code.push(load_sla(sla, db.image.language)?) }
+        let path = code_file(a, folder)?
+        // Only `info` can do without the C, and says so.
+        if (query.needs_book(a) || a.command == "info") && (std.sys.Fs.exists(path) ?? false) {
+            let owner = owner_of(db, config_of(a, sla, db)?, stamp_of(ix)?)
+            let m = map(path)?
+            let r = try query.answer(a, db, code, book_of(m.view_of(), owner), mut o)
+            if r is .Err(e) && e.code == query.MANY { let more = e.clone(); more.look_up(book_of(m.view_of(), owner)); r = .Err(move more) }
+            let _ = try m.close()
+            if r is .Err(e) { fail e.clone() }
+        } else { query.answer(a, db, code, store.Book.none(), mut o)? }
+    }
+    flush(mut o)?
+}
+
+fn stamp_of(ix: [u8]) -> program.Stamp fails { query.Stop } { program.stamp_of(ix) catch { program.BadIndex { why } => { fail query.Stop { code: query.FILE, why: "the index is $why. Run gb index" } } } }
+
+const PART: u64 = 1 << 16
+
+/// Write what there is of the answer.
+fn flush(mut o: query.Out) needs { std.sys.Stdio } fails { query.Stop } {
+    if o.bytes().is_empty() { return }
+    // Names and texts come from the program and from people. What they could do to a terminal is shown as a number there; whoever reads through
+    // a pipe or a file gets the bytes as they are.
+    let safe: Option<std.bytes.Bytes> = .None
+    if std.sys.Stdio.is_tty(1) { safe = plain.clean(o.bytes(), !(o.form is .Text)) }
+    let r = if safe is .Some(b) { try std.sys.Stdio.write_out(b) } else { try std.sys.Stdio.write_out(o.bytes()) }
+    o.clear()
+    if r is .Err(e) { if e.kind is .BrokenPipe { fail query.Stop { code: 0, why: "" } } else { fail query.Stop { code: query.FILE, why: "cannot write the output: ${e.kind.message()}" } } }
+}
+
+/// Commands that need the decompiler or what it made.
+fn with_code(a: query.Args, db: program.Db, stamp: program.Stamp, sla: Option<str>, folder: str, name: str, mut o: query.Out) needs { std.sys.Host, std.tasks.Tasks, batch.Sys, image.Pages } fails { query.Stop } {
+    // A worker can be gone when it is given work. Reading its results says so; the signal would end this process.
+    std.sys.Process.ignore_sigpipe()
+    let w = batch.World.load(db, name, sla, folder, recipe_of(a)?, a.has("fake"), a.number("faults", 0)?)?
+    let lacks = w.lacks(db)
+    if lacks.len() > 0 { std.sys.Stdio.eprintln(if carry.carries() { "gb: cannot unpack $lacks into a cache, so imports have no prototypes. Set XDG_CACHE_HOME to a folder that can be written" } else { "gb: this gb was built without $lacks, so imports have no prototypes: tools/carry.py puts it in" }) }
+    // For a few functions `show_c` gets what these need. A log speaks of any function, so then all types have to be there.
+    if a.command != "c" || a.has("known") { w.derive(db)? }
+    if pdb_identity(a)? != 0 { w.read_pdb(db, a.get("pdb-file") ?? "")? }
+    let path = code_file(a, folder)?
+    let owner = owner_of(db, w.config, stamp)
+    if a.has("known") {
+        let files = derived_files(folder)?
+        let id = know_id(db.exe)
+        owner.names = names_of(id, hash_of(files))
+        if std.sys.Fs.exists(path) ?? false {
+            let m = map(path)?
+            let r = try learn(a, db, mut w, book_of(m.view_of(), owner), files, id, owner.names, folder, std.sys.Env.var("GB_GHIDRA"))
+            let _ = try m.close()
+            if r is .Err(e) { fail e.clone() }
+        } else { learn(a, db, mut w, store.Book.none(), files, id, owner.names, folder, std.sys.Env.var("GB_GHIDRA"))? }
+    }
+    // With a log `learn` has done it.
+    if !a.has("known") { let _ = w.weigh_claims(db) }
+    if a.command == "all" { decompile_all(a, db, mut w, owner, path, mut o)?; return }
+    if !(std.sys.Fs.exists(path) ?? false) { with_books(a, db, mut w, store.Book.none(), owner, path, mut o)?; return }
+    let m = map(path)?
+    let r = try with_books(a, db, mut w, book_of(m.view_of(), owner), owner, path, mut o)
+    let _ = try m.close()
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn with_books(a: query.Args, db: program.Db, mut w: batch.World, books: store.Book, owner: store.Owner, path: str, mut o: query.Out) needs { std.sys.Host, std.tasks.Tasks, batch.Sys } fails { query.Stop } {
+    if a.command == "c" { show_c(a, db, mut w, books, owner, path, mut o) catch { e => { let more = e.clone(); if more.code == query.MANY { more.look_up(books) }; fail more } } } else { check(a, db, mut w, books, mut o)? }
+}

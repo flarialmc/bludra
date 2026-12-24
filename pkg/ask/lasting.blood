@@ -1,0 +1,688 @@
+namespace ask
+
+// `moved`: where an offset, a member or a slot of another version is now. `virtual`: who calls a virtual function. `brief`: what a function is, in a few lines.
+// All of it is worked out from what `find` has: the C, the marks, the match of two programs.
+
+/// So many functions are asked at most, and each has one vote for each offset that it says.
+const VOTERS: u64 = 400
+/// Below this an answer is not sure: so many of ten that say anything have to agree.
+const OF_TEN: u64 = 8
+/// So many that agree without exception need no other sign.
+const ENOUGH: u64 = 5
+
+/// The table of virtual functions that the cell at `p` is in: its address, and which slot the cell is. A table begins where code takes its address.
+fn slot_of(db: program.Db, p: u32) -> Option<(u32, u32)> {
+    for i in 0u32..1024 {
+        if p < i * 8 { break }
+        let a = p - i * 8
+        let d = db.image.bytes(db.exe, a)
+        if d.len() < 8 { break }
+        let v = at64(d, 0)
+        if v < db.image.base || v - db.image.base >= db.image.end.to_u64() || !db.image.is_code((v - db.image.base).to_u32()) { break }
+        let r = db.refs_to(a, a + 1)
+        for k in r.0..r.1 { if db.reference(k).1 != program.POINTER { return .Some((a, i)) } }
+    }
+    .None
+}
+/// All tables that a function is in.
+fn slots_with(db: program.Db, rva: u32) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = []
+    let r = db.refs_to(rva, rva + 1)
+    for k in r.0..r.1 { let x = db.reference(k); if x.1 == program.POINTER && v.len() < 64 { if slot_of(db, x.0) is .Some(t) { if !v.contains(t) { v.push(t) } } } }
+    v
+}
+
+/// What a function does, in the order of its C: what it reads and writes through pointers, and between that what does not depend on where members lie, so that two versions can be
+/// laid side by side: texts, constants, calls. `key` says which kind of thing it is, and two are only paired if it is the same.
+@derive(Copy)
+struct Touch { off: u64, key: u32, mine: bool = false }
+/// `mine`: this is the member that is asked for, or lies in it; without a name, whatever is at that offset.
+const A_TEXT: u32 = 0x80000000
+const A_NUMBER: u32 = 0x40000000
+const A_CALL: u32 = 0x20000000
+/// With `own` only through the first parameter.
+fn Func.touches(x: Func, d: [u8], g: program.Db, at: u64, name: u64, own: bool, mut v: Vec<Touch>) {
+    v.clear()
+    let b = std.bytes.Bytes.new()
+    for i in 0..x.t.nodes.len() {
+        let n = x.t.nodes[i]
+        if n.flags & TURNED != 0 { continue }
+        let kind: u32 = match n.kind {
+            TEXT => A_TEXT | (hash_of(plain_text(d[n.at.to_u64()..n.at.to_u64() + n.val])) & 0x3fffffff).to_u32()
+            // The same text by its address.
+            ADDR => {
+                let t = if n.val >= g.image.base && n.val - g.image.base < g.image.end.to_u64() { g.text_at((n.val - g.image.base).to_u32()) } else { program.NONE }
+                if t == program.NONE { 0 } else { let q = g.text(t.to_u64()); b.clear(); program.text_of(g.image.bytes(g.exe, q.rva), q.size, q.wide, mut b); A_TEXT | (hash_of(b.view_of()) & 0x3fffffff).to_u32() }
+            }
+            NUM => if n.val > 255 && class_of(n.ty) != T_FLOAT { A_NUMBER | (n.val & 0x1fffffff).to_u32() } else { 0 }
+            CALL => { let many: u32 = 0; let k = x.t.nodes[n.a].next; while k != NONE { many += 1; k = x.t.nodes[k].next }; A_CALL | many }
+            _ => 0
+        }
+        if kind != 0 { v.push(Touch { off: 0, key: kind }); continue }
+        if n.kind != LOAD { continue }
+        let a = x.t.nodes[n.a]
+        // Places on the stack and in the program are no members.
+        if a.kind == ADDR || a.kind == PLACE { continue }
+        if a.kind == SUM { let own = false; let k = a.a; while k != NONE { let y = x.t.nodes[k].kind; if y == PLACE || y == ADDR { own = true }; k = x.t.nodes[k].next }; if own { continue } }
+        let off = if a.kind == SUM { a.val } else { 0 }
+        let mine = name == 0 && off == at && (!own || x.through_first(a))
+        let c = n.other
+        while name != 0 && c != NONE { if x.t.called[c].name == name { mine = true; break }; c = x.t.called[c].up }
+        v.push(Touch { off, key: size_of_type(n.val.to_u32()) * 2 + (if n.flags & WRITTEN != 0 { 1 } else { 0 }), mine })
+    }
+}
+/// What stands in every line of a row says nothing about one of them.
+fn only_one(v: [Touch], key: u32) -> bool { let n: u64 = 0; for t in v { if t.key == key { n += 1 } }; n == 1 }
+/// Whether a function writes the address of one of these tables to the beginning of its first argument, as constructors and destructors do.
+fn Func.writes_table(x: Func, base: u64, tables: [u32]) -> bool {
+    for n in x.t.nodes {
+        if n.kind != SET { continue }
+        let to = x.t.nodes[n.a]
+        if to.kind != LOAD || to.next == NONE { continue }
+        let v = x.t.nodes[x.t.value(to.next)]
+        if v.kind != ADDR && v.kind != NUM || v.val < base { continue }
+        let a = x.t.nodes[to.a]
+        if a.kind == SUM && a.val != 0 || !x.through_first(a) { continue }
+        for t in tables { if v.val - base == t.to_u64() { return true } }
+    }
+    false
+}
+/// Whether an address is the first parameter and a number.
+fn Func.through_first(x: Func, a: Node) -> bool {
+    let q = a
+    if a.kind == SUM { if x.t.nodes[a.a].next != NONE { return false }; q = x.t.nodes[a.a] }
+    for _ in 0..8 {
+        if q.kind != VAR { return false }
+        if x.is_param(q, 1) { return true }
+        let r = x.f.defs_of(q)
+        if r.1 - r.0 != 1 { return false }
+        let v = x.f.defs[x.f.pool[r.0]].value
+        if v == NONE { return false }
+        q = x.t.nodes[x.t.value(v)]
+    }
+    false
+}
+
+/// Lists longer than this together are not laid side by side: so many cells.
+const CELLS: u64 = 4 << 20
+/// What offset `at` of `was` is in `now`: both lists are laid side by side so that as much as possible agrees: texts say the most, then constants, then how wide a place is
+/// and whether it is written, and the offset only a little. A pair counts if what stands beside it is paired as well.
+/// What is carried over is the difference, because the member may lie in another object that the C counts from.
+/// `backed`: a text or constant that is there once stands beside it, everything around it is paired without a gap, and the members next to it in the object went as far.
+/// With each whether it is only a guess: in a row of equal members without anything near that says which one it is.
+fn paired(was: [Touch], now: [Touch], at: u64, mut backed: bool, mut out: Vec<(u64, bool)>) {
+    backed = false
+    out.clear()
+    let asked = false
+    for t in was { if t.mine { asked = true } }
+    if !asked { return }
+    // What is the same at both ends needs no table.
+    let least = std.num.min(was.len(), now.len())
+    let front: u64 = 0
+    while front < least && was[front].key == now[front].key && was[front].off == now[front].off { front += 1 }
+    let back: u64 = 0
+    while back < least - front && was[was.len() - 1 - back].key == now[now.len() - 1 - back].key && was[was.len() - 1 - back].off == now[now.len() - 1 - back].off { back += 1 }
+    let n = was.len() - front - back
+    let m = now.len() - front - back
+    let to: Vec<u32> = Vec.filled(was.len(), NONE)
+    for i in 0..front { to[i] = i.to_u32() }
+    for i in 0..back { to[was.len() - 1 - i] = (now.len() - 1 - i).to_u32() }
+    if (n + 1) * (m + 1) > CELLS { return }
+    // A member that came in between moves all behind it by its size. In a row of equal ones the old offsets then fit as well as the right ones, so there a text or a constant has to
+    // stand near.
+    // best[i][j]: how well the first i and j agree; way: 1 both, 2 the first alone, 3 the second alone.
+    let way: Vec<u8> = Vec.filled((n + 1) * (m + 1), 0)
+    let last: Vec<i32> = Vec.filled(m + 1, 0)
+    let here: Vec<i32> = Vec.filled(m + 1, 0)
+    for j in 0..=m { last[j] = 0 - j.to_i32() }
+    for i in 1..=n {
+        let a = was[front + i - 1]
+        here[0] = 0 - i.to_i32()
+        for j in 1..=m {
+            let b = now[front + j - 1]
+            let v = last[j] - 1
+            let w: u8 = 2
+            if here[j - 1] - 1 > v { v = here[j - 1] - 1; w = 3 }
+            if a.key == b.key { let k = last[j - 1] + (if a.key & A_TEXT != 0 { 12 } else if a.key & A_NUMBER != 0 { 5 } else if a.key & A_CALL != 0 { 2 } else if a.off == b.off { 4 } else { 3 }); if k >= v { v = k; w = 1 } }
+            here[j] = v
+            way[i * (m + 1) + j] = w
+        }
+        std.mem.swap(mut last, mut here)
+    }
+    let i = n
+    let j = m
+    while i > 0 && j > 0 { let w = way[i * (m + 1) + j]; if w == 1 { to[front + i - 1] = (front + j - 1).to_u32(); i -= 1; j -= 1 } else if w == 2 { i -= 1 } else { j -= 1 } }
+    let whole = was.len() == now.len()
+    for i in 0..was.len() { if to[i] == NONE || to[i] != i.to_u32() { whole = false; break } }
+    for i in 0..was.len() {
+        if !was[i].mine || to[i] == NONE { continue }
+        let beside: u64 = 0
+        for d in 1u64..=2 { if i >= d && to[i - d] != NONE && to[i - d].to_u64() + d == to[i].to_u64() { beside += 1 }; if i + d < was.len() && to[i + d] == to[i] + d.to_u32() { beside += 1 } }
+        if !whole && beside < 2 { continue }
+        let row = false
+        for k in i.saturating_sub(12)..std.num.min(i + 13, was.len()) { let d = std.num.max(was[k].off, was[i].off) - std.num.min(was[k].off, was[i].off); if was[k].key == was[i].key && d > 0 && d <= 64 { row = true } }
+        let near = false
+        for k in i.saturating_sub(4)..std.num.min(i + 5, was.len()) { if was[k].key & (A_TEXT | A_NUMBER) != 0 && to[k] != NONE && to[k].to_u64().wrapping_sub(k) == to[i].to_u64().wrapping_sub(i) && only_one(was, was[k].key) { near = true } }
+        let guess = row && !near
+        if guess && !whole { continue }
+        if near {
+            let around: u64 = 0
+            let seen: u64 = 0
+            for k in i.saturating_sub(4)..std.num.min(i + 5, was.len()) { if k != i { seen += 1; if to[k] != NONE && to[k].to_u64().wrapping_sub(k) == to[i].to_u64().wrapping_sub(i) { around += 1 } } }
+            // The next member below and above that this function touches.
+            let went = now[to[i].to_u64()].off.wrapping_sub(was[i].off)
+            let fits = true
+            for up in [false, true] {
+                let best = NONE.to_u64()
+                for k in 0..was.len() { if to[k] == NONE || was[k].key >= A_CALL || was[k].off == was[i].off || (was[k].off > was[i].off) != up { continue }; if std.num.max(was[k].off, was[i].off) - std.num.min(was[k].off, was[i].off) <= 64 && (best == NONE.to_u64() || (was[k].off < was[best].off) == up) { best = k } }
+                if best != NONE.to_u64() && now[to[best].to_u64()].off.wrapping_sub(was[best].off) != went { fits = false }
+            }
+            if fits && seen >= 6 && around == seen { backed = true }
+        }
+        let z = at.wrapping_add(now[to[i].to_u64()].off).wrapping_sub(was[i].off)
+        if z >= 1 << 32 { continue }
+        if !out.contains((z, guess)) { out.push((z, guess)) }
+    }
+}
+
+fn moved(all: [Source], here: u64, pairs: [Pair], a: query.Args, until: u64, mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    let g = Ground.of(all, here, pairs, until)?
+    let .Some(id) = a.get("from") else { fail stop(query.USAGE, "from which version? The offset is the one of that version. ${choices(all, here, pairs)}") }
+    let there = g.program_named(id)?
+    if there == here { fail stop(query.USAGE, "$id is the program that is asked. --from takes another version. ${choices(all, here, pairs)}") }
+    if (try g.pair(there)).is_err() { fail stop(query.NOTHING, "nobody has compared ${g.id()} with $id. ${choices(all, here, pairs)}") }
+    let b = Ground.of(all, there, pairs, until)?
+    b.learn()
+    let c = b.beside(here)?
+    let w = a.words[0].trim()
+    // A virtual function: which slot it has now.
+    let number = number_in(w)
+    // A name can be a function or a member; an offset is no address of the program.
+    let address: Option<u32> = if number is .Some(k) && k < b.db.image.base { .None } else { let r = try query.resolve(b.db, w); if r is .Err(e) && e.code == query.MANY { fail e.clone() }; r.ok() }
+    if address is .Some(r) { return moved_slot(b, c, r, mut o)? }
+    let split = last_colons(w)
+    // The C of that version has to say whose member it is: many types have something at this offset.
+    let question = if number is .Some(n) { "*($$T *)($$p + $n);" } else if split > 0 { "((${w[..split]} *)$$p)->${w[split + 2..]};" } else { "$$p->$w;" }
+    let p = Wanted.parse(question) catch { BadPattern { why } => { fail stop(query.USAGE, why) } }
+    let n = b.db.functions()
+    let among = Set.none(n)
+    if a.get("by") is .Some(f) { among.add(b.at(f)?) } else { for i in 0..n { if b.db.function(i).kind < program.UNWIND { among.add(i) } } }
+    let own = a.has("class")
+    let tables: Vec<u32> = []
+    let makers = Set.none(n)
+    if a.get("class") is .Some(k) { let r = b.members_of(k, mut tables)?; among = r.0; makers = r.1 }
+    if a.get("but") is .Some(f) { let one = Set.none(n); one.add(b.at(f)?); among.drop(one) }
+    let log = Log { want: .First(VOTERS) }
+    let found = b.eval(p.filter, p.patterns, among, mut log)?
+    let at: u64 = 0
+    let name: u64 = 0
+    if number is .Some(k) { at = k } else {
+        let q = Pattern.parse(std.bytes.of_str("$$p->$w;")) catch { BadPattern { why } => { fail stop(query.USAGE, why) } }
+        let cut = last_colons(w)
+        if cut == 0 { fail stop(query.USAGE, "write the type too, as in Actor::health, or the offset") }
+        let l = b.lay_for(q).sorted()
+        let k = place_in(l, lain_key(hash_of(w[..cut]), hash_of(w[cut + 2..])))
+        if k == l.len() { fail stop(query.NOTHING, "`$w` is no member that ${b.id()} knows") }
+        at = (l[k].off & ~TABLE).to_u64()
+        name = hash_of(w[cut + 2..])
+    }
+    let says: Vec<(u64, u64)> = []
+    let guesses: Vec<(u64, u64)> = []
+    let guessed: u64 = 0
+    // Votes of functions whose machine code has the same form in both: there one place belongs to one.
+    let exact: Vec<(u64, u64)> = []
+    let exacts: u64 = 0
+    let twins: Vec<(u64, u64, u64)> = []
+    let backing: u64 = 0
+    let others: u64 = 0
+    let began = std.perf.now_ns()
+    let voters: u64 = 0
+    let shape: u64 = 0
+    let alone: u64 = 0
+    let room = Room.new()
+    let u: Vec<Touch> = []
+    let v: Vec<Touch> = []
+    let l: Vec<(u64, bool)> = []
+    let i = found.next(0)
+    let asked: u64 = 0
+    while i < n && asked < VOTERS {
+        asked += 1
+        let y = c.m.of(c.side, i)
+        if !(y.fate is .Same) || y.of == twin.NONE || y.of.to_u64() >= c.b.functions() { alone += 1; i = found.next(i + 1); continue }
+        let r = c.a.function(i).rva
+        let s = c.b.function(y.of.to_u64()).rva
+        let i1 = c.s.find(r)
+        let i2 = c.t.find(s)
+        if i1 >= c.s.functions() || i2 >= c.t.functions() { alone += 1; i = found.next(i + 1); continue }
+        room.x.read_as(c.s.c(i1), c.x.names(c.a.image.base), r)
+        // Whoever makes such an object in passing has something else as its first argument.
+        if makers.has(i) && !room.x.writes_table(c.a.image.base, tables) { others += 1; i = found.next(i + 1); continue }
+        room.x.touches(c.s.c(i1), c.a, at, name, own || a.has("by") && number is .Some(_), mut u)
+        let first = false
+        if !own && a.has("by") && number is .Some(_) { for t in u { if t.mine { first = true } }; if !first { room.x.touches(c.s.c(i1), c.a, at, name, false, mut u) } }
+        room.x.read_as(c.t.c(i2), c.y.names(c.b.image.base), s)
+        room.x.touches(c.t.c(i2), c.b, at, name, own, mut v)
+        // Only on the stack or in the program itself: no member of anything.
+        let any = false
+        for t in u { if t.mine { any = true } }
+        if !any { others += 1; i = found.next(i + 1); continue }
+        let strong = false
+        paired(u, v, at, mut strong, mut l)
+        if strong && l.len() == 1 { backing += 1 }
+        let j = c.x.find(r)
+        let q = c.y.find(s)
+        let same_code = j < c.x.n && q < c.y.n && c.x.code(j).form != 0 && c.x.code(j).bones == c.y.code(q).bones
+        if same_code && same_kinds(u, v) {
+            l.clear()
+            for k in 0..u.len() { if u[k].mine { let z = at.wrapping_add(v[k].off).wrapping_sub(u[k].off); if z < 1 << 32 && !l.contains((z, false)) { l.push((z, false)) } } }
+            if l.len() == 1 { twins.push((c.x.code(j).bones, c.y.code(q).bones, l[0].0)) }
+        }
+        let firm = false
+        for z in l { if !z.1 { firm = true } }
+        if l.is_empty() { shape += 1 } else if firm { voters += 1 } else { guessed += 1 }
+        for z in l { if !z.1 { vote(mut says, z.0) } else if !firm { vote(mut guesses, z.0) } }
+        i = found.next(i + 1)
+        // A second is enough for those that are there.
+        if std.perf.now_ns() > until || std.perf.now_ns() - began > 1_000_000_000 { break }
+    }
+    // Those that only guess are heard if nobody knows better.
+    let unsure = voters == 0 && guessed > 0
+    if unsure { voters = guessed; std.mem.swap(mut says, mut guesses) }
+    if asked == others { fail stop(query.NOTHING, "no function of ${b.id()}${if own { " whose object is of this class" } else { "" }} does anything at $w") }
+    if voters == 0 { fail stop(query.NOTHING, "${asked - others} functions of ${b.id()} use it, and none can be compared with this version: $shape have another shape, $alone no certain counterpart") }
+    // Short functions have the same code as many others, and then the match can have taken the wrong one: only code that is there once in each program counts.
+    if !twins.is_empty() {
+        let here_: Vec<u64> = [t.0 for t in twins]
+        let many = c.x.often(here_)
+        let there_ = c.y.often(here_)
+        for k in 0..twins.len() { if many[k] == 1 && there_[k] == 1 { exacts += 1; vote(mut exact, twins[k].2) } }
+    }
+    exact.sort_by { p, q => q.1.cmp(p.1) }
+    // If all of these say one thing, that is it, whatever others make of it.
+    let proven = exact.len() == 1
+    says.sort_by { p, q => if p.1 != q.1 { q.1.cmp(p.1) } else { p.0.cmp(q.0) } }
+    o.head("was now functions of sure")
+    for k in 0..std.num.min(says.len(), 6) {
+        o.row()
+        o.word("was", "0x${query.hex(at)}")
+        o.word("now", "0x${query.hex(says[k].0)}")
+        o.number("functions", says[k].1)
+        o.number("of", voters)
+        // Of a bare offset nobody knows whose it is: in node.exe all others agreed about 14 of 60 that had moved, because only other types were asked.
+        let by = a.has("by")
+        let known = number is .None || own || by
+        // However many agree, one of them has to be more than a short function that the match may have taken for another.
+        let firm = exact.len() == 1 && exact[0].0 == says[0].0 || exact.is_empty() && (backing > 0 || voters >= ENOUGH && says.len() == 1)
+        o.truth("sure", k == 0 && !unsure && known && firm && asked < VOTERS && says[0].1 * 10 >= voters * OF_TEN)
+        o.end()?
+    }
+    if number is .Some(_) && !a.has("by") && !own { o.note("several types can have something at this offset. --class CLASS or its table, or --by FUNCTION for one function of the type, tells them apart", "several", says.len())? }
+    if shape > 0 { o.note("$shape more use it and look different now", "other_shape", shape)? }
+    if exacts > 0 { o.note("$exacts have the same machine code but for numbers", "same_code", exacts)? }
+    if alone > 0 { o.note("$alone more have no certain counterpart", "no_counterpart", alone)? }
+    if asked >= VOTERS { o.note("only $asked functions were asked: so many use this offset, surely of several types. Name the type: --class CLASS or its table, or --by FUNCTION", "asked", asked)? }
+}
+fn same_kinds(u: [Touch], v: [Touch]) -> bool { if u.len() != v.len() { return false }; for k in 0..u.len() { if u[k].key != v[k].key { return false } }; true }
+fn vote(mut v: Vec<(u64, u64)>, z: u64) { for k in 0..v.len() { if v[k].0 == z { v[k].1 += 1; return } }; v.push((z, 1)) }
+/// The functions whose first argument is an object of a class: those in its tables, and those that write the address of its table. `k` is the name of a class with type
+/// information, or the address of its table.
+/// The second set has those that are in no table.
+fn Ground.members_of(g: Ground, k: str, mut tables: Vec<u32>) -> (Set, Set) fails { query.Stop } {
+    let n = g.db.functions()
+    let out = Set.none(n)
+    let makers = Set.none(n)
+    if number_in(k) is .Some(v) {
+        if v < g.db.image.base || v - g.db.image.base >= g.db.image.end.to_u64() { fail stop(query.USAGE, "$k is outside the program") }
+        tables.push((v - g.db.image.base).to_u32())
+    } else {
+        let m = g.index()?
+        for i in 0..m.slots {
+            let x = m.slot(i)
+            // Another part of the object begins elsewhere, and its offsets count from there.
+            if x.2 != 0 || x.0 != std.bytes.of_str(k) { continue }
+            let r = g.db.refs_to(x.3, x.3 + 1)
+            for j in r.0..r.1 { let y = g.db.reference(j); if y.1 == program.POINTER { if slot_of(g.db, y.0) is .Some(t) { if t.1 == x.1 && !tables.contains(t.0) && tables.len() < 64 { tables.push(t.0) } } } }
+        }
+        if tables.is_empty() { fail stop(query.NOTHING, "no class `$k` with a table is known in ${g.id()}. --class takes the address of its table too: brief FUNCTION says it for any virtual function of the class") }
+    }
+    for t in tables {
+        let some = false
+        for i in 0u32..1024 {
+            let y = slot_of(g.db, t + i * 8)
+            if y != .Some((t, i)) { break }
+            let d = g.db.image.bytes(g.db.exe, t + i * 8)
+            let f = g.db.at((at64(d, 0) - g.db.image.base).to_u32())
+            if f != program.NONE { out.add(f.to_u64()); some = true }
+        }
+        if !some { fail stop(query.NOTHING, "no table of virtual functions begins at 0x${query.hex(g.db.image.base + t.to_u64())} in ${g.id()}") }
+        g.from_refs(t, false, mut makers)
+    }
+    makers.drop(out)
+    out.join(makers)
+    (out, makers)
+}
+/// How many functions have each of these forms of machine code.
+fn Marks.often(m: Marks, bones: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(bones.len(), 0)
+    let order: Vec<(u64, u32)> = [(bones[i], i.to_u32()) for i in 0..bones.len()]
+    order.sort_by { p, q => if p.0 != q.0 { p.0.cmp(q.0) } else { p.1.cmp(q.1) } }
+    for k in 0..m.n {
+        let b = m.code(k).bones
+        let lo: u64 = 0
+        let hi = order.len()
+        while lo < hi { let x = (lo + hi) / 2; if order[x].0 < b { lo = x + 1 } else { hi = x } }
+        while lo < order.len() && order[lo].0 == b { v[order[lo].1] += 1; lo += 1 }
+    }
+    v
+}
+/// Which versions `--from` can take.
+fn choices(all: [Source], here: u64, pairs: [Pair]) -> str {
+    let l: Vec<str> = []
+    for p in pairs {
+        if p.a != here && p.b != here { continue }
+        let w = "--from ${std.text.from_utf8_lossy(all[if p.a == here { p.b } else { p.a }].id)}"
+        if !l.contains(w) { l.push(w) }
+    }
+    if l.is_empty() { "No other version has been compared with this one" } else { "There is ${std.text.join(l, ", ")}" }
+}
+/// A number as people write it.
+fn number_in(s: str) -> Option<u64> {
+    let d: [u8] = s
+    if d.len() > 2 && d[0] == '0' && (d[1] | 32) == 'x' { let v: u64 = 0; if d.len() > 18 { return .None }; for c in d[2..] { let k = hex_digit(c); if k > 15 { return .None }; v = (v << 4) | k }; return .Some(v) }
+    if d.is_empty() || !is_digit(d[0]) { return .None }
+    (try std.num.parse_u64(s)).ok()
+}
+
+/// The slot of a virtual function in both versions. The other functions of its table say whether they moved the same way.
+fn moved_slot(b: Ground, c: Compare, rva: u32, mut o: query.Out) fails { query.Stop } {
+    let i = query.function_at(b.db, rva)?.to_u64()
+    let had = slots_with(c.a, c.a.function(i).rva)
+    if had.is_empty() { fail stop(query.NOTHING, "this function of ${b.id()} is in no table of virtual functions") }
+    let y = c.m.of(c.side, i)
+    let now: Vec<(u32, u32)> = if y.fate is .Same && y.of != twin.NONE && y.of.to_u64() < c.b.functions() { slots_with(c.b, c.b.function(y.of.to_u64()).rva) } else { [] }
+    o.head("was now functions of sure")
+    let shown: u64 = 0
+    for t in had {
+        if shown >= 8 { break }
+        // Each function of the table that has a counterpart says which table it is in now, and at which slot.
+        let said: Vec<(u32, u32, u64)> = []
+        let voters: u64 = 0
+        for k in 0u32..256 {
+            let d = c.a.image.bytes(c.a.exe, t.0 + k * 8)
+            if d.len() < 8 || k > 0 && slot_of(c.a, t.0 + k * 8) != .Some((t.0, k)) { break }
+            let e = c.a.at((at64(d, 0).wrapping_sub(c.a.image.base) & 0xffffffff).to_u32())
+            if e == program.NONE { break }
+            let z = c.m.of(c.side, e.to_u64())
+            if !(z.fate is .Same) || z.of == twin.NONE || z.of.to_u64() >= c.b.functions() { continue }
+            let l = slots_with(c.b, c.b.function(z.of.to_u64()).rva)
+            if l.is_empty() || l.len() > 32 { continue }
+            voters += 1
+            for x in l { let slot = if k <= t.1 { x.1 + (t.1 - k) } else if x.1 + t.1 >= k { x.1 + t.1 - k } else { continue }; let old = false; for q in 0..said.len() { if said[q].0 == x.0 && said[q].1 == slot { said[q].2 += 1; old = true } }; if !old { said.push((x.0, slot, 1)) } }
+        }
+        said.sort_by { p, q => q.2.cmp(p.2) }
+        // What its own counterpart says counts first.
+        let best: Option<(u32, u32, u64)> = .None
+        for s in said { if now.contains((s.0, s.1)) { best = .Some(s); break } }
+        if best is .None && !said.is_empty() { best = .Some(said[0]) }
+        let .Some(s) = best else { continue }
+        shown += 1
+        o.row()
+        o.word("was", "slot ${t.1}")
+        o.word("now", "slot ${s.1}")
+        o.number("functions", s.2)
+        o.number("of", voters)
+        o.truth("sure", now.contains((s.0, s.1)) && (s.2 * 2 > voters || now.len() == 1))
+        o.end()?
+        o.note("table 0x${query.hex(c.a.image.base + t.0.to_u64())} of ${b.id()}, now 0x${query.hex(c.b.image.base + s.0.to_u64())}", "table", c.b.image.base + s.0.to_u64())?
+    }
+    if shown == 0 { fail stop(query.NOTHING, "it was slot ${had[0].1} of the table at 0x${query.hex(c.a.image.base + had[0].0.to_u64())}, and nothing of that table is certainly found in this version") }
+}
+
+/// Virtual calls that can end in a function: through its slot, with as many arguments as it has.
+fn virtual_calls(mut g: Ground, a: query.Args, mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    let page = query.Page.of(a, 20)?
+    let i = g.at(a.words[0])?
+    let rva = g.db.function(i).rva
+    let t = slots_with(g.db, rva)
+    if t.is_empty() { fail stop(query.NOTHING, "this function is in no table of virtual functions. callers says who calls it") }
+    g.learn()
+    let s = g.all[g.here]
+    let k = s.find(rva)
+    if k >= s.functions() { fail stop(query.NOTHING, "this function has no C") }
+    let x = Func.new()
+    x.read_as(s.c(k), g.names(), rva)
+    let args = std.num.max(x.t.params, 1)
+    let class = first_type(s.c(k))
+    let method = last_name(std.text.from_utf8_lossy(query.name_of(g.db, rva)))
+    let slots: Vec<u32> = []
+    for y in t { if !slots.contains(y.1) { slots.push(y.1) } }
+    let n = g.db.functions()
+    let among = Set.none(n)
+    for j in 0..n { if g.db.function(j).kind < program.UNWIND { among.add(j) } }
+    let rest = ""
+    for _ in 1..args { rest.push(", $$_") }
+    let ps: Vec<Pattern> = []
+    let sure = Set.none(n)
+    let found = Set.none(n)
+    let hard: u64 = 0
+    let about: Option<Estimate> = .None
+    for y in slots {
+        for kind in 0..3u32 {
+            // The C calls the method by its name, or says that the object is of this class, or has only the slot.
+            let typed = kind < 2
+            if kind == 0 && method.is_empty() || kind == 1 && class.is_empty() { continue }
+            let q = Wanted.parse(if kind == 0 { "(*$$o->vfptr->$method)(...);" } else { "${if kind == 1 { "(($class *)$$o)" } else { "$$o" }}->vtable[$y]($$o$rest);" }) catch { BadPattern { why } => { fail stop(query.USAGE, why) } }
+            // Those of the class are few and come first, so all of them; of the others as many as are wanted.
+            let log = Log { want: if typed || a.has("exact") { .All } else if page.count { .Some(0) } else { .Some(page.skip.saturating_add(page.limit)) } }
+            let r = g.eval(q.filter, q.patterns, among, mut log)?
+            hard += log.hard
+            if log.about is .Some(e) { about = .Some(if about is .Some(b) { Estimate { count: b.count + e.count, from: b.from + e.from, to: b.to + e.to, looked: b.looked + e.looked, all: b.all + e.all } } else { e }) }
+            if typed { sure.join(r) }
+            found.join(r)
+            for p in q.patterns { ps.push(p.clone()) }
+        }
+    }
+    // Where the C knows the types and none of the calls is of this class, or of one that it comes from, that is no reason to leave them out: they are said to be only the slot.
+    if page.count { if about is .Some(e) { return counted(e, mut o)? }; page.total = found.len(); page.close(mut o, "")?; return }
+    page.head(mut o, "address line how text")
+    let ks: Vec<Known> = [g.known(p) for p in ps]
+    for k in ks { if k.many is .Some(e) { fail e.clone() } }
+    let m = Fit.new()
+    for part in [true, false] {
+        let j = found.next(0)
+        while j < n {
+            if sure.has(j) == part && page.next(o) { g.virtual_row(j, if part { "type" } else { "slot" }, ps, ks, mut x, mut m, mut o)? }
+            j = found.next(j + 1)
+        }
+    }
+    let said: Vec<str> = []
+    for y in t { if said.len() < 4 { said.push("slot ${y.1} of the table at 0x${query.hex(g.db.image.base + y.0.to_u64())}") } }
+    if t.len() > 4 { said.push("${t.len() - 4} more tables") }
+    o.note("${std.text.join(said, ", ")}; ${sure.len()} calls are of its class${if about is .None { ", ${found.len() - sure.len()} of objects whose class nobody knows or that is another" } else { ", the others of objects whose class nobody knows or that is another" }}", "slot", t[0].1.to_u64())?
+    if hard > 0 { o.note("$hard functions could not be compared in the steps that one may take, and are missing here", "not_compared", hard)? }
+    let .Some(e) = about else { page.close(mut o, "no call through this slot with $args arguments")?; return }
+    rest_of(e, page, mut o)?
+}
+fn Ground.virtual_row(g: Ground, i: u64, how: str, ps: [Pattern], ks: [Known], mut x: Func, mut m: Fit, mut o: query.Out) fails { query.Stop } {
+    let s = g.all[g.here]
+    let f = g.db.function(i)
+    let c = s.find(f.rva)
+    let d = if c < s.functions() { s.c(c) } else { s.text[0..0] }
+    let line: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    if !d.is_empty() {
+        x.read_as(d, g.names(), f.rva)
+        for k in 0..ps.len() {
+            if !(m.run(ps[k], ks[k], x, d) is .Yes) || m.last == NONE { continue }
+            let at = std.num.min(x.t.nodes[m.last].at.to_u64(), d.len() - 1)
+            line = 1
+            for j in 0..at { if d[j] == '\n' { line += 1; from = j + 1 } }
+            to = d.find_byte(at, d.len(), '\n')
+            while from < to && d[from] == ' ' { from += 1 }
+            break
+        }
+    }
+    o.row()
+    o.address("address", g.db.image.base + f.rva.to_u64())
+    o.number("line", line)
+    o.word("how", how)
+    let t = d[from..to]
+    if t.is_empty() { o.none("text") } else { o.line("text", t[0..if t.len() > 200 && o.form is .Text { std.bytes.utf8_safe_prefix_len(t, 200) } else { t.len() }]) }
+    o.end()?
+}
+/// `OnStreamRead` of `node::http2::Http2Session::OnStreamRead`, if it is a plain word.
+fn last_name(s: str) -> str {
+    let k = last_colons(s)
+    if k == 0 { return "" }
+    let d: [u8] = s
+    for c in d[k + 2..] { if !(is_letter(c) || is_digit(c)) { return "" } }
+    if k + 2 >= d.len() || is_digit(d[k + 2]) { "" } else { s[k + 2..].clone() }
+}
+/// The class of the first parameter, if the C has one with a name: `Actor` of `void f(Actor *this, int a2) {`. Types without a name of their own are none.
+fn first_type(d: [u8]) -> str {
+    let end = d.find(0, d.len(), "\n{")
+    if end >= d.len() { end = d.find(0, d.len(), " {\n") }
+    let head = std.text.from_utf8_lossy(d[0..std.num.min(end, d.len())])
+    let p = head.rfind("*this") ?? head.len()
+    if p >= head.len() { return "" }
+    let k = p
+    let b: [u8] = head
+    while k > 0 && b[k - 1] == ' ' { k -= 1 }
+    let from = k
+    let deep: u32 = 0
+    while from > 0 { let c = b[from - 1]; if c == '>' { deep += 1 } else if c == '<' { if deep == 0 { break }; deep -= 1 } else if deep == 0 && (c == '(' || c == ' ' || c == ',') { break }; from -= 1 }
+    head[from..k].clone()
+}
+
+/// `String::NewFromOneByte` of `?NewFromOneByte@String@v8@@SA...`, and of a name with its arguments what stands in front of them.
+fn readable(s: str) -> str {
+    let d: [u8] = s
+    if d.len() < 3 || d[0] != '?' { let k = s.find("(") catch { std.NotFound {} => return s.clone() }; return if k > 0 { s[..k].clone() } else { s.clone() } }
+    let end = s.find("@@") catch { std.NotFound {} => return s.clone() }
+    let first = if s.starts_with("??0") || s.starts_with("??1") { 3u64 } else { 1 }
+    if d[1] == '?' && first == 1 || first >= end { return s.clone() }
+    let part = s[first..end].clone()
+    let v = part.split("@")
+    for x in v { let b: [u8] = x; if b.is_empty() || b[0] == '?' { return s.clone() } }
+    let r = if first == 3 { "${v[0]}::${if s.starts_with("??1") { "~" } else { "" }}${v[0]}" } else if v.len() > 1 { "${v[1]}::${v[0]}" } else { v[0].clone() }
+    r
+}
+
+/// A few words for each thing, at most about `most` characters, and how many are left out.
+fn shortened(v: [str], most: u64) -> str {
+    let r = ""
+    for i in 0..v.len() {
+        if !r.is_empty() && r.len() + v[i].len() > most { r.push(" and ${v.len() - i} more"); break }
+        if !r.is_empty() { r.push(", ") }
+        r.push(v[i])
+    }
+    r
+}
+fn cut(s: str, most: u64) -> str { let d: [u8] = s; if d.len() <= most { s.clone() } else { "${std.text.from_utf8_lossy(d[0..std.bytes.utf8_safe_prefix_len(d, most)])}..." } }
+
+fn in_brief(g: Ground, a: query.Args, mut o: query.Out) needs { std.tasks.Tasks } fails { query.Stop } {
+    let i = g.at(a.words[0])?
+    let f = g.db.function(i)
+    let base = g.db.image.base
+    let name = std.text.from_utf8_lossy(query.name_of(g.db, f.rva))
+    let rows: Vec<(str, str)> = [("address", "0x${query.hex(base + f.rva.to_u64())}, ${f.size} bytes, ${query.count_calls(g.db, f.rva)} callers")]
+    if !name.is_empty() { rows.push(("name", cut(name, 160))) }
+    let t = slots_with(g.db, f.rva)
+    if !t.is_empty() { rows.push(("virtual", "slot ${t[0].1} of the table at 0x${query.hex(base + t[0].0.to_u64())}${if t.len() > 1 { ", and in ${t.len() - 1} more tables" } else { "" }}")) }
+    let s = g.all[g.here]
+    let k = s.find(f.rva)
+    if k < s.functions() {
+        let x = Func.new()
+        let d = s.c(k)
+        x.read_as(d, g.names(), f.rva)
+        let end = std.num.min(d.find(0, d.len(), "{\n"), d.len())
+        let from: u64 = 0
+        // Comments of the decompiler stand in front.
+        loop { while from < end && (d[from] == '\n' || d[from] == ' ') { from += 1 }; if from + 1 < end && d[from] == '/' && d[from + 1] == '/' { from = d.find_byte(from, end, '\n') } else if from + 1 < end && d[from] == '/' && d[from + 1] == '*' { from = std.num.min(d.find(from, end, "*/") + 2, end) } else { break } }
+        let head = std.text.join(std.text.from_utf8_lossy(d[from..end]).split_whitespace(), " ")
+        rows.push(("head", cut(head, 160)))
+        let texts: Vec<str> = []
+        let calls: Vec<str> = []
+        let imports: Vec<str> = []
+        let members: Vec<(u64, bool)> = []
+        let words: Vec<(u64, u64)> = []
+        let through: u64 = 0
+        let loops: u64 = 0
+        for y in 0..x.t.nodes.len() {
+            let e = x.t.nodes[y]
+            if e.flags & TURNED != 0 { continue }
+            if e.kind == LOOP { loops += 1 }
+            if e.kind == TEXT { let w = "\"${cut(std.text.from_utf8_lossy(plain_text(d[e.at.to_u64()..e.at.to_u64() + e.val])), 60)}\""; if !texts.contains(w) { texts.push(w) } }
+            if e.kind == ADDR && e.val >= base && e.val - base < g.db.image.end.to_u64() {
+                let j = g.db.text_at((e.val - base).to_u32())
+                if j != program.NONE { let q = g.db.text(j.to_u64()); let b = std.bytes.Bytes.new(); program.text_of(g.db.image.bytes(g.db.exe, q.rva), q.size, q.wide, mut b); let w = "\"${cut(std.text.from_utf8_lossy(b), 60)}\""; if !texts.contains(w) { texts.push(w) } }
+            }
+            if e.kind == LOAD {
+                // Of the first argument.
+                let p = x.t.nodes[e.a]
+                let q = if p.kind == SUM && x.t.nodes[p.a].next == NONE { p.a } else { e.a }
+                let v = x.t.nodes[x.t.value(q)]
+                if v.kind == VAR && x.is_param(v, 1) { let off = if p.kind == SUM { p.val } else { 0 }; let w = e.flags & WRITTEN != 0; let had = false; for z in mut members { if z.0 == off { z.1 = z.1 || w; had = true } }; if !had { members.push((off, w)) } }
+            }
+            if e.kind != CALL { continue }
+            let c = x.t.nodes[e.a]
+            if c.kind == LOAD && x.t.nodes[c.a].kind != ADDR || c.kind == VAR || c.kind == FIELD { through += 1; continue }
+            let z = if c.kind == LOAD { x.t.nodes[c.a] } else { c }
+            let r = if z.kind == ADDR && z.val >= base && z.val - base < g.db.image.end.to_u64() { (z.val - base).to_u32() } else { program.NONE }
+            if z.kind == NAME && z.flags != OPERATOR && words.len() < 4096 { words.push((z.val, words.len())) }
+            if r == program.NONE { continue }
+            let cell = query.cell_behind(g.db, r)
+            if cell != program.NONE { let w = std.text.from_utf8_lossy(behind_library(query.name_of(g.db, cell))); if !imports.contains(w) { imports.push(w) }; continue }
+            let w = std.text.from_utf8_lossy(query.name_of(g.db, r))
+            let short = if w.is_empty() { "0x${query.hex(base + r.to_u64())}" } else { cut(readable(w), 60) }
+            if !calls.contains(short) { calls.push(short) }
+        }
+        // Imports by their names, in one go through all names; what is none of them is a word of the decompiler, such as `memset64`.
+        if !words.is_empty() {
+            words.sort_by { p, q => if p.0 != q.0 { p.0.cmp(q.0) } else { p.1.cmp(q.1) } }
+            words.dedup_by { p, q => p.0 == q.0 }
+            let there: Vec<(u64, str)> = []
+            for y in 0..g.db.names() {
+                let e = g.db.name(y)
+                if !e.1.is_import() || e.0 == 0 { continue }
+                let w = behind_library(e.2)
+                let h = hash_of(w)
+                let lo: u64 = 0
+                let hi = words.len()
+                while lo < hi { let k = (lo + hi) / 2; if words[k].0 < h { lo = k + 1 } else { hi = k } }
+                if lo < words.len() && words[lo].0 == h { there.push((words[lo].1, std.text.from_utf8_lossy(w))) }
+            }
+            there.sort_by { p, q => p.0.cmp(q.0) }
+            for w in there { if !imports.contains(w.1) { imports.push(w.1.clone()) } }
+        }
+        if !texts.is_empty() { rows.push(("texts", shortened(texts, 160))) }
+        if !imports.is_empty() { rows.push(("imports", shortened(imports, 100))) }
+        // Those with a name say more than addresses.
+        let ordered: Vec<str> = [c.clone() for c in calls if !c.starts_with("0x")]
+        for c in calls { if c.starts_with("0x") { ordered.push(c.clone()) } }
+        if !ordered.is_empty() || through > 0 { if through > 0 { ordered.push("$through through pointers") }; let l = shortened(ordered, 200); rows.push(("calls", l)) }
+        members.sort_by { p, q => p.0.cmp(q.0) }
+        let l: Vec<str> = ["0x${query.hex(m.0)}${if m.1 { " written" } else { "" }}" for m in members if m.0 < 1 << 24]
+        if !l.is_empty() { rows.push(("members", shortened(l, 100))) }
+        let lines: u64 = 0
+        for c in d { if c == '\n' { lines += 1 } }
+        rows.push(("code", "$lines lines, ${d.len()} characters${if loops > 0 { ", $loops loops" } else { "" }}"))
+    }
+    let versions: Vec<str> = []
+    let told: Vec<u64> = []
+    for p in g.pairs {
+        if p.a != g.here && p.b != g.here { continue }
+        let other = if p.a == g.here { p.b } else { p.a }
+        let side: u64 = if p.a == g.here { 0 } else { 1 }
+        if i >= p.m.functions(side) || told.contains(other) { continue }
+        told.push(other)
+        let y = p.m.of(side, i)
+        let db = g.all[other].open()?
+        let id = std.text.from_utf8_lossy(g.all[other].id)
+        versions.push("$id ${if y.of == twin.NONE || y.of.to_u64() >= db.functions() { "no counterpart is known" } else { let at = "0x${query.hex(db.image.base + db.function(y.of.to_u64()).rva.to_u64())}"; match y.fate { .Same => "$at", .Inlined => "part of $at", .Gone => "gone", .Unknown => "perhaps $at" } }}")
+    }
+    if !versions.is_empty() { rows.push(("versions", shortened(versions, 160))) }
+    o.head("what value")
+    for r in rows { o.row(); o.word("what", r.0); o.line("value", std.bytes.of_str(r.1)); o.end()? }
+}

@@ -1,0 +1,347 @@
+namespace heritage
+
+// The action `heritage`: build SSA form for the address spaces whose turn it is. Ported from Heritage::heritage and
+// placeMultiequals in heritage.cc.
+
+/// `Heritage::heritage`. Always reports 0, like the original.
+pub fn heritage(mut fd: ir.Fd, env: ir.Env, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    // Not in the original: told apart, they hide nothing.
+    if w.lean && env.options.better.long_blocks && is_crowded(fd) { for i in 0..fd.blocks[fd.flow].parts.len() { let bl = fd.blocks[fd.flow].parts[i]; if is_long(fd, bl) { fd.renumber(bl) } } }
+    if !w.lean || !(is_crowded(fd) || env.arch.splits.len() > 0) { return w.one_pass(mut fd, env)? }
+    w.lean = false
+    let r = try w.one_pass(mut fd, env)
+    w.lean = true
+    match r { .Ok(n) => n, .Err(e) => { let why = e.why.clone(); fail ir.Lowlevel { why } } }
+}
+/// Whether a block is so long that ops at its end have the same order; see `take_raw`. The first op that is put among them ends that,
+/// and which op that is, an INDIRECT that dies or another, shows in the C. So everything is made here.
+priv fn is_crowded(fd: ir.Fd) -> bool { for bl in fd.blocks[fd.flow].parts { if is_long(fd, bl) { return true } }; false }
+priv fn is_long(fd: ir.Fd, bl: u32) -> bool {
+    let last = fd.last_op(bl)
+    if last == ir.NONE { return false }
+    let before = fd.prev_in_block(last)
+    before != ir.NONE && fd.ops[before].order >= fd.ops[last].order
+}
+fn Work.one_pass(mut w: Work, mut fd: ir.Fd, env: ir.Env) -> i32 fails { ir.Lowlevel } {
+    let pass = fd.heritage.pass
+    // Everything here comes before HighVariables. The shortcuts of `ir` rely on it.
+    if fd.is_high_on() { fail ir.Lowlevel { why: "heritage after variables were made" } }
+    fd.begin_linking()
+    w.clear()
+    w.data_space = env.arch.machine.data
+    w.first_temp = fd.unique_next.to_u64()
+    w.build_tree(mut fd)
+    w.link_joins(mut fd, env)?
+    let splits = pass == 0 && env.arch.splits.len() > 0
+    if splits { w.odd = true }
+    if splits { w.split_preferred(mut fd, env)? }
+    w.sort_calls(fd, env)
+    w.whole = env.options.better.whole_lanes
+    w.moves = env.options.better.keeps_moves()
+    w.quiet = env.options.better.quiet_calls
+    w.keep_reads = env.options.better.stack_fields
+    w.atomics = env.options.better.atomics && has_atomics(fd)
+    // By `index_of`, which counts blocks that the walk does not reach too.
+    fill(mut w.starts, fd.blocks[fd.flow].parts.len(), (ir.Addr {}, ir.NONE))
+    w.gather(mut fd)
+    // The space whose stores through free pointers have to be looked at again.
+    let again = ir.NONE
+    for s in 0..fd.heritage.info.len().to_u32() {
+        let info = fd.heritage.info[s]
+        if !info.on || pass < info.delay { continue }
+        if info.placeholders {
+            // `clearStackPlaceholders`
+            for i in 0..fd.calls.len().to_u32() { fd.abort_call_placeholder(i) }
+            fd.heritage.info[s].placeholders = false
+        }
+        if !info.guards_searched {
+            fd.heritage.info[s].guards_searched = true
+            if w.find_indexed(mut fd, s, true) { again = s }
+        }
+        w.scan(mut fd, env, s)
+    }
+    w.peeking = w.lean && !w.fresh && w.all_reached && again == ir.NONE && fd.heritage.load_guards.len() >= PEEK_FROM
+    if w.quiet { w.take_converted(mut fd) }
+    w.place_all(mut fd, env)?
+    w.tighten(mut fd)
+    w.take_strays(fd)
+    w.link_places(mut fd)?
+    if again != ir.NONE { w.recheck_stores(mut fd, again)? }
+    w.settle_guards(mut fd)
+    if w.glimpses.len() > 0 { w.force_glimpsed(mut fd) }
+    w.drop_load_copies(mut fd)?
+    if w.quiet { w.force_all_seen(mut fd)? }
+    if splits { w.split_more(mut fd, env)? }
+    for s in 0..fd.heritage.info.len().to_u32() { if s < 64 && (w.pruned >> s.to_u64()) & 1 != 0 { fd.seen_dead_code(s) } }
+    if !w.odd { fd.drop_changes(ir.on.HERITAGE) }
+    w.odd = false
+    fd.heritage.pass = pass + 1
+    fd.end_linking()
+    fd.note_state()
+    0
+}
+/// What a pass that failed may have left behind must not reach the next one.
+fn Work.clear(mut w: Work) {
+    w.active.clear()
+    w.carried.clear()
+    w.trial_ends.clear()
+    w.placed.clear()
+    w.placed_blocks.clear()
+    w.others.clear()
+    w.waits.clear()
+    w.astray = false
+    w.bases.clear()
+    w.peeked = false
+    w.behind.clear()
+    w.glimpses.clear()
+    w.hushed.clear()
+    w.converted.clear()
+    w.strays.clear()
+    w.tasks.clear()
+    w.parts.clear()
+    w.found.clear()
+    w.free_stores.clear()
+    w.halves.clear()
+    w.hint = 0
+    w.mold = ir.Mold {}
+    w.steady.clear()
+    w.symbols_of = ir.NONE
+    w.stored.clear()
+    w.fresh = false
+    w.sized = false
+    w.from = ir.NONE
+    w.odd = false
+    w.places.clear()
+    w.linked.clear()
+    w.events.clear()
+    w.stray_space = ir.NONE
+    w.pruned = 0
+    for bl in w.loosened { if w.step_of.len() > bl.to_u64() && w.step_of[bl] != ir.NONE { w.loose_at[w.step_of[bl]] = false } }
+    w.loosened.clear()
+}
+
+// ---- Which ranges have to be linked
+//
+// The original walks every varnode of every active space in order of location, in every pass. Here:
+//
+// - The first pass groups varnodes by address, see fresh.blood: there are no older ranges to compare with, so whole groups are added at once.
+// - Later passes look at what is new or was freed since, which `ir` keeps a list of. Everything else is linked, lies in a known
+//   range, and would be passed over.
+// - A space whose turn comes later is looked at in full then.
+
+/// Sort the varnodes that this pass has to look at by space.
+priv fn Work.gather(mut w: Work, mut fd: ir.Fd) {
+    while w.lists.len() < fd.spaces.len() { w.lists.push([]) }
+    for l in mut w.lists { l.clear() }
+    let pass = fd.heritage.pass
+    w.turn.clear()
+    for s in 0..fd.spaces.len() {
+        let on = s < fd.heritage.info.len() && fd.heritage.info[s].on
+        w.turn.push(if !on || pass < fd.heritage.info[s].delay { LATER } else if fd.is_first_look(ir.on.HERITAGE) { ALL } else if pass == fd.heritage.info[s].delay { WALK } else { CHANGES })
+    }
+    let first = fd.is_first_look(ir.on.HERITAGE)
+    if first { w.messy = ir.NONE }
+    if first {
+        w.late.clear()
+        w.fresh = pass == 0 && fd.heritage.covered.len() == 0
+        w.from = ir.NONE
+        for s in 0..w.turn.len() { if w.turn[s] == ALL && (fd.spaces[s].bases.len() > 0 || fd.heritage.info[s].placeholders) { w.fresh = false } }
+        if w.fresh { if w.note_all(fd) { return }; w.fresh = false }
+        for vn in 0..fd.num_vars() { if fd.vars[vn].is_live() { w.sort_in(fd, vn) } }
+        return
+    }
+    let new = fd.take_changed_vars(ir.on.HERITAGE, mut w.changed)
+    for vn in w.late { if vn < new.0 { w.changed.push(vn) } }
+    w.late.clear()
+    if w.changed.len() > 1 { w.changed.sort() }
+    let before = ir.NONE
+    // Some of `late` have changed as well.
+    for i in 0..w.changed.len() { let vn = w.changed[i]; if vn != before { before = vn; w.sort_in(fd, vn) } }
+    for vn in new.0..new.1 { w.sort_in(fd, vn) }
+}
+/// Put a varnode on the list of its space, if this pass looks at that one by one.
+@inline
+priv fn Work.sort_in(mut w: Work, fd: ir.Fd, vn: u32) {
+    let space = fd.vars[vn].space
+    if space.to_u64() >= w.turn.len() { return }
+    let t = w.turn[space]
+    if t == ALL || t == CHANGES { w.lists[space].push(vn); return }
+    if t == WALK { return }
+    let v = fd.vars[vn]
+    // Not its turn. But if a MULTIEQUAL reads it, it is linked all the same.
+    if !v.is_heritage_known() && !v.has_no_descend() && fd.ops[fd.reader(fd.begin_descend(vn))].code == ir.opc.MULTIEQUAL { w.strays.push(vn) }
+}
+/// What to do about a space in this pass.
+priv const LATER: u8 = 0
+const ALL: u8 = 1
+priv const WALK: u8 = 2
+priv const CHANGES: u8 = 3
+
+/// Whether the scan of the original passes over a varnode at once.
+@inline
+priv fn is_idle(fd: ir.Fd, vn: u32) -> bool {
+    let v = fd.vars[vn]
+    !v.is_live() || (!v.is_written() && v.has_no_descend() && !v.is_unaffected() && !v.is_input()) || fd.is_write_mask(vn)
+}
+/// One round of the loop over spaces in the original: which ranges of a space have to be linked.
+priv fn Work.scan(mut w: Work, mut fd: ir.Fd, env: ir.Env, s: u32) {
+    if w.fresh { return w.scan_groups(mut fd, s) }
+    let first = w.found.len()
+    if w.is_messy(fd, s) { w.messy = s; if w.turn[s] == CHANGES { w.turn[s] = WALK; w.lists[s].clear() } }
+    if w.turn[s] == WALK { fd.loc_order_of(s, mut w.lists[s]) }
+    for vn in w.lists[s] { if !is_idle(fd, vn) { w.found.push(vn) } }
+    // What was taken from the space as a whole is in order.
+    if w.turn[s] != WALK { w.sort_found(fd, first) }
+    let pass = fd.heritage.pass
+    let warn = ir.NONE
+    let late = fd.heritage.info[s].dead_removed > 0 && (fd.flags & ir.ff.JUMPTABLERECOVERY_ON) == 0
+    for i in first..w.found.len() {
+        let vn = w.found[i]
+        let v = fd.vars[vn]
+        let (k, met) = w.cover(mut fd, v.at(fd), v.size.to_i32(), pass)
+        let flags = NEW
+        if met != 0 {
+            if met == 2 && (v.is_heritage_known() || v.has_no_descend()) { continue }
+            flags = if met == 2 { OLD } else { OLD | NEW }
+        }
+        w.plan(fd, k, flags | SORTED, i.to_u32(), i.to_u32() + 1)
+        if met == 0 || warn != ir.NONE || !late || (met == 1 && v.is_heritage_known()) { continue }
+        bump_delay(mut fd, s)
+        warn = vn
+    }
+    if warn == ir.NONE || fd.heritage.info[s].warned { return }
+    fd.heritage.info[s].warned = true
+    let text = "Heritage AFTER dead removal. Example location: ${show_varnode(fd, env, warn)}"
+    if !fd.vars[warn].has_no_descend() { text.push(" : ${fd.show_addr(fd.op_addr(fd.reader(fd.begin_descend(warn))))}") }
+    fd.warning_header(text)
+}
+/// Whether known ranges of a space overlap or are about to: only a new range in front of the first one of all can do that.
+priv fn Work.is_messy(w: Work, fd: ir.Fd, s: u32) -> bool {
+    if w.messy == s { return true }
+    if fd.heritage.covered.len() == 0 || fd.heritage.covered[0].at.space != s { return false }
+    let at = fd.heritage.covered[0].at.offset
+    if fd.heritage.covered.len() > 1 && fd.heritage.covered[1].at.space == s && fd.heritage.covered[1].at.offset < at.wrapping_add(fd.heritage.covered[0].size.to_u64()) { return true }
+    for vn in w.lists[s] { let v = fd.vars[vn]; if v.off(fd) < at && v.off(fd) + v.size.to_u64() > at { return true } }
+    false
+}
+/// `bumpDeadcodeDelay`: wait longer before removing dead code of this space, and start again.
+fn bump_delay(mut fd: ir.Fd, s: u32) {
+    let kind = fd.space_kind(s)
+    if kind != ir.sk.PROCESSOR && kind != ir.sk.SPACEBASE { return }
+    if fd.spaces[s].delay != fd.spaces[s].dead_delay { return }
+    // `hasDeadcodeDelay`
+    if s.to_u64() < fd.overrides.delays.len() && fd.overrides.delays[s] != -1 && fd.overrides.delays[s] != fd.spaces[s].dead_delay { return }
+    while fd.overrides.delays.len() <= s { fd.overrides.delays.push(-1) }
+    fd.overrides.delays[s] = fd.spaces[s].dead_delay + 1
+    fd.flags |= ir.ff.RESTART_PENDING
+}
+/// `Varnode::printRawNoMarkup`.
+fn show_varnode(fd: ir.Fd, env: ir.Env, vn: u32) -> str {
+    let v = fd.vars[vn]
+    let m = env.arch.machine
+    // The register with the greatest start not after this one that holds all of it: `getRegisterName`.
+    let i = m.registers.len()
+    let end = v.off(fd).wrapping_add(v.size.to_u64())
+    while i > 0 && v.at(fd).to_proto().sized(v.size).before(m.registers[i - 1].0) { i -= 1 }
+    if i > 0 && m.registers[i - 1].0.space == v.space {
+        let base = m.registers[i - 1].0.offset
+        while i > 0 && m.registers[i - 1].0.space == v.space && m.registers[i - 1].0.offset == base {
+            let r = m.registers[i - 1]
+            if base.wrapping_add(r.0.size.to_u64()) >= end {
+                let off = v.off(fd) - base
+                return if off != 0 { "${r.1}+$off" } else { r.1.clone() }
+            }
+            i -= 1
+        }
+    }
+    "${std.text.from_utf8_lossy([m.spaces[v.space].shortcut])}${fd.show_addr(v.at(fd))}"
+}
+
+/// Free varnodes that only a MULTIEQUAL reads are linked too, even if no range covers them yet.
+priv fn Work.take_strays(mut w: Work, fd: ir.Fd) {
+    for vn in w.strays { let v = fd.vars[vn]; if v.is_live() && !v.is_heritage_known() && !v.has_no_descend() { w.others.push(vn) } }
+    w.strays.clear()
+}
+
+/// `placeMultiequals`: do what one range after the other needs before it can be renamed.
+priv fn Work.place_all(mut w: Work, mut fd: ir.Fd, env: ir.Env) fails { ir.Lowlevel } {
+    for i in 0..w.tasks.len() {
+        let t = w.tasks[i]
+        if w.fresh && t.flags == NEW | EVEN && t.group != ir.NONE && fd.space_kind(t.at.space) == ir.sk.INTERNAL && !w.has_strays(fd, t) {
+            // A temporary that no block passes on: there is nothing to do but to link it.
+            let g = w.groups[t.group]
+            if g.reads == 0 { continue }
+            if (g.flags & (EXITS | TWICE)) == 0 { let n = w.linked.len().to_u32(); w.places.push(Place { at: t.at, size: t.size.to_u32(), first: n, last: n, group: t.group }); continue }
+        }
+        w.parts.clear()
+        w.parts.push(w.tasks[i])
+        while w.parts.try_pop() is .Some(t) { if w.fresh { w.place_fresh(mut fd, env, t)? } else { w.place_range(mut fd, env, t)? } }
+    }
+}
+fn Work.place_range(mut w: Work, mut fd: ir.Fd, env: ir.Env, range: Task) fails { ir.Lowlevel } {
+    let task = range
+    let max = w.collect(mut fd, mut task)
+    // Moves of 16 bytes say what belongs together: cut between and in the middle of them, not at every byte that something else begins at.
+    // With `stack_fields` `refine_range` does that itself, by more than the wide moves.
+    if w.whole && !w.keep_reads && task.flags & (CUT | OLD) == 0 && max >= 16 && max < task.size { if w.cut_wide(mut fd, env, task)? { return } }
+    if task.flags & CUT == 0 && task.size > 4 && max < task.size {
+        // The first part is next in `parts`.
+        if w.refine_range(mut fd, task)? { return }
+    }
+    if w.whole && task.flags & (CUT | OLD) == 0 && task.size > 8 && max == task.size { if w.cut_wide(mut fd, env, task)? { return } }
+    w.link_range(mut fd, env, task)?
+}
+/// Do what a range needs whose accesses are in `reads`, `writes`, `inputs` and `removed`, and link it unless the pass does that at
+/// the end.
+fn Work.link_range(mut w: Work, mut fd: ir.Fd, env: ir.Env, task: Task) fails { ir.Lowlevel } {
+    let kind = fd.space_kind(task.at.space)
+    if w.reads.len() == 0 {
+        if w.writes.len() == 0 && w.inputs.len() == 0 { return }
+        if kind == ir.sk.INTERNAL || task.flags & OLD != 0 { return }
+    }
+    if task.flags & OLD != 0 { fd.note_again(task.at, task.size) }
+    let size = task.size.to_u32()
+    w.readers = 0
+    w.dead = false
+    if w.removed.len() > 0 { w.remove_markers(mut fd, task.at, size)? }
+    w.fill_inputs(mut fd, task.at, size)?
+    w.exits = false
+    fd.look()?
+    w.guard(mut fd, env, task.at, size, task.flags & NEW != 0)?
+    if w.dead {
+        w.active.clear()
+        // Whether the original makes an INDIRECT or a MULTIEQUAL.
+        for vn in w.writes { let s = w.step_of[fd.ops[fd.vars[vn].def].block]; if w.lowest[s] < s { w.busy = true; break } }
+        if w.busy { w.prune(mut fd, task.at, size) }
+        return
+    }
+    w.join_ways(mut fd, task.at, size)?
+    // Values that nothing reads need no order.
+    if w.readers == 0 && w.others.len() == 0 && w.messy != task.at.space && w.all_reached { w.active.clear(); w.events.clear(); return }
+    w.link_later(fd, task.at, size, ir.NONE)
+}
+/// Make the MULTIEQUALs of a range.
+fn Work.join_ways(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    // Writes in blocks that nothing leaves but into what they dominate need none.
+    if w.dead || !w.exits || w.ways.len() == 0 { return }
+    if w.from != ir.NONE { w.own_writes(fd) }
+    w.place(fd)
+    if w.pruning && w.merge.len() > 0 {
+        let n: u64 = 0
+        for i in 0..w.merge.len() { let bl = w.merge[i]; if w.live_in(bl) { w.merge[n] = bl; n += 1 } }
+        if n < w.merge.len() { if !w.quiet || fd.space_kind(at.space) != ir.sk.SPACEBASE { w.prune(mut fd, at, size) }; w.merge.truncate(n) }
+    }
+    if w.merge.len() > 0 {
+        let m = w.shape(mut fd, at, size)?
+        for k in 0..w.merge.len() {
+            let bl = w.merge[k]
+            let i = w.index_of[bl]
+            if w.starts[i].1 == ir.NONE { let a = fd.get_start(bl); w.starts[i] = (a, fd.instruction(a)) }
+            let s = w.starts[i]
+            if w.lean { w.loosen_block(bl) }
+            let op = fd.new_multiequal_at(m, bl, s.0, s.1)
+            w.readers += 1
+            w.activate(fd.ops[op].out)
+        }
+    }
+}

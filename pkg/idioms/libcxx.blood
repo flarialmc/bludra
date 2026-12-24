@@ -1,0 +1,202 @@
+namespace idioms
+
+// `std::string` of libc++ as Android has it, 24 bytes. The lowest bit of the first byte says whether the characters lie outside: then the room is at 0, the size
+// at 8 and the pointer at 16. If not, the first byte is twice the size and the characters follow it, up to 22.
+//
+//   if (s.b & 1) operator_delete(s.ptr)            string::~string(&s)
+//   p = s.b & 1 ? s.ptr : &s + 1                   p = string::data(&s)
+//   n = s.b & 1 ? s.size : s.b >> 1                n = string::size(&s)
+
+/// The value whose lowest bit a block tests at its end, the way where that is 0, and the other.
+fn bit_of(fd: ir.Fd, a: u32) -> Option<(u32, u32, u32)> {
+    let .Some(b) = branch_of(fd, a) else { return .None }
+    let vn = b.0
+    let zero = false
+    let bits = false
+    // `(x & 1) == 0`, `(x & 1) != 0`, or the bit itself as a truth.
+    for _ in 0..8u32 {
+        if !fd.vars[vn].is_written() || is_storage(fd, vn) { break }
+        let op = fd.vars[vn].def
+        match fd.ops[op].code {
+            ir.opc.INT_EQUAL | ir.opc.INT_NOTEQUAL => {
+                if bits || !fd.vars[fd.input(op, 1)].is_value(fd, 0) { return .None }
+                if fd.ops[op].code == ir.opc.INT_EQUAL { zero = !zero }
+            }
+            ir.opc.INT_AND => { if bits || !fd.vars[fd.input(op, 1)].is_value(fd, 1) { return .None }; bits = true }
+            ir.opc.SUBPIECE => if !fd.vars[fd.input(op, 1)].is_value(fd, 0) { return .None },
+            ir.opc.COPY | ir.opc.INT_ZEXT | ir.opc.CAST => {}
+            _ => break,
+        }
+        vn = fd.input(op, 0)
+    }
+    if !bits { return .None }
+    .Some((vn, if zero { b.1 } else { b.2 }, if zero { b.2 } else { b.1 }))
+}
+/// The first byte of what is read in `vn`, if it stands in memory.
+priv fn first_byte(fd: ir.Fd, env: ir.Env, vn: u32) -> Option<Where> { let .Some(x) = where_is(fd, env, vn) else { return .None }; if x.size == 1 || x.size == 8 { .Some(x) } else { .None } }
+
+/// Collect the blocks that end with such a test.
+fn Work.find_bits(mut w: Work, fd: ir.Fd, env: ir.Env) {
+    for a in 0..fd.blocks.len().to_u32() {
+        if !fd.blocks[a].live || fd.blocks[a].size_out() != 2 { continue }
+        if bit_of(fd, a) is .Some(b) { if first_byte(fd, env, b.0) is .Some(_) { w.bits.push(a) } }
+    }
+}
+
+/// A string freed: `s` ends with the test.
+fn Work.string_freed(mut w: Work, mut fd: ir.Fd, env: ir.Env, s: u32) -> bool fails { ir.Lowlevel } {
+    let .Some((vn, no, u)) = bit_of(fd, s) else { return false }
+    let .Some(x) = first_byte(fd, env, vn) else { return false }
+    if u == no || !only_from(fd, u, s) || fd.blocks[u].size_out() > 1 { return false }
+    let ends = fd.blocks[u].size_out() == 0
+    let call = ir.NONE
+    let op = fd.begin_op(u)
+    while op != ir.NONE { if fd.ops[op].is_call() { call = op; break }; op = fd.next_in_block(op) }
+    if call == ir.NONE || fd.ops[call].code != ir.opc.CALL || fd.num_input(call) < 2 || fd.num_input(call) > 3 { return false }
+    let k = fd.get_call_specs(call)
+    if k == ir.NONE || !ir.has_address(env.facts.library.frees, fd.calls[k].entry.offset) { return false }
+    if fd.ops[call].out != ir.NONE && !fd.vars[fd.ops[call].out].has_no_descend() { return false }
+    w.miss = 1
+    let .Some(ptr) = where_is(fd, env, fd.input(call, 1)) else { return false }
+    if ptr.size != 8 || !x.is_before(ptr, 16) { return false }
+    w.miss = 2
+    let (t, past) = beyond(fd, s, no)
+    if t == s { return false }
+    if ends { if fd.blocks[t].size_out() != 0 || !w.same_end(fd, fd.begin_op(t), fd.next_in_block(call), call, ir.NONE, ir.NONE) { return false } }
+    else if fd.blocks[u].get_out(0) != t { return false }
+    // The same values on both ways, but for what the call may have changed.
+    if !ends {
+        let (a, b) = (fd.blocks[t].get_in_index(past).to_u64(), fd.blocks[t].get_in_index(u).to_u64())
+        op = fd.begin_op(t)
+        while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+            if before_call(fd, fd.input(op, a), ir.NONE) != before_call(fd, fd.input(op, b), call) { return false }
+            op = fd.next_in_block(op)
+        }
+    }
+    w.miss = 3
+    if !is_only(fd, u, call, ir.NONE, ends) || !w.is_still(mut fd, env, ptr, call) || !w.is_still(mut fd, env, x, call) { return false }
+    w.miss = 0
+    let at = address_of(mut fd, env, x, call)?
+    fd.delete_call_specs(call)
+    if fd.ops[call].out != ir.NONE { let out = fd.ops[call].out; fd.op_unset_output(call); fd.delete_unused(out)? }
+    let p = fd.input(call, 1)
+    let n = if fd.num_input(call) > 2 { fd.input(call, 2) } else { ir.NONE }
+    fd.op_set_opcode(call, ir.opc.CALLOTHER)
+    fd.op_set_input(call, fd.new_constant(4, ir.idiom.STRING_END), 0)?
+    fd.op_set_input(call, at, 1)?
+    if n != ir.NONE { fd.op_remove_input(call, 2); if fd.vars[n].is_live() { drop_value(mut fd, n) } }
+    hold(mut fd, call, x)?
+    hold(mut fd, call, ptr)?
+    if fd.vars[p].is_live() { drop_value(mut fd, p) }
+    let cond = fd.input(fd.block_last(s), 1)
+    fd.remove_branch_quietly(s, fd.blocks[s].get_out_index(no).to_u64())?
+    drop_value(mut fd, cond)
+    if past != s { fd.remove_blocks_quietly([past])? }
+    if ends && fd.blocks[t].size_in() == 0 { fd.remove_blocks_quietly([t])? }
+    let _ = w.join(mut fd, u)?
+    if !ends { let _ = w.join(mut fd, t)? }
+    w.done(fd, ir.idiom.STRING_END)
+    true
+}
+
+/// Whether a block only computes and reads, and nobody but the first operations of `d` needs what it makes.
+priv fn only_makes(fd: ir.Fd, bl: u32, d: u32) -> bool {
+    let op = fd.begin_op(bl)
+    while op != ir.NONE {
+        let o = fd.ops[op]
+        if !o.is_branch() {
+            if o.out == ir.NONE || !is_pure(o) && o.code != ir.opc.LOAD || fd.vars[o.out].is_addr_tied() || fd.vars[o.out].is_auto_live() { return false }
+            let it = fd.begin_descend(o.out)
+            while it != ir.NONE { let r = fd.ops[fd.reader(it)]; if r.block != bl && !(r.block == d && r.code == ir.opc.MULTIEQUAL) { return false }; it = fd.next_descend(it) }
+        }
+        op = fd.next_in_block(op)
+    }
+    true
+}
+/// Whether `vn` is the first byte without its lowest bit, moved down: the size of a short string.
+priv fn is_half(fd: ir.Fd, env: ir.Env, vn: u32, x: Where) -> bool {
+    let at = vn
+    let moved = false
+    for _ in 0..6u32 {
+        if !fd.vars[at].is_written() || is_storage(fd, at) { break }
+        let op = fd.vars[at].def
+        let c = fd.ops[op].code
+        if c == ir.opc.INT_RIGHT { if moved || !fd.vars[fd.input(op, 1)].is_value(fd, 1) { return false }; moved = true }
+        else if c != ir.opc.INT_ZEXT && c != ir.opc.COPY && c != ir.opc.CAST { break }
+        at = fd.input(op, 0)
+    }
+    if !moved { return false }
+    if where_is(fd, env, at) is .Some(y) { y.size == 1 && x.is_before(y, 0) } else { false }
+}
+/// Where the characters are, how many, or both: `s` tests, and both ways meet.
+fn Work.string_read(mut w: Work, mut fd: ir.Fd, env: ir.Env, s: u32) -> bool fails { ir.Lowlevel } {
+    let .Some((vn, no, yes)) = bit_of(fd, s) else { return false }
+    let .Some(x) = first_byte(fd, env, vn) else { return false }
+    if yes == no { return false }
+    let after_yes = if only_from(fd, yes, s) && fd.blocks[yes].size_out() == 1 { fd.blocks[yes].get_out(0) } else { yes }
+    let after_no = if only_from(fd, no, s) && fd.blocks[no].size_out() == 1 { fd.blocks[no].get_out(0) } else { no }
+    let d = if after_yes == no { no } else if after_no == yes { yes } else if after_yes == after_no && after_yes != yes && after_no != no { after_yes } else { return false }
+    if d == s || yes != d && !only_makes(fd, yes, d) || no != d && !only_makes(fd, no, d) { return false }
+    let by_yes = fd.blocks[d].get_in_index(if yes == d { s } else { yes }).to_u64()
+    let by_no = fd.blocks[d].get_in_index(if no == d { s } else { no }).to_u64()
+    let last = fd.block_last(s)
+    let found: [(u32, u64); 2] = [(ir.NONE, 0), (ir.NONE, 0)]
+    let n: u64 = 0
+    let op = fd.begin_op(d)
+    while op != ir.NONE && fd.ops[op].code == ir.opc.MULTIEQUAL {
+        let (p, q) = (fd.input(op, by_yes), fd.input(op, by_no))
+        if p != q {
+            w.miss = 1
+            if n == 2 || fd.vars[p].size != 8 { return false }
+            let .Some(y) = where_is(fd, env, p) else { return false }
+            if y.size != 8 { return false }
+            let which: u64 = 0
+            if x.is_before(y, 16) {
+                let own = sum_of(fd, q)
+                if x.space == ir.NONE { if !x.at.is_before(own, 1) { return false } }
+                else { let .Some(z) = storage_at(fd, env, own) else { return false }; if z.0 != x.space || z.1 != x.offset + 1 { return false } }
+                which = ir.idiom.STRING_DATA
+            } else if x.is_before(y, 8) && is_half(fd, env, q, x) { which = ir.idiom.STRING_SIZE } else { return false }
+            w.miss = 2
+            // The value may be read behind the test, where nothing is written.
+            if y.load != ir.NONE && yes != d && fd.ops[y.load].block == yes { y.load = ir.NONE } else if !w.is_still(mut fd, env, y, last) { return false }
+            found[n] = (op, which)
+            n += 1
+        }
+        op = fd.next_in_block(op)
+    }
+    if n == 0 || !w.is_still(mut fd, env, x, last) { return false }
+    w.miss = 0
+    for i in 0..n {
+        let (phi, which) = found[i]
+        let call = fd.new_op(2, fd.op_addr(last))
+        fd.op_set_opcode(call, ir.opc.CALLOTHER)
+        fd.op_set_input(call, fd.new_constant(4, which), 0)?
+        let out = fd.new_unique_out(8, call)?
+        let _ = fd.update_type(out, fd.ty(fd.ops[phi].out))
+        fd.op_insert_before(call, last)
+        fd.op_set_input(call, address_of(mut fd, env, x, call)?, 1)?
+        let p = fd.input(phi, by_yes)
+        if where_is(fd, env, p) is .Some(y) { if !(y.load != ir.NONE && yes != d && fd.ops[y.load].block == yes) { hold(mut fd, call, y)? } }
+        hold(mut fd, call, x)?
+        fd.op_set_input(phi, out, by_yes)?
+        fd.op_set_input(phi, out, by_no)?
+        w.done(fd, which)
+    }
+    let cond = fd.input(last, 1)
+    // One way stays, whichever has a block of its own.
+    let gone = if no == d { yes } else if yes == d { no } else { no }
+    let stay = if gone == yes { no } else { yes }
+    fd.remove_branch_quietly(s, fd.blocks[s].get_out_index(gone).to_u64())?
+    drop_value(mut fd, cond)
+    fd.remove_blocks_quietly([gone])?
+    for i in 0..n {
+        let phi = found[i].0
+        if fd.ops[phi].is_dead() { continue }
+        let out = fd.ops[phi].out
+        if fd.ops[phi].code == ir.opc.COPY && !fd.vars[out].is_addr_tied() { let v = fd.input(phi, 0); fd.total_replace(out, v)?; fd.op_destroy(phi) }
+    }
+    if stay != d { let _ = w.join(mut fd, stay)? }
+    let _ = w.join(mut fd, d)?
+    true
+}

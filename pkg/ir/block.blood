@@ -1,0 +1,1580 @@
+namespace ir
+
+// The control-flow graph: edges, loops, dominators, and the structured blocks built from it. Ported from block.cc.
+// A graph is itself a block; `fd.flow` and `fd.structure` are the two roots. Emission and structuring rules are elsewhere.
+
+// ---- Edges
+
+@inline
+priv fn Fd.reverse_of_in(mut fd: Fd, e: Edge, now: u32) { fd.blocks[e.block].outs[e.reverse].reverse = now }
+priv fn Fd.add_in_edge(mut fd: Fd, to: u32, from: u32, label: u32) {
+    let a = fd.blocks[from].outs.len().to_u32()
+    let b = fd.blocks[to].ins.len().to_u32()
+    fd.blocks[to].ins.push(Edge { label, block: from, reverse: a })
+    fd.blocks[from].outs.push(Edge { label, block: to, reverse: b })
+    fd.note_block(to, ch.EDGES)
+    fd.note_block(from, ch.EDGES)
+}
+/// Close the gap in one end's list only.
+priv fn Fd.half_delete_in(mut fd: Fd, bl: u32, slot: u64) {
+    let n = fd.blocks[bl].ins.len() - 1
+    for i in slot..n {
+        let e = fd.blocks[bl].ins[i + 1]
+        fd.blocks[bl].ins[i] = e
+        let r = fd.blocks[e.block].outs[e.reverse].reverse
+        fd.blocks[e.block].outs[e.reverse].reverse = r.wrapping_sub(1)
+    }
+    fd.blocks[bl].ins.truncate(n)
+    fd.note_block(bl, ch.EDGES)
+}
+priv fn Fd.half_delete_out(mut fd: Fd, bl: u32, slot: u64) {
+    let n = fd.blocks[bl].outs.len() - 1
+    for i in slot..n {
+        let e = fd.blocks[bl].outs[i + 1]
+        fd.blocks[bl].outs[i] = e
+        let r = fd.blocks[e.block].ins[e.reverse].reverse
+        fd.blocks[e.block].ins[e.reverse].reverse = r.wrapping_sub(1)
+    }
+    fd.blocks[bl].outs.truncate(n)
+    fd.note_block(bl, ch.EDGES)
+}
+pub fn Fd.remove_in_edge(mut fd: Fd, bl: u32, slot: u64) {
+    let e = fd.blocks[bl].ins[slot]
+    fd.half_delete_in(bl, slot)
+    fd.half_delete_out(e.block, e.reverse.to_u64())
+}
+pub fn Fd.remove_out_edge(mut fd: Fd, bl: u32, slot: u64) {
+    let e = fd.blocks[bl].outs[slot]
+    fd.half_delete_out(bl, slot)
+    fd.half_delete_in(e.block, e.reverse.to_u64())
+}
+/// Make the edge into `bl` at `slot` come from `from` instead.
+pub fn Fd.replace_in_edge(mut fd: Fd, bl: u32, slot: u64, from: u32) {
+    let e = fd.blocks[bl].ins[slot]
+    fd.half_delete_out(e.block, e.reverse.to_u64())
+    let label = fd.blocks[bl].ins[slot].label
+    fd.blocks[bl].ins[slot].block = from
+    fd.blocks[bl].ins[slot].reverse = fd.blocks[from].outs.len().to_u32()
+    fd.blocks[from].outs.push(Edge { label, block: bl, reverse: slot.to_u32() })
+    fd.note_block(bl, ch.EDGES)
+    fd.note_block(from, ch.EDGES)
+}
+/// Make the edge out of `bl` at `slot` go to `to` instead.
+pub fn Fd.replace_out_edge(mut fd: Fd, bl: u32, slot: u64, to: u32) {
+    fd.note_new_way()
+    let e = fd.blocks[bl].outs[slot]
+    fd.half_delete_in(e.block, e.reverse.to_u64())
+    let label = fd.blocks[bl].outs[slot].label
+    fd.blocks[bl].outs[slot].block = to
+    fd.blocks[bl].outs[slot].reverse = fd.blocks[to].ins.len().to_u32()
+    fd.blocks[to].ins.push(Edge { label, block: bl, reverse: slot.to_u32() })
+    fd.note_block(bl, ch.EDGES)
+    fd.note_block(to, ch.EDGES)
+}
+/// Join an in edge to an out edge, so that flow passes `bl` by.
+priv fn Fd.replace_edges_thru(mut fd: Fd, bl: u32, slot_in: u64, slot_out: u64) {
+    let a = fd.blocks[bl].ins[slot_in]
+    let b = fd.blocks[bl].outs[slot_out]
+    fd.blocks[a.block].outs[a.reverse].block = b.block
+    fd.blocks[a.block].outs[a.reverse].reverse = b.reverse
+    fd.blocks[b.block].ins[b.reverse].block = a.block
+    fd.blocks[b.block].ins[b.reverse].reverse = a.reverse
+    fd.half_delete_in(bl, slot_in)
+    fd.half_delete_out(bl, slot_out)
+    fd.note_block(a.block, ch.EDGES)
+    fd.note_block(b.block, ch.EDGES)
+}
+/// Exchange the true and false exits.
+pub fn Fd.swap_edges(mut fd: Fd, bl: u32) {
+    let a = fd.blocks[bl].outs[0]
+    let b = fd.blocks[bl].outs[1]
+    fd.blocks[bl].outs[0] = b
+    fd.blocks[bl].outs[1] = a
+    fd.blocks[b.block].ins[b.reverse].reverse = 0
+    fd.blocks[a.block].ins[a.reverse].reverse = 1
+    fd.blocks[bl].flags ^= bf.FLIP_PATH
+    fd.note_block(bl, ch.EDGES)
+}
+/// Set label bits on both ends of an edge.
+pub fn Fd.set_out_edge_flag(mut fd: Fd, bl: u32, slot: u64, label: u32) {
+    let e = fd.blocks[bl].outs[slot]
+    fd.blocks[bl].outs[slot].label |= label
+    fd.blocks[e.block].ins[e.reverse].label |= label
+    fd.note_block(bl, if label == ef.IMMED_COPY { ch.PLACE } else { ch.LABELS })
+}
+pub fn Fd.clear_out_edge_flag(mut fd: Fd, bl: u32, slot: u64, label: u32) {
+    let e = fd.blocks[bl].outs[slot]
+    fd.blocks[bl].outs[slot].label &= ~label
+    fd.blocks[e.block].ins[e.reverse].label &= ~label
+    fd.note_block(bl, if label == ef.IMMED_COPY { ch.PLACE } else { ch.LABELS })
+}
+pub fn Fd.set_loop_exit(mut fd: Fd, bl: u32, slot: u64) { fd.set_out_edge_flag(bl, slot, ef.LOOP_EXIT_EDGE) }
+pub fn Fd.clear_loop_exit(mut fd: Fd, bl: u32, slot: u64) { fd.clear_out_edge_flag(bl, slot, ef.LOOP_EXIT_EDGE) }
+pub fn Fd.set_back_edge(mut fd: Fd, bl: u32, slot: u64) { fd.set_out_edge_flag(bl, slot, ef.BACK_EDGE) }
+pub fn Fd.set_goto_branch(mut fd: Fd, bl: u32, slot: u64) fails { Lowlevel } {
+    if slot >= fd.blocks[bl].outs.len() { fail Lowlevel { why: "Could not find block edge to mark unstructured" } }
+    fd.set_out_edge_flag(bl, slot, ef.GOTO_EDGE)
+    fd.blocks[bl].flags |= bf.INTERIOR_GOTOOUT
+    fd.blocks[fd.blocks[bl].outs[slot].block].flags |= bf.INTERIOR_GOTOIN
+}
+pub fn Fd.set_default_switch(mut fd: Fd, bl: u32, slot: u64) {
+    for i in 0..fd.blocks[bl].outs.len() { if fd.blocks[bl].is_default_branch(i) { fd.clear_out_edge_flag(bl, i, ef.DEFAULTSWITCH_EDGE) } }
+    fd.set_out_edge_flag(bl, slot, ef.DEFAULTSWITCH_EDGE)
+}
+priv fn Fd.eliminate_in_dups(mut fd: Fd, bl: u32, from: u32) {
+    let first = NONE
+    let i: u64 = 0
+    while i < fd.blocks[bl].ins.len() {
+        let e = fd.blocks[bl].ins[i]
+        if e.block != from { i += 1; continue }
+        if first == NONE { first = i.to_u32(); i += 1; continue }
+        fd.blocks[bl].ins[first].label |= e.label
+        fd.half_delete_in(bl, i)
+        fd.half_delete_out(from, e.reverse.to_u64())
+    }
+}
+priv fn Fd.eliminate_out_dups(mut fd: Fd, bl: u32, to: u32) {
+    let first = NONE
+    let i: u64 = 0
+    while i < fd.blocks[bl].outs.len() {
+        let e = fd.blocks[bl].outs[i]
+        if e.block != to { i += 1; continue }
+        if first == NONE { first = i.to_u32(); i += 1; continue }
+        fd.blocks[bl].outs[first].label |= e.label
+        fd.half_delete_out(bl, i)
+        fd.half_delete_in(to, e.reverse.to_u64())
+    }
+}
+/// Blocks at the other end of more than one of these edges, in the order the second is met.
+priv fn Fd.find_dups(mut fd: Fd, edges: Vec<Edge>, mut out: Vec<u32>) {
+    out.clear()
+    for e in edges {
+        let fl = fd.blocks[e.block].flags
+        if (fl & bf.MARK2) != 0 { continue }
+        if (fl & bf.MARK) != 0 { out.push(e.block); fd.blocks[e.block].flags |= bf.MARK2 } else { fd.blocks[e.block].flags |= bf.MARK }
+    }
+    for e in edges { fd.blocks[e.block].flags &= ~(bf.MARK | bf.MARK2) }
+}
+/// Whether two edges may have the same other end. Certain for short lists, which nearly all are.
+priv fn may_repeat(edges: Vec<Edge>) -> bool {
+    let n = edges.len()
+    if n > 8 { return true }
+    for i in 1..n { for j in 0..i { if edges[i].block == edges[j].block { return true } } }
+    false
+}
+priv fn Fd.dedup(mut fd: Fd, bl: u32) {
+    let two_in = may_repeat(fd.blocks[bl].ins)
+    if !two_in && !may_repeat(fd.blocks[bl].outs) { return }
+    let edges = std.mem.take(mut fd.work.edges)
+    let dups = std.mem.take(mut fd.work.a)
+    if two_in {
+        edges.clear()
+        for e in fd.blocks[bl].ins { edges.push(e) }
+        fd.find_dups(edges, mut dups)
+        for x in dups { fd.eliminate_in_dups(bl, x) }
+    }
+    if may_repeat(fd.blocks[bl].outs) {
+        edges.clear()
+        for e in fd.blocks[bl].outs { edges.push(e) }
+        fd.find_dups(edges, mut dups)
+        for x in dups { fd.eliminate_out_dups(bl, x) }
+    }
+    fd.work.edges = move edges
+    fd.work.a = move dups
+}
+
+// ---- Graphs
+
+/// Set or clear bits of `bf`.
+pub fn Fd.block_set_flags(mut fd: Fd, bl: u32, fl: u32) { fd.put_block_flags(bl, fd.blocks[bl].flags | fl) }
+pub fn Fd.block_clear_flags(mut fd: Fd, bl: u32, fl: u32) { fd.put_block_flags(bl, fd.blocks[bl].flags & ~fl) }
+
+/// An empty graph with no parent, for the two roots.
+pub fn Fd.new_graph(mut fd: Fd) -> u32 { fd.make_block(.Graph, 0) }
+priv fn Fd.make_block(mut fd: Fd, kind: BlockKind, leaves: i32) -> u32 {
+    let bl = fd.block_count
+    fd.block_count += 1
+    if bl == fd.blocks.len() { fd.blocks.push(Block {}) }
+    fd.blocks[bl].live = true
+    fd.blocks[bl].kind = kind
+    fd.blocks[bl].leaves = leaves
+    fd.note_block(bl, ch.NEW)
+    bl
+}
+fn Fd.add_block(mut fd: Fd, graph: u32, bl: u32) {
+    let index = fd.blocks[bl].index
+    if fd.blocks[graph].parts.len() == 0 || index < fd.blocks[graph].index { fd.blocks[graph].index = index }
+    fd.blocks[bl].parent = graph
+    if fd.open == graph { fd.set_place(bl, fd.blocks[graph].parts.len()) }
+    fd.blocks[graph].parts.push(bl)
+    fd.blocks[graph].leaves += fd.blocks[bl].leaves
+    let depth = fd.blocks[bl].depth + 1
+    if depth > fd.blocks[graph].depth { fd.blocks[graph].depth = depth }
+}
+pub fn Fd.new_block(mut fd: Fd, graph: u32) -> u32 {
+    let bl = fd.make_block(.Plain, 1)
+    fd.add_block(graph, bl)
+    bl
+}
+pub fn Fd.new_block_basic(mut fd: Fd, graph: u32) -> u32 {
+    let bl = fd.make_block(.Basic, 1)
+    fd.add_block(graph, bl)
+    bl
+}
+/// Delete a block and what it holds, keeping its storage for another.
+fn Fd.clear_block(mut fd: Fd, bl: u32) {
+    if fd.blocks[bl].parts.len() > 0 { fd.clear_graph(bl) }
+    fd.note_block(bl, ch.GONE)
+    // A basic block does not go on pointing to a copy that is gone.
+    let from = fd.blocks[bl].copy_of
+    if from != NONE && fd.blocks[from].copy_map == bl { fd.blocks[from].copy_map = NONE }
+    fd.blocks[bl].empty()
+}
+/// As `Block {}`, but with the memory of its lists.
+fn Block.empty(mut b: Block) {
+    b.live = false
+    b.kind = .Plain
+    b.flags = 0
+    b.index = 0
+    b.parent = NONE
+    b.idom = NONE
+    b.copy_of = NONE
+    b.copy_map = NONE
+    b.ins.clear()
+    b.outs.clear()
+    b.visit = 0
+    b.desc = 0
+    b.leaves = 1
+    b.depth = 0
+    b.ops = Ends {}
+    b.ranges.clear()
+    b.parts.clear()
+    b.target = NONE
+    b.target_kind = 0
+    b.extra.clear()
+    b.cases.clear()
+}
+/// Delete everything in a graph, and its flags. `BlockGraph::clear`.
+pub fn Fd.clear_graph(mut fd: Fd, graph: u32) {
+    if graph == fd.structure { fd.layout.owed = false }
+    for i in 0..fd.blocks[graph].parts.len() { fd.clear_block(fd.blocks[graph].parts[i]) }
+    fd.blocks[graph].parts.clear()
+    fd.blocks[graph].flags = 0
+    // Give back the newest blocks, so that building the structured copy again and again takes no new memory.
+    while fd.block_count > 0 && !fd.blocks[fd.block_count - 1].live { fd.block_count -= 1 }
+}
+pub fn Fd.add_edge(mut fd: Fd, from: u32, to: u32) { if fd.blocks[from].kind is .Basic { fd.note_new_way() }; fd.add_in_edge(to, from, 0) }
+/// Mark an edge as one that closes a loop.
+pub fn Fd.add_loop_edge(mut fd: Fd, from: u32, slot: u64) { fd.set_out_edge_flag(from, slot, ef.LOOP_EDGE) }
+/// Remove the first edge between two blocks, in order of the edges into `to`.
+pub fn Fd.remove_edge(mut fd: Fd, from: u32, to: u32) { fd.remove_in_edge(to, fd.blocks[to].get_in_index(from).to_u64()) }
+/// `BlockGraph::switchEdge`: every edge from `from` to `before` goes to `after`. For a flow graph with ops use `switch_edge`.
+fn Fd.graph_switch_edge(mut fd: Fd, from: u32, before: u32, after: u32) {
+    fd.note_new_way()
+    for i in 0..fd.blocks[from].outs.len() { if fd.blocks[from].outs[i].block == before { fd.replace_out_edge(from, i, after) } }
+}
+/// Make the edge that leaves `old` at `slot` leave `now` instead, as its last.
+pub fn Fd.move_out_edge(mut fd: Fd, old: u32, slot: u64, now: u32) {
+    fd.note_new_way()
+    let e = fd.blocks[old].outs[slot]
+    fd.replace_in_edge(e.block, e.reverse.to_u64(), now)
+}
+/// Cut a block's edges and delete it.
+pub fn Fd.remove_block(mut fd: Fd, graph: u32, bl: u32) {
+    while fd.blocks[bl].ins.len() > 0 { fd.remove_edge(fd.blocks[bl].ins[0].block, bl) }
+    while fd.blocks[bl].outs.len() > 0 { fd.remove_edge(bl, fd.blocks[bl].outs[0].block) }
+    let at = fd.blocks[graph].parts.index_of(bl) ?? 0
+    let _ = try fd.blocks[graph].parts.remove(at)
+    fd.clear_block(bl)
+}
+/// Send everything that flows into `bl` to where it flows out. The block stays, without edges.
+pub fn Fd.remove_from_flow(mut fd: Fd, bl: u32) {
+    let strange = fd.heritage.strange
+    while fd.blocks[bl].outs.len() > 0 {
+        let last = fd.blocks[bl].outs.len() - 1
+        let to = fd.blocks[bl].outs[last].block
+        fd.remove_out_edge(bl, last)
+        while fd.blocks[bl].ins.len() > 0 {
+            let e = fd.blocks[bl].ins[0]
+            fd.replace_out_edge(e.block, e.reverse.to_u64(), to)
+        }
+    }
+    fd.heritage.strange = strange
+}
+fn Fd.graph_remove_from_flow_split(mut fd: Fd, bl: u32, flip: bool) {
+    fd.note_new_way()
+    fd.replace_edges_thru(bl, if flip { 0 } else { 1 }, 1)
+    fd.replace_edges_thru(bl, 0, 0)
+}
+/// Merge a block with its only successor. `BlockGraph::spliceBlock`; for basic blocks use `splice_block_basic`.
+fn Fd.splice_block(mut fd: Fd, graph: u32, bl: u32) fails { Lowlevel } {
+    let to = if fd.blocks[bl].outs.len() == 1 { fd.blocks[bl].outs[0].block } else { NONE }
+    if to == NONE || fd.blocks[to].ins.len() != 1 { fail Lowlevel { why: "Can only splice a block with 1 output to a block with 1 input" } }
+    let keep = (fd.blocks[bl].flags & (bf.UNSTRUCTURED_TARG | bf.ENTRY_POINT)) | (fd.blocks[to].flags & bf.SWITCH_OUT)
+    fd.remove_out_edge(bl, 0)
+    for i in 0..fd.blocks[to].outs.len() { let _ = i; let e = fd.blocks[to].outs[0]; fd.replace_in_edge(e.block, e.reverse.to_u64(), bl) }
+    fd.remove_block(graph, to)
+    fd.blocks[bl].flags = keep
+}
+pub fn Fd.set_start_block(mut fd: Fd, graph: u32, bl: u32) {
+    let first = fd.blocks[graph].parts[0]
+    if (fd.blocks[first].flags & bf.ENTRY_POINT) != 0 {
+        if bl == first { return }
+        fd.blocks[first].flags &= ~bf.ENTRY_POINT
+    }
+    let i = fd.blocks[graph].parts.index_of(bl) ?? 0
+    while i > 0 { fd.blocks[graph].parts[i] = fd.blocks[graph].parts[i - 1]; i -= 1 }
+    fd.blocks[graph].parts[0] = bl
+    fd.blocks[bl].flags |= bf.ENTRY_POINT
+}
+pub fn Fd.get_start_block(fd: Fd, graph: u32) -> u32 fails { Lowlevel } {
+    if fd.blocks[graph].parts.len() == 0 || !fd.blocks[fd.blocks[graph].parts[0]].is_entry_point() { fail Lowlevel { why: "No start block registered" } }
+    fd.blocks[graph].parts[0]
+}
+priv fn Fd.clear_edge_flags(mut fd: Fd, graph: u32, label: u32) {
+    for k in 0..fd.blocks[graph].parts.len() {
+        let bl = fd.blocks[graph].parts[k]
+        for i in 0..fd.blocks[bl].ins.len() { fd.blocks[bl].ins[i].label &= ~label }
+        for i in 0..fd.blocks[bl].outs.len() { fd.blocks[bl].outs[i].label &= ~label }
+    }
+}
+pub fn Fd.clear_visit_count(mut fd: Fd, graph: u32) {
+    for k in 0..fd.blocks[graph].parts.len() { fd.blocks[fd.blocks[graph].parts[k]].visit = 0 }
+}
+/// Order the parts for output: entry first, returns last, otherwise by index. `BlockGraph::orderBlocks`.
+/// To the original all blocks that return are equal, so where they end up is up to `std::sort`.
+pub fn Fd.order_blocks(mut fd: Fd, graph: u32) {
+    if fd.blocks[graph].parts.len() == 1 { return }
+    let keys = std.mem.take(mut fd.work.ranks)
+    keys.clear()
+    for bl in fd.blocks[graph].parts {
+        let last = fd.last_op(bl)
+        let index = fd.blocks[bl].index
+        keys.push((if index == 0 { 0 } else { if last != NONE && fd.ops[last].code == opc.RETURN { 2 } else { 1 } }, index, bl))
+    }
+    proto.sort_exact(mut keys, { a, b => if a.0 == 0 { true } else { if a.0 != b.0 { a.0 < b.0 } else { a.0 == 1 && a.1 < b.1 } } })
+    fd.blocks[graph].parts.clear()
+    for k in keys { fd.blocks[graph].parts.push(k.2) }
+    fd.work.ranks = move keys
+}
+
+// ---- Loops
+
+/// Number the blocks in reverse post-order, classify every edge, and sort the graph. `preorder` and `roots` start empty.
+/// In `roots` the original entry comes first.
+priv fn Fd.find_spanning_tree(mut fd: Fd, graph: u32, mut preorder: Vec<u32>, mut roots: Vec<u32>) fails { Lowlevel } {
+    let count = fd.blocks[graph].parts.len()
+    if count == 0 { return }
+    let list = std.mem.take(mut fd.work.a)
+    let order = std.mem.take(mut fd.work.b)
+    let state = std.mem.take(mut fd.work.pairs)
+    list.clear()
+    order.clear()
+    state.clear()
+    for i in 0..count { list.push(fd.blocks[graph].parts[i]); order.push(NONE) }
+    for bl in list {
+        fd.unvisit(bl)
+        if fd.blocks[bl].ins.len() == 0 { roots.push(bl) }
+    }
+    if roots.len() > 1 { roots.swap(0, roots.len() - 1) } else { if roots.len() == 0 { roots.push(list[0]) } }
+    let entry = roots.len() - 1
+    for repeat in 0..2u32 {
+        let extra = false
+        let post = count
+        let at: u64 = 0
+        fd.clear_edge_flags(graph, ef.IRREDUCIBLE | ef.TREE_EDGE | ef.FORWARD_EDGE | ef.CROSS_EDGE | ef.BACK_EDGE | ef.LOOP_EDGE | ef.LOOP_EXIT_EDGE)
+        while preorder.len() < count {
+            let start = NONE
+            while at < roots.len() {
+                start = roots[at]
+                at += 1
+                if fd.blocks[start].visit == -1 { break }
+                at -= 1
+                let _ = try roots.remove(at)
+                start = NONE
+            }
+            if start == NONE {
+                extra = true
+                for bl in list { start = bl; if fd.blocks[bl].visit == -1 { break } }
+                roots.push(start)
+                at += 1
+            }
+            state.push((start, 0))
+            fd.visit(start, mut preorder)
+            while state.len() > 0 {
+                let top = state.len() - 1
+                let bl = state[top].0
+                let i = state[top].1.to_u64()
+                if fd.blocks[bl].outs.len() <= i {
+                    state.truncate(top)
+                    post -= 1
+                    fd.blocks[bl].index = post.to_i32()
+                    order[post] = bl
+                    if top > 0 { fd.blocks[state[top - 1].0].desc += fd.blocks[bl].desc }
+                    continue
+                }
+                state[top].1 += 1
+                if fd.blocks[bl].is_irreducible_out(i) { continue }
+                let kid = fd.blocks[bl].outs[i].block
+                if fd.blocks[kid].visit == -1 {
+                    fd.set_out_edge_flag(bl, i, ef.TREE_EDGE)
+                    state.push((kid, 0))
+                    fd.visit(kid, mut preorder)
+                } else { fd.set_out_edge_flag(bl, i, if fd.blocks[kid].index == -1 { ef.BACK_EDGE | ef.LOOP_EDGE } else { if fd.blocks[bl].visit < fd.blocks[kid].visit { ef.FORWARD_EDGE } else { ef.CROSS_EDGE } }) }
+            }
+        }
+        if !extra { break }
+        if repeat == 1 { fail Lowlevel { why: "Could not generate spanning tree" } }
+        roots.swap(entry, roots.len() - 1)
+        for bl in list { fd.unvisit(bl) }
+        preorder.clear()
+    }
+    if roots.len() > 1 { roots.swap(0, roots.len() - 1) }
+    for i in 0..count { fd.blocks[graph].parts[i] = order[i] }
+    fd.work.a = move list
+    fd.work.b = move order
+    fd.work.pairs = move state
+}
+@inline
+priv fn Fd.unvisit(mut fd: Fd, bl: u32) {
+    fd.blocks[bl].index = -1
+    fd.blocks[bl].visit = -1
+    fd.blocks[bl].copy_map = bl
+}
+@inline
+priv fn Fd.visit(mut fd: Fd, bl: u32, mut preorder: Vec<u32>) {
+    fd.blocks[bl].visit = preorder.len().to_i32()
+    fd.blocks[bl].desc = 1
+    preorder.push(bl)
+}
+/// Find edges that enter a loop anywhere but its head, by Tarjan's method. True if the spanning tree must be built again.
+priv fn Fd.find_irreducible(mut fd: Fd, preorder: Vec<u32>, mut count: i32) -> bool {
+    let reach = std.mem.take(mut fd.work.a)
+    reach.clear()
+    let again = false
+    let xi = preorder.len()
+    while xi > 0 {
+        xi -= 1
+        let x = preorder[xi]
+        for i in 0..fd.blocks[x].ins.len() {
+            if !fd.blocks[x].is_back_edge_in(i) { continue }
+            let y = fd.blocks[x].ins[i].block
+            if y == x { continue }
+            let head = fd.blocks[y].copy_map
+            reach.push(head)
+            fd.blocks[head].flags |= bf.MARK
+        }
+        let q: u64 = 0
+        while q < reach.len() {
+            let t = reach[q]
+            q += 1
+            for i in 0..fd.blocks[t].ins.len() {
+                let e = fd.blocks[t].ins[i]
+                if (e.label & ef.IRREDUCIBLE) != 0 { continue }
+                let y = fd.blocks[e.block].copy_map
+                let v = fd.blocks[y].visit
+                if fd.blocks[x].visit > v || fd.blocks[x].visit + fd.blocks[x].desc <= v {
+                    count += 1
+                    fd.set_out_edge_flag(e.block, e.reverse.to_u64(), ef.IRREDUCIBLE)
+                    if (e.label & ef.TREE_EDGE) != 0 { again = true } else { fd.clear_out_edge_flag(e.block, e.reverse.to_u64(), ef.CROSS_EDGE | ef.FORWARD_EDGE) }
+                } else { if !fd.blocks[y].is_mark() && y != x {
+                    reach.push(y)
+                    fd.blocks[y].flags |= bf.MARK
+                } }
+            }
+        }
+        for s in reach {
+            fd.blocks[s].flags &= ~bf.MARK
+            fd.blocks[s].copy_map = x
+        }
+        reach.clear()
+    }
+    fd.work.a = move reach
+    again
+}
+/// Label every edge and sort the graph. `roots` gets the blocks that start a tree, the entry first.
+pub fn Fd.structure_loops(mut fd: Fd, graph: u32, mut roots: Vec<u32>) fails { Lowlevel } {
+    roots.clear()
+    let preorder = std.mem.take(mut fd.work.c)
+    preorder.clear()
+    let count: i32 = 0
+    loop {
+        fd.find_spanning_tree(graph, mut preorder, mut roots)?
+        if !fd.find_irreducible(preorder, mut count) { break }
+        fd.clear_edge_flags(graph, ef.TREE_EDGE | ef.FORWARD_EDGE | ef.CROSS_EDGE | ef.BACK_EDGE | ef.LOOP_EDGE)
+        preorder.clear()
+        roots.clear()
+    }
+    fd.work.c = move preorder
+    if count > 0 { fd.calc_loop(graph) }
+    fd.note_block(graph, ch.LABELS)
+}
+/// Mark edges that close a cycle, so that ignoring them leaves none. `BlockGraph::calcLoop`.
+pub fn Fd.calc_loop(mut fd: Fd, graph: u32) {
+    if fd.blocks[graph].parts.len() == 0 { return }
+    let first = fd.blocks[graph].parts[0]
+    let path = std.mem.take(mut fd.work.pairs)
+    path.clear()
+    path.push((first, 0))
+    fd.blocks[first].flags |= bf.MARK | bf.MARK2
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let bl = path[top].0
+        let i = path[top].1.to_u64()
+        if i >= fd.blocks[bl].outs.len() {
+            fd.blocks[bl].flags &= ~bf.MARK2
+            path.truncate(top)
+            continue
+        }
+        path[top].1 += 1
+        if fd.blocks[bl].is_loop_out(i) { continue }
+        let next = fd.blocks[bl].outs[i].block
+        let fl = fd.blocks[next].flags
+        if (fl & bf.MARK2) != 0 { fd.add_loop_edge(bl, i) } else { if (fl & bf.MARK) == 0 {
+            fd.blocks[next].flags |= bf.MARK | bf.MARK2
+            path.push((next, 0))
+        } }
+    }
+    for k in 0..fd.blocks[graph].parts.len() { fd.blocks[fd.blocks[graph].parts[k]].flags &= ~(bf.MARK | bf.MARK2) }
+    fd.work.pairs = move path
+}
+/// Blocks that can be reached from `bl` in the order they are found, or those that cannot, in graph order.
+pub fn Fd.collect_reachable(fd: Fd, graph: u32, bl: u32, unreachable: bool) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(fd.blocks.len(), false)
+    let out: Vec<u32> = [bl]
+    seen[bl] = true
+    let at: u64 = 0
+    while at < out.len() {
+        for e in fd.blocks[out[at]].outs { if !seen[e.block] { seen[e.block] = true; out.push(e.block) } }
+        at += 1
+    }
+    if !unreachable { return move out }
+    out.clear()
+    for x in fd.blocks[graph].parts { if !seen[x] { out.push(x) } }
+    move out
+}
+
+/// The blocks of the flow graph that `bl` does not lead to, in order.
+fn Fd.collect_unreachable(mut fd: Fd, bl: u32, mut out: Vec<u32>) {
+    out.clear()
+    out.push(bl)
+    fd.blocks[bl].flags |= bf.MARK
+    let at: u64 = 0
+    while at < out.len() {
+        for i in 0..fd.blocks[out[at]].outs.len() {
+            let to = fd.blocks[out[at]].outs[i].block
+            if !fd.blocks[to].is_mark() { fd.blocks[to].flags |= bf.MARK; out.push(to) }
+        }
+        at += 1
+    }
+    out.clear()
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let x = fd.blocks[fd.flow].parts[i]
+        if fd.blocks[x].is_mark() { fd.blocks[x].flags &= ~bf.MARK } else { out.push(x) }
+    }
+}
+
+// ---- Dominators
+
+/// Compute every block's `idom`. The graph must be in the order `structure_loops` leaves. `BlockGraph::calcForwardDominator`.
+pub fn Fd.calc_forward_dominator(mut fd: Fd, graph: u32, roots: Vec<u32>) fails { Lowlevel } {
+    let count = fd.blocks[graph].parts.len()
+    if count == 0 { return }
+    let last = count.to_i32() - 1
+    let order = std.mem.take(mut fd.work.a)
+    order.clear()
+    for i in 0..count { let bl = fd.blocks[graph].parts[count - 1 - i]; fd.blocks[bl].idom = NONE; order.push(bl) }
+    let extra = NONE
+    if roots.len() > 1 { extra = fd.virtual_root(roots); order.push(extra) }
+    let start = order[order.len() - 1]
+    if fd.blocks[start].ins.len() != 0 {
+        if roots.len() != 1 || roots[0] != start { fail Lowlevel { why: "Problems finding root node of graph" } }
+        extra = fd.virtual_root(roots)
+        order.push(extra)
+        start = extra
+    }
+    fd.blocks[start].idom = start
+    for i in 0..fd.blocks[start].outs.len() { fd.blocks[fd.blocks[start].outs[i].block].idom = start }
+    let changed = true
+    let now = NONE
+    while changed {
+        changed = false
+        let i = order.len() - 1
+        while i > 0 {
+            i -= 1
+            let b = order[i]
+            if fd.blocks[b].idom == start { continue }
+            let n = fd.blocks[b].ins.len()
+            let j: u64 = 0
+            while j < n {
+                now = fd.blocks[b].ins[j].block
+                if fd.blocks[now].idom != NONE { break }
+                j += 1
+            }
+            j += 1
+            while j < n {
+                let rho = fd.blocks[b].ins[j].block
+                j += 1
+                if fd.blocks[rho].idom == NONE { continue }
+                let f1 = last - fd.blocks[rho].index
+                let f2 = last - fd.blocks[now].index
+                while f1 != f2 {
+                    while f1 < f2 { f1 = last - fd.blocks[fd.blocks[order[f1.to_u64()]].idom].index }
+                    while f2 < f1 { f2 = last - fd.blocks[fd.blocks[order[f2.to_u64()]].idom].index }
+                }
+                now = order[f1.to_u64()]
+            }
+            if fd.blocks[b].idom != now { fd.blocks[b].idom = now; changed = true }
+        }
+    }
+    fd.work.a = move order
+    fd.note_block(graph, ch.EDGES)
+    if extra == NONE { fd.blocks[start].idom = NONE; return }
+    for i in 0..count { let bl = fd.blocks[graph].parts[i]; if fd.blocks[bl].idom == extra { fd.blocks[bl].idom = NONE } }
+    while fd.blocks[extra].outs.len() > 0 { fd.remove_out_edge(extra, fd.blocks[extra].outs.len() - 1) }
+    fd.clear_block(extra)
+}
+priv fn Fd.virtual_root(mut fd: Fd, roots: Vec<u32>) -> u32 {
+    let bl = fd.make_block(.Plain, 1)
+    for r in roots { fd.add_in_edge(r, bl, 0) }
+    bl
+}
+/// Children of each block in the dominator tree, by index; the last entry holds the roots.
+pub fn Fd.build_dom_tree(fd: Fd, graph: u32) -> Vec<Vec<u32>> {
+    let n = fd.blocks[graph].parts.len()
+    let kids: Vec<Vec<u32>> = []
+    for i in 0..n + 1 { let _ = i; kids.push([]) }
+    for bl in fd.blocks[graph].parts {
+        let d = fd.blocks[bl].idom
+        kids[if d == NONE { n } else { fd.blocks[d].index.to_u64() }].push(bl)
+    }
+    kids
+}
+/// Depth of each block in the dominator tree, by index, then a zero. Also the greatest depth.
+pub fn Fd.build_dom_depth(fd: Fd, graph: u32) -> (Vec<i32>, i32) {
+    let depth: Vec<i32> = []
+    let max: i32 = 0
+    for bl in fd.blocks[graph].parts {
+        let d = fd.blocks[bl].idom
+        let x = if d == NONE { 1 } else { depth[fd.blocks[d].index.to_u64()] + 1 }
+        depth.push(x)
+        if x > max { max = x }
+    }
+    depth.push(0)
+    (move depth, max)
+}
+/// `root` and the blocks it dominates, as long as they follow it in the graph.
+pub fn Fd.build_dom_sub_tree(fd: Fd, graph: u32, root: u32) -> Vec<u32> {
+    let at = fd.blocks[root].index
+    let out: Vec<u32> = [root]
+    for i in at.to_u64() + 1..fd.blocks[graph].parts.len() {
+        let bl = fd.blocks[graph].parts[i]
+        let d = fd.blocks[bl].idom
+        if d == NONE || fd.blocks[d].index > at { break }
+        out.push(bl)
+    }
+    out
+}
+pub fn Fd.dominates(fd: Fd, bl: u32, sub: u32) -> bool {
+    // What a block dominates comes after it, and is below it in the tree of the last walk, whose numbers are good while no edge changes.
+    if sub == NONE || fd.b(bl).index > fd.b(sub).index { return false }
+    if fd.layout.version == fd.track.edges { let first = fd.b(bl).visit; let v = fd.b(sub).visit; if v < first || v >= first + fd.b(bl).desc { if fd.check_graph { assert !fd.is_above(bl, sub) }; return false } }
+    fd.is_above(bl, sub)
+}
+priv fn Fd.is_above(fd: Fd, bl: u32, sub: u32) -> bool {
+    let at = sub
+    while at != NONE && fd.b(bl).index <= fd.b(at).index {
+        if at == bl { return true }
+        at = fd.b(at).idom
+    }
+    false
+}
+pub fn Fd.find_common_block_all(fd: Fd, list: Vec<u32>) -> u32 {
+    let x = list[0]
+    for b in list { if x != NONE && fd.b(x).index != 0 { x = fd.find_common_block(x, b) } }
+    x
+}
+
+// ---- What a block holds
+
+/// `subBlock`: a component, or what a copy stands for.
+pub fn Fd.sub_block(fd: Fd, bl: u32, i: u64) -> u32 {
+    match fd.b(bl).kind {
+        .Plain | .Basic => NONE,
+        .Copy => fd.b(bl).copy_of,
+        _ => fd.b(bl).parts[i],
+    }
+}
+/// The copy block that is entered first.
+pub fn Fd.get_front_leaf(fd: Fd, bl: u32) -> u32 {
+    let at = bl
+    while at != NONE && !(fd.b(at).kind is .Copy) { at = fd.sub_block(at, 0) }
+    at
+}
+pub fn Fd.get_exit_leaf(fd: Fd, bl: u32) -> u32 {
+    let b = fd.b(bl)
+    match b.kind {
+        .Basic | .Copy => bl,
+        .Goto | .MultiGoto | .IfGoto => fd.get_exit_leaf(b.parts[0]),
+        .List => if b.parts.len() == 0 { NONE } else { fd.get_exit_leaf(b.parts[b.parts.len() - 1]) },
+        _ => NONE,
+    }
+}
+pub fn Fd.first_op(fd: Fd, bl: u32) -> u32 {
+    let b = fd.b(bl)
+    match b.kind {
+        .Plain => NONE,
+        .Basic => fd.begin_op(bl),
+        .Copy => fd.first_op(b.copy_of),
+        _ => if b.parts.len() == 0 { NONE } else { fd.first_op(b.parts[0]) },
+    }
+}
+/// How the block ends if it stops the program: the flags `PcodeOp::getHaltType` gives.
+pub fn Fd.get_halt_type(fd: Fd, bl: u32) -> u32 {
+    let op = fd.last_op(bl)
+    if op == NONE { 0 } else { fd.o(op).get_halt_type() }
+}
+/// Levels between `bl` and a block inside it, or -1.
+pub fn Fd.calc_depth(fd: Fd, bl: u32, leaf: u32) -> i32 {
+    let depth: i32 = 0
+    let at = leaf
+    while at != bl {
+        if at == NONE { return -1 }
+        at = fd.b(at).parent
+        depth += 1
+    }
+    depth
+}
+/// Whether something other than the block before it flows into `bl`.
+pub fn Fd.is_jump_target(fd: Fd, bl: u32) -> bool {
+    for e in fd.b(bl).ins { if fd.b(e.block).index != fd.b(bl).index - 1 { return true } }
+    false
+}
+/// The block that follows when no branch is taken.
+pub fn Fd.next_in_flow(fd: Fd, bl: u32) -> u32 {
+    let b = fd.b(bl)
+    if b.outs.len() == 1 { return b.outs[0].block }
+    if b.outs.len() != 2 { return NONE }
+    let op = fd.last_op(bl)
+    if op == NONE || fd.o(op).code != opc.CBRANCH { return NONE }
+    if fd.o(op).is_fallthru_true() { b.outs[1].block } else { b.outs[0].block }
+}
+/// Index in `fd.jumps` of the table a block switches on, or `NONE`.
+pub fn Fd.get_jumptable(fd: Fd, bl: u32) -> u32 {
+    if !fd.b(bl).is_switch_out() { return NONE }
+    let op = fd.last_op(bl)
+    if op == NONE { NONE } else { fd.find_jump_table(op) }
+}
+pub fn Fd.find_jump_table(fd: Fd, op: u32) -> u32 {
+    for i in 0..fd.jumps.len() { if fd.jumps[i].addr == fd.op_addr(op) { return i.to_u32() } }
+    NONE
+}
+
+// ---- Address ranges of basic blocks
+
+/// First range that starts after an address.
+priv fn range_after(ranges: Vec<Range>, space: u32, offset: u64) -> u64 {
+    let i: u64 = 0
+    while i < ranges.len() && (ranges[i].space < space || (ranges[i].space == space && ranges[i].first <= offset)) { i += 1 }
+    i
+}
+/// Add a range, joining it with those it overlaps. `RangeList::insertRange`.
+pub fn insert_range(mut ranges: Vec<Range>, r: Range) {
+    let now = r
+    let a = range_after(ranges, r.space, r.first)
+    if a > 0 && ranges[a - 1].space == r.space && ranges[a - 1].last >= r.first { a -= 1 }
+    let b = range_after(ranges, r.space, r.last)
+    for i in a..b {
+        if ranges[i].first < now.first { now.first = ranges[i].first }
+        if ranges[i].last > now.last { now.last = ranges[i].last }
+    }
+    if b > a {
+        ranges[a] = now
+        while b > a + 1 { b -= 1; let _ = try ranges.remove_copy(b) }
+    } else { let _ = try ranges.insert_copy(a, now) }
+}
+pub fn Fd.set_basic_block_range(mut fd: Fd, bl: u32, first: Addr, last: Addr) {
+    fd.blocks[bl].ranges.clear()
+    fd.blocks[bl].ranges.push(Range { space: first.space, first: first.offset, last: last.offset })
+}
+/// Whether the block covers an address.
+pub fn Fd.block_contains(fd: Fd, bl: u32, addr: Addr) -> bool {
+    if addr.is_invalid() { return true }
+    for r in fd.b(bl).ranges { if r.space == addr.space && r.first <= addr.offset && addr.offset <= r.last { return true } }
+    false
+}
+/// Start of the range the block is entered through.
+pub fn Fd.get_entry_addr(fd: Fd, bl: u32) -> Addr {
+    if fd.b(bl).ranges.len() == 1 { return fd.get_start(bl) }
+    let op = fd.begin_op(bl)
+    if op == NONE { return Addr {} }
+    let a = fd.op_addr(op)
+    for r in fd.b(bl).ranges { if r.space == a.space && r.first <= a.offset && a.offset <= r.last { return Addr { space: r.space, offset: r.first } } }
+    a
+}
+
+// ---- Questions about basic blocks
+
+/// Whether an exit can be removed without a MULTIEQUAL at the other end losing a distinct value.
+pub fn Fd.unblocked_multi(fd: Fd, bl: u32, slot: u64) -> bool {
+    let to = fd.b(bl).outs[slot].block
+    // Only blocks that lead both here and there can give it two values.
+    let any = false
+    for e in fd.b(bl).ins { if fd.b(e.block).get_out_index(to) != NONE { any = true; break } }
+    if !any { return true }
+    let here = fd.b(to).get_in_index(bl)
+    let it = fd.begin_op(to)
+    while it != NONE {
+        let op = it
+        it = fd.next_in_block(it)
+        if fd.o(op).code != opc.MULTIEQUAL { continue }
+        for e in fd.b(bl).ins {
+            let there = fd.b(to).get_in_index(e.block)
+            if there == NONE { continue }
+            let keep = fd.arg(op, there.to_u64())
+            let gone = fd.arg(op, here.to_u64())
+            if fd.def_code(gone) == opc.MULTIEQUAL && fd.o(fd.v(gone).def).block == bl { gone = fd.arg(fd.v(gone).def, fd.b(bl).get_in_index(e.block).to_u64()) }
+            if gone != keep { return false }
+        }
+    }
+    true
+}
+pub fn Fd.has_no_immediate_copy(fd: Fd, bl: u32, slot: u64) -> bool {
+    if !fd.b(bl).has_immed_copy_edge(slot) { return true }
+    let to = fd.b(bl).outs[slot].block
+    let here = fd.b(to).get_in_index(bl)
+    let it = fd.begin_op(to)
+    while it != NONE {
+        if fd.o(it).code == opc.MULTIEQUAL && fd.has_copy_immed(it, here.to_u64()) { return false }
+        it = fd.next_in_block(it)
+    }
+    true
+}
+pub fn Fd.has_only_markers(fd: Fd, bl: u32) -> bool {
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        if !fd.o(it).is_marker() && !fd.o(it).is_branch() { return false }
+        it = fd.next_in_block(it)
+    }
+    true
+}
+/// Whether the block computes nothing and can be removed from the flow.
+pub fn Fd.is_do_nothing(fd: Fd, bl: u32) -> bool {
+    let b = fd.b(bl)
+    if b.outs.len() != 1 || b.ins.len() == 0 { return false }
+    // Most blocks do something in the end, before their branch.
+    let last = b.ops.last
+    if last != NONE && fd.o(last).is_branch() { last = fd.in_block[last].prev }
+    if last != NONE && !fd.o(last).is_marker() && !fd.o(last).is_branch() { return false }
+    for e in b.ins {
+        let from = fd.b(e.block)
+        if from.is_switch_out() && from.outs.len() > 1 && fd.b(b.outs[0].block).ins.len() > 1 { return false }
+    }
+    if b.ops.last != NONE && fd.o(b.ops.last).code == opc.BRANCHIND { return false }
+    fd.has_only_markers(bl)
+}
+/// Whether nothing in the block would be printed as a statement.
+pub fn Fd.no_intervening_statement(fd: Fd, bl: u32) -> bool {
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        let o = fd.o(it)
+        it = fd.next_in_block(it)
+        if o.is_marker() || o.is_branch() { continue }
+        if o.get_eval_type() == of.SPECIAL { if o.is_call() || o.code == opc.STORE || o.code == opc.NEW { return false } }
+        else { if o.code == opc.COPY || o.code == opc.SUBPIECE { continue } }
+        if fd.v(o.out).is_addr_tied() { return false }
+        let r = fd.begin_descend(o.out)
+        while r != NONE { if fd.o(fd.reader(r)).block != bl { return false }; r = fd.next_descend(r) }
+    }
+    true
+}
+/// The MULTIEQUAL in this block with exactly these inputs, or `NONE`.
+pub fn Fd.find_multiequal(fd: Fd, bl: u32, list: Vec<u32>) -> u32 {
+    let it = fd.begin_descend(list[0])
+    while it != NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != opc.MULTIEQUAL || fd.o(op).block != bl { continue }
+        for i in 0..fd.num_input(op) { if fd.arg(op, i) != list[i] { return NONE } }
+        return op
+    }
+    NONE
+}
+/// If all these varnodes are computed the same way with equal constants, replace each by its input at `slot`.
+/// `BlockBasic::liftVerifyUnroll`; the list may be partly changed when the answer is no.
+pub fn Fd.lift_verify_unroll(fd: Fd, mut list: Vec<u32>, slot: u64) -> bool {
+    let code: u8 = 0
+    let c = NONE
+    for i in 0..list.len() {
+        let vn = list[i]
+        if !fd.v(vn).is_written() { return false }
+        let o = fd.o(fd.v(vn).def)
+        if i == 0 {
+            code = o.code
+            if fd.num_input(fd.v(vn).def) == 2 { c = fd.arg(fd.v(vn).def, 1 - slot); if !fd.v(c).is_constant() { return false } }
+        } else {
+            if o.code != code { return false }
+            if c != NONE {
+                let d = fd.v(fd.arg(fd.v(vn).def, 1 - slot))
+                if !d.is_constant() || d.size != fd.v(c).size || !d.has_offset_of(fd, fd.v(c)) { return false }
+            }
+        }
+        list[i] = fd.arg(fd.v(vn).def, slot)
+    }
+    true
+}
+/// Whether the block is too much to put in a condition. `max_ref` is `Architecture::max_implied_ref`.
+pub fn Fd.is_complex(fd: Fd, bl: u32, max_ref: u32) -> bool {
+    match fd.b(bl).kind {
+        .Basic => {},
+        .Copy => return fd.is_complex(fd.b(bl).copy_of, max_ref),
+        .Condition => return fd.is_complex(fd.b(bl).parts[0], max_ref),
+        _ => return true,
+    }
+    let count: u32 = if fd.b(bl).outs.len() >= 2 { 1 } else { 0 }
+    let it = fd.begin_op(bl)
+    while it != NONE {
+        let o = fd.o(it)
+        let note = o.code == opc.CALLOTHER && fd.is_note(it)
+        it = fd.next_in_block(it)
+        if o.is_marker() || note { continue }
+        if o.is_call() { count += 1 }
+        else { if o.out == NONE { if o.is_flow_break() { continue }; count += 1 }
+        else {
+            let whole = fd.no_descend(o.out) || fd.v(o.out).is_addr_tied()
+            let refs: u32 = 0
+            let r = fd.begin_descend(o.out)
+            while !whole && r != NONE {
+                let u = fd.o(fd.reader(r))
+                refs += 1
+                if u.is_marker() || u.block != bl || refs > max_ref { whole = true }
+                r = fd.next_descend(r)
+            }
+            if whole { count += 1 }
+        } }
+        if count > 2 { return true }
+    }
+    false
+}
+
+// ---- Collapsing a graph
+
+/// Until `close_graph`, a block that is grouped into another leaves `NONE` in the graph's parts instead of closing the gap,
+/// so that each group costs only what it holds. Only one graph at a time, and only the `new_block_*` functions below may
+/// change it.
+pub fn Fd.open_graph(mut fd: Fd, graph: u32) {
+    fd.open = graph
+    for i in 0..fd.blocks[graph].parts.len() { fd.set_place(fd.blocks[graph].parts[i], i) }
+}
+/// Close the gaps.
+pub fn Fd.close_graph(mut fd: Fd) {
+    let graph = fd.open
+    fd.open = NONE
+    let keep: u64 = 0
+    for k in 0..fd.blocks[graph].parts.len() {
+        let x = fd.blocks[graph].parts[k]
+        if x != NONE { fd.blocks[graph].parts[keep] = x; keep += 1 }
+    }
+    fd.blocks[graph].parts.truncate(keep)
+}
+priv fn Fd.set_place(mut fd: Fd, bl: u32, at: u64) {
+    while fd.place.len() <= bl { fd.place.push(NONE) }
+    fd.place[bl] = at.to_u32()
+}
+/// Where a block is in the parts of the open graph.
+@inline
+pub fn Fd.place_of(fd: Fd, bl: u32) -> u32 { fd.place[bl] }
+
+// ---- Building structured blocks. Each takes its parts out of the graph and puts itself at the end.
+
+/// Move the edges of the parts to the block that now holds them. `BlockGraph::selfIdentify`.
+///
+/// The original moves edge by edge and closes the gap each time. This goes through each list once, which gives the same order:
+/// where a block has several edges to one part, all of them move when the first is met, in the order of that block's list.
+priv fn Fd.self_identify(mut fd: Fd, bl: u32) {
+    if fd.blocks[bl].parts.len() == 0 { return }
+    for k in 0..fd.blocks[bl].parts.len() {
+        let my = fd.blocks[bl].parts[k]
+        let n = fd.blocks[my].ins.len()
+        let keep: u64 = 0
+        for i in 0..n {
+            let e = fd.blocks[my].ins[i]
+            if fd.blocks[e.block].parent == bl {
+                if keep != i { fd.blocks[my].ins[keep] = e; fd.blocks[e.block].outs[e.reverse].reverse = keep.to_u32() }
+                keep += 1
+                continue
+            }
+            if n == 1 { fd.move_in_edge(bl, e.block, e.reverse.to_u64()); continue }
+            if fd.blocks[e.block].outs[e.reverse].block != my { continue }
+            for j in 0..fd.blocks[e.block].outs.len() { if fd.blocks[e.block].outs[j].block == my { fd.move_in_edge(bl, e.block, j) } }
+        }
+        fd.blocks[my].ins.truncate(keep)
+        n = fd.blocks[my].outs.len()
+        keep = 0
+        for i in 0..n {
+            let e = fd.blocks[my].outs[i]
+            if fd.blocks[e.block].parent == bl {
+                if keep != i { fd.blocks[my].outs[keep] = e; fd.blocks[e.block].ins[e.reverse].reverse = keep.to_u32() }
+                keep += 1
+                continue
+            }
+            if fd.blocks[my].is_switch_out() { fd.blocks[bl].flags |= bf.SWITCH_OUT }
+            if n == 1 { fd.move_out_edge_up(bl, e.block, e.reverse.to_u64()); continue }
+            if fd.blocks[e.block].ins[e.reverse].block != my { continue }
+            for j in 0..fd.blocks[e.block].ins.len() { if fd.blocks[e.block].ins[j].block == my { fd.move_out_edge_up(bl, e.block, j) } }
+        }
+        fd.blocks[my].outs.truncate(keep)
+    }
+    fd.dedup(bl)
+}
+/// Exit `slot` of `from` leads to the group `bl` now, as its last way in. The list it was in is left to the caller.
+@inline
+priv fn Fd.move_in_edge(mut fd: Fd, bl: u32, from: u32, slot: u64) {
+    let label = fd.blocks[from].outs[slot].label
+    fd.blocks[from].outs[slot].block = bl
+    fd.blocks[from].outs[slot].reverse = fd.blocks[bl].ins.len().to_u32()
+    fd.blocks[bl].ins.push(Edge { label, block: from, reverse: slot.to_u32() })
+}
+/// The same for a way into `to` that comes from the group now.
+@inline
+priv fn Fd.move_out_edge_up(mut fd: Fd, bl: u32, to: u32, slot: u64) {
+    let label = fd.blocks[to].ins[slot].label
+    fd.blocks[to].ins[slot].block = bl
+    fd.blocks[to].ins[slot].reverse = fd.blocks[bl].outs.len().to_u32()
+    fd.blocks[bl].outs.push(Edge { label, block: to, reverse: slot.to_u32() })
+}
+priv fn Fd.identify_internal(mut fd: Fd, graph: u32, bl: u32, nodes: [u32]) {
+    for n in nodes {
+        fd.blocks[n].flags |= bf.MARK
+        fd.add_block(bl, n)
+        fd.blocks[bl].flags |= fd.blocks[n].flags & (bf.INTERIOR_GOTOOUT | bf.INTERIOR_GOTOIN)
+    }
+    if fd.open == graph {
+        for n in nodes { fd.blocks[n].flags &= ~bf.MARK; fd.blocks[graph].parts[fd.place[n]] = NONE }
+        fd.self_identify(bl)
+        return
+    }
+    let keep: u64 = 0
+    for k in 0..fd.blocks[graph].parts.len() {
+        let x = fd.blocks[graph].parts[k]
+        if fd.blocks[x].is_mark() { fd.blocks[x].flags &= ~bf.MARK } else { fd.blocks[graph].parts[keep] = x; keep += 1 }
+    }
+    fd.blocks[graph].parts.truncate(keep)
+    fd.self_identify(bl)
+}
+/// Add edges to itself until the block has this many exits.
+priv fn Fd.force_output_num(mut fd: Fd, bl: u32, count: u64) {
+    while fd.blocks[bl].outs.len() < count { fd.add_in_edge(bl, bl, ef.LOOP_EDGE | ef.BACK_EDGE) }
+}
+priv fn Fd.force_false_edge(mut fd: Fd, bl: u32, target: u32) fails { Lowlevel } {
+    if fd.blocks[bl].outs.len() != 2 { fail Lowlevel { why: "Can only preserve binary condition" } }
+    let to = if fd.blocks[target].parent == bl { bl } else { target }
+    if fd.blocks[bl].outs[0].block != to { fd.swap_edges(bl) }
+    if fd.blocks[bl].outs[0].block != to { fail Lowlevel { why: "Unable to preserve condition" } }
+}
+priv fn Fd.group(mut fd: Fd, graph: u32, kind: BlockKind, nodes: [u32], exits: u64) -> u32 {
+    let bl = fd.make_block(kind, 0)
+    fd.identify_internal(graph, bl, nodes)
+    fd.add_block(graph, bl)
+    fd.force_output_num(bl, exits)
+    bl
+}
+pub fn Fd.new_block_copy(mut fd: Fd, graph: u32, from: u32) -> u32 {
+    let bl = fd.make_block(.Copy, 1)
+    for i in 0..fd.blocks[from].ins.len() { fd.blocks[bl].ins.push(fd.blocks[from].ins[i]) }
+    for i in 0..fd.blocks[from].outs.len() { fd.blocks[bl].outs.push(fd.blocks[from].outs[i]) }
+    let many = fd.blocks[bl].outs.len() > 2
+    fd.blocks[bl].copy_of = from
+    fd.blocks[bl].idom = fd.blocks[from].idom
+    fd.blocks[bl].index = fd.blocks[from].index
+    fd.blocks[bl].desc = fd.blocks[from].desc
+    fd.blocks[bl].flags = fd.blocks[from].flags | (if many { bf.SWITCH_OUT } else { 0 })
+    fd.add_block(graph, bl)
+    bl
+}
+/// Fill `graph` with copies of the parts of `from`, connected the same way. `BlockGraph::buildCopy`.
+pub fn Fd.build_copy(mut fd: Fd, graph: u32, from: u32) {
+    let start = fd.blocks[graph].parts.len()
+    for k in 0..fd.blocks[from].parts.len() {
+        let bl = fd.blocks[from].parts[k]
+        let copy = fd.new_block_copy(graph, bl)
+        fd.blocks[bl].copy_map = copy
+    }
+    for k in start..fd.blocks[graph].parts.len() {
+        let bl = fd.blocks[graph].parts[k]
+        for i in 0..fd.blocks[bl].ins.len() { fd.blocks[bl].ins[i].block = fd.blocks[fd.blocks[bl].ins[i].block].copy_map }
+        for i in 0..fd.blocks[bl].outs.len() { fd.blocks[bl].outs[i].block = fd.blocks[fd.blocks[bl].outs[i].block].copy_map }
+        let d = fd.blocks[bl].idom
+        if d != NONE { fd.blocks[bl].idom = fd.blocks[d].copy_map }
+    }
+}
+pub fn Fd.new_block_goto(mut fd: Fd, graph: u32, from: u32) -> u32 {
+    let target = fd.blocks[from].outs[0].block
+    let bl = fd.group(graph, .Goto, [from], 1)
+    fd.blocks[bl].target = target
+    fd.blocks[bl].target_kind = bf.GOTO_GOTO
+    fd.remove_edge(bl, fd.blocks[bl].outs[0].block)
+    bl
+}
+pub fn Fd.new_block_multi_goto(mut fd: Fd, graph: u32, from: u32, slot: u64) -> u32 {
+    let target = fd.blocks[from].outs[slot].block
+    let default = fd.blocks[from].is_default_branch(slot)
+    let bl = from
+    if fd.blocks[from].kind is .MultiGoto {
+        fd.blocks[bl].extra.push(target)
+        fd.remove_edge(bl, target)
+    } else {
+        let exits = fd.blocks[from].outs.len()
+        bl = fd.group(graph, .MultiGoto, [from], 0)
+        fd.blocks[bl].extra.clear()
+        fd.blocks[bl].extra.push(0)
+        fd.blocks[bl].extra.push(target)
+        if target != from {
+            if fd.blocks[bl].outs.len() != exits { fd.force_output_num(bl, fd.blocks[bl].outs.len() + 1) }
+            fd.remove_edge(bl, target)
+        }
+    }
+    if default { fd.blocks[bl].extra[0] = 1 }
+    bl
+}
+pub fn Fd.new_block_list(mut fd: Fd, graph: u32, nodes: Vec<u32>) -> u32 fails { Lowlevel } {
+    let last = nodes[nodes.len() - 1]
+    let exits = fd.blocks[last].outs.len()
+    let to = if exits == 2 { fd.blocks[last].outs[0].block } else { NONE }
+    let bl = fd.group(graph, .List, nodes, exits)
+    if fd.blocks[bl].outs.len() == 2 { fd.force_false_edge(bl, to)? }
+    bl
+}
+pub fn Fd.new_block_condition(mut fd: Fd, graph: u32, a: u32, b: u32) -> u32 fails { Lowlevel } {
+    let to = fd.blocks[b].outs[0].block
+    // The original sets INT_OR or INT_AND here, though everything that reads it expects the BOOL opcodes.
+    let code = if fd.blocks[a].get_false_out() == b { opc.INT_OR } else { opc.INT_AND }
+    let bl = fd.group(graph, .Condition, [a, b], 2)
+    fd.blocks[bl].extra.clear()
+    fd.blocks[bl].extra.push(code.to_u32())
+    fd.force_false_edge(bl, to)?
+    bl
+}
+pub fn Fd.new_block_if_goto(mut fd: Fd, graph: u32, cond: u32) -> u32 fails { Lowlevel } {
+    if !fd.blocks[cond].is_goto_out(1) { fail Lowlevel { why: "Building ifgoto where true branch is not the goto" } }
+    let to = fd.blocks[cond].outs[0].block
+    let target = fd.blocks[cond].outs[1].block
+    let bl = fd.group(graph, .IfGoto, [cond], 2)
+    fd.blocks[bl].target = target
+    fd.blocks[bl].target_kind = bf.GOTO_GOTO
+    fd.force_false_edge(bl, to)?
+    fd.remove_edge(bl, fd.blocks[bl].get_true_out())
+    bl
+}
+pub fn Fd.new_block_if(mut fd: Fd, graph: u32, cond: u32, then: u32) -> u32 { fd.group(graph, .If, [cond, then], 1) }
+pub fn Fd.new_block_if_else(mut fd: Fd, graph: u32, cond: u32, then: u32, other: u32) -> u32 { fd.group(graph, .IfElse, [cond, then, other], 1) }
+pub fn Fd.new_block_if_no_exit(mut fd: Fd, graph: u32, cond: u32, then: u32, other: u32) -> u32 { fd.group(graph, .IfNoExit, [cond, then, other], 0) }
+pub fn Fd.new_block_while_do(mut fd: Fd, graph: u32, cond: u32, body: u32) -> u32 {
+    let bl = fd.group(graph, .WhileDo, [cond, body], 1)
+    fd.blocks[bl].extra.clear()
+    for i in 0..3u32 { let _ = i; fd.blocks[bl].extra.push(NONE) }
+    bl
+}
+pub fn Fd.new_block_do_while(mut fd: Fd, graph: u32, body: u32) -> u32 { fd.group(graph, .DoWhile, [body], 1) }
+pub fn Fd.new_block_inf_loop(mut fd: Fd, graph: u32, body: u32) -> u32 { fd.group(graph, .InfLoop, [body], 0) }
+/// A switch: the block that switches, then its cases.
+pub fn Fd.new_block_switch(mut fd: Fd, graph: u32, nodes: Vec<u32>, has_exit: bool) -> u32 fails { Lowlevel } {
+    let jump = fd.get_jumptable(nodes[0])
+    let leaf = fd.get_exit_leaf(nodes[0])
+    if leaf == NONE || !(fd.blocks[leaf].kind is .Copy) { fail Lowlevel { why: "Could not get switch leaf" } }
+    let cases = fd.grab_cases(fd.blocks[leaf].copy_of, nodes)?
+    let bl = fd.group(graph, .Switch, nodes, if has_exit { 1 } else { 0 })
+    fd.blocks[bl].extra.clear()
+    fd.blocks[bl].extra.push(jump)
+    fd.blocks[bl].cases = move cases
+    fd.blocks[bl].flags &= ~bf.SWITCH_OUT
+    bl
+}
+priv fn Fd.make_case(fd: Fd, from: u32, bl: u32, kind: u32) -> Case fails { Lowlevel } {
+    let basic = fd.b(fd.get_front_leaf(bl)).copy_of
+    let i = fd.b(basic).get_in_index(from)
+    if i == NONE { fail Lowlevel { why: "Case block has become detached from switch" } }
+    let out = fd.b(basic).ins[i].reverse
+    Case { block: bl, basic, out_index: out, goto_type: kind, is_exit: kind == 0 && fd.b(bl).outs.len() == 1, is_default: fd.b(from).is_default_branch(out.to_u64()) }
+}
+/// The list is made in the memory of the block that will hold it, which is the next one there is.
+priv fn Fd.grab_cases(mut fd: Fd, from: u32, nodes: Vec<u32>) -> Vec<Case> fails { Lowlevel } {
+    let cases: Vec<Case> = []
+    if fd.block_count < fd.blocks.len() { cases = std.mem.take(mut fd.blocks[fd.block_count].cases) }
+    let place = std.mem.take(mut fd.work.a)
+    place.clear()
+    for i in 0..fd.blocks[from].outs.len() { let _ = i; place.push(NONE) }
+    for i in 1..nodes.len() {
+        let c = fd.make_case(from, nodes[i], 0)?
+        place[c.out_index] = i.to_u32() - 1
+        cases.push(c)
+    }
+    for i in 0..cases.len() {
+        let b = fd.blocks[cases[i].block]
+        if !(b.kind is .Goto) { continue }
+        let basic = fd.blocks[fd.blocks[fd.get_front_leaf(b.target)].copy_of]
+        let j = basic.get_in_index(from)
+        if j != NONE { cases[i].chain = place[basic.ins[j].reverse].to_i32() }
+    }
+    fd.work.a = move place
+    let first = nodes[0]
+    if fd.blocks[first].kind is .MultiGoto { for i in 1..fd.blocks[first].extra.len() { cases.push(fd.make_case(from, fd.blocks[first].extra[i], bf.GOTO_GOTO)?) } }
+    move cases
+}
+
+// ---- Structured blocks: conditions
+
+/// Negate the condition a block ends with. `on_top` also exchanges its own exits. True if data flow changed.
+pub fn Fd.negate_condition(mut fd: Fd, bl: u32, on_top: bool) -> bool {
+    match fd.blocks[bl].kind {
+        .Basic => {
+            let last = fd.blocks[bl].ops.last
+            fd.put_op_flags(last, fd.ops[last].flags ^ (of.BOOLEAN_FLIP | of.FALLTHRU_TRUE))
+            fd.swap_edges(bl)
+            return true
+        }
+        .Copy => {
+            let r = fd.negate_condition(fd.blocks[bl].copy_of, true)
+            if on_top { fd.swap_edges(bl) }
+            return r
+        }
+        .List => {
+            let r = fd.negate_condition(fd.blocks[bl].parts[fd.blocks[bl].parts.len() - 1], false)
+            if on_top { fd.swap_edges(bl) }
+            return r
+        }
+        .Condition => {
+            let a = fd.negate_condition(fd.blocks[bl].parts[0], false)
+            let b = fd.negate_condition(fd.blocks[bl].parts[1], false)
+            fd.flip_connective(bl)
+            if on_top { fd.swap_edges(bl) }
+            return a || b
+        }
+        _ => {
+            if on_top { fd.swap_edges(bl) }
+            return false
+        }
+    }
+}
+priv fn Fd.flip_connective(mut fd: Fd, bl: u32) {
+    fd.blocks[bl].extra[0] = (if fd.blocks[bl].extra[0] == opc.BOOL_AND.to_u32() { opc.BOOL_OR } else { opc.BOOL_AND }).to_u32()
+}
+/// The block whose exits are those of the condition, or `NONE`.
+pub fn Fd.get_split_point(fd: Fd, bl: u32) -> u32 {
+    let b = fd.b(bl)
+    match b.kind {
+        .Basic => if b.outs.len() == 2 { bl } else { NONE },
+        .Copy => fd.get_split_point(b.copy_of),
+        .List => if b.parts.len() == 0 { NONE } else { fd.get_split_point(b.parts[b.parts.len() - 1]) },
+        .Condition => bl,
+        _ => NONE,
+    }
+}
+/// `op_flip_in_place_test` for a block's condition.
+pub fn Fd.flip_in_place_test(fd: Fd, bl: u32, mut list: Vec<u32>, allow_removal: bool) -> i32 {
+    match fd.b(bl).kind {
+        .Basic => {
+            let last = fd.b(bl).ops.last
+            if last == NONE || fd.o(last).code != opc.CBRANCH { return 2 }
+            if !fd.o(last).is_boolean_flip() { return fd.op_flip_in_place_test(last, mut list, allow_removal) }
+            let unused: Vec<u32> = []
+            return fd.op_flip_in_place_test(last, mut unused, allow_removal)
+        }
+        .Condition => {
+            let a = fd.get_split_point(fd.b(bl).parts[0])
+            if a == NONE { return 2 }
+            let b = fd.get_split_point(fd.b(bl).parts[1])
+            if b == NONE { return 2 }
+            let r = fd.flip_in_place_test(a, mut list, allow_removal)
+            if r == 2 || fd.flip_in_place_test(b, mut list, allow_removal) == 2 { return 2 }
+            return r
+        }
+        _ => return 2,
+    }
+}
+pub fn Fd.flip_in_place_execute(mut fd: Fd, bl: u32) {
+    if fd.blocks[bl].kind is .Basic {
+        let last = fd.blocks[bl].ops.last
+        fd.put_op_flags(last, (fd.ops[last].flags ^ of.FALLTHRU_TRUE) & ~of.BOOLEAN_FLIP)
+        fd.swap_edges(bl)
+        return
+    }
+    if fd.blocks[bl].kind is .Condition {
+        fd.flip_connective(bl)
+        fd.flip_in_place_execute(fd.get_split_point(fd.blocks[bl].parts[0]))
+        fd.flip_in_place_execute(fd.get_split_point(fd.blocks[bl].parts[1]))
+    }
+}
+/// Exchange the two bodies of an if-else if that reads better. True if it was done.
+pub fn Fd.prefer_complement(mut fd: Fd, bl: u32, allow_removal: bool) -> bool fails { Lowlevel } {
+    let must: i32 = 0
+    if fd.blocks[bl].kind is .IfNoExit {
+        let a = fd.blocks[bl].parts[1]
+        let b = fd.blocks[bl].parts[2]
+        let diff = fd.blocks[a].depth - fd.blocks[b].depth
+        if diff == 0 { diff = fd.blocks[a].leaves - fd.blocks[b].leaves }
+        if diff < 0 { return false }
+        if diff == 0 {
+            let x = fd.get_halt_type(a)
+            let y = fd.get_halt_type(b)
+            if x > y { return false }
+            if x < y { diff = 1 }
+        }
+        if diff != 0 { must = 1 }
+    } else { if !(fd.blocks[bl].kind is .IfElse) { return false } }
+    let split = fd.get_split_point(fd.blocks[bl].parts[0])
+    if split == NONE { return false }
+    let list = std.mem.take(mut fd.work.b)
+    list.clear()
+    let flip = fd.flip_in_place_test(split, mut list, allow_removal) <= must
+    if flip { fd.flip_in_place_execute(split) } else { list.clear() }
+    let r = try fd.op_flip_in_place_execute(list)
+    fd.work.b = move list
+    r?
+    if !flip { return false }
+    fd.blocks[bl].parts.swap(1, 2)
+    true
+}
+
+// ---- Structured blocks: labels, gotos and exits
+
+/// The copy block that runs after a component, if that can be told.
+pub fn Fd.next_flow_after(fd: Fd, bl: u32, part: u32) -> u32 {
+    let b = fd.b(bl)
+    match b.kind {
+        .Plain | .Basic | .Copy | .MultiGoto | .Condition | .DoWhile => return NONE,
+        .Goto => return fd.get_front_leaf(b.target),
+        .WhileDo => return if b.parts[0] == part { NONE } else { fd.get_front_leaf(b.parts[0]) },
+        .InfLoop => return fd.get_front_leaf(b.parts[0]),
+        .If | .IfElse | .IfNoExit | .IfGoto => if b.parts[0] == part { return NONE },
+        .Switch => {
+            if b.parts[0] == part || !(fd.b(part).kind is .Goto) { return NONE }
+            let i: u64 = 0
+            while i < b.cases.len() && b.cases[i].block != part { i += 1 }
+            if i == b.cases.len() { return NONE }
+            if i + 1 < b.cases.len() { return fd.get_front_leaf(b.cases[i + 1].block) }
+        }
+        .Graph | .List => {
+            let i: u64 = 0
+            while i < b.parts.len() && b.parts[i] != part { i += 1 }
+            if i + 1 < b.parts.len() { return fd.get_front_leaf(b.parts[i + 1]) }
+        }
+    }
+    if b.parent == NONE { NONE } else { fd.next_flow_after(b.parent, bl) }
+}
+/// Whether a goto block needs a `goto`, because its target is not what follows anyway.
+pub fn Fd.goto_prints(fd: Fd, bl: u32) -> bool {
+    let known = fd.b(bl).flags & (bf.GOTO_SHOWN | bf.GOTO_HIDDEN)
+    if known != 0 { return known == bf.GOTO_SHOWN }
+    let up = fd.b(bl).parent
+    up != NONE && fd.get_front_leaf(fd.b(bl).target) != fd.next_flow_after(up, bl)
+}
+pub fn Fd.mark_copy_block(mut fd: Fd, bl: u32, fl: u32) {
+    let leaf = fd.get_front_leaf(bl)
+    // Also if it has the mark from before: the list may be new.
+    if fd.improved { fd.labels.push(leaf) }
+    fd.blocks[leaf].flags |= fl
+}
+/// Mark the targets of gotos, which will need labels.
+pub fn Fd.mark_unstructured(mut fd: Fd, bl: u32) {
+    for i in 0..fd.blocks[bl].parts.len() { fd.mark_unstructured(fd.blocks[bl].parts[i]) }
+    let plain = fd.blocks[bl].target_kind == bf.GOTO_GOTO && fd.blocks[bl].target != NONE
+    if fd.blocks[bl].kind is .Goto && plain && fd.goto_prints(bl) { fd.mark_copy_block(fd.blocks[bl].target, bf.UNSTRUCTURED_TARG) }
+    if fd.blocks[bl].kind is .IfGoto && plain { fd.mark_copy_block(fd.blocks[bl].target, bf.UNSTRUCTURED_TARG) }
+    for i in 0..fd.blocks[bl].cases.len() {
+        if fd.blocks[bl].cases[i].goto_type == bf.GOTO_GOTO { fd.mark_copy_block(fd.blocks[bl].cases[i].block, bf.UNSTRUCTURED_TARG) }
+    }
+}
+/// Mark blocks whose label must be printed by an enclosing loop.
+pub fn Fd.mark_label_bump_up(mut fd: Fd, bl: u32, bump: bool) {
+    let looping = fd.blocks[bl].kind is .WhileDo | .DoWhile | .InfLoop
+    if bump || looping { fd.blocks[bl].flags |= bf.LABEL_BUMPUP }
+    for i in 0..fd.blocks[bl].parts.len() { fd.mark_label_bump_up(fd.blocks[bl].parts[i], i == 0 && (bump || looping)) }
+    if looping && !bump { fd.blocks[bl].flags &= ~bf.LABEL_BUMPUP }
+}
+/// Turn gotos that leave the innermost loop or switch into breaks. The arguments are block indices, -1 for none.
+pub fn Fd.scope_break(mut fd: Fd, bl: u32, exit: i32, loop_exit: i32) {
+    let n = fd.blocks[bl].parts.len()
+    match fd.blocks[bl].kind {
+        .Plain | .Basic | .Copy => {},
+        .Graph | .List => for i in 0..n {
+            let next = if i + 1 == n { exit } else { fd.blocks[fd.blocks[bl].parts[i + 1]].index }
+            fd.scope_break(fd.blocks[bl].parts[i], next, loop_exit)
+        },
+        .Goto => {
+            let to = fd.blocks[fd.blocks[bl].target].index
+            fd.scope_break(fd.blocks[bl].parts[0], to, loop_exit)
+            if loop_exit == to { fd.blocks[bl].target_kind = bf.BREAK_GOTO }
+        }
+        .MultiGoto => fd.scope_break(fd.blocks[bl].parts[0], -1, loop_exit),
+        .Condition => for i in 0..2u64 { fd.scope_break(fd.blocks[bl].parts[i], -1, loop_exit) },
+        .If | .IfElse => for i in 0..n { fd.scope_break(fd.blocks[bl].parts[i], if i == 0 { -1 } else { exit }, loop_exit) },
+        .IfNoExit => {
+            fd.scope_break(fd.blocks[bl].parts[0], -1, loop_exit)
+            fd.scope_break(fd.blocks[bl].parts[1], fd.blocks[fd.blocks[bl].parts[2]].index, loop_exit)
+            fd.scope_break(fd.blocks[bl].parts[2], exit, loop_exit)
+        }
+        .IfGoto => {
+            fd.scope_break(fd.blocks[bl].parts[0], -1, loop_exit)
+            let to = fd.blocks[bl].target
+            if to != NONE && fd.blocks[to].index == loop_exit { fd.blocks[bl].target_kind = bf.BREAK_GOTO }
+        }
+        .WhileDo => {
+            fd.scope_break(fd.blocks[bl].parts[0], -1, exit)
+            fd.scope_break(fd.blocks[bl].parts[1], fd.blocks[fd.blocks[bl].parts[0]].index, exit)
+        }
+        .DoWhile => fd.scope_break(fd.blocks[bl].parts[0], -1, exit),
+        .InfLoop => fd.scope_break(fd.blocks[bl].parts[0], fd.blocks[fd.blocks[bl].parts[0]].index, exit),
+        .Switch => {
+            fd.scope_break(fd.blocks[bl].parts[0], -1, exit)
+            for i in 0..fd.blocks[bl].cases.len() {
+                let c = fd.blocks[bl].cases[i]
+                if c.goto_type == 0 { fd.scope_break(c.block, exit, exit) }
+                else { if fd.blocks[c.block].index == exit { fd.blocks[bl].cases[i].goto_type = bf.BREAK_GOTO } }
+            }
+        }
+    }
+}
+
+// ---- Structured blocks: final transforms
+
+/// Normalize conditions and find the variables of `for` loops. The options are `Architecture::analyze_for_loops` and
+/// whether ops may move. `finalizePrinting`, which runs later, needs HighVariables and jump tables and is not here.
+pub fn Fd.final_transform(mut fd: Fd, bl: u32, allow_moves: bool, for_loops: bool) fails { Lowlevel } {
+    let kind = fd.blocks[bl].kind
+    if kind is .Plain { return }
+    if kind is .Copy { return fd.final_transform(fd.blocks[bl].copy_of, allow_moves, for_loops)? }
+    if kind is .Basic {
+        let last = fd.blocks[bl].ops.last
+        if fd.blocks[bl].outs.len() == 2 && last != NONE && fd.ops[last].code == opc.CBRANCH && fd.ops[last].is_boolean_flip() { let _ = fd.op_normalize_flip(last)? }
+        return
+    }
+    if !fd.blocks[bl].has_final_transform() {
+        for i in 0..fd.blocks[bl].parts.len() { fd.final_transform(fd.blocks[bl].parts[i], allow_moves, for_loops)? }
+        fd.blocks[bl].flags |= bf.FINAL_TRANSFORM
+    }
+    if kind is .WhileDo && for_loops && !fd.blocks[bl].has_overflow_syntax() { fd.find_for_loop(bl, allow_moves) }
+}
+priv const INITIALIZE: u64 = 0
+priv const ITERATE: u64 = 1
+priv const LOOP_DEF: u64 = 2
+/// `getInitializeOp` and `getIterateOp` of a while-do block, or `NONE`.
+pub fn Fd.get_initialize_op(fd: Fd, bl: u32) -> u32 { fd.b(bl).extra[INITIALIZE] }
+pub fn Fd.get_iterate_op(fd: Fd, bl: u32) -> u32 { fd.b(bl).extra[ITERATE] }
+/// Forget the ops of a `for` loop, to look for them again.
+pub fn Fd.clear_for_loop(mut fd: Fd, bl: u32) { for i in 0..3u64 { fd.blocks[bl].extra[i] = NONE } }
+/// Change what `get_initialize_op` and `get_iterate_op` give.
+pub fn Fd.set_for_loop(mut fd: Fd, bl: u32, initialize: u32, iterate: u32) { fd.blocks[bl].extra[INITIALIZE] = initialize; fd.blocks[bl].extra[ITERATE] = iterate }
+/// Replace the cases of a switch, to give them labels and an order.
+pub fn Fd.set_cases(mut fd: Fd, bl: u32, move cases: Vec<Case>) { fd.blocks[bl].cases = move cases }
+/// The MULTIEQUAL that merges a loop variable's first and later values.
+pub fn Fd.get_loop_def(fd: Fd, bl: u32) -> u32 { fd.b(bl).extra[LOOP_DEF] }
+priv fn Fd.find_for_loop(mut fd: Fd, bl: u32, allow_moves: bool) {
+    let copy = fd.get_front_leaf(bl)
+    if copy == NONE { return }
+    let head = fd.blocks[copy].copy_of
+    if !(fd.blocks[head].kind is .Basic) { return }
+    let last = fd.last_op(fd.blocks[bl].parts[1])
+    if last == NONE { return }
+    let tail = fd.ops[last].block
+    if fd.blocks[tail].outs.len() != 1 || fd.blocks[tail].outs[0].block != head { return }
+    let branch = fd.last_op(fd.blocks[bl].parts[0])
+    if branch == NONE || fd.ops[branch].code != opc.CBRANCH { return }
+    if fd.ops[last].is_branch() {
+        last = fd.previous_op(last)
+        if last == NONE { return }
+    }
+    fd.find_loop_variable(bl, branch, head, tail, last)
+    let step = fd.blocks[bl].extra[ITERATE]
+    if step == NONE { return }
+    if step != last {
+        if !allow_moves { return }
+        fd.op_uninsert(step)
+        fd.op_insert_after(step, last)
+    }
+    last = fd.find_initializer(bl, head, fd.blocks[tail].outs[0].reverse)
+    if last == NONE { return }
+    let init = fd.blocks[bl].extra[INITIALIZE]
+    if !fd.is_moveable(init, last) { fd.blocks[bl].extra[INITIALIZE] = NONE; return }
+    if init != last && allow_moves {
+        fd.op_uninsert(init)
+        fd.op_insert_after(init, last)
+    }
+}
+priv fn Fd.find_loop_variable(mut fd: Fd, bl: u32, branch: u32, head: u32, tail: u32, last: u32) {
+    let vn = fd.input(branch, 1)
+    if !fd.vars[vn].is_written() { return }
+    let op = fd.vars[vn].def
+    let slot = fd.blocks[tail].outs[0].reverse
+    if fd.ops[op].is_call() || fd.ops[op].is_marker() { return }
+    let path: [(u32, u32); 4] = [(op, 0); 4]
+    let depth: u64 = 1
+    while depth > 0 {
+        let top = depth - 1
+        let i = path[top].1
+        path[top].1 += 1
+        if i.to_u64() >= fd.num_input(path[top].0) { depth = top; continue }
+        let next = fd.input(path[top].0, i.to_u64())
+        if !fd.vars[next].is_written() { continue }
+        let def = fd.vars[next].def
+        if fd.ops[def].code == opc.MULTIEQUAL {
+            if fd.ops[def].block != head { continue }
+            let it = fd.input(def, slot.to_u64())
+            if !fd.vars[it].is_written() { continue }
+            let step = fd.vars[it].def
+            if fd.ops[step].block != tail || fd.ops[step].is_marker() || !fd.is_moveable(step, last) { continue }
+            fd.blocks[bl].extra[LOOP_DEF] = def
+            fd.blocks[bl].extra[ITERATE] = step
+            return
+        }
+        if depth == 4 || fd.ops[def].is_call() || fd.ops[def].is_marker() { continue }
+        path[depth] = (def, 0)
+        depth += 1
+    }
+}
+/// Find what sets a loop variable before the loop, and return the last op of that block, after which it must fit.
+pub fn Fd.find_initializer(mut fd: Fd, bl: u32, head: u32, loop_slot: u32) -> u32 {
+    if fd.blocks[head].ins.len() != 2 { return NONE }
+    let slot = 1 - loop_slot
+    let vn = fd.input(fd.blocks[bl].extra[LOOP_DEF], slot.to_u64())
+    if !fd.vars[vn].is_written() { return NONE }
+    let op = fd.vars[vn].def
+    if fd.ops[op].is_marker() { return NONE }
+    let from = fd.ops[op].block
+    if from != fd.blocks[head].ins[slot].block { return NONE }
+    let last = fd.last_op(from)
+    if last == NONE || fd.blocks[from].outs.len() != 1 { return NONE }
+    if fd.ops[last].is_branch() {
+        last = fd.previous_op(last)
+        if last == NONE { return NONE }
+    }
+    fd.blocks[bl].extra[INITIALIZE] = op
+    last
+}
+
+// ---- For reader.blood
+
+fn Fd.start_of(fd: Fd, bl: u32) -> Addr {
+    let r = fd.blocks[bl].ranges
+    if r.len() == 0 { Addr {} } else { Addr { space: r[0].space, offset: r[0].first } }
+}
+fn Fd.stop_of(fd: Fd, bl: u32) -> Addr {
+    let r = fd.blocks[bl].ranges
+    if r.len() == 0 { Addr {} } else { Addr { space: r[r.len() - 1].space, offset: r[r.len() - 1].last } }
+}
+/// The basic block that a structured block ends with, or `NONE`.
+fn Fd.last_basic(fd: Fd, bl: u32) -> u32 {
+    let at = bl
+    loop {
+        let b = fd.blocks[at]
+        at = match b.kind {
+            .Basic => return at,
+            .Copy => b.copy_of,
+            .Goto | .MultiGoto | .IfGoto => b.parts[0],
+            .Condition => b.parts[1],
+            .IfNoExit => b.parts[2],
+            .List => if b.parts.len() == 0 { return NONE } else { b.parts[b.parts.len() - 1] },
+            _ => return NONE,
+        }
+    }
+}

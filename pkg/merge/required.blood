@@ -1,0 +1,252 @@
+namespace merge
+
+// Merges that must be made: all varnodes at one address in memory or on the stack, and the inputs and output of a MULTIEQUAL
+// or INDIRECT. Where two of them hold different values at the same time, COPYs are put in first. Ported from merge.cc.
+
+// ---- Whether two variables may be one, whatever their covers
+
+/// Tests that every merge has to pass. `mergeTestRequired`.
+fn may_merge(mut fd: ir.Fd, out: u32, input: u32) -> bool fails { ir.Lowlevel } {
+    if out == input { return true }
+    if fd.high_is_type_lock(input) && fd.high_is_type_lock(out) && fd.highs[input].ty != fd.highs[out].ty { return false }
+    let x = fd.high_flags(out)
+    let y = fd.high_flags(input)
+    let tied = ir.vf.ADDRTIED
+    if (x & y & tied) != 0 && !fd.vars[fd.high_tied(input)?].is_same_place(fd, fd.vars[fd.high_tied(out)?]) { return false }
+    if !input_fits(y, x) || !input_fits(x, y) { return false }
+    if !piece_fits(y, x) || !piece_fits(x, y) { return false }
+    if (x & y & ir.vf.PROTO_PARTIAL) != 0 { return false }
+    let p = fd.highs[out].piece
+    let q = fd.highs[input].piece
+    if p != NONE && q != NONE {
+        let g = fd.merge.pieces[p].group
+        let h = fd.merge.pieces[q].group
+        // One of them must be all of its group.
+        if g == h || (fd.merge.pieces[q].size != fd.merge.groups[h].size && fd.merge.pieces[p].size != fd.merge.groups[g].size) { return false }
+    }
+    let s = fd.high_symbol(input)?
+    let t = fd.high_symbol(out)?
+    if s == NONE || t == NONE { return true }
+    s == t && fd.highs[input].symbol_offset == fd.highs[out].symbol_offset
+}
+/// An input of the function stays apart from globals, and from places with an address unless it has one itself. An output that a
+/// call makes besides its result stays alone.
+@inline
+priv fn input_fits(x: u32, other: u32) -> bool {
+    if (x & ir.vf.INPUT) != 0 { return (other & ir.vf.PERSIST) == 0 && ((other & ir.vf.ADDRTIED) == 0 || (x & ir.vf.ADDRTIED) != 0) }
+    (x & (ir.vf.INDIRECT_CREATION | ir.vf.ADDRTIED)) != ir.vf.INDIRECT_CREATION
+}
+@inline
+priv fn piece_fits(x: u32, other: u32) -> bool { (x & ir.vf.PROTO_PARTIAL) == 0 || (other & (ir.vf.INPUT | ir.vf.ADDRTIED | ir.vf.PERSIST)) == 0 }
+
+/// Merge `b` into `a` unless they overlap. `Merge::merge`. The variable that stays is `a`, or the one of the two that is a family: ask for it
+/// again with `fd.high`.
+fn Work.merge(mut w: Work, mut fd: ir.Fd, a: u32, b: u32, speculative: bool) -> bool fails { ir.Lowlevel } {
+    if a == b { return true }
+    if w.overlap(mut fd, a, b)? { return false }
+    w.join(mut fd, a, b, true, speculative)?
+    if fd.highs[a].live && !(w.ready && w.quick.lacks_cover(a)) { w.update_cover(mut fd, a) }
+    true
+}
+/// Add `h` to `list` if it overlaps none in it. `mergeTest`.
+fn Work.fits_all(mut w: Work, mut fd: ir.Fd, h: u32, mut list: Vec<u32>) -> bool fails { ir.Lowlevel } {
+    if !fd.high_has_cover(h) { return false }
+    if w.ready { for x in list { if w.overlap(mut fd, x, h)? { return false } }; list.push(h); return true }
+    let ready = false
+    for x in list {
+        // One that is there already is not even brought up to date.
+        if x == h { continue }
+        if !ready { let _ = w.update_high(mut fd, x); let _ = w.update_high(mut fd, h); w.recall(fd, h); ready = true }
+        if w.overlap_known(mut fd, x, h)? { return false }
+    }
+    list.push(h)
+    true
+}
+
+// ---- Storage with an address
+
+/// Give every place in memory or on the stack one variable. `mergeAddrTied`.
+/// New varnodes are only made among the temporaries, so the order of the others is taken once.
+fn Work.merge_addr_tied(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let bounds = std.mem.take(mut w.bounds)
+    for space in 0..fd.spaces.len().to_u32() {
+        if fd.spaces[space].name.len() == 0 || (fd.space_kind(space) != ir.sk.PROCESSOR && fd.space_kind(space) != ir.sk.SPACEBASE) { continue }
+        w.order.clear()
+        fd.loc_order_of(space, mut w.order)
+        let at: u64 = 0
+        while at < w.order.len() {
+            let flags = overlapping(fd, w.order, mut at, mut bounds)
+            if (flags & ir.vf.ADDRTIED) != 0 { w.merge_cluster(mut fd, bounds)? }
+        }
+    }
+    w.bounds = move bounds
+}
+/// The same for storages that overlap, in `order` between each two of `bounds`.
+fn Work.merge_cluster(mut w: Work, mut fd: ir.Fd, bounds: Vec<u64>) fails { ir.Lowlevel } {
+    let max = bounds.len()
+    w.list.clear()
+    let i: u64 = 0
+    while i < max { for j in bounds[i]..bounds[i + 1] { w.list.push(w.order[j]) }; i += 2 }
+    // One varnode alone is not even brought up to date.
+    if w.list.len() < 2 { must_merge(fd, w.list[0])?; return }
+    w.unify(mut fd)?
+    for k in 0..w.classes.len() { w.merge_class(mut fd, w.classes[k].from.to_u64(), w.classes[k].to.to_u64(), w.classes[k].plain)? }
+    i = 2
+    let first = w.order[bounds[0]]
+    while i < max {
+        let vn = w.order[bounds[i]]
+        group_with(mut fd, fd.high(vn), fd.vars[vn].off(fd).wrapping_sub(fd.vars[first].off(fd)).to_i32(), fd.high(first))?
+        i += 2
+    }
+}
+/// Position after the varnodes with the same storage as the one at `from`, and before the free ones among them if `known`.
+@inline
+priv fn end_of_place(fd: ir.Fd, list: Vec<u32>, from: u64, known: bool) -> u64 {
+    let v = fd.vars[list[from]]
+    let i = from + 1
+    while i < list.len() { let x = fd.vars[list[i]]; if !x.has_offset_of(fd, v) || x.size != v.size || (known && x.is_free()) { return i }; i += 1 }
+    i
+}
+/// Start and end of each storage that overlaps with the one at `at` or with another one in turn, without free varnodes, and the flags of
+/// the first varnode of each. `at` moves on to where the next storage begins. `VarnodeBank::overlapLoc`.
+fn overlapping(fd: ir.Fd, list: Vec<u32>, mut at: u64, mut bounds: Vec<u64>) -> u32 {
+    bounds.clear()
+    if fd.vars[list[at]].is_free() { at = end_of_place(fd, list, at, false); return 0 }
+    let last = fd.vars[list[at]].off(fd)
+    let flags: u32 = 0
+    while at < list.len() {
+        let v = fd.vars[list[at]]
+        if v.off(fd) > last { break }
+        if v.is_free() { at = end_of_place(fd, list, at, false); continue }
+        let end = v.off(fd).wrapping_add((v.size - 1).to_u64())
+        if bounds.len() == 0 || end > last { last = end }
+        flags |= v.flags
+        bounds.push(at)
+        at = end_of_place(fd, list, at, true)
+        bounds.push(at)
+    }
+    flags
+}
+/// `mergeTestMust`.
+priv fn must_merge(fd: ir.Fd, vn: u32) fails { ir.Lowlevel } {
+    if !fd.vars[vn].has_cover() || fd.vars[vn].is_implied() { fail oops("Cannot force merge of range") }
+}
+/// Merge the varnodes between two positions in `list`, all with the same storage. `mergeRangeMust`.
+priv fn Work.merge_class(mut w: Work, mut fd: ir.Fd, from: u64, to: u64, plain: bool) fails { ir.Lowlevel } {
+    must_merge(fd, w.list[from])?
+    if to - from == 1 || (!w.plain && w.merge_at_once(mut fd, from, to, plain)?) { return }
+    let h = fd.high(w.list[from])
+    for i in from + 1..to {
+        let vn = w.list[i]
+        if fd.high(vn) == h { continue }
+        must_merge(fd, vn)?
+        if !w.merge(mut fd, h, fd.high(vn), false)? { fail oops("Forced merge caused intersection") }
+    }
+}
+
+// ---- MULTIEQUAL and INDIRECT
+
+/// Merge the inputs and output of every MULTIEQUAL and INDIRECT. `mergeMarker`.
+fn Work.merge_markers(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    let op = fd.begin_op_alive()
+    while op != NONE {
+        let o = fd.ops[op]
+        if o.is_marker() && !o.is_indirect_creation() { if o.code == ir.opc.INDIRECT { w.merge_indirect(mut fd, op)? } else { w.merge_op(mut fd, op)? } }
+        op = fd.next_in_state(op)
+    }
+}
+@inline
+fn high_in(fd: ir.Fd, op: u32, i: u64) -> u32 { fd.high(fd.input(op, i)) }
+/// `mergeOp`.
+fn Work.merge_op(mut w: Work, mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    let max: u64 = if fd.ops[op].code == ir.opc.INDIRECT { 1 } else { fd.num_input(op) }
+    let out = fd.high(fd.ops[op].out)
+    // Most are one variable already.
+    let done = !w.plain
+    for i in 0..max { if high_in(fd, op, i) != out { done = false; break } }
+    if done && fd.high_has_cover(out) { return }
+    if w.keeps_places { w.keep_places(mut fd, op, max)? }
+    for i in 0..max {
+        let h = high_in(fd, op, i)
+        if !may_merge(mut fd, out, h)? { w.trim_input(mut fd, op, i)?; continue }
+        for j in 0..i { if !may_merge(mut fd, high_in(fd, op, j), h)? { w.trim_input(mut fd, op, i)?; break } }
+    }
+    let list = std.mem.take(mut w.highs)
+    w.rows.clear()
+    w.back.clear()
+    if !w.fits_op(mut fd, op, max, out, mut list)? {
+        let next: u64 = 0
+        while next < max {
+            w.trim_input(mut fd, op, next)?
+            if w.fits_op(mut fd, op, max, out, mut list)? { break }
+            next += 1
+        }
+        if next == max { w.trim_output(mut fd, op)? }
+    }
+    w.highs = move list
+    for i in 0..max {
+        let a = fd.high(fd.ops[op].out)
+        let b = high_in(fd, op, i)
+        if !may_merge(mut fd, a, b)? { fail oops("Non-cover related merge restriction violated, despite trims") }
+        if !w.merge(mut fd, a, b, false)? { fail oops("Unable to force merge of op") }
+    }
+}
+/// Whether an op's output and inputs overlap nowhere.
+fn Work.fits_together(mut w: Work, mut fd: ir.Fd, op: u32, max: u64, out: u32, mut list: Vec<u32>) -> bool fails { ir.Lowlevel } {
+    list.clear()
+    let _ = w.fits_all(mut fd, out, mut list)?
+    for i in 0..max { if !w.fits_all(mut fd, high_in(fd, op, i), mut list)? { return false } }
+    true
+}
+/// Merge the input and output of an INDIRECT. A value that must be at its address has to be there before the op with the effect.
+/// `mergeIndirect`.
+fn Work.merge_indirect(mut w: Work, mut fd: ir.Fd, op: u32) fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    if !fd.vars[out].is_addr_force() { w.merge_op(mut fd, op)?; return }
+    let input = fd.input(op, 0)
+    if w.merge_in(mut fd, out, input)? { return }
+    if w.snip_interference(mut fd, op)? && w.merge_in(mut fd, out, input)? { return }
+    let copy = trim_copy(mut fd, input, fd.op_addr(op), op)?
+    let e = fd.symbol(out)
+    if e != NONE {
+        let ty = fd.syms.symbol(fd.base, fd.syms.entry(fd.base, e).symbol).ty
+        if fd.types.at(ty).has(types.T_NEEDS_RESOLUTION) { let _ = expr.inherit_union_choice(mut fd, ty, copy, -1, op, -1) }
+    }
+    fd.op_set_input(op, fd.ops[copy].out, 0)?
+    fd.op_insert_before(copy, op)
+    if !w.merge_in(mut fd, out, fd.input(op, 0))? { fail oops("Unable to merge address forced indirect") }
+}
+priv fn Work.merge_in(mut w: Work, mut fd: ir.Fd, out: u32, input: u32) -> bool fails { ir.Lowlevel } {
+    let a = fd.high(out)
+    let b = fd.high(input)
+    may_merge(mut fd, a, b)? && w.merge(mut fd, b, a, false)?
+}
+
+// ---- Trees of PIECEs
+
+/// Make the varnodes of each tree of PIECEs that builds a structure pieces of one variable. `groupPartials`.
+fn Work.group_partials(mut w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    for i in 0..fd.merge.proto_partial.len() {
+        let op = fd.merge.proto_partial[i]
+        if !fd.ops[op].is_dead() && fd.op_is_partial_root(op) { w.group_partial(mut fd, fd.ops[op].out)? }
+    }
+}
+/// `groupPartialRoot`.
+priv fn Work.group_partial(mut w: Work, mut fd: ir.Fd, root: u32) fails { ir.Lowlevel } {
+    let h = fd.high(root)
+    if fd.highs[h].vars.len() != 1 { return }
+    let e = fd.symbol(root)
+    let base = if e == NONE { 0 } else { fd.syms.entry(fd.base, e).piece_at }
+    let list = std.mem.take(mut w.pieces)
+    list.clear()
+    fd.gather_pieces(mut list, root, fd.vars[root].def, base, base)
+    let whole = true
+    for p in list { let vn = fd.input(p.op, p.slot.to_u64()); if !fd.vars[vn].is_proto_partial() || fd.highs[fd.high(vn)].vars.len() != 1 { whole = false; break } }
+    for p in list {
+        let vn = fd.input(p.op, p.slot.to_u64())
+        if whole { group_with(mut fd, fd.high(vn), p.offset - base, h)? } else { fd.clear_proto_partial(vn) }
+    }
+    w.pieces = move list
+}
+/// `registerProtoPartialRoot`: a tree for `group_partials`, by its root.
+pub fn register_partial_root(mut fd: ir.Fd, vn: u32) { fd.merge.proto_partial.push(fd.vars[vn].def) }

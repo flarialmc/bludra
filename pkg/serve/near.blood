@@ -1,0 +1,202 @@
+namespace serve
+
+// Lookups are answered by the thread that has the sockets, without another process and without another thread: that costs less than waking anybody up, and on a machine full of other work it is the
+// waking up that takes long. Everything it needs is in memory and was touched before. What is not ready, not cheap, or takes longer than `NEAR` goes the usual way to a worker, and nobody notices.
+//
+// A mistake that breaks a worker costs one question; here it would end the server, which systemd starts again. So the question is noted before it is answered, in a file that outlives the process, and
+// one that was under way when the server broke is left to the workers from then on. When it has broken `ENOUGH` times this way is closed.
+
+/// The most that a question may take here, in ns.
+const NEAR: u64 = 1_500_000
+const ENOUGH: u64 = 3
+/// Questions that turned out to take long are remembered, up to so many.
+const MOST_AVOIDED: u64 = 10_000
+
+/// The three files with what people and agents said about a program, as `Loaded` has them.
+struct Places { now: str = "", old: str = "", fields: str = "" }
+fn Places.of(news: str) -> Places { let v = news.split("\n"); Places { now: v[0].clone(), old: if v.len() > 1 { v[1].clone() } else { "" }, fields: if v.len() > 2 { v[2].clone() } else { "" } } }
+
+/// Those of them that are others than before. False in `ok` if one is not there any more.
+struct Fetched { now: Option<FileMap>, old: Option<FileMap>, fields: Option<FileMap>, ok: bool }
+fn fetch(want: Places, had: Places, warm: bool) -> Fetched needs { std.sys.Fs, Sys } {
+    let ok = true
+    // No names yet: what was there stays, if there was any.
+    let now = one_more(want.now, if want.now.is_empty() { "" } else { had.now }, warm, mut ok)
+    let old = one_more(want.old, had.old, warm, mut ok)
+    let fields = one_more(want.fields, had.fields, warm, mut ok)
+    Fetched { now: move now, old: move old, fields: move fields, ok }
+}
+fn one_more(want: str, had: str, warm: bool, mut ok: bool) -> Option<FileMap> needs { std.sys.Fs, Sys } {
+    if want == had { return .None }
+    if want.is_empty() { return .Some(FileMap.none()) }
+    let r = try FileMap.open(want)
+    match move r { .Ok(m) => { if warm { m.warm() }; .Some(move m) }, .Err(_) => { ok = false; .None } }
+}
+
+/// Take what was fetched. Gives back what it had before, to be freed by somebody who has time.
+fn Loaded.take(mut l: Loaded, news: str, move f: Fetched) -> Vec<FileMap> {
+    let v: Vec<FileMap> = []
+    let p = Places.of(news)
+    let Fetched { now, old, fields, .. } = move f
+    if move now is .Some(m) { v.push(std.mem.replace(mut l.now, move m)); l.now_at = p.now.clone() }
+    if move old is .Some(m) { v.push(std.mem.replace(mut l.old, move m)); l.old_at = p.old.clone() }
+    if move fields is .Some(m) { v.push(std.mem.replace(mut l.fields, move m)); l.fields_at = p.fields.clone() }
+    // What the log says against the name of the program.
+    l.strange = against(news, l.id)
+    v
+}
+
+/// What others prepare for that thread: a generation, or new names for the programs of the one it has. `places` are the files that it will have when it has taken everything, `epoch` how new they are.
+struct News { at: u64, said: str, files: Fetched }
+struct Tray { number: u64, epoch: u64, whole: Option<Generation>, news: Vec<News>, hashes: Vec<u64>, said: Vec<str>, places: Vec<Places>, waste: Vec<FileMap>, gone: Vec<Generation> }
+fn Tray.new() -> Tray { Tray { number: 0, epoch: 0, whole: .None, news: [], hashes: [], said: [], places: [], waste: [], gone: [] } }
+
+/// Every page of the programs is read in, and in the table of this process.
+fn Generation.warm(g: Generation) needs { Sys } { for l in g.programs { l.exe.warm(); l.index.warm(); l.marks.warm(); l.lines.warm(); l.text.warm(); l.code.warm() } }
+
+/// After a new generation: the same for the thread with the sockets. For whoever made the generation, who has the time.
+pub fn Hall.lay_whole(h: Hall) needs { std.sys.Fs, Sys } {
+    if !h.near { return }
+    let (now, _) = h.now_known()
+    let b = std.bytes.Bytes.new()
+    let g = h.enter()
+    std.sync.Shared.with(g, { x => x.pack(now, mut b) })
+    leave(move g)
+    let t = Taker { d: b.view_of().to_vec(), at: 0, bad: false }
+    let n = Generation.none().known(mut t)
+    n.warm()
+    let x = Tray.new()
+    x.number = n.number
+    for l in n.programs { x.hashes.push(l.hash); x.said.push(now.lookup(l.hash) ?? ""); x.places.push(Places { now: l.now_at.clone(), old: l.old_at.clone(), fields: l.fields_at.clone() }) }
+    x.whole = .Some(move n)
+    // How new its names are is for `lay_names` to say, which looks at all of them.
+    h.tray.with { mut t => { std.mem.swap(mut t.waste, mut x.waste); std.mem.swap(mut t.gone, mut x.gone); std.mem.swap(mut t, mut x) } }
+    let _ = h.laid_out.fetch_add(1, .AcqRel)
+}
+
+/// After names have changed, or may have: open what is new. For the thread that heard of them first, when it has answered. True if everything is laid out.
+pub fn Hall.lay_names(h: Hall) -> bool needs { std.sys.Fs, Sys } {
+    if !h.near { return true }
+    let waste: Vec<FileMap> = []
+    let gone: Vec<Generation> = []
+    let (number, epoch, hashes, said, places) = h.tray.with { mut t => { std.mem.swap(mut t.waste, mut waste); std.mem.swap(mut t.gone, mut gone); (t.number, t.epoch, t.hashes.clone(), t.said.clone(), t.places.clone()) } }
+    if number == 0 { return false }
+    if epoch == h.epoch.load(.Acquire) { return true }
+    let (now, newest) = h.now_known()
+    let news: Vec<News> = []
+    for i in 0..hashes.len() {
+        let s = now.lookup(hashes[i]) ?? ""
+        if s == said[i] { continue }
+        let want = Places.of(s)
+        let f = fetch(want, places[i], true)
+        // By now there are others: the next turn takes those.
+        if !f.ok { return false }
+        if want.now.is_empty() { want.now = places[i].now.clone() }
+        places[i] = move want
+        said[i] = s.clone()
+        news.push(News { at: i, said: s, files: move f })
+    }
+    let ok = h.tray.with { mut t =>
+        if t.number != number || t.epoch != epoch { false } else {
+            let v = std.mem.take(mut news); for x in move v { t.news.push(move x) }
+            t.epoch = newest
+            t.said = said.clone()
+            t.places = places.clone()
+            true
+        }
+    }
+    if ok { let _ = h.laid_out.fetch_add(1, .AcqRel) }
+    ok
+}
+
+/// What the thread with the sockets has. `sla` is empty where nothing is answered at once.
+pub struct Near { sla: Vec<sleigh.Sla>, g: Generation, number: u64, epoch: u64, seen: u64, avoid: Set<u64>, avoided: u64, note: i32 }
+
+pub fn Near.none() -> Near { Near { sla: [], g: Generation.none(), number: 0, epoch: 0, seen: 0, avoid: Set.new(), avoided: 0, note: -1 } }
+
+/// `run` is the folder for files that a restart keeps and nobody misses. Without it nothing is answered at once: what broke the server would break it again and again.
+/// Gives a sentence if there is something to say.
+pub fn Near.new(move sla: Vec<sleigh.Sla>, run: str) -> (Near, str) needs { std.sys.Fs } {
+    let n = Near.none()
+    let list = "$run/near-broke"
+    let flight = "$run/near-now"
+    let text = std.sys.Fs.read_text(list) ?? ""
+    let last = std.sys.Fs.read(flight) ?? []
+    let say = ""
+    if last.len() >= 8 && std.bytes.load_u64_le(last, 0) != 0 {
+        let x = std.bytes.load_u64_le(last, 0)
+        text.push("${query.hex(x)}\n")
+        if (try std.sys.Fs.write_atomic(list, std.bytes.of_str(text))).is_err() { return (move n, "lookups go to workers: $list cannot be written") }
+        say = "the server ended while it answered a lookup itself, number ${query.hex(x)}. That one goes to a worker from now on"
+    }
+    let k: u64 = 0
+    for l in text.lines() { if know.read_hex(std.bytes.of_str(l)) is .Some(x) { let _ = n.avoid.insert(x); k += 1 } }
+    if k >= ENOUGH { return (move n, "all lookups go to workers: the server ended $k times while it answered one itself. $list has them; without that file and after a restart it does so again") }
+    if (try std.sys.Fs.write_atomic(flight, [0u8; 8])).is_err() { return (move n, "lookups go to workers: $flight cannot be written") }
+    let fd = std.sys.Fs.open(flight, .WriteOnly) catch { std.sys.IoError { .. } => return (move n, "lookups go to workers: $flight cannot be opened") }
+    n.note = std.os.into_raw(move fd)
+    n.sla = move sla
+    (move n, say)
+}
+
+fn Near.write_down(n: Near, x: u64) -> bool needs { Sys } { let b: [u8; 8] = [0; 8]; for i in 0..8 { b[i] = ((x >> (i * 8)) & 255).to_u8() }; Sys.pwrite(n.note, b, 0) == 8 }
+
+/// Take what was laid out.
+fn Near.look(mut n: Near, h: Hall) needs { Sys } {
+    let mark = h.laid_out.load(.Acquire)
+    if mark == n.seen { return }
+    n.seen = mark
+    let whole: Option<Generation> = .None
+    let news: Vec<News> = []
+    let (number, epoch) = h.tray.with { mut t => { std.mem.swap(mut t.whole, mut whole); std.mem.swap(mut t.news, mut news); (t.number, t.epoch) } }
+    let gone: Vec<Generation> = []
+    let waste: Vec<FileMap> = []
+    if move whole is .Some(g) { gone.push(std.mem.replace(mut n.g, move g)); n.avoided = 0 }
+    for x in move news { let News { at, said, files } = move x; for m in move n.g.programs[at].take(said, move files) { waste.push(move m) } }
+    n.number = number
+    n.epoch = epoch
+    h.tray.with { mut t => { let v = std.mem.take(mut gone); for g in move v { t.gone.push(move g) }; let w = std.mem.take(mut waste); for m in move w { t.waste.push(move m) } } }
+}
+
+/// Questions that go straight to what they are about.
+fn Question.is_near(q: Question) -> bool {
+    if q.argv.is_empty() || !q.script.is_empty() || q.programs == "all" || q.most > USUAL || q.is_dear() || is_for_desk(q.argv[0]) { return false }
+    match q.argv[0] { "c" | "asm" | "callers" | "callees" | "refs" | "fn" | "frame" | "mem" | "lines" | "switches" | "vtable" | "same" | "brief" | "programs" => true, _ => false }
+}
+
+fn Question.mark(q: Question) -> u64 { let b = std.bytes.Bytes.new(); q.pack(0, 0, mut b); std.num.max(std.hash.xxh64(b, 0), 1) }
+
+/// Answer at once, if this is a question for that. `None` sends it the usual way, which also says no to whoever has to hear it.
+fn Hall.at_once(h: Hall, r: Request, front: bool, mut n: Near) -> Option<Reply> needs { Sys, std.tasks.Tasks, std.sys.Clock } {
+    if n.sla.is_empty() || !(r.path.starts_with("/v1/") || r.path == "/mcp") || r.body.len() > 4096 || r.method is .Other { return .None }
+    n.look(h)
+    // Names are written, or programs exchanged, and that is not laid out yet.
+    if n.epoch < 2 || n.epoch != h.epoch.load(.Acquire) || n.number != h.number.load(.Acquire) { return .None }
+    let began = std.perf.now_ns()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let known: Result<Who, Refusal> = h.access.with { mut a => try a.who(r, front, h.ours, now) }
+    let .Ok(who) = known else { return .None }
+    let .Ok(asked) = (try h.question(r, who.rights)) else { return .None }
+    let .Question(q, id) = move asked else { return .None }
+    if !q.is_near() { return .None }
+    let mark = q.mark()
+    if n.avoid.contains(mark) || !h.has_room(who.login) || !h.arrive(who.login, false) { return .None }
+    // Not in the middle of an answer: whoever may ask no more hears so from the usual way.
+    let x: Option<Reply> = .None
+    if n.write_down(mark) {
+        q.near = true
+        x = .Some(provide { Narrow(1) } { answer(q, n.g, n.sla, std.perf.now_ns() + NEAR) })
+        let _ = n.write_down(0)
+    }
+    h.depart(who.login, false)
+    let took = std.perf.now_ns() - began
+    if took > 2 * NEAR && n.avoided < MOST_AVOIDED { let _ = n.avoid.insert(mark); n.avoided += 1 }
+    let .Some(y) = move x else { h.not_asked(who.login); return .None }
+    // Too long for here, or something that a worker has to say.
+    if y.status >= 500 || y.body.len() > LARGEST { h.not_asked(who.login); return .None }
+    let z = wrap(id, move y)
+    z.known = true
+    h.count(z.status)
+    h.quick.add(took / 1000)
+    .Some(move z)
+}

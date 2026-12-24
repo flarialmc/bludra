@@ -1,0 +1,446 @@
+namespace anew
+
+// A look at the whole function before anything is built: which registers each block writes, where it writes to the stack, and from where on the stack
+// somebody else may write, because its address was given away. The head of a loop has to know that before the loop is built.
+//
+// If it was too hopeful, the function is built again with what was learned: `Engine.again`.
+
+/// No known distance from the first stack pointer.
+const FAR: i32 = 0x7fff_ffff
+
+/// A write to a place on the stack: the block, and the next one of the same place.
+@derive(Copy)
+struct Put { block: u32, next: u32 }
+
+/// Bytes that instruction `x` writes to its operand in memory, or 0.
+fn stores(x: Ins) -> u32 {
+    if x.how & H_MEM == 0 { return 0 }
+    if x.op >= I_OTHER { return other_stores(x) }
+    if x.how & H_TO_REG != 0 { return if x.op == I_POP { 8 } else { 0 } }
+    match x.op {
+        I_CMP | I_TEST | I_FCOM | I_NOP | I_PUSH | I_CALLI | I_JMPI | I_BT | I_MUL1 | I_IMUL1 | I_DIV | I_IDIV => 0,
+        I_VMOV => 16,
+        _ => x.size.to_u32(),
+    }
+}
+/// Registers that instruction `x` may write: 0 to 15, and 16 to 31 for the vector registers.
+fn writes(x: Ins) -> u32 {
+    if x.op >= I_OTHER { return other_writes(x) }
+    match x.op {
+        I_CMP | I_TEST | I_FCOM | I_NOP | I_JCC | I_JMP | I_RET | I_TRAP | I_JMPI | I_BT => 0,
+        I_PUSH => 1u32 << RSP,
+        I_LEAVE => (1u32 << RSP) | (1u32 << 5),
+        I_CALL | I_CALLI => LOST,
+        I_MUL1 | I_IMUL1 | I_DIV | I_IDIV | I_CDQ => 5,
+        I_CWDE => 1,
+        _ => {
+            let vector = x.op >= I_FMOV && x.op <= I_VBIT && x.op != I_F2I && !(x.op == I_MOVD && x.how & H_TO_REG == 0)
+            let r = if x.how & H_TO_REG != 0 || x.op == I_LEA { x.reg } else if x.how & H_MEM == 0 { x.rm } else { NO }
+            let m = if r != NO { 1u32 << (if vector { r + 16 } else { r }).to_u32() } else { 0 }
+            if x.op == I_XCHG || x.op == I_XADD { m = m | (1u32 << x.reg.to_u32()) }
+            if x.op == I_SWAP { m = m | 1 }
+            if x.op == I_POP { m = m | (1u32 << RSP) }
+            m
+        }
+    }
+}
+
+pub fn Engine.survey(mut e: Engine) {
+    let n = e.blocks.len()
+    e.puts.clear()
+    e.puts.push(Put { block: 0, next: 0 })
+    e.leak = e.learned
+    e.leak_up = e.learned_up
+    e.surveys += 1
+    e.has_loops = false
+    let called: i32 = -0x7fff_ffff
+    while e.dist.len() < n * 16 { e.dist.push(FAR) }
+    for b in 0..n.to_u32() {
+        let l = e.blocks[b]
+        // Which registers are a known distance from the first stack pointer: those that all blocks before agree on.
+        let at: [i32; 16] = [FAR; 16]
+        let known: u32 = 0
+        if l.preds == 0 { at[RSP] = 0; known = 1 << RSP }
+        let first = true
+        for k in 0..l.preds {
+            let p = e.preds[l.pred + k]
+            if p >= b { continue }
+            let from = (p * 16).to_u64()
+            let m = e.blocks[p].known
+            if first { known = m; for r in 0..16u64 { if (m >> r.to_u32()) & 1 != 0 { at[r] = e.dist[from + r] } }; first = false }
+            else { known = known & m; for r in 0..16u64 { if (known >> r.to_u32()) & 1 != 0 && at[r] != e.dist[from + r] { known = known & ~(1u32 << r.to_u32()) } } }
+        }
+        // In a loop only what is a frame pointer: `build` sees whether it stays the same.
+        if l.head { known = known & 0x30; e.has_loops = true }
+        let all: u32 = 0
+        let room: i32 = 0
+        if e.trying { e.survey_start(b, mut at, mut known) }
+        for i in l.first..l.first + l.count {
+            let x = e.ins[i]
+            let m = writes(x)
+            all = all | m
+            if x.how & H_MEM != 0 && x.base != NO && (known >> x.base.to_u32()) & 1 != 0 && x.op != I_NOP && !x.seg {
+                let off = moved(at[x.base], x.disp.to_i64())
+                if off == FAR { known = known & ~m; room = 0; continue }
+                if x.index != NO { e.give_away(off) }
+                else if x.op == I_LEA {
+                    known = known & ~m
+                    if x.size == 8 {
+                        at[x.reg] = off
+                        known = known | m
+                        // A frame pointer is no address that anybody gets, unless it is copied. At the very start rax and r11 are used as one, too.
+                        if x.reg != 4 && x.reg != 5 && (b != 0 || x.reg != 0 && x.reg != 11) { e.give_away(off) }
+                    }
+                    continue
+                } else { let s = stores(x); if s != 0 { e.note_put(b, off, s) } }
+            }
+            // A stack probe writes nothing there.
+            if m == LOST && x.op <= I_JMPI && (known >> RSP) & 1 != 0 && !(x.op == I_CALL && x.more & PROBE != 0) { called = std.num.max(called, at[RSP] + 0x20) }
+            // Eax holds the size for a stack probe only until somebody else writes it.
+            if m & 1 != 0 && x.op != I_MOV && x.more & PROBE == 0 { room = 0 }
+            if m & known == 0 && x.op != I_MOV && x.op != I_PUSH { continue }
+            match x.op {
+                I_PUSH => { if (known >> RSP) & 1 != 0 { at[RSP] -= 8; let o = at[RSP]; e.note_put(b, o, 8) } }
+                I_POP => { let o = at[RSP]; let k = (known >> RSP) & 1 != 0; known = known & ~m; if k { at[RSP] = o + 8; known = known | (1u32 << RSP) } }
+                I_LEAVE => { let k = (known >> 5) & 1 != 0; known = known & ~m; if k { at[RSP] = at[5] + 8; known = known | (1u32 << RSP) } }
+                I_ADD | I_SUB => {
+                    if x.how & (H_IMM | H_MEM) == H_IMM && x.size == 8 && (known >> x.rm.to_u32()) & 1 != 0 { let d = x.imm.to_i32().to_i64(); let o = moved(at[x.rm], if x.op == I_ADD { d } else { -d }); at[x.rm] = o; if o == FAR { known = known & ~m } }
+                    // A large frame: `mov eax, size; call probe; sub rsp, rax`.
+                    else if x.op == I_SUB && x.rm == 4 && x.reg == 0 && x.how & (H_IMM | H_MEM) == 0 && room > 0 && (known >> RSP) & 1 != 0 { let o = moved(at[RSP], -(room.to_i64())); at[RSP] = o; if o == FAR { known = known & ~m } }
+                    else { known = known & ~m }
+                }
+                I_MOV => {
+                    if x.how & (H_MEM | H_IMM) == H_IMM && x.rm == 0 && x.imm > 0 && x.imm < 0x1000_0000 { room = x.imm.to_i32() }
+                    if x.how & (H_MEM | H_IMM) != 0 || x.size != 8 { known = known & ~m; continue }
+                    let to = if x.how & H_TO_REG != 0 { x.reg } else { x.rm }
+                    let from = if x.how & H_TO_REG != 0 { x.rm } else { x.reg }
+                    known = known & ~m
+                    if (known >> from.to_u32()) & 1 != 0 && from != to {
+                        at[to] = at[from]
+                        known = known | m
+                        if to != 4 && to != 5 && (b != 0 || to != 0 && to != 11) { let o = at[from]; e.give_away(o) }
+                    }
+                }
+                _ => known = known & ~m,
+            }
+        }
+        if e.trying { e.survey_end(b, mut at, mut known) }
+        e.blocks[b].writes = all
+        e.blocks[b].known = known
+        let from = (b * 16).to_u64()
+        for r in 0..16u64 { if (known >> r.to_u32()) & 1 != 0 { e.dist[from + r] = at[r] } }
+    }
+    if e.has_loops { e.lowest = std.num.max(e.lowest, called); if e.blocks[0].ring == NONE && e.fresh_rings { e.find_rings(); e.fresh_rings = false }; e.find_loops() }
+}
+/// The address of a place on the stack goes somewhere: from there on up others may read and write, but not beyond the frame.
+fn Engine.give_away(mut e: Engine, place: i32) { let off = if e.told.spots.is_empty() { place } else { e.told.start_of(place) }; if off < 0 { e.leak = std.num.min(e.leak, off) } else { e.leak_up = std.num.min(e.leak_up, off) } }
+/// Whether a place on the stack is ordinary memory.
+@inline
+fn Engine.is_shared(e: Engine, off: i32) -> bool { if off < 0 { off >= e.leak } else { off >= e.leak_up } }
+
+/// The place `by` bytes from `at`, or `FAR` if that is no place in any frame.
+@inline
+fn moved(at: i32, by: i64) -> i32 { let o = at.to_i64() + by; if o < 0x1000_0000 && o > -0x1000_0000 { o.to_i32() } else { FAR } }
+fn Engine.note_put(mut e: Engine, b: u32, off: i32, size: u32) {
+    if off.abs().to_u32() > DEEPEST { return }
+    let o = off & ~3
+    while o < off + size.to_i32() {
+        let c = cell_of(o)
+        while e.put_at.len() <= c.to_u64() { e.put_at.push((0, 0)) }
+        let x = e.put_at[c]
+        if x.0 != e.surveys || e.puts[x.1].block != b { e.puts.push(Put { block: b, next: if x.0 == e.surveys { x.1 } else { 0 } }); e.put_at[c] = (e.surveys, e.puts.len().to_u32() - 1) }
+        o += 4
+    }
+}
+/// Whether the four bytes at `off` are written in the loop with head `h`; or in block `h` itself, if that is none.
+fn Engine.is_put(e: Engine, off: i32, h: u32, whole: bool) -> bool {
+    let c = cell_of(off).to_u64()
+    if c >= e.put_at.len() || e.put_at[c].0 != e.surveys { return false }
+    let k = e.put_at[c].1
+    while k != 0 { let x = e.puts[k]; if x.block == h || whole && e.is_within(x.block, h) { return true }; k = x.next }
+    false
+}
+/// Whether block `b` is the only one that writes to the `size` bytes at `off`, to any of them.
+fn Engine.is_put_once(e: Engine, off: i32, size: u8, b: u32) -> bool {
+    let o = off & ~3
+    while o < off + size.to_i32() {
+        let c = cell_of(o).to_u64()
+        if c >= e.put_at.len() || e.put_at[c].0 != e.surveys { return false }
+        let x = e.puts[e.put_at[c].1]
+        if x.block != b || x.next != 0 { return false }
+        o += 4
+    }
+    true
+}
+
+// ---- Variables of the frame that are memory
+
+/// A place in the frame that somebody uses. `size` and `ty` are those of direct reads and writes; `taken`: its address goes somewhere; `read`, `put`: this
+/// function reads it, writes it.
+@derive(Copy)
+struct Place { off: i32, size: u32, ty: u8 = 0, taken: bool = false, roams: bool = false, read: bool = false, put: bool = false }
+/// A variable there: one with type `ty`, or an array of those if `many`, or, if the type is 0, an array of `size` bytes. Or
+/// something of a told type `kind`, whose name stands at `called` in `Engine.words`.
+@derive(Copy)
+pub struct Object { pub off: i32, pub size: u32, pub ty: u8 = 0, taken: bool = false, many: bool = false, roams: bool = false, read: bool = false, put: bool = false, row: bool = false, kind: u32 = 0, called: Word = Word {} }
+/// What two uses of one variable, of which the second begins `d` bytes behind the first, say of its elements: the shorter of the two, if the longer one
+/// is made of those. `t` is 0 if only its address is used.
+fn common_unit(old: u8, t: u8, d: u32) -> u8 {
+    if old == 0 || t == MIXED { return 0 }
+    if t == 0 { return if d & (size_of(old).to_u32() - 1) == 0 { old } else { 0 } }
+    let short = std.num.min(size_of(old), size_of(t))
+    if d & (short.to_u32() - 1) != 0 || (old | t) & T_LANES != 0 && size_of(old) == size_of(t) && old != t { return 0 }
+    if size_of(old) != size_of(t) { return if short < 4 { 0 } else if size_of(old) == short { old } else { t } }
+    let m = meet_types(old, t)
+    if m == MIXED { 0 } else { m }
+}
+
+/// Where the first register of `...` is stored: behind those of the arguments that are known.
+fn Engine.more_from(e: Engine) -> i32 { 8 + 8 * std.num.min(e.own.count(), 4).to_i32() }
+/// Make variables of the places. Something whose address was given away reaches to the next place, because nobody says how large it is.
+fn Engine.find_objects(mut e: Engine) {
+    e.objects.clear()
+    e.leave_out_state()
+    // The stored registers of `...` are one table, however the pointer that walks over them begins.
+    if e.strange & 0x306 != 0 && e.strange != ALL_STRANGE {
+        let from = e.more_from()
+        if from < 0x28 { for p in e.places { if p.taken && p.off >= from && p.off < 0x28 { e.places.push(Place { off: from, size: (0x28 - from).to_u32(), ty: T_RAW | 3, taken: true, roams: true, read: true, ..p }); break } } }
+    }
+    if !e.told.spots.is_empty() { e.add_spots() }
+    e.places.sort_by { a, b => if a.off != b.off { a.off.cmp(b.off) } else { b.size.cmp(a.size) } }
+    for p in e.places {
+        let n = e.objects.len()
+        // The end of what lies in front of it, and only by chance the place of something that is kept.
+        if n > 0 && p.size == 0 && e.is_kept_at(p.off) { continue }
+        if n > 0 {
+            let o = e.objects[n - 1]
+            if p.off < o.off + o.size.to_i32() {
+                // They overlap: one variable, whose parts are used.
+                let end = std.num.max(o.off + o.size.to_i32(), p.off + p.size.to_i32())
+                let ty = common_unit(o.ty, if p.size == 0 { 0 } else { p.ty }, (p.off - o.off).to_u32())
+                let size = (end - o.off).to_u32()
+                if ty != 0 && size & (size_of(ty).to_u32() - 1) != 0 { ty = 0 }
+                e.objects[n - 1] = Object { off: o.off, size, ty, taken: o.taken || p.taken, many: ty != 0 && size > size_of(ty).to_u32(), roams: o.roams || p.roams, read: o.read || p.read, put: o.put || p.put }
+                continue
+            }
+        }
+        // Read once as a whole and once in parts: made of the parts.
+        let size = std.num.max(p.size, 1)
+        let ty = if p.ty == MIXED || p.ty != 0 && size & (size_of(p.ty).to_u32() - 1) != 0 { 0 } else { p.ty }
+        e.objects.push(Object { off: p.off, size, ty, taken: p.taken, roams: p.roams, read: p.read, put: p.put, many: ty != 0 && size > size_of(ty).to_u32() })
+    }
+    e.join_filled()
+    e.join_tables()
+    // A parameter is one variable of at most eight bytes.
+    for i in 0..e.objects.len() { let o = e.objects[i]; if e.is_param(o) && (o.ty == 0 || o.many || o.size > 8 || o.ty & 0xf > 3) { e.objects[i] = Object { size: 8, ty: T_RAW | 3, many: false, ..o } } }
+    // How far each reaches that somebody has the address of, if this function does not use it itself: to the next one, or to what is kept for the caller.
+    for i in 0..e.objects.len() {
+        let o = e.objects[i]
+        if !o.taken { continue }
+        if e.is_param(o) || e.spot_of(o) != NONE { continue }
+        let end = if i + 1 < e.objects.len() && (e.objects[i + 1].off < 0) == (o.off < 0) { e.objects[i + 1].off } else if o.off < 0 { e.kept_from(o.off) } else { o.off + std.num.max(o.size, 8).to_i32() }
+        let more = end - o.off - o.size.to_i32()
+        // Something with a type is that much and no more, unless there is a hole behind it and then something used again: the text of a short
+        // std::string has 16 bytes, of which often only the first eight are read, as a pointer. Or a pointer to it goes on from there.
+        if more <= 0 || o.ty != 0 && o.roams && more.to_u32() & (size_of(o.ty).to_u32() - 1) != 0 { continue }
+        if o.ty != 0 && !o.roams && (size_of(o.ty) != 8 || more & 7 != 0 || i + 1 == e.objects.len() || (e.objects[i + 1].off < 0) != (o.off < 0)) { continue }
+        e.objects[i].size = (end - o.off).to_u32()
+        e.objects[i].many = o.ty != 0
+    }
+    if e.wide_late.len() > 0 { e.join_frame() }
+}
+/// A function of C++ that has something to destroy writes -2 into a place of its frame first, for whoever unwinds the stack when an exception flies. That
+/// is no statement of the program, and nobody reads it here.
+priv fn Engine.leave_out_state(mut e: Engine) {
+    let l = e.blocks[e.root_block()]
+    for k in l.fx..l.end {
+        let x = e.fx[k]
+        if x.kind != E_STORE || x.size != 8 || e.vals[x.a].op != V_STACK || e.vals[x.a].a.to_i32() >= 0 || !e.is_const(x.b) || e.vals[x.b].number() != 0xffff_ffff_ffff_fffe { continue }
+        // The only thing that ever happens there.
+        if e.fates[x.a].uses != 1 { continue }
+        let off = e.vals[x.a].a.to_i32()
+        e.fx[k].kind = 0
+        for i in 0..e.places.len() { if e.places[i].off == off { let _ = try e.places.swap_remove(i); break } }
+        return
+    }
+}
+/// The block with the first instruction. An empty one stands before it if somebody jumps back there.
+fn Engine.root_block(e: Engine) -> u32 { if e.blocks[0].count == 0 && e.blocks[0].on != NONE { e.blocks[0].on } else { 0 } }
+/// Something that is read here, and written nowhere here: whoever has the address of something in front of it has filled it in. All from there on is one
+/// variable, else the second part would be one that nobody sets.
+priv fn Engine.join_filled(mut e: Engine) {
+    let to: u64 = 0
+    // The last one that somebody else has the address of, and up to where it can reach.
+    let from: u64 = 0
+    let end: i32 = -0x7fff_ffff
+    for i in 0..e.objects.len() {
+        let p = e.objects[i]
+        if p.read && !p.put && !p.taken && p.off < end {
+            let o = e.objects[from]
+            for k in from + 1..to { let q = e.objects[k]; o = grown(o, q) }
+            e.objects[from] = grown(o, p)
+            to = from + 1
+            continue
+        }
+        if p.taken { from = to; end = if p.off < 0 { e.kept_from(p.off) } else { 0x28 } }
+        e.objects[to] = p
+        to += 1
+    }
+    e.objects.truncate(to)
+}
+/// `o` up to the end of `p`, which begins behind it.
+priv fn grown(o: Object, p: Object) -> Object {
+    let d = (p.off - o.off).to_u32()
+    let size = d + p.size
+    let ty = common_unit(o.ty, if p.ty == 0 { MIXED } else { p.ty }, d)
+    if ty != 0 && size & (size_of(ty).to_u32() - 1) != 0 { ty = 0 }
+    Object { size, ty, many: ty != 0 && size > size_of(ty).to_u32(), taken: o.taken || p.taken, roams: o.roams || p.roams, read: o.read || p.read, put: o.put || p.put, ..o }
+}
+/// Pieces that lie side by side and are one variable. A table that was written piece by piece and is read at a place that is worked out: the pieces that
+/// nobody else reads belong to it. Somebody gets the address of the first, and the others are written and never read: he reads them, as with a text, its length
+/// and its room. And where a place is worked out from less than eight bytes, what is behind them is meant as well: `a + 2` and `a`.
+priv fn Engine.join_tables(mut e: Engine) {
+    let to: u64 = 0
+    let n = e.objects.len()
+    let i: u64 = 0
+    while i < n {
+        let o = e.objects[i]
+        i += 1
+        while (o.roams || o.taken) && i < n {
+            let p = e.objects[i]
+            if p.off != o.off + o.size.to_i32() || p.off == 0 { break }
+            let silent = !(p.taken || p.roams || p.read)
+            let start = o.roams && p.roams && o.size < 8
+            let ty = common_unit(o.ty, if p.ty == 0 { MIXED } else { p.ty }, o.size)
+            // Of different sizes only if all are made of eights: else a short one behind the others would put casts on all of them.
+            let alike = o.ty != 0 && p.ty != 0 && (!p.many && size_of(p.ty) == size_of(o.ty) && (o.many || o.size == size_of(o.ty).to_u32()) || ty != 0 && size_of(ty) == 8)
+            if !(silent && (o.roams || alike) || start) { break }
+            let size = o.size + p.size
+            if ty != 0 && size & (size_of(ty).to_u32() - 1) != 0 { ty = 0 }
+            o = Object { size, ty, many: ty != 0, taken: o.taken || p.taken, roams: o.roams || p.roams, read: o.read || p.read, put: o.put || p.put, ..o }
+            i += 1
+        }
+        e.objects[to] = o
+        to += 1
+    }
+    e.objects.truncate(to)
+}
+/// The first place above `off` where something is kept for the caller, or the end of the frame.
+fn Engine.kept_from(e: Engine, off: i32) -> i32 { let o = (off & ~7) + 8; while o < 0 { if e.is_kept_at(o) { return o }; o += 8 }; 0 }
+/// The variable that a place lies in.
+fn Engine.object_at(e: Engine, off: i32) -> u32 {
+    let lo: u64 = 0
+    let n = e.objects.len()
+    while n > 0 { let h = n / 2; if e.objects[lo + h].off <= off { lo += h + 1; n -= h + 1 } else { n = h } }
+    if lo == 0 { NONE } else { lo.to_u32() - 1 }
+}
+fn Engine.put_object(mut e: Engine, o: Object) {
+    // An argument on the stack is that argument.
+    if o.off >= 0x28 && (o.off & 7) == 0 && ((o.off - 0x28) / 8).to_u32() + 4 < e.own.count() { e.put_param(((o.off - 0x28) / 8).to_u32() + 4); return }
+    e.put_known(e.object_at(o.off))
+}
+/// Is it a parameter? Then it is declared in the head.
+fn Engine.is_param(e: Engine, o: Object) -> bool { o.off >= 0x28 && (o.off & 7) == 0 && ((o.off - 0x28) / 8).to_u32() + 4 < e.own.count() }
+/// Place `off` of the frame as something of type `t`.
+fn Engine.frame_place(mut e: Engine, off: i32, t: u8, least: u32) {
+    let k = e.object_at(off)
+    let o = e.objects[k]
+    if o.ty == t && !o.many && o.off == off { e.put_object(o); return }
+    // A byte of an array of bytes.
+    if o.ty == 0 && o.kind == 0 && t == T_RAW { e.put_object(o); e.put_byte('['); e.put_number((off - o.off).to_u32().to_u64()); e.put_byte(']'); return }
+    if o.ty == t && o.many && (off - o.off).to_u32() & (size_of(t).to_u32() - 1) == 0 { e.put_object(o); e.put_byte('['); e.put_number(((off - o.off).to_u32() / size_of(t).to_u32()).to_u64()); e.put_byte(']'); return }
+    e.open(least > P_UNARY)
+    e.put("*(")
+    e.put_type(t)
+    e.put(" *)")
+    e.frame_address(off, P_UNARY)
+    e.close(least > P_UNARY)
+}
+/// Its address: `&s28`, `s90 + 8`.
+fn Engine.frame_address(mut e: Engine, off: i32, least: u32) {
+    let k = e.object_at(off)
+    let o = e.objects[k]
+    let d = off - o.off
+    let whole = d == 0
+    if o.many {
+        // The name of an array is the address of its first element.
+        let s = size_of(o.ty).to_i32()
+        if d == 0 { let twice = least > P_PICK && o.size == 8; e.open(twice && least > P_UNARY); if twice { e.put_byte('&') }; e.put_object(o); e.close(twice && least > P_UNARY); return }
+        if d % s == 0 { e.open(least > P_UNARY); e.put_byte('&'); e.put_object(o); e.put_byte('['); e.put_number((d / s).to_u64()); e.put_byte(']'); e.close(least > P_UNARY); return }
+        e.open(least > P_ADD)
+        e.put("(raw8 *)")
+        e.put_object(o)
+        e.put(" + ")
+        e.put_number(d.to_u32().to_u64())
+        e.close(least > P_ADD)
+        return
+    }
+    if !whole { e.open(least > P_ADD) }
+    // Of a type that somebody has told: `&box`, `(raw8 *)&box + 8`.
+    if o.row {
+        if !whole { e.put("(raw8 *)") }
+        let twice = o.row && !(whole && least > P_PICK && o.size == 8)
+        e.open(whole && !twice && least > P_UNARY)
+        if !twice { e.put_byte('&') }
+        e.put_object(o)
+        e.close(whole && !twice && least > P_UNARY)
+        if !whole { e.put(" + "); e.put_number(d.to_u32().to_u64()); e.close(least > P_ADD) }
+        return
+    }
+    // Bytes are counted in an array of bytes, or behind a cast.
+    // Eight bytes behind a cast could be taken for their value.
+    if o.ty == 0 && !(whole && least > P_PICK && o.size == 8) { e.put_object(o) } else { if !whole { e.put("(raw8 *)") }; e.open(whole && least > P_UNARY); e.put_byte('&'); e.put_object(o); e.close(whole && least > P_UNARY) }
+    if !whole { e.put(" + "); e.put_number(d.to_u32().to_u64()); e.close(least > P_ADD) }
+}
+/// The address of a place in the frame as a value. Its natural type is a pointer; whoever calculates with it puts a cast in front.
+fn Engine.frame_value(mut e: Engine, off: i32, least: u32) { e.frame_address(off, least) }
+/// The type of parameter `i`, if it is one on the stack that is used as memory, or 0.
+fn Engine.param_object(e: Engine, i: u32) -> u8 {
+    if i < 4 { return 0 }
+    let k = e.object_at(0x28 + 8 * (i - 4).to_i32())
+    if k == NONE || !e.is_param(e.objects[k]) || e.objects[k].off != 0x28 + 8 * (i - 4).to_i32() { 0 } else { e.objects[k].ty }
+}
+
+/// How often something is gone through again until nothing changes any more. The most in Bedrock and node.exe is 8.
+const MOST_ROUNDS: u32 = 60
+/// Pointers into the frame that are moved down reach below the address that was given away: the lowest place that some value can point to. A pointer
+/// that goes down with each turn of a loop reaches everything. True if more of the frame is memory than was known.
+fn Engine.look_below(mut e: Engine) -> bool {
+    if e.places.is_empty() { return false }
+    let n = e.vals.len()
+    while e.lows.len() < n { e.lows.push(FAR) }
+    for i in 0..n { e.lows[i] = FAR }
+    let least = FAR
+    let turn: u32 = 0
+    loop {
+        let new = false
+        for i in 2..n.to_u32() {
+            if e.fates[i].uses == 0 { continue }
+            let v = e.vals[i]
+            let l = match v.op {
+                V_STACK => if v.a.to_i32() < 0 { v.a.to_i32() } else { FAR },
+                V_ADD => {
+                    let a = e.lows[v.a]
+                    let b = e.lows[v.b]
+                    let m = std.num.min(a, b)
+                    if m == FAR || v.size != 8 { FAR } else if e.is_const(v.b) { let k = e.vals[v.b].number().to_i64(); if k >= 0 { m } else if k < 0 - 16 * DEEPEST.to_i64() { FAR } else if k < 0 - DEEPEST.to_i64() { -(DEEPEST.to_i32()) } else { std.num.max(m + k.to_i32(), -(DEEPEST.to_i32())) } } else { m }
+                }
+                // Less something that nobody knows; the distance of two pointers is a number.
+                V_SUB => if e.lows[v.a] != FAR && e.lows[v.b] == FAR && v.size == 8 { -(DEEPEST.to_i32()) } else { FAR },
+                V_PICK => std.num.min(e.lows[v.b], e.lows[v.c]),
+                V_PHI => { let m = FAR; for k in 0..v.c { m = std.num.min(m, e.lows[e.args[v.a + k]]) }; m }
+                _ => FAR,
+            }
+            // What lies lower than the lowest place stays there: raised to that, it would be found lower in every turn, and there would be no end.
+            if l < e.lows[i] { e.lows[i] = if turn > 4 { std.num.min(l, -(DEEPEST.to_i32())) } else { l }; new = true }
+            least = std.num.min(least, e.lows[i])
+        }
+        turn += 1
+        if !new || !e.has_loops { break }
+        if turn > MOST_ROUNDS { least = -(DEEPEST.to_i32()); break }
+    }
+    if least >= e.leak { return false }
+    e.learned = std.num.min(e.learned, least)
+    e.again = true
+    true
+}

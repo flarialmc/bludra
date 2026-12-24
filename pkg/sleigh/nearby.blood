@@ -1,0 +1,247 @@
+namespace sleigh
+
+// Instructions that look beyond themselves: context that holds from another address on (`globalset`), the instructions in delay
+// slots, and `inst_next2`. Ported from sleigh.cc and context.cc.
+//
+// The bytes and the context of another instruction belong to the caller. So translating stops with `Needs` when one is wanted:
+//
+//   loop {
+//       match try l.lift_at(sla, addr, w0, w1, words, mut out) {
+//           .Err(.Needs) => { apply l.commits(); l.supply(l.wanted, its bytes, its context) }
+//           r => { apply l.commits(); break }
+//       }
+//   }
+//
+// Commits come in the order in which the original makes them, also after a failure. Making the same ones twice does no harm.
+
+/// The context bits in `mask` of word `word` are `value` from this address on, or with `flow` false only there.
+@derive(Copy, Eq)
+pub struct Commit { pub space: u32, pub offset: u64, pub word: u32, pub mask: u32, pub value: u32, pub flow: bool }
+
+/// The bytes and the context at an address, from the caller.
+struct Window { addr: u64, hi: u64, lo: u64, words: Vec<u32> }
+
+/// A `globalset` that was passed while matching at `node`. Its address is known only later.
+@derive(Copy)
+struct Pending { node: u32, op: CtxOp, value: u32 }
+
+/// An instruction in a delay slot: its tree's root.
+@derive(Copy)
+struct Slot { addr: u64, root: u32, len: u32 }
+
+/// What only descriptions with `Sla.wide` need.
+struct Nearby {
+    windows: Vec<Window> = []
+    pending: Vec<Pending> = []
+    commits: Vec<Commit> = []
+    slots: Vec<Slot> = []
+    /// Bytes of delay slots that the instruction asks for.
+    delay: u32 = 0
+    /// A delay slot is being translated.
+    inside: bool = false
+    /// The end of an instruction, and the end of the one behind it.
+    ends: Vec<(u64, u64)> = []
+}
+
+/// The instruction is done, and what the caller gave is no longer true.
+fn Nearby.done(mut n: Nearby) { n.windows.clear(); n.ends.clear() }
+
+fn Nearby.clear(mut n: Nearby) {
+    n.pending.clear()
+    n.commits.clear()
+    n.slots.clear()
+    n.delay = 0
+    n.inside = false
+}
+
+/// What is saved while another instruction is matched or translated.
+struct Place { addr: u64, len: u32, hi: u64, lo: u64, ctx: Vec<u32>, delay: u32 }
+
+/// Give the bytes and the context at an address that `Needs` asked for. They are kept until the instruction is done.
+pub fn Lifter.supply(mut l: Lifter, addr: u64, w0: u64, w1: u64, words: [u32]) {
+    let own: Vec<u32> = []
+    for w in words { own.push(w) }
+    l.near.windows.push(Window { addr, hi: w0.swap_bytes(), lo: w1.swap_bytes(), words: move own })
+}
+
+/// Changes of context that the last instruction made elsewhere.
+@inline
+pub fn Lifter.commits(l: Lifter) -> [Commit] { l.near.commits }
+
+/// Assembly that shows where the next instruction ends needs this first; it can fail with `Needs`.
+pub fn Lifter.look_ahead(mut l: Lifter, s: Sla) fails { Fault } { let at = s.after(l.addr, l.len); l.measure(s, at)? }
+
+/// Forget what `supply` gave, before the next instruction, for users of `decode` and `pcode`.
+pub fn Lifter.done(mut l: Lifter) { l.near.done() }
+
+/// `lift` with a context of its own, for descriptions with `Sla.wide` or another context at each address.
+pub fn Lifter.lift_at(mut l: Lifter, s: Sla, addr: u64, w0: u64, w1: u64, words: [u32], mut out: Pcode) -> u32 fails { Fault } {
+    l.near.clear()
+    l.form = NONE
+    let same = true
+    for i in 0..l.defaults.len() { if (if i < words.len() { words[i] } else { 0 }) != l.defaults[i] { same = false } }
+    let r = if same { try l.lift(s, addr, w0, w1, mut out) } else { try l.lift_other(s, addr, w0, w1, words, mut out) }
+    match r {
+        .Ok(n) => { l.near.done(); n }
+        .Err(f) => { if f != .Needs { l.near.done() }; fail f }
+    }
+}
+
+/// Without templates, which are for the default context.
+priv fn Lifter.lift_other(mut l: Lifter, s: Sla, addr: u64, w0: u64, w1: u64, words: [u32], mut out: Pcode) -> u32 fails { Fault } {
+    l.fault = .None
+    let r = try { l.decode_in(s, addr, w0.swap_bytes(), w1.swap_bytes(), words)?; l.pcode(s)? }
+    if r is .Err(f) { l.fault = .Some(f); fail f }
+    for op in l.ops {
+        let first = out.vars.len().to_u32()
+        for i in op.first..op.first + op.outs.to_u32() + op.ins.to_u32() { out.vars.push(l.vars[i]) }
+        out.ops.push(Op { first, ..op })
+    }
+    l.len
+}
+
+/// The end of the instruction behind this one.
+@inline(never)
+fn Lifter.second_end(l: Lifter, s: Sla) -> u64 fails { Fault } {
+    let from = s.after(l.addr, l.len)
+    for e in l.near.ends { if e.0 == from { return e.1 } }
+    fail .NeedsNext
+}
+
+priv fn Lifter.here(l: Lifter) -> Place {
+    let ctx: Vec<u32> = []
+    for w in l.ctx { ctx.push(w) }
+    Place { addr: l.addr, len: l.len, hi: l.hi, lo: l.lo, ctx: move ctx, delay: l.near.delay }
+}
+/// Set the bytes and the context of another instruction. The result goes to `leave`.
+priv fn Lifter.enter(mut l: Lifter, addr: u64) -> Place fails { Fault } {
+    let at: u64 = 0
+    while at < l.near.windows.len() && l.near.windows[at].addr != addr { at += 1 }
+    if at == l.near.windows.len() { l.wanted = addr; fail .Needs }
+    let p = l.here()
+    for i in 0..l.ctx.len() { l.ctx[i] = if i < l.near.windows[at].words.len() { l.near.windows[at].words[i] } else { 0 } }
+    l.addr = addr
+    l.len = 0
+    l.hi = l.near.windows[at].hi
+    l.lo = l.near.windows[at].lo
+    move p
+}
+priv fn Lifter.leave(mut l: Lifter, p: Place) {
+    l.addr = p.addr
+    l.len = p.len
+    l.hi = p.hi
+    l.lo = p.lo
+    l.near.delay = p.delay
+    for i in 0..l.ctx.len() { l.ctx[i] = p.ctx[i] }
+}
+
+/// Match the instruction at `l.addr` at a new root, which is given back.
+priv fn Lifter.grow_root(mut l: Lifter, s: Sla) -> u32 fails { Fault } {
+    let root = l.used
+    l.used += 1
+    while l.states.len() < l.used.to_u64() { l.states.push(State {}); l.hands.push(Hand {}) }
+    l.states[root] = State {}
+    l.hands[root].fresh = false
+    l.grow(s, s.root, root, 0)?
+    l.len = l.states[root].len
+    root
+}
+
+/// `translate_once`, and again each time the length of a next instruction turns out to be wanted.
+@inline(never)
+fn Lifter.translate_wide(mut l: Lifter, s: Sla) fails { Fault } {
+    let used = l.used
+    let pending = l.near.pending.len()
+    loop {
+        let p = l.here()
+        let r = try l.translate_once(s)
+        let .Err(f) = r else { return }
+        if f != .NeedsNext { fail f }
+        let at = s.after(l.addr, l.len)
+        l.leave(p)
+        l.used = used
+        l.near.pending.truncate(pending)
+        l.near.commits.clear()
+        l.near.slots.clear()
+        l.near.inside = false
+        l.measure(s, at)?
+    }
+}
+
+/// Find out how long the instruction at `at` is, behind the one that asks. `getN2addr`.
+fn Lifter.measure(mut l: Lifter, s: Sla, at: u64) fails { Fault } {
+    let p = l.enter(at)?
+    let used = l.used
+    let pending = l.near.pending.len()
+    let r = try l.grow_root(s)
+    let len = l.len
+    l.used = used
+    l.near.pending.truncate(pending)
+    l.leave(p)
+    if r is .Err(f) { fail f }
+    l.near.ends.push((at, s.after(at, len)))
+}
+
+/// Work out where the `globalset`s from number `first` on hold, for the tree at `root`. `applyCommits`.
+fn Lifter.commit(mut l: Lifter, s: Sla, root: u32, first: u64) fails { Fault } {
+    for i in first..l.near.pending.len() {
+        let p = l.near.pending[i]
+        let sym = p.op.sym
+        let h = if s.symbols[sym].kind is .Operand { l.hands[l.kid(p.node, s.symbols[sym].place)] } else {
+            // Not an operand: worked out as if it were one, at the start of the instruction.
+            let node = l.used
+            while l.states.len() <= node.to_u64() { l.states.push(State {}); l.hands.push(Hand {}) }
+            l.states[node] = State { parent: root }
+            l.locate(s, Operand { sym, kind: s.symbols[sym].kind }, node)?
+            l.hands[node]
+        }
+        let c = Commit { space: h.space, offset: h.offset, word: p.op.word, mask: p.op.mask, value: p.value, flow: p.op.flow }
+        if h.space == 0 { c.space = s.code; c.offset = h.offset.wrapping_mul(s.spaces[s.code].word.to_u64()) }
+        l.near.commits.push(c)
+    }
+}
+
+/// Match and resolve the instructions in the delay slots. Then `l.len` counts them too.
+fn Lifter.fill_slots(mut l: Lifter, s: Sla) fails { Fault } {
+    let fall = l.len
+    let bytes: u32 = 0
+    loop {
+        let addr = s.after(l.addr, fall)
+        let p = l.enter(addr)?
+        let first = l.near.pending.len()
+        let r = try { let root = l.grow_root(s)?; l.resolve(s, root)?; l.commit(s, root, first)?; root }
+        let len = l.len
+        // `translate_wide` wants to know where this one ends, and restores everything itself.
+        if r is .Err(.NeedsNext) { fail .NeedsNext }
+        l.leave(p)
+        if r is .Err(f) { fail f }
+        if r is .Ok(root) { l.near.slots.push(Slot { addr, root, len }) }
+        fall += len
+        bytes += len
+        if bytes >= l.near.delay { break }
+    }
+    l.len = fall
+}
+
+/// The p-code of the delay slots goes here. `delaySlot`.
+fn Lifter.build_slots(mut l: Lifter, s: Sla) fails { Fault } {
+    if l.near.inside { fail .Slot }
+    let addr = l.addr
+    let len = l.len
+    l.near.inside = true
+    for i in 0..l.near.slots.len() {
+        let k = l.near.slots[i]
+        let from = l.vars.len()
+        l.addr = k.addr
+        l.len = k.len
+        let r = try l.build(s, k.root)
+        if r is .Err(.NeedsNext) { fail .NeedsNext }
+        l.addr = addr
+        l.len = len
+        if r is .Err(f) { fail f }
+        // Temporaries belong to the address of their own instruction.
+        let bits = s.temp_bits(k.addr)
+        for v in from..l.vars.len() { if l.srcs[v] == TEMP { l.vars[v].offset = l.vars[v].offset | bits; l.srcs[v] = 0 } }
+    }
+    l.near.inside = false
+}

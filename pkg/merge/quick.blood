@@ -1,0 +1,844 @@
+namespace merge
+
+// The short way through all actions, for a pipeline that wants C and not Ghidra's state after each step. It gives the same variables, with
+// the same members, flags, symbols and types, and the same ops, but covers and results of tests only as far as somebody asked. The original
+// goes over everything twelve times; a function has some ten versions of places on the stack for each value that is ever printed.
+//
+//   - All versions of one place in memory are one variable from the start, a family (`is_family`). That takes no covers: each version is
+//     followed back from its reads, and a read that has another version on its way goes through a COPY, as `eliminateIntersect` would do.
+//   - `real` has the ops other than MULTIEQUAL and INDIRECT, and `loose` the varnodes that are in no family. Every action looks only at those.
+//   - What is not so simple goes the long way, which works out the covers it needs.
+//
+// `check.blood` in tools/oracle/merge does both and compares.
+
+/// One version of a place: block and place in the block of the op that makes it. `hard`: it has to be at its address when a call begins.
+@derive(Copy)
+struct Ver { key: u64 = 0, vn: u32 = NONE, hard: bool = false }
+@inline
+priv fn Ver.block(v: Ver) -> u32 { (v.key >> 32).to_u32() }
+@inline
+priv fn Ver.place(v: Ver) -> u32 { v.key.to_u32() }
+/// What following a read back found: nothing else, another version, or something that is not simple.
+enum Way { Clear, Crossed, Strange }
+/// The versions made in one block: a slice of the sorted ones.
+@derive(Copy)
+struct Run { from: u32 = NONE, to: u32 = NONE }
+/// All versions of one place in one variable, and what joined them: `list[from..to]` of `Quick`, in the order of blocks. `more` begins a list of
+/// members that have to be looked at one by one, through `Quick.others`.
+/// `hf.COVERDIRTY` of its variable says, as in the original, whether a cover changed since the last test, and results of tests are kept until then:
+/// one that was made with an earlier life need not come out the same again, because of the bug in `cover_intersect_set`. But the cover itself is
+/// there only if `real`.
+@derive(Copy)
+struct Family {
+    high: u32 = NONE
+    /// Its versions: `members[at..at + count]` as it was made, and once `known` as `list[from..to]`.
+    at: u32 = 0
+    count: u32 = 0
+    from: u32 = 0
+    to: u32 = 0
+    more: u32 = NONE
+    type_rep: u32 = NONE
+    first: u32 = NONE
+    known: bool = false
+    real: bool = false
+}
+
+@derive(Copy)
+struct Rest { space: u32 = NONE, from: u64 = 0, to: u64 = 0 }
+
+/// What the short way knows of the function at hand.
+@derive(Default)
+struct Quick {
+    /// Ops that are neither MULTIEQUAL nor INDIRECT, and a few that are, in the order of the list of live ops.
+    real: Vec<u32> = []
+    /// MULTIEQUALs and INDIRECTs that may still join something, in the same order.
+    marks: Vec<u32> = []
+    /// Varnodes that are not free and in no family, by location.
+    loose: Vec<u32> = []
+    /// What is left to do for storage, in order: space and position in its order of a storage or a group of overlapping ones that is no
+    /// family; or `NONE` and the first and last cut of a family.
+    odd: Vec<Rest> = []
+    families: Vec<Family> = []
+    members: Vec<u32> = []
+    /// Versions of which a read was moved, for one storage.
+    moved_reads: Vec<u32> = []
+    /// By variable: its family, or `NONE`.
+    family_of: Vec<u32> = []
+    others: Vec<(u32, u32)> = []
+    /// Sizes of what INDIRECTs and MULTIEQUALs write, a bit for each.
+    indirect_sizes: u64 = 0
+    multi_sizes: u64 = 0
+    /// Something was taken out, or an old varnode is written by another op now, since the lists were made.
+    removed: bool = false
+    moved: bool = false
+    /// How many varnodes and ops there were when the lists were made.
+    vars: u32 = 0
+    ops: u32 = 0
+    /// The versions of all families, and at the end those of the storage at hand, from `base` on.
+    list: Vec<Ver> = []
+    base: u64 = 0
+    // For one storage: the versions of each block, and for each block the number of the last walk that came through it.
+    sorted_differently: bool = false
+    unsorted: Vec<Ver> = []
+    /// MULTIEQUALs and INDIRECTs that read something of another place.
+    foreign: Vec<u32> = []
+    /// Versions of which a read is crossed.
+    crossed: Vec<u32> = []
+    by_number: Vec<(u32, u32)> = []
+    runs: Vec<Run> = []
+    used: Vec<u32> = []
+    seen: Vec<u32> = []
+    walk: u32 = 0
+    path: Vec<u32> = []
+    /// Reads to be cut, with the version they read: slices are in `odd`.
+    cuts: Vec<(u32, u32)> = []
+    // The function's blocks: the closest dominator of each, by index.
+    up: Vec<u32> = []
+    up_known: bool = false
+}
+
+/// `assign_high`, and most of `merge_required`: every varnode gets a variable, all versions of one place the same one if that is simple.
+pub fn assign_quick(mut fd: ir.Fd, mut w: Work) -> i32 fails { ir.Lowlevel } {
+    w.index.clear()
+    if fd.is_high_on() { return 0 }
+    fd.begin_high_level()
+    let q = std.mem.take(mut w.quick)
+    q.begin(fd)
+    let fine = NONE
+    for s in 0..fd.spaces.len().to_u32() {
+        let kind = fd.space_kind(s)
+        // Annotations get no variable. There is one for each INDIRECT.
+        if kind == ir.sk.IOP || kind == ir.sk.FSPEC { continue }
+        w.order.clear()
+        fd.loc_order_of(s, mut w.order)
+        if fd.spaces[s].name.len() == 0 || (kind != ir.sk.PROCESSOR && kind != ir.sk.SPACEBASE) { for vn in w.order { q.add_single(mut fd, mut fine, vn) }; continue }
+        let at: u64 = 0
+        while at < w.order.len() {
+            let from = at
+            let flags = overlapping(fd, w.order, mut at, mut w.bounds)
+            let tied = (flags & ir.vf.ADDRTIED) != 0
+            if tied && w.bounds.len() == 2 && w.bounds[1] - w.bounds[0] > 1 {
+                let list = w.order.view_of()[w.bounds[0]..w.bounds[1]]
+                let cut = q.cuts.len()
+                let known = false
+                if q.accept(fd, list, w.prove, mut known)? {
+                    for op in q.foreign { fd.op_set_mark(op) }
+                    if q.cuts.len() > cut {
+                        q.odd.push(Rest { from: cut, to: q.cuts.len() })
+                        for k in cut..q.cuts.len() { let op = q.cuts[k].1; if fd.ops[op].is_marker() { fd.op_set_mark(op) } }
+                    }
+                    let h = fd.make_family(list)
+                    q.add_family(h, list, known)
+                    fd.highs[h].highflags &= ~ir.hf.COVERDIRTY
+                    for i in from..w.bounds[0] { q.add_single(mut fd, mut fine, w.order[i]) }
+                    for i in w.bounds[1]..at { q.add_single(mut fd, mut fine, w.order[i]) }
+                    continue
+                }
+            }
+            if tied && (w.bounds.len() > 2 || w.bounds[1] - w.bounds[0] > 1) { q.odd.push(Rest { space: s, from }) }
+            for i in from..at { q.add_single(mut fd, mut fine, w.order[i]) }
+        }
+    }
+    q.vars = fd.num_vars()
+    w.quick = move q
+    w.ready = true
+    0
+}
+fn Quick.begin(mut q: Quick, fd: ir.Fd) {
+    q.real.clear()
+    q.marks.clear()
+    q.loose.clear()
+    q.odd.clear()
+    q.families.clear()
+    q.members.clear()
+    q.family_of.clear()
+    q.list.clear()
+    q.others.clear()
+    q.indirect_sizes = 0
+    q.multi_sizes = 0
+    q.removed = false
+    q.moved = false
+    q.cuts.clear()
+    q.up_known = false
+    let n = fd.blocks[fd.flow].parts.len()
+    while q.runs.len() < n { q.runs.push(Run {}); q.seen.push(0) }
+    // Numbers of walks start again long before they run out.
+    if q.walk > 0x4000_0000 { for i in 0..q.seen.len() { q.seen[i] = 0 }; q.walk = 0 }
+}
+@inline
+priv fn Quick.add_single(mut q: Quick, mut fd: ir.Fd, mut fine: u32, vn: u32) {
+    fd.make_single(vn, mut fine)
+    let v = fd.vars[vn]
+    if v.is_free() { return }
+    q.loose.push(vn)
+    if v.def != NONE && fd.ops[v.def].is_marker() { q.note_size(fd.ops[v.def].code, v.size); if !fd.ops[v.def].is_indirect_creation() { fd.op_set_mark(v.def) } }
+}
+@inline
+priv fn Quick.note_size(mut q: Quick, code: u8, size: u32) { let bit = size_bit(size); if code == ir.opc.INDIRECT { q.indirect_sizes |= bit } else { q.multi_sizes |= bit } }
+@inline
+priv fn size_bit(size: u32) -> u64 { 1u64 << (if size < 63 { size } else { 63 }).to_u64() }
+
+// ---- Families
+
+/// Whether the varnodes in `list`, all versions of one place that is not free, can be one variable: each has a fixed address, and each read
+/// finds the version that was made last, once those in `cuts` go through a COPY. False also when that is not easy to see. `Quick.list` has the
+/// versions in order afterwards.
+///
+/// With `some` only what `moved_reads` has is followed. False then also if that is not enough.
+priv fn Quick.is_family(mut q: Quick, fd: ir.Fd, list: [u32], some: bool) -> bool {
+    let had = q.cuts.len()
+    q.base = q.list.len()
+    q.foreign.clear()
+    let ok = if some { q.place_blocks(fd, list, false); q.follow_moved(fd, list) } else { q.place_versions(fd, list) && q.follow_reads(fd, list) }
+    if !ok { q.cuts.truncate(had); q.list.truncate(q.base) }
+    for b in q.used { q.runs[b] = Run {} }
+    q.used.clear()
+    ok
+}
+/// The same, but looking only at what somebody touched since heritage linked the place: see places.blood in `ir`. `known`: `list` has the
+/// versions in order. `prove` looks at everything as well, and fails if that says something else.
+priv fn Quick.accept(mut q: Quick, fd: ir.Fd, list: [u32], prove: bool, mut known: bool) -> bool fails { ir.Lowlevel } {
+    q.moved_reads.clear()
+    let had = q.cuts.len()
+    known = true
+    if !fd.is_place_known(fd.vars[list[0]].at(fd)) || !fd.are_plain_versions(list, mut q.moved_reads) { return q.is_family(fd, list, false) }
+    // Nobody looks which of the two make versions here.
+    let bit = size_bit(fd.vars[list[0]].size)
+    q.indirect_sizes |= bit
+    q.multi_sizes |= bit
+    if q.moved_reads.len() > 0 {
+        if !q.is_family(fd, list, true) { return q.is_family(fd, list, false) }
+    } else {
+        known = false
+        q.foreign.clear()
+    }
+    if !prove { return true }
+    let cuts = q.cuts.len() - had
+    let foreign = q.foreign.clone()
+    let base = q.list.len()
+    if !q.is_family(fd, list, false) { fail oops("merge: versions that are no family were taken for one") }
+    let now = q.cuts.len() - had
+    let same = now == 2 * cuts && foreign.len() == q.foreign.len()
+    foreign.sort_unstable()
+    q.foreign.sort_unstable()
+    if same { for i in 0..cuts { if q.cuts[had + i] != q.cuts[had + cuts + i] { same = false } }; for i in 0..foreign.len() { if foreign[i] != q.foreign[i] { same = false } } }
+    if !same { fail oops("merge: a family was not looked at closely enough: $cuts and ${now - cuts} cuts, ${foreign.len()} and ${q.foreign.len()} from elsewhere") }
+    q.cuts.truncate(had + cuts)
+    q.list.truncate(base)
+    if known { q.base = base - list.len() }
+    true
+}
+/// Find where each version is made, and sort them. False if one is something special, or two are made at the same place.
+priv fn Quick.place_versions(mut q: Quick, fd: ir.Fd, list: [u32]) -> bool {
+    let first = fd.vars[list[0]]
+    let must = ir.vf.ADDRTIED | ir.vf.INSERT
+    let never = ir.vf.CONSTANT | ir.vf.ANNOTATION | ir.vf.IMPLIED | ir.vf.PROTO_PARTIAL
+    let sorted = true
+    let last: u64 = 0
+    let before = NONE
+    let some = false
+    for vn in list {
+        let v = fd.vars[vn]
+        if (v.flags & (must | never)) != must { return false }
+        let key: u64 = 0
+        let hard = false
+        if v.def != NONE {
+            let o = fd.ops[v.def]
+            let at: u32 = 0
+            if o.code == ir.opc.INDIRECT {
+                at = fd.ops[cause_of(fd, v.def)].order
+                hard = v.is_addr_force()
+                if !o.is_indirect_creation() {
+                    let from = fd.input(v.def, 0)
+                    // Mostly it is the version before.
+                    if from != before && !is_version(fd, from, first) { q.foreign.push(v.def) }
+                }
+                q.indirect_sizes |= size_bit(first.size)
+            } else if o.code == ir.opc.MULTIEQUAL {
+                for x in fd.inputs_of(v.def) { if !is_version(fd, x, first) { q.foreign.push(v.def); break } }
+                q.multi_sizes |= size_bit(first.size)
+            } else { at = o.order }
+            key = (fd.blocks[o.block].index.to_u32().to_u64() << 32) | at.to_u64()
+        }
+        if some && key <= last { sorted = false }
+        some = true
+        last = key
+        before = vn
+        q.list.push(Ver { key, vn, hard })
+    }
+    q.sorted_differently = !sorted
+    if !sorted && !q.sort_versions() { return false }
+    let i = q.base.to_u32()
+    let end = q.list.len().to_u32()
+    while i < end {
+        let b = q.list[i].block()
+        let from = i
+        i += 1
+        while i < end && q.list[i].block() == b { i += 1 }
+        q.runs[b] = Run { from, to: i }
+        q.used.push(b)
+    }
+    true
+}
+@inline
+priv fn block_of(fd: ir.Fd, def: u32) -> u32 { if def == NONE { 0 } else { fd.blocks[fd.ops[def].block].index.to_u32() } }
+/// Stands for the place of a version in its block as long as nobody asked for it.
+priv const UNSETTLED: u32 = 0xffff_ffff
+/// Put the versions in `list` in order of blocks, at the end of `Quick.list`. `settle` does the rest for one block. `live`: some may be gone.
+priv fn Quick.place_blocks(mut q: Quick, fd: ir.Fd, list: [u32], live: bool) {
+    let last: u32 = 0
+    let sorted = true
+    let base = q.list.len()
+    q.unsorted.clear()
+    q.unsorted.reserve(list.len())
+    // The versions are looked at so often that it pays to look up the tables only once.
+    let vars = fd.vars.view_of()
+    let ops = fd.ops.view_of()
+    let blocks = fd.blocks.view_of()
+    for vn in list {
+        let def = vars[vn].def
+        let b: u32 = 0
+        if def != NONE { b = blocks[ops[def].block].index.to_u32() } else if live && !vars[vn].is_live() { continue }
+        if b < last { sorted = false }
+        last = b
+        let r = q.runs[b]
+        if r.from == NONE { q.runs[b] = Run { from: base.to_u32() + q.unsorted.len().to_u32(), to: 1 }; q.used.push(b) } else { q.runs[b].to = r.to + 1 }
+        q.unsorted.push(Ver { key: (b.to_u64() << 32) | UNSETTLED.to_u64(), vn })
+    }
+    q.list.append_copy(q.unsorted)
+    if sorted { for b in q.used { q.runs[b].to += q.runs[b].from }; return }
+    q.used.sort_unstable()
+    let at = base.to_u32()
+    for b in q.used { let n = q.runs[b].to; q.runs[b] = Run { from: at, to: at }; at += n }
+    for x in q.unsorted { let b = x.block(); let to = q.runs[b].to; q.list[to] = x; q.runs[b].to = to + 1 }
+}
+@inline
+priv fn Quick.settle_block(mut q: Quick, fd: ir.Fd, b: u32) -> bool { let r = q.runs[b]; r.from == NONE || q.list[r.from].place() != UNSETTLED || q.settle(fd, r.from) }
+/// Put the versions of one block in order, from the first one on. False if two are made at the same place.
+priv fn Quick.settle(mut q: Quick, fd: ir.Fd, from: u32) -> bool { let b = q.list[from].block(); q.settle_to(fd, from, q.runs[b].to) }
+priv fn Quick.settle_to(mut q: Quick, fd: ir.Fd, from: u32, end: u32) -> bool {
+    let b = q.list[from].block()
+    let i = from
+    let fine = true
+    while i < end {
+        let vn = q.list[i].vn
+        let def = fd.vars[vn].def
+        let hard = def != NONE && fd.ops[def].code == ir.opc.INDIRECT && fd.vars[vn].is_addr_force()
+        q.list[i] = Ver { key: (b.to_u64() << 32) | (if def == NONE { 0u32 } else { fd.cover_index(def) }).to_u64(), vn, hard }
+        if i > from && q.list[i].key <= q.list[i - 1].key { fine = false }
+        i += 1
+    }
+    if fine { return true }
+    std.slice.sort_unstable_by(mut q.list[from.to_u64()..i.to_u64()]) { x, y => x.key.cmp(y.key) }
+    for k in from + 1..i { if q.list[k].key == q.list[k - 1].key { return false } }
+    true
+}
+/// Whether a varnode is another version of the same place.
+@inline
+priv fn is_version(fd: ir.Fd, vn: u32, first: ir.Var) -> bool { let x = fd.vars[vn]; x.space == first.space && x.size == first.size && x.is_addr_tied() && x.has_offset_of(fd, first) }
+/// Sort the versions from `base` on: by block, by counting, and then within each block, where they mostly are in order. False if two are made
+/// at the same place.
+priv fn Quick.sort_versions(mut q: Quick) -> bool {
+    q.unsorted.clear()
+    for i in q.base..q.list.len() {
+        let x = q.list[i]
+        let b = x.block()
+        if q.runs[b].from == NONE { q.runs[b] = Run { from: 0, to: 1 }; q.used.push(b) } else { q.runs[b].to += 1 }
+        q.unsorted.push(x)
+    }
+    if q.used.len() > 1 { q.used.sort_unstable() }
+    let at = q.base.to_u32()
+    for b in q.used { let n = q.runs[b].to; q.runs[b] = Run { from: at, to: at }; at += n }
+    for x in q.unsorted { let b = x.block(); let to = q.runs[b].to; q.list[to] = x; q.runs[b].to = to + 1 }
+    let ok = true
+    for b in q.used {
+        let r = q.runs[b]
+        q.runs[b] = Run {}
+        let fine = true
+        for i in r.from + 1..r.to { if q.list[i].key <= q.list[i - 1].key { fine = false; break } }
+        if fine { continue }
+        std.slice.sort_unstable_by(mut q.list[r.from.to_u64()..r.to.to_u64()]) { a, b => a.key.cmp(b.key) }
+        for i in r.from + 1..r.to { if q.list[i].key == q.list[i - 1].key { ok = false } }
+    }
+    q.used.clear()
+    ok
+}
+/// Whether a read at `at` comes before version `i` of its block is made.
+@inline
+priv fn Quick.before(q: Quick, fd: ir.Fd, at: u32, op: u32, code: u8, vn: u32, i: u32) -> Way {
+    let next = q.list[i]
+    if next.place() != at { return if next.place() > at { .Clear } else { .Crossed } }
+    // Reading comes before writing. But a value that must be there when the call begins is in the way of what the call reads, unless they are equal.
+    let def = fd.vars[next.vn].def
+    if def == op { return .Clear }
+    // Numbers of ops can run out at the end of a block, so that two have the same one until the block gets new numbers.
+    let cause = if code == ir.opc.INDIRECT { cause_of(fd, op) } else { op }
+    if def == NONE || (def != cause && (fd.ops[def].code != ir.opc.INDIRECT || cause_of(fd, def) != cause)) { return .Strange }
+    if code == ir.opc.INDIRECT || !next.hard || fd.copy_shadow(vn, fd.input(def, 0)) { .Clear } else { .Crossed }
+}
+/// Follow every version back from its reads to where it is made. Reads that meet another version on the way go to `cuts`, by location of the
+/// version and then in the order of its readers. False for what is not simple.
+priv fn Quick.follow_reads(mut q: Quick, fd: ir.Fd, list: [u32]) -> bool {
+    q.crossed.clear()
+    let end = q.list.len().to_u32()
+    for i in q.base.to_u32()..end {
+        q.walk += 1
+        // Mostly the only reader makes the next version, in the same block.
+        let next = NONE
+        if i + 1 < end && q.list[i + 1].block() == q.list[i].block() { next = q.list[i + 1].vn }
+        let it = fd.vars[q.list[i].vn].readers.first
+        while it != NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            let o = fd.ops[op]
+            if o.out == next && next != NONE && o.code == ir.opc.INDIRECT { continue }
+            match q.follow(fd, i, op) { .Clear => {}, .Crossed => { q.crossed.push(i); break }, .Strange => return false }
+        }
+    }
+    q.cut_crossed(fd, list)
+}
+/// `follow_reads` for the versions in `moved_reads`, after `place_blocks`.
+priv fn Quick.follow_moved(mut q: Quick, fd: ir.Fd, list: [u32]) -> bool {
+    q.crossed.clear()
+    let k: u64 = 0
+    while k < q.moved_reads.len() {
+        let vn = q.moved_reads[k]
+        k += 1
+        let def = fd.vars[vn].def
+        if !q.settle_block(fd, block_of(fd, def)) { return false }
+        let i = q.place_in_list(fd, vn)
+        if i == NONE { return false }
+        if def != NONE && fd.ops[def].is_marker() {
+            let o = fd.ops[def]
+            if o.code == ir.opc.MULTIEQUAL { for x in fd.inputs_of(def) { if !is_version(fd, x, fd.vars[vn]) { q.foreign.push(def); break } } }
+            else if !o.is_indirect_creation() && !is_version(fd, fd.input(def, 0), fd.vars[vn]) { q.foreign.push(def) }
+            // The input of an INDIRECT changed that has to be at its address when the call begins: that may be in the way of what the call reads.
+            if o.code == ir.opc.INDIRECT && q.list[i].hard {
+                for x in fd.inputs_of(cause_of(fd, def)) {
+                    if x != NONE && is_version(fd, x, fd.vars[vn]) && !is_among(q.moved_reads, q.moved_reads.len(), x) { q.moved_reads.push(x) }
+                }
+            }
+        }
+        let it = fd.vars[vn].readers.first
+        while it != NONE { let op = fd.reader(it); it = fd.next_descend(it); if !q.settle_block(fd, fd.blocks[fd.ops[op].block].index.to_u32()) { return false } }
+        q.walk += 1
+        it = fd.vars[vn].readers.first
+        while it != NONE {
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            match q.follow(fd, i, op) { .Clear => {}, .Crossed => { q.crossed.push(i); break }, .Strange => return false }
+        }
+    }
+    // In the order of the versions, as if all had been followed.
+    if q.crossed.len() > 1 { q.crossed.sort_unstable(); q.sorted_differently = true }
+    q.cut_crossed(fd, list)
+}
+/// Find the reads of the versions in `crossed` that have to be cut.
+priv fn Quick.cut_crossed(mut q: Quick, fd: ir.Fd, list: [u32]) -> bool {
+    if q.crossed.len() == 0 { return true }
+    // Now read by read, in the order of the original.
+    if q.crossed.len() > 1 && q.sorted_differently { q.crossed_by_location(list) }
+    for k in 0..q.crossed.len() {
+        let i = q.crossed[k]
+        let vn = q.list[i].vn
+        let it = fd.vars[vn].readers.first
+        while it != NONE {
+            q.walk += 1
+            let op = fd.reader(it)
+            it = fd.next_descend(it)
+            match q.follow(fd, i, op) { .Clear => {}, .Crossed => q.cuts.push((vn, op)), .Strange => return false }
+        }
+    }
+    true
+}
+/// Where `list` has a version of the storage at hand.
+priv fn Quick.place_in_list(q: Quick, fd: ir.Fd, vn: u32) -> u32 {
+    let def = fd.vars[vn].def
+    let r = q.runs[if def == NONE { 0 } else { fd.blocks[fd.ops[def].block].index.to_u32() }]
+    if r.from != NONE { for i in r.from..r.to { if q.list[i].vn == vn { return i } } }
+    NONE
+}
+/// Bring `crossed` into the order in which `list` has the versions.
+priv fn Quick.crossed_by_location(mut q: Quick, list: [u32]) {
+    q.by_number.clear()
+    for i in q.crossed { q.by_number.push((q.list[i].vn, i)) }
+    q.by_number.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    q.crossed.clear()
+    for vn in list {
+        let lo: u64 = 0
+        let hi = q.by_number.len()
+        while lo < hi { let mid = (lo + hi) / 2; if q.by_number[mid].0 < vn { lo = mid + 1 } else { hi = mid } }
+        if lo < q.by_number.len() && q.by_number[lo].0 == vn { q.crossed.push(q.by_number[lo].1) }
+    }
+}
+/// Follow version `i` back from its read by `op`. Blocks that this walk has come through already are not looked at again.
+priv fn Quick.follow(mut q: Quick, fd: ir.Fd, i: u32, op: u32) -> Way {
+    let x = q.list[i]
+    let b = x.block()
+    let last = q.runs[b].to == i + 1
+    let o = fd.ops[op]
+    q.path.clear()
+    if o.code == ir.opc.MULTIEQUAL {
+        for j in 0..o.num_input() { if fd.input(op, j) == x.vn { let p = fd.blocks[fd.blocks[o.block].ins[j].block].index.to_u32(); if !q.step(b, last, p) { return .Crossed } } }
+    } else {
+        let there = fd.blocks[o.block].index.to_u32()
+        let at = if o.code == ir.opc.INDIRECT { fd.cover_index(op) } else { o.order }
+        if there == b {
+            if at > x.place() { return if last { .Clear } else { q.before(fd, at, op, o.code, x.vn, i + 1) } }
+            if at == x.place() { return .Strange }
+        }
+        let r = q.runs[there]
+        if r.from != NONE && r.from != i { let way = q.before(fd, at, op, o.code, x.vn, r.from); if !(way is .Clear) { return way } }
+        if q.seen[there] == q.walk { return .Clear }
+        q.seen[there] = q.walk
+        q.path.push(there)
+    }
+    // Each block here has the version alive at its start.
+    while q.path.try_pop() is .Some(at) {
+        if at == 0 { return .Strange }
+        for e in fd.blocks[fd.blocks[fd.flow].parts[at]].ins { if !q.step(b, last, fd.blocks[e.block].index.to_u32()) { return .Crossed } }
+    }
+    .Clear
+}
+/// Come to the end of block `p`. False if another version than the one made in block `b` is current there.
+@inline
+priv fn Quick.step(mut q: Quick, b: u32, last: bool, p: u32) -> bool {
+    if p == b { return last }
+    if q.runs[p].from != NONE { return false }
+    if q.seen[p] != q.walk { q.seen[p] = q.walk; q.path.push(p) }
+    true
+}
+/// Block that dominates `b` most closely, by index. `NONE` for one that cannot be reached.
+priv fn Quick.up_of(mut q: Quick, fd: ir.Fd, b: u32) -> u32 {
+    if !q.up_known {
+        q.up_known = true
+        q.up.clear()
+        for bl in fd.blocks[fd.flow].parts { let d = fd.blocks[bl].idom; q.up.push(if d == NONE { NONE } else { fd.blocks[d].index.to_u32() }) }
+    }
+    q.up[b]
+}
+/// Keep these versions, and if they are `known` those of `list` from `base` on, as those of variable `h`. Its type is that of the first,
+/// unless one that joins later has a better one.
+priv fn Quick.add_family(mut q: Quick, h: u32, versions: [u32], known: bool) {
+    while q.family_of.len() <= h.to_u64() { q.family_of.push(NONE) }
+    q.family_of[h] = q.families.len().to_u32()
+    let at = q.members.len().to_u32()
+    ir.add_all(mut q.members, versions)
+    let first = versions[0]
+    q.families.push(Family { high: h, at, count: versions.len().to_u32(), from: q.base.to_u32(), to: q.list.len().to_u32(), type_rep: first, first, known })
+}
+/// Bring the versions of family `f` in order, if that was not necessary until now.
+priv fn Quick.know(mut q: Quick, fd: ir.Fd, f: u32) {
+    let x = q.families[f]
+    if x.known { return }
+    q.base = q.list.len()
+    let list = std.mem.take(mut q.members)
+    q.place_blocks(fd, list.view_of()[x.at.to_u64()..(x.at + x.count).to_u64()], true)
+    q.members = move list
+    for b in q.used { q.runs[b] = Run {} }
+    q.used.clear()
+    q.families[f].from = q.base.to_u32()
+    q.families[f].to = q.list.len().to_u32()
+    q.families[f].known = true
+}
+/// The family that a variable is, or `NONE`.
+@inline
+fn Quick.family(q: Quick, h: u32) -> u32 { if h.to_u64() < q.family_of.len() { q.family_of[h] } else { NONE } }
+/// Whether every member of family `f` is one of its versions or in `others`. For checking.
+fn Quick.knows_all(q: Quick, fd: ir.Fd, f: u32) -> bool {
+    let known: Vec<u32> = []
+    for i in q.families[f].at..q.families[f].at + q.families[f].count { known.push(q.members[i]) }
+    let e = q.families[f].more
+    while e != NONE { known.push(q.others[e].0); e = q.others[e].1 }
+    known.sort_unstable()
+    for vn in fd.highs[q.families[f].high].vars {
+        let lo: u64 = 0
+        let hi = known.len()
+        while lo < hi { let mid = (lo + hi) / 2; if known[mid] < vn { lo = mid + 1 } else { hi = mid } }
+        if lo == known.len() || known[lo] != vn { return false }
+    }
+    true
+}
+/// Whether a variable is a family without its cover, though its flags say that it is up to date.
+@inline
+fn Quick.lacks_cover(q: Quick, h: u32) -> bool { let f = q.family(h); f != NONE && !q.families[f].real }
+/// The loose varnodes and the first member of each family, by location.
+fn Quick.with_families(q: Quick, fd: ir.Fd, mut out: Vec<u32>) {
+    out.clear()
+    let i: u64 = 0
+    for f in q.families {
+        let v = fd.vars[f.first]
+        while i < q.loose.len() { let x = fd.vars[q.loose[i]]; if !x.is_same_place(fd, v) { if v.at(fd).lt(x.at(fd)) { break } } else if v.size < x.size { break }; out.push(q.loose[i]); i += 1 }
+        out.push(f.first)
+    }
+    while i < q.loose.len() { out.push(q.loose[i]); i += 1 }
+}
+/// From now on this member of family `f` is looked at with its whole cover.
+fn Quick.look_at(mut q: Quick, f: u32, vn: u32) { q.others.push((vn, q.families[f].more)); q.families[f].more = (q.others.len() - 1).to_u32() }
+/// Whether a member of family `f` is alive at the same time as `part` of a cover, for more than a moment, and `counts`.
+fn Quick.alive_in(mut q: Quick, mut fd: ir.Fd, f: u32, part: ir.CoverBlock, counts: (ir.Fd, u32) -> bool) -> bool {
+    let e = q.families[f].more
+    while e != NONE {
+        let (vn, next) = q.others[e]
+        e = next
+        if !fd.vars[vn].is_live() || fd.high(vn) != q.families[f].high { continue }
+        member_cover(mut fd, vn)
+        if meets(fd, vn, part) && counts(fd, vn) { return true }
+    }
+    q.know(fd, f)
+    let b = part.block.to_u32()
+    let first = q.version_from(f, b)
+    let end = q.families[f].to
+    if first < end && q.list[first].block() == b && q.list[first].place() == UNSETTLED { let _ = q.settle_family(fd, f, first) }
+    let from = fd.cover_index(part.start)
+    let to = fd.cover_index(part.stop)
+    let above = true
+    let i = first
+    // Of the versions made here, those that are current at some time within the part. One that goes round has the start and the end.
+    while i < end && q.list[i].block() == b {
+        let vn = q.list[i].vn
+        i += 1
+        let at = place_made(fd, vn)
+        if i == first + 1 && (at == 0 || (from <= to && at <= from)) { above = false }
+        if from <= to {
+            if at >= to { break }
+            if i < end && q.list[i].block() == b && place_made(fd, q.list[i].vn) <= from { continue }
+        }
+        if fd.cover_block_intersect(life_in(fd, vn, part.block), part) == 2 && counts(fd, vn) { return true }
+    }
+    // And the one that comes from above.
+    if !above || b == 0 || first == q.families[f].from { return false }
+    let at = q.up_of(fd, b)
+    while at != NONE {
+        let k = q.version_from(f, at + 1)
+        if k > q.families[f].from && q.list[k - 1].block() == at {
+            if q.list[k - 1].place() == UNSETTLED { let _ = q.settle_family(fd, f, q.version_from(f, at)) }
+            let vn = q.list[k - 1].vn
+            member_cover(mut fd, vn)
+            return meets(fd, vn, part) && counts(fd, vn)
+        }
+        if at == 0 { return false }
+        at = q.up[at]
+    }
+    false
+}
+/// `settle` for a family that is not the last in the list: the next one may begin in the same block.
+priv fn Quick.settle_family(mut q: Quick, fd: ir.Fd, f: u32, first: u32) -> bool {
+    let n = first
+    while n < q.families[f].to && q.list[n].block() == q.list[first].block() { n += 1 }
+    q.settle_to(fd, first, n)
+}
+/// The first version of family `f` in block `b` or a later one.
+priv fn Quick.version_from(q: Quick, f: u32, b: u32) -> u32 {
+    let key = b.to_u64() << 32
+    let lo = q.families[f].from
+    let hi = q.families[f].to
+    while lo < hi { let mid = (lo + hi) / 2; if q.list[mid].key < key { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+@inline
+priv fn place_made(fd: ir.Fd, vn: u32) -> u32 { let def = fd.vars[vn].def; if def == NONE { 0 } else { fd.cover_index(def) } }
+/// The part of a version's cover in the block that makes it: up to the last read there, or to the end if there are others.
+priv fn life_in(fd: ir.Fd, vn: u32, block: i32) -> ir.CoverBlock {
+    let v = fd.vars[vn]
+    let start = if v.def == NONE { ir.COVER_INPUT } else { v.def }
+    let out = ir.CoverBlock { block, start, stop: start }
+    let last: u32 = place_made(fd, vn)
+    let it = v.readers.first
+    while it != NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.ops[op]
+        if o.code == ir.opc.MULTIEQUAL || fd.blocks[o.block].index != block { out.stop = ir.COVER_END; return out }
+        let at = fd.cover_index(op)
+        if at > last { last = at; out.stop = op }
+    }
+    out
+}
+
+/// Whether family `f` and variable `h`, which is none, overlap: `covers_clash`.
+fn Quick.clashes(mut q: Quick, mut fd: ir.Fd, f: u32, h: u32) -> bool {
+    for i in 0..fd.highs[h].vars.len() {
+        let x = fd.highs[h].vars[i]
+        member_cover(mut fd, x)
+        let size = fd.vars[x].size
+        for k in 0..fd.cover(x).len() {
+            let p = fd.cover(x)[k]
+            if q.alive_in(mut fd, f, p, { g, y => if g.vars[y].size == size { !g.copy_shadow(x, y) } else { !g.partial_copy_shadow(x, y, 0) } }) { return true }
+        }
+    }
+    false
+}
+/// Join variable `h`, which is no family, to family `f`, as if by `HighVariable::merge`: `h` first if `front`. The members of the family are not
+/// touched, and what is known of it stays right.
+fn Quick.absorb(mut q: Quick, mut fd: ir.Fd, f: u32, h: u32, front: bool) {
+    let g = q.families[f].high
+    // The variable that stays takes the symbol of the one that joins, if that has one and knows it.
+    let theirs = if front { fd.highs[g].symbol == NONE || (fd.highs[g].highflags & ir.hf.SYMBOLDIRTY) != 0 } else { fd.highs[h].symbol != NONE && (fd.highs[h].highflags & ir.hf.SYMBOLDIRTY) == 0 }
+    if theirs {
+        fd.highs[g].symbol = fd.highs[h].symbol
+        fd.highs[g].symbol_offset = fd.highs[h].symbol_offset
+        fd.highs[g].highflags = (fd.highs[g].highflags & ~ir.hf.SYMBOLDIRTY) | (fd.highs[h].highflags & ir.hf.SYMBOLDIRTY)
+    }
+    // These flags stay with the variable that the original keeps.
+    let own = ir.hf.UNMERGED | ir.hf.TYPE_FINALIZED
+    if front { fd.highs[g].highflags = (fd.highs[g].highflags & ~own) | (fd.highs[h].highflags & own) }
+    let vars = std.mem.take(mut fd.highs[g].vars)
+    let new = std.mem.take(mut fd.highs[h].vars)
+    let name = if (fd.highs[g].highflags & ir.hf.NAMEREPDIRTY) == 0 { fd.highs[g].name_rep } else { NONE }
+    let rep = q.families[f].type_rep
+    // A COPY that was replaced by an earlier one takes its output along.
+    if !fd.vars[rep].is_live() || fd.high(rep) != g { rep = best_typed(fd, vars) }
+    let retype = false
+    let unsure = false
+    for i in 0..new.len() {
+        let vn = new[i]
+        let at = fd.vars[vn].at(fd)
+        let lo: u64 = 0
+        let hi = vars.len()
+        while lo < hi { let mid = (lo + hi) / 2; let y = fd.vars[vars[mid]].at(fd); if if front { y.lt(at) } else { !at.lt(y) } { lo = mid + 1 } else { hi = mid } }
+        // Several at one place keep their order.
+        if front { while lo < vars.len() && is_among(new, i, vars[lo]) { lo += 1 } }
+        let _ = try vars.insert_copy(lo, vn)
+        fd.set_high(vn, g, fd.merge_group(vn))
+        q.look_at(f, vn)
+        fd.highs[g].flags |= fd.vars[vn].flags & ~(ir.vf.MARK | ir.vf.TYPELOCK | ir.vf.DIRECTWRITE)
+        if name != NONE { let first = lo == 0; if fd.name_overrides(name, vn) || (first && !fd.name_overrides(vn, name)) { name = vn } }
+        let lock = fd.vars[vn].is_type_lock()
+        if fd.vars[rep].is_type_lock() != lock { if lock { rep = vn; retype = true } } else {
+            let c = fd.types.order_formal(fd.ty(vn), fd.ty(rep))
+            // Of two types that are equal in rank the first one counts.
+            if c < 0 { rep = vn; retype = true } else if c == 0 && fd.ty(vn) != fd.ty(rep) { unsure = true }
+        }
+    }
+    if unsure { rep = best_typed(fd, vars); retype = true }
+    new.clear()
+    fd.highs[g].vars = move vars
+    fd.highs[h].vars = move new
+    fd.highs[h].live = false
+    if name != NONE { fd.highs[g].name_rep = name }
+    q.families[f].type_rep = rep
+    q.families[f].real = false
+    fd.highs[g].highflags |= fd.highs[h].highflags & ir.hf.COVERDIRTY
+    if retype || fd.highs[h].symbol != NONE { fd.highs[g].highflags |= ir.hf.TYPEDIRTY }
+}
+/// The member that a variable has its type from: `HighVariable::getTypeRepresentative`.
+priv fn best_typed(fd: ir.Fd, vars: Vec<u32>) -> u32 {
+    let rep = vars[0]
+    for vn in vars {
+        let lock = fd.vars[vn].is_type_lock()
+        if fd.vars[rep].is_type_lock() != lock { if lock { rep = vn } } else if fd.types.order_formal(fd.ty(vn), fd.ty(rep)) < 0 { rep = vn }
+    }
+    rep
+}
+priv fn is_among(list: Vec<u32>, n: u64, vn: u32) -> bool { for i in 0..n { if list[i] == vn { return true } }; false }
+
+// ---- The lists
+
+/// Go over all live ops once, for all later actions. Marks on MULTIEQUALs and INDIRECTs say which may still join something.
+priv fn Quick.list_ops(mut q: Quick, mut fd: ir.Fd) {
+    q.real.clear()
+    q.marks.clear()
+    let left = (q.indirect_sizes, q.multi_sizes)
+    let op = fd.begin_op_alive()
+    while op != NONE {
+        let o = fd.ops[op]
+        if o.is_marker() {
+            if o.is_mark() { q.marks.push(op) }
+            // `merge_adjacent` asks for the types of all ops, and so makes some that nobody uses. They have numbers, which stay with the
+            // program in a session. The first op of each kind and size that can be merged makes them all.
+            let sizes = if o.code == ir.opc.INDIRECT { left.0 } else { left.1 }
+            if sizes != 0 {
+                let bit = size_bit(fd.vars[o.out].size)
+                if (sizes & bit) != 0 && can_merge(fd, o.out) {
+                    q.real.push(op)
+                    if bit >> 63 == 0 { if o.code == ir.opc.INDIRECT { left.0 &= ~bit } else { left.1 &= ~bit } }
+                }
+            }
+        } else { q.real.push(op) }
+        op = fd.next_in_state(op)
+    }
+    for x in q.marks { fd.op_clear_mark(x) }
+    q.ops = fd.num_ops()
+}
+/// Bring the lists up to date after COPYs were put in or taken out.
+fn Quick.refresh(mut q: Quick, mut fd: ir.Fd, mut order: Vec<u32>) {
+    if fd.num_vars() == q.vars && fd.num_ops() == q.ops && !q.removed { return }
+    // Ops that came to life since are at the end.
+    if q.removed { q.real.retain { op => !fd.ops[op].is_dead() } }
+    let n = q.real.len()
+    let at = fd.alive.last
+    while at != NONE && at >= q.ops { q.real.push(at); at = fd.prev_in_state(at) }
+    reverse(mut q.real, n)
+    // What was loose stays so, also if it joined a family since, and so is everything new.
+    let first_new = q.vars
+    if q.moved {
+        for vn in q.loose { fd.set_mark(vn) }
+        fd.loc_order(mut order)
+        q.loose.clear()
+        for vn in order { if fd.vars[vn].is_mark() || vn >= first_new { fd.clear_mark(vn); if !fd.vars[vn].is_free() { q.loose.push(vn) } } }
+    } else {
+        if q.removed { q.loose.retain { vn => fd.vars[vn].is_live() && !fd.vars[vn].is_free() } }
+        // New ones are temporaries, after all that were there before.
+        order.clear()
+        let space = NONE
+        for vn in first_new..fd.num_vars() { let v = fd.vars[vn]; if v.is_live() && !v.is_free() { order.push(vn); space = v.space } }
+        if order.len() > 0 {
+            let lo: u64 = 0
+            let hi = q.loose.len()
+            while lo < hi { let mid = (lo + hi) / 2; if fd.vars[q.loose[mid]].space <= space { lo = mid + 1 } else { hi = mid } }
+            let had = q.loose.len()
+            for vn in order { q.loose.push(vn) }
+            if lo < had { q.loose.copy_within(lo + order.len(), lo, had - lo); for k in 0..order.len() { q.loose[lo + k] = order[k] } }
+        }
+    }
+    q.removed = false
+    q.moved = false
+    q.vars = fd.num_vars()
+    q.ops = fd.num_ops()
+}
+/// Turn the end of a list round, from `from` on.
+priv fn reverse(mut list: Vec<u32>, from: u64) {
+    let i = from
+    let j = list.len()
+    while i + 1 < j { j -= 1; let x = list[i]; list[i] = list[j]; list[j] = x; i += 1 }
+}
+
+// ---- The actions
+
+/// Let the reads `from..to` of `cuts` go through COPYs, one for each version.
+priv fn Work.cut(mut w: Work, mut fd: ir.Fd, cuts: Vec<(u32, u32)>, from: u64, to: u64) fails { ir.Lowlevel } {
+    let i = from
+    while i < to {
+        let vn = cuts[i].0
+        w.more.clear()
+        while i < to && cuts[i].0 == vn { w.more.push(cuts[i].1); i += 1 }
+        snip_reads(mut fd, vn, w.more)?
+    }
+}
+/// Whoever comes after the last action finds no covers.
+fn Work.end_quick(mut w: Work, mut fd: ir.Fd) {
+    if !w.ready { return }
+    for f in w.quick.families { if !f.real && fd.highs[f.high].live { fd.highs[f.high].highflags |= ir.hf.COVERDIRTY } }
+    w.ready = false
+}
+/// The rest of `merge_required`.
+fn Work.required_quick(mut w: Work, mut fd: ir.Fd, mut q: Quick) fails { ir.Lowlevel } {
+    let space = NONE
+    let bounds = std.mem.take(mut w.bounds)
+    for x in q.odd {
+        if x.space == NONE { w.cut(mut fd, q.cuts, x.from, x.to)?; continue }
+        if x.space != space { space = x.space; w.order.clear(); fd.loc_order_of(space, mut w.order) }
+        let at = x.from
+        let _ = overlapping(fd, w.order, mut at, mut bounds)
+        w.merge_cluster(mut fd, bounds)?
+    }
+    w.bounds = move bounds
+    w.group_partials(mut fd)?
+    q.list_ops(mut fd)
+    let marks = std.mem.take(mut q.marks)
+    w.quick = std.mem.take(mut q)
+    for op in marks { if fd.ops[op].code == ir.opc.INDIRECT { w.merge_indirect(mut fd, op)? } else { w.merge_op(mut fd, op)? } }
+    q = std.mem.take(mut w.quick)
+    q.marks = move marks
+}

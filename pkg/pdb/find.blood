@@ -1,0 +1,313 @@
+namespace pdb
+
+// From addresses to symbols. Addresses are offsets from where the image is loaded (RVAs).
+//
+// One lookup needs no preparation: the linker's list of contributions, sorted by address, gives the module, and the module's
+// symbols say at each function where the next one starts. For many lookups `Pdb.index_places` sorts all symbols once.
+
+/// A symbol with an address: in the stream of module `module`, counted from 1, or for 0 among the global records.
+/// `inside` is a static variable of a function.
+@derive(Copy)
+pub struct Place { pub rva: u32 = 0, pub module: u32 = 0, pub at: u32 = 0, pub inside: bool = false }
+
+/// The address of `offset` in a section, or `None` for one outside the image.
+pub fn Pdb.rva(p: Pdb, d: [u8], section: u32, offset: u32) -> Option<u32> {
+    let s = if p.moved.size > 0 && p.original.len() > 0 { p.original } else { p.sections }
+    if section == 0 || section > s.len() { return .None }
+    let at = s[section - 1].rva.wrapping_add(offset)
+    if p.moved.size == 0 || p.original.is_empty() { return if at == 0 { .None } else { .Some(at) } }
+    try { p.moved_to(d, at)? } catch { Bad { .. } => .None }
+}
+
+/// Where the linker's address `at` ended up after a tool moved the code about.
+priv fn Pdb.moved_to(p: Pdb, d: [u8], at: u32) -> Option<u32> fails { Bad } {
+    let near = Near {}
+    let buf = std.bytes.Bytes.new()
+    let lo: u32 = 0
+    let hi = p.moved.size / 8
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u32_at(p.msf.bytes(d, p.moved, 8 * mid, 4, mut near, mut buf)?, 0)? <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let r = p.msf.bytes(d, p.moved, 8 * (lo - 1), 8, mut near, mut buf)?
+    let to = u32_at(r, 4)?
+    if to == 0 { .None } else { .Some(to.wrapping_add(at - u32_at(r, 0)?)) }
+}
+
+/// The section that holds an address, from 1, and the offset in it.
+pub fn Pdb.section_of(p: Pdb, rva: u32) -> Option<(u32, u32)> {
+    for i in 0..p.sections.len() { let s = p.sections[i]; if rva >= s.rva && rva - s.rva < std.num.max(s.size, s.raw) { return .Some((i.to_u32() + 1, rva - s.rva)) } }
+    .None
+}
+
+/// The module that an address came from, counted from 1.
+pub fn Pdb.module_of(p: Pdb, d: [u8], section: u32, offset: u32) -> Option<u32> fails { Bad } {
+    let near = Near {}
+    let buf = std.bytes.Bytes.new()
+    let c = p.contributions
+    let lo: u32 = 0
+    let hi = c.size / p.contribution_size
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = p.msf.bytes(d, p.dbi, c.at + mid * p.contribution_size, 12, mut near, mut buf)?
+        let s = u16_at(r, 0)?
+        if s < section || (s == section && u32_at(r, 4)? <= offset) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let r = p.msf.bytes(d, p.dbi, c.at + (lo - 1) * p.contribution_size, 18, mut near, mut buf)?
+    if u16_at(r, 0)? != section || offset - u32_at(r, 4)? >= u32_at(r, 8)? { return .None }
+    let m = u16_at(r, 16)?
+    if m >= p.modules.len() { return bad("a contribution of a module that is not there")? }
+    .Some(m + 1)
+}
+
+/// The stream with the symbols of `module`, counted from 1, and where they end. For 0, the global records.
+@inline
+pub fn Pdb.symbols_of(p: Pdb, module: u32) -> (Stream, u32) {
+    if module == 0 { return (p.records, p.records.size) }
+    if module > p.modules.len() { return (Stream {}, 0) }
+    let m = p.modules[module - 1]
+    let s = p.msf.stream(m.stream)
+    (s, std.num.min(m.symbols, s.size))
+}
+
+/// The symbol at `at` in the stream of a module.
+pub fn Pdb.symbol(p: Pdb, d: [u8], module: u32, at: u32, mut buf: std.bytes.Bytes) -> [u8] from { d, buf } fails { Bad } {
+    let (s, end) = p.symbols_of(module)
+    let near = Near {}
+    p.msf.symbol(d, s, at, end, mut near, mut buf)?
+}
+
+/// Walks the symbols of a module that are in no function, or with `all` every one.
+@derive(Copy)
+pub struct Walk { stream: Stream, pub at: u32, end: u32, near: Near = Near {}, pub all: bool = false }
+pub fn Pdb.walk(p: Pdb, module: u32) -> Walk { let (s, end) = p.symbols_of(module); Walk { stream: s, at: if module == 0 { 0 } else { 4 }, end } }
+/// The next symbol and where it is. A function's own symbols are passed over.
+@inline
+pub fn Pdb.next_symbol(p: Pdb, d: [u8], mut w: Walk, mut buf: std.bytes.Bytes) -> Option<(u32, Symbol)> fails { Bad } {
+    if w.at >= w.end { return .None }
+    let r = p.msf.symbol(d, w.stream, w.at, w.end, mut w.near, mut buf)?
+    let s = read_symbol(r)?
+    let at = w.at
+    // A scope that ends before it starts would go on for ever.
+    w.at = if !w.all && opens_scope(s.kind) && s.end > at && s.end < w.end { s.end } else { at + 2 + r.len().to_u32() }
+    .Some((at, s))
+}
+
+/// Does Ghidra name something at the address of this symbol?
+fn names_address(kind: u32) -> bool { is_data(kind) || kind == S_GPROC32 || kind == S_LPROC32 || kind == S_THUNK32 || kind == S_LABEL32 || kind == S_COFFGROUP || kind == S_TRAMPOLINE }
+
+/// The function that contains `rva`: its symbol, if the file has one.
+pub fn Pdb.function_at(p: Pdb, d: [u8], rva: u32) -> Option<Place> fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    if p.places.len() > 0 {
+        // Back to the last function that starts here or before.
+        let i = p.first_place(rva.wrapping_add(1))
+        let tries: u32 = 0
+        while i > 0 && tries < 64 {
+            i -= 1
+            tries += 1
+            let x = p.places[i]
+            let s = read_symbol(p.symbol(d, x.module, x.at, mut buf)?)?
+            if !is_procedure(s.kind) { continue }
+            if rva - x.rva >= std.num.max(s.size, 1) { return .None }
+            // Of several at one address the first counts.
+            while i > 0 && p.places[i - 1].rva == x.rva { let y = p.places[i - 1]; if is_procedure(read_symbol(p.symbol(d, y.module, y.at, mut buf)?)?.kind) { x = y }; i -= 1 }
+            return .Some(x)
+        }
+        return .None
+    }
+    let .Some((section, offset)) = p.section_of(rva) else { return .None }
+    let .Some(m) = p.module_of(d, section, offset)? else { return .None }
+    let w = p.walk(m)
+    while p.next_symbol(d, mut w, mut buf)? is .Some((at, s)) {
+        if is_procedure(s.kind) && s.section == section && offset >= s.offset && offset - s.offset < std.num.max(s.size, 1) { return .Some(Place { rva: rva - (offset - s.offset), module: m, at }) }
+    }
+    .None
+}
+
+/// Position of the first of `places` at `rva` or behind it.
+fn Pdb.first_place(p: Pdb, rva: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = p.places.len()
+    while lo < hi { let mid = (lo + hi) / 2; if p.places[mid].rva < rva { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// All public symbols at an address, in the order of their records. Their addresses are sorted in the file.
+pub fn Pdb.publics_at(p: Pdb, d: [u8], section: u32, offset: u32) -> Vec<u32> fails { Bad } {
+    let map = p.address_map(d)?
+    let near = Near {}
+    let more = Near {}
+    let buf = std.bytes.Bytes.new()
+    let lo: u32 = 0
+    let hi = map.size / 4
+    let out: Vec<u32> = []
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = u32_at(p.msf.bytes(d, p.publics, map.at + 4 * mid, 4, mut near, mut buf)?, 0)?
+        let s = read_symbol(p.msf.symbol(d, p.records, at, p.records.size, mut more, mut buf)?)?
+        if s.section < section || (s.section == section && s.offset < offset) { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < map.size / 4 {
+        let at = u32_at(p.msf.bytes(d, p.publics, map.at + 4 * lo, 4, mut near, mut buf)?, 0)?
+        let s = read_symbol(p.msf.symbol(d, p.records, at, p.records.size, mut more, mut buf)?)?
+        if s.section != section || s.offset != offset { break }
+        out.push(at)
+        lo += 1
+    }
+    out.sort()
+    move out
+}
+
+/// The places of functions that the compiler took never to return, in order, some more than once. After `index_places`. `Finder` says whether that is what holds there.
+pub fn Pdb.never_returning(p: Pdb, d: [u8]) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    let buf = std.bytes.Bytes.new()
+    for x in p.places {
+        if x.module == 0 || x.inside { continue }
+        let s = read_symbol(p.symbol(d, x.module, x.at, mut buf)?)?
+        if (is_procedure(s.kind) || s.kind == S_LABEL32) && s.flags & 8 != 0 { out.push(x.rva) }
+    }
+    move out
+}
+
+// ---- All at once
+
+/// Sort every symbol with an address, but for the public ones, which the file has sorted. In parallel. Takes 12 bytes for each.
+pub fn Pdb.index_places(mut p: Pdb, d: [u8]) needs { std.tasks.Tasks } fails { Bad } {
+    let h = p.hash(d, false)?
+    // Pieces of the table of globals, then every module.
+    let work: Vec<(u32, u32)> = []
+    let i: u32 = 0
+    while i < h.count { let j = std.num.min(h.count, i + 16384); work.push((i, j)); i = j }
+    let pieces = work.len()
+    for m in 1..=p.modules.len().to_u32() { if p.modules[m - 1].stream != NIL { work.push((m, 0)) } }
+    let numbers: Vec<u64> = [k for k in 0..work.len()]
+    let done = std.tasks.par_map_dynamic(numbers, 1) { k => try p.some_places(d, h, work[k], k < pieces) }
+    // Spread over 256 buckets by address, each sorted on its own.
+    let top: u32 = 1
+    for s in p.sections { top = std.num.max(top, s.rva.wrapping_add(std.num.max(s.size, s.raw))) }
+    let step = top / 255 + 1
+    let lists: Vec<Vec<Place>> = []
+    for r in move done { match move r { .Ok(v) => lists.push(move v), .Err(e) => fail Bad { why: e.why.clone() } } }
+    let buckets: Vec<u32> = [b for b in 0u32..256]
+    let sorted = std.tasks.par_map_dynamic(buckets, 1) { b => {
+        let out: Vec<Place> = []
+        for v in lists {
+            // Each list is sorted already.
+            let lo: u64 = 0
+            let hi = v.len()
+            while lo < hi { let mid = (lo + hi) / 2; if v[mid].rva / step < b { lo = mid + 1 } else { hi = mid } }
+            while lo < v.len() && v[lo].rva / step == b { out.push(v[lo]); lo += 1 }
+        }
+        out.sort_by { x, y => place_order(x, y) }
+        move out
+    } }
+    p.places.clear()
+    for v in sorted { p.places.append_copy(v) }
+}
+priv fn place_order(a: Place, b: Place) -> Ordering {
+    if a.rva != b.rva { return a.rva.cmp(b.rva) }
+    if a.inside != b.inside { return if b.inside { .Less } else { .Greater } }
+    if a.module != b.module { return a.module.cmp(b.module) }
+    a.at.cmp(b.at)
+}
+
+priv fn Pdb.some_places(p: Pdb, d: [u8], h: Hash, w: (u32, u32), global: bool) -> Vec<Place> fails { Bad } { if global { p.global_places(d, h, w.0, w.1)? } else { p.module_places(d, w.0)? } }
+
+priv fn Pdb.global_places(p: Pdb, d: [u8], h: Hash, from: u32, to: u32) -> Vec<Place> fails { Bad } {
+    let out: Vec<Place> = []
+    let near = Near {}
+    let more = Near {}
+    let buf = std.bytes.Bytes.new()
+    for i in from..to {
+        let at = u32_at(p.msf.bytes(d, h.stream, h.at + 8 * i, 4, mut near, mut buf)?, 0)?.wrapping_sub(1)
+        let r = p.msf.symbol(d, p.records, at, p.records.size, mut more, mut buf)?
+        if !is_data(u16_at(r, 0)?) { continue }
+        let s = read_symbol(r)?
+        if p.rva(d, s.section, s.offset) is .Some(rva) { out.push(Place { rva, module: 0, at }) }
+    }
+    out.sort_by { x, y => place_order(x, y) }
+    move out
+}
+
+priv fn Pdb.module_places(p: Pdb, d: [u8], m: u32) -> Vec<Place> fails { Bad } {
+    let out: Vec<Place> = []
+    let buf = std.bytes.Bytes.new()
+    let w = p.walk(m)
+    w.all = true
+    // Where the function ends that is being walked.
+    let body: u32 = 0
+    while p.next_symbol(d, mut w, mut buf)? is .Some((at, s)) {
+        let inside = at < body
+        if !inside && opens_scope(s.kind) { body = s.end }
+        if !names_address(s.kind) || (inside && !is_data(s.kind)) { continue }
+        if s.kind == S_TRAMPOLINE { let t = read_trampoline(p.symbol(d, m, at, mut buf)?)?; s.section = t.section; s.offset = t.offset }
+        if p.rva(d, s.section, s.offset) is .Some(rva) { out.push(Place { rva, module: m, at, inside }) }
+    }
+    out.sort_by { x, y => place_order(x, y) }
+    move out
+}
+
+/// A jump that the linker put in front of a function.
+@derive(Copy)
+pub struct Trampoline { pub section: u32, pub offset: u32, pub to_section: u32, pub to_offset: u32 }
+pub fn read_trampoline(r: [u8]) -> Trampoline fails { Bad } {
+    let t = Take { at: 6 }
+    let offset = t.u32(r)?
+    let to_offset = t.u32(r)?
+    Trampoline { offset, to_offset, section: t.u16(r)?, to_section: t.u16(r)? }
+}
+
+/// Kinds of symbols that newer compilers write and nobody outside of Microsoft has described, with how many there are of each. They say something about
+/// variables, and are passed over. microsoft-pdb ends at 0x1168 and microsoft/pdb-rs at 0x1169; the names of a few more are known from LLVM and from the
+/// texts in msdia140.dll, but not what stands in them.
+pub fn Pdb.unread(p: Pdb, d: [u8]) -> Vec<(u32, u64)> needs { std.tasks.Tasks } {
+    let parts: Vec<u32> = [(i + 1).to_u32() for i in 0..p.modules.len()]
+    let found = std.tasks.par_map_dynamic(parts, 8) { m =>
+        let v: Vec<(u32, u64)> = []
+        let buf = std.bytes.Bytes.new()
+        let w = p.walk(m)
+        w.all = true
+        let _: Option<()> = try {
+            while w.at < w.end {
+                let r = p.msf.symbol(d, w.stream, w.at, w.end, mut w.near, mut buf)?
+                let kind = u16_at(r, 0)?
+                w.at += 2 + r.len().to_u32()
+                if kind > 0x1169 { let k: u64 = 0; while k < v.len() && v[k].0 != kind { k += 1 }; if k == v.len() { v.push((kind, 0)) }; v[k].1 += 1 }
+            }
+        }
+        move v
+    }
+    let out: Vec<(u32, u64)> = []
+    for v in found { for x in v { let k: u64 = 0; while k < out.len() && out[k].0 != x.0 { k += 1 }; if k == out.len() { out.push((x.0, 0)) }; out[k].1 += x.1 } }
+    out.sort_unstable()
+    move out
+}
+/// The name of such a kind, or "".
+pub fn unread_name(kind: u32) -> str {
+    match kind {
+        0x1170 => "S_BPREL32_INDIR", 0x1171 => "S_REGREL32_INDIR", 0x1172 => "S_GPROC32EX", 0x1173 => "S_LPROC32EX", 0x1174 => "S_GPROC32EX_ID", 0x1175 => "S_LPROC32EX_ID", 0x1176 => "S_STATICLOCAL",
+        0x1177 => "S_DEFRANGE_REGISTER_REL_INDIR", 0x1178 => "S_BPREL32_ENCTMP", 0x1179 => "S_REGREL32_ENCTMP", 0x117a => "S_BPREL32_INDIR_ENCTMP", 0x117b => "S_REGREL32_INDIR_ENCTMP", 0x117c => "S_ASSOCIATION",
+        0x117e => "S_SOURCELINK", 0x117f => "S_DEFRANGE_CONSTVAL_ON_ENTRY", 0x1180 => "S_DEFRANGE_GLOBALSYM_ON_ENTRY", _ => "",
+    }
+}
+
+/// Every address that has a symbol, sorted and once each. Needs `index_places`.
+pub fn Pdb.addresses(p: Pdb, d: [u8]) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = [x.rva for x in p.places]
+    let map = p.address_map(d)?
+    let near = Near {}
+    let more = Near {}
+    let buf = std.bytes.Bytes.new()
+    for i in 0..map.size / 4 {
+        let at = u32_at(p.msf.bytes(d, p.publics, map.at + 4 * i, 4, mut near, mut buf)?, 0)?
+        let s = read_symbol(p.msf.symbol(d, p.records, at, p.records.size, mut more, mut buf)?)?
+        if p.rva(d, s.section, s.offset) is .Some(rva) { out.push(rva) }
+    }
+    out.sort()
+    out.dedup()
+    move out
+}

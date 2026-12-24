@@ -1,0 +1,402 @@
+namespace serve
+
+// What people and agents know: names and comments. One process has the log of pkg/know and is the only one to write to it, one question
+// after another. After each change it lays down what holds now for that program in a file in RUN, and tells the front where. All workers
+// map that file, so a new name is in the next answer of everybody.
+//
+//   now-HASH-NUMBER    head, the program's names with the given ones first, then its comments by address
+
+const NOW_MAGIC: u64 = 0x31776f6e_64626700
+const NOW_HEAD: u64 = 64
+
+/// The questions that go to the desk.
+pub fn is_for_desk(command: str) -> bool { match command { "history" | "name" | "comment" | "undo" => true, _ => is_shape(command) } }
+/// Those that write whatever stands behind them.
+fn always_writes(command: str) -> bool { match command { "name" | "comment" | "undo" | "field" | "var" => true, _ => false } }
+/// Can this question write?
+pub fn may_write(command: str) -> bool { always_writes(command) || match command { "type" | "proto" | "data" => true, _ => false } }
+/// Does it? One that cannot be read counts as one that does.
+pub fn is_writing(argv: Vec<str>) -> bool {
+    if argv.is_empty() || !may_write(argv[0]) { return false }
+    let r = try query.Args.parse_with(argv, commands())
+    let .Ok(a) = r else { return true }
+    if a.has("check") && a.command != "name" && a.command != "comment" && a.command != "undo" { return false }
+    always_writes(a.command) || a.has("set") || a.has("from") || a.words.len() > 1
+}
+
+/// A comment that holds, as the workers see it.
+pub struct Remark { pub rva: u32, pub text: [u8] }
+
+/// The comments of a file `now-...`, only borrowed.
+pub struct Remarks { d: [u8], n: u64, at: u64 }
+pub fn Remarks.none() -> Remarks from {} { Remarks { d: b"", n: 0, at: 0 } }
+pub fn Remarks.len(r: Remarks) -> u64 { r.n }
+pub fn Remarks.get(r: Remarks, i: u64) -> Remark from { r } {
+    let from = if i == 0 { 0 } else { std.bytes.load_u32_le(r.d, r.at + (i - 1) * 8 + 4).to_u64() }
+    let text = r.at + r.n * 8
+    Remark { rva: std.bytes.load_u32_le(r.d, r.at + i * 8), text: r.d[text + from..text + std.bytes.load_u32_le(r.d, r.at + i * 8 + 4).to_u64()] }
+}
+/// The first one at an address or later.
+pub fn Remarks.from(r: Remarks, rva: u32) -> u64 { let lo: u64 = 0; let hi = r.n; while lo < hi { let mid = (lo + hi) / 2; if std.bytes.load_u32_le(r.d, r.at + mid * 8) < rva { lo = mid + 1 } else { hi = mid } }; lo }
+
+/// Its two parts: the names, and the comments. `None` if it is damaged or of another program.
+fn open_now(d: [u8], hash: u64) -> Option<([u8], Remarks)> from { d } {
+    if d.len() < NOW_HEAD || at64(d, 0) != NOW_MAGIC || at64(d, 8) != d.len() || at64(d, 16) != hash { return .None }
+    let names = at64(d, 24)
+    let n = at64(d, 32)
+    if names > d.len() - NOW_HEAD || n > (d.len() - NOW_HEAD - names) / 8 { return .None }
+    .Some((d[NOW_HEAD..NOW_HEAD + names], Remarks { d, n, at: NOW_HEAD + names }))
+}
+
+/// The first 8 bytes of a SHA-256, as pkg/know names programs.
+fn know_id(sha: str) -> u64 { know.read_hex(std.bytes.of_str(sha)[0..16]) ?? 0 }
+
+/// `strange`: programs by their names and hashes that the log has under this name for another executable, and why nobody is answered about them.
+struct Desk { fresh: Vec<str>, any_variable: bool, slas: Vec<sleigh.Sla>, behind: bool, strange: Vec<(str, u64, str)>, log: know.Desk, run: str, number: u64, laid: Vec<(u64, str)>, shapes: Vec<Shapes>, at: str, aged: Vec<Aging>, olds: Vec<(u64, str)>, budget: Budget, types: u64, fields: Vec<(u64, u64, str)>, windows: Vec<u8> }
+
+fn hex16(v: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(v, 16, .Lower); b.to_str() ?? "" }
+
+/// Lay down what holds now for a program.
+fn Desk.lay(mut d: Desk, l: Loaded, mut news: std.bytes.Bytes) needs { std.tasks.Tasks, std.sys.Fs, Sys } fails { query.Stop } {
+    let p = l.open()?
+    let id = know_id(l.sha)
+    let base = p.db.image.base
+    let marks = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    let count: u64 = 0
+    // Names with what says whether they are a library's. Those that the program was opened with are left out: they may hold no longer.
+    let names = d.log.lock.with { mut i => libnames.Table.of(i.base, id, p.db) }
+    // Which C does not have the names of its variables yet. C that was made without a log never has them.
+    let shapes = d.shapes.try_pop() ?? Shapes.new()
+    let aged_at = d.aging(l, p, mut shapes)
+    d.shapes.push(move shapes)
+    d.log.lock.with { mut i => {
+        let b = i.base
+        b.each_at(id, 0, std.u64.MAX) { t =>
+            let x = b.things[t]
+            let rva = x.at.wrapping_sub(base)
+            if x.best == know.NO || rva >= p.db.image.end { return true }
+            if x.kind is .Comment {
+                let v = b.value(x.best)
+                if !v.is_empty() {
+                    // One line, with who said it.
+                    put_written(mut text, std.bytes.of_str(v))
+                    text.push_str(" (${b.record(x.best).author(b.line(x.best))})")
+                    marks.push_u32_le(rva.to_u32())
+                    marks.push_u32_le(text.len().to_u32())
+                    count += 1
+                }
+            } else if x.kind is .Local && b.record(x.best).word(b.line(x.best), "was").len() > 0 && !b.raw_value(x.best).is_empty() && (if aged_at is .Some(k) { d.aged[k].is_old(rva.to_u32()) } else { true }) {
+                // Until the C is made again, below it: `iVar3 is count now (ann@x.com)`.
+                put_written(mut text, std.bytes.of_str(know.text_of(b.record(x.best).word(b.line(x.best), "was"))))
+                text.push_str(" is ")
+                put_written(mut text, std.bytes.of_str(b.value(x.best)))
+                text.push_str(" now (${b.record(x.best).author(b.line(x.best))})")
+                marks.push_u32_le(rva.to_u32())
+                marks.push_u32_le(text.len().to_u32())
+                count += 1
+            }
+            true
+        }
+    } }
+    let table = std.bytes.Bytes.new()
+    names.write(p.stamp, 0, mut table)
+    let out = std.bytes.Bytes.with_capacity(NOW_HEAD + table.len() + marks.len() + text.len())
+    out.resize(NOW_HEAD, 0)
+    out.push_bytes(table)
+    out.push_bytes(marks)
+    out.push_bytes(text)
+    for (k, v) in [(0u64, NOW_MAGIC), (8, out.len()), (16, l.hash), (24, table.len()), (32, count)] { out.put_u64_le(k, v) }
+    d.number += 1
+    let path = "${d.run}/now-${hex16(l.hash)}-${d.number}"
+    std.sys.Fs.write_atomic(path, out) catch { std.sys.IoError { kind, .. } => { fail query.Stop { code: query.FILE, why: "it is written down, but cannot be shown yet: $path: ${kind.message()}" } } }
+    // What is out of date stands in a file of its own.
+    let s = d.shapes.try_pop() ?? Shapes.new()
+    let old = d.old_file(l, p, mut s)
+    let fields = d.fields_file(l, id, mut s)
+    d.shapes.push(move s)
+    let against: Vec<str> = ["${x.0}\t${x.2}" for x in d.strange if x.1 == l.hash]
+    path = if !against.is_empty() { "$path\n$old\n$fields\n${std.text.join(against, "\n")}" } else if !fields.is_empty() { "$path\n$old\n$fields" } else if old.is_empty() { path } else { "$path\n$old" }
+    put_news(mut news, l.hash, path)
+    // A worker may just be opening the one before.
+    d.laid.push((l.hash, path))
+    let same: u64 = 0
+    for x in d.laid { if x.0 == l.hash { same += 1 } }
+    let k: u64 = 0
+    while same > 4 && k < d.laid.len() { if d.laid[k].0 == l.hash { let _ = try std.sys.Fs.remove(d.laid[k].1.split("\n")[0]); let _ = try d.laid.remove(k); same -= 1 } else { k += 1 } }
+}
+
+fn put_news(mut b: std.bytes.Bytes, hash: u64, path: str) { b.push_u64_le(hash); put_text(mut b, path) }
+
+/// The process of the desk.
+pub fn work_at_desk(log: str, run: str, may: Allowed, ghidra: Option<str>, move sla: Vec<sleigh.Sla>) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Sys } fails { know.Refused } {
+    let _ = Sys.prctl(1, 9)
+    give_way(0)
+    let opened = try know.Desk.open(log, true, micros())
+    let book = match move opened { .Ok(x) => move x, .Err(e) => { closed_desk(e.why); fail e } }
+    // What a server before this one laid down.
+    for e in std.sys.Fs.list(run) ?? [] { if e.name.starts_with("now-") || e.name.starts_with("old-") || e.name.starts_with("fields-") { let _ = try std.sys.Fs.remove("$run/${e.name}") } }
+    let d = Desk { fresh: [], any_variable: may.any_variable, log: move book, run: run.clone(), number: 0, laid: [], shapes: [], at: log.clone(), aged: [], olds: [], budget: Budget.new(may), types: 1, fields: [], windows: know.read_windows(ghidra), strange: [], slas: move sla, behind: false }
+    if !d.windows.is_empty() { let _ = d.log.use_windows(d.windows.clone()) }
+    d.budget = d.log.lock.with { mut i => Budget.read(i.base, micros(), may) }
+    let g = Generation.none()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let .Some(t) = next_frame(mut rx) else { break }
+        if t.d[0] == 'P' { g = g.known(mut t); continue }
+        let news = std.bytes.Bytes.new()
+        let r = Reply.of(200, TEXT, b"")
+        if t.d[0] == 'J' {
+            if (try d.catch_up(g, mut news)) is .Err(e) { std.sys.Stdio.eprintln("gbd: ${e.why}") }
+        } else if t.d[0] == 'N' {
+            // Every program that came new, with its name for whoever reads the log.
+            for i in 0..g.len() { let x = try d.greet(g.programs[i], mut news); if x is .Err(e) { std.sys.Stdio.eprintln("gbd: ${e.why}") } }
+            put_news(mut news, CHANGED, "${d.log.mark().bytes}\t")
+        } else {
+            let who = t.text()
+            let agent = t.number() != 0
+            let (q, _, _) = t.question()
+            let x = try d.answer(q, who, agent, g, mut news)
+            match move x { .Ok(y) => r = move y, .Err(e) => r = Reply.stopped(if e.code == CONFLICT { 409 } else { status_of(e.code) }, e, q.json) }
+        }
+        for x in std.mem.take(mut d.fresh) { put_news(mut news, CHANGED, "${d.log.mark().bytes}\t$x") }
+        if d.is_behind() != d.behind { d.behind = !d.behind; put_news(mut news, LEFT_TO_JUDGE, if d.behind { "yes" } else { "" }) }
+        if !send_answer(r, news, t.asked) { break }
+        // The disk did not take something, and nobody knows what it has now. The next process reads the log again; this one could only refuse.
+        if d.log.is_broken() { break }
+    }
+    d.log.close()
+}
+
+/// The log cannot be opened: it is damaged, or another process has it. Say so to whoever asks, and end after a while, so that the next
+/// question finds a new process that tries again.
+fn closed_desk(why: str) needs { std.sys.Stdio } {
+    let began = std.perf.now_ns()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let .Some(t) = next_frame(mut rx) else { return }
+        if t.d[0] == 'P' { continue }
+        if !send_answer(Reply.wrong(503, "names and comments cannot be read or written at the moment: $why"), b"", t.asked) || std.perf.now_ns() - began > 5_000_000_000 { return }
+    }
+}
+
+const CONFLICT: u8 = 9
+
+fn micros() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000).to_u64() }
+
+/// Note which program this is, if that is new, and lay down what is known about it.
+fn Desk.greet(mut d: Desk, l: Loaded, mut news: std.bytes.Bytes) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Sys } fails { query.Stop } {
+    // Its files may be here already under another name, so this comes first.
+    let others = d.log.lock.with { mut i => others_called(i.base, l.id, know_id(l.sha)) }
+    let known = d.strange.any { x => x.0 == l.id && x.1 == l.hash }
+    if !others.is_empty() {
+        if known { return }
+        let why = say_twice(l.id, l.sha, others)
+        std.sys.Stdio.eprintln("gbd: REFUSED: $why")
+        d.strange.push((l.id.clone(), l.hash, why))
+        // Nothing goes into the log under this name, or it would have two from now on.
+        d.lay(l, mut news)?
+        return
+    }
+    if d.is_of(l, l.open()?) { for x in d.laid { if x.0 == l.hash { put_news(mut news, l.hash, d.laid[d.last(l.hash)].1); return } } }
+    let id = know_id(l.sha)
+    for f in derived_of(l) { let r = d.log.lock.with { mut i => try i.base.read_derived(id, f.1) }; if r is .Err(e) { std.sys.Stdio.eprintln("gbd: ${l.id}: ${f.0}: ${e.why}") } }
+    // What tools found is no change by anybody: the C beside it was made with it. Left there, all of it would count as part of the next write.
+    d.log.lock.with { mut i => { let _ = i.base.take_moved() } }
+    let c = know.Change { kind: .Program, program: know_id(l.sha), part: l.id.clone(), source: .Tool, author: "gbd", value: l.sha.clone(), reason: "added to the server" }
+    let _ = d.log.write([c], micros()) catch { know.Refused { why, .. } => { fail query.Stop { code: query.FILE, why: "${l.id}: $why" } } }
+    d.lay(l, mut news)?
+}
+fn Desk.last(d: Desk, hash: u64) -> u64 { let k: u64 = 0; for i in 0..d.laid.len() { if d.laid[i].0 == hash { k = i } }; k }
+
+/// Refused by `know`: a mistake of whoever asks, or of the disk.
+fn as_stop(e: know.Refused) -> query.Stop { if e.why.starts_with("cannot write to ") || e.why.contains("failed and could not be taken back") || e.why.contains("refused to keep") { return query.Stop { code: FULL, why: "nothing was written, because the disk of the server has no room or does not work. Tell whoever runs it. Everything can still be read" } }; no(e.why.clone()) }
+
+fn Desk.answer(mut d: Desk, q: Question, who: str, agent: bool, g: Generation, mut news: std.bytes.Bytes) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Sys } fails { query.Stop } {
+    let a = query.Args.parse_with(q.argv, commands())?
+    let writes = is_writing(q.argv)
+    // Also when somebody only wants to know whether it would work.
+    if (writes || a.has("check")) && is_unnamed(q.programs, g) { return which_program(g, q.json) }
+    let which = chosen(g, q.programs)?
+    let r = Reply.of(200, if q.json { JSON } else { TEXT }, b"")
+    if writes && which.len() != 1 { fail no("one program at a time is written to: there are ${std.text.join(all_ids(g), ", ")}, say which. Nothing was written") }
+    let unnamed = is_unnamed(q.programs, g)
+    let before = d.log.mark().bytes
+    if writes { let n: u64 = 400; for w in q.argv { n += w.len() }; if d.budget.refuses(who, micros(), n, before) is .Some(e) { fail e } }
+    for i in which {
+        let o = query.Out.within(if q.json { .Json } else { .Text }, query.Bounds { short: q.most - std.num.min(q.most / 8, 200), bytes: MOST, deadline: 0 })
+        let l = g.programs[i]
+        for x in d.strange { if x.0 == l.id && x.1 == l.hash { fail query.Stop { code: REFUSED, why: "nobody is answered about ${l.id}: ${x.2}" } } }
+        let got = try d.one(a, g, i, who, agent, mut o)
+        if got is .Err(e) && e.code == query.MANY { let more = e.clone(); if (try l.open()) is .Ok(p) { more.look_up(p.book) }; got = .Err(move more) }
+        put_head(mut r.body, l.id, "", q.json, unnamed)
+        if q.json { r.body.push_str("}\n") }
+        match got { .Ok(_) => r.body.push_bytes(o.bytes()), .Err(e) => { if which.len() == 1 { fail e.clone() }; if !q.json { r.body.push_str("gb: "); plain.one_line(mut r.body, e.why); r.body.push_byte('\n') } } }
+        if writes { let now = d.log.mark().bytes; if now > before { d.budget.add(who, micros(), now - before) } }
+        // A type can be one of all programs.
+        if writes && (a.command == "type" || a.command == "field" || a.command == "undo") { d.types += 1; for j in 0..g.len() { if j != i { d.lay(g.programs[j], mut news)? } } }
+        if writes { d.lay(l, mut news)? }
+    }
+    r
+}
+
+fn Desk.one(mut d: Desk, a: query.Args, g: Generation, i: u64, who: str, agent: bool, mut o: query.Out) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Sys } fails { query.Stop } {
+    if is_shape(a.command) { d.shape(a, g.programs[i], who, agent, mut o)?; return }
+    let p = g.programs[i].open()?
+    let id = know_id(g.programs[i].sha)
+    if a.command == "history" { d.history(a, p, id, mut o)?; return }
+    let reason = a.get("reason") ?? ""
+    if reason.trim().is_empty() { fail no("a reason is wanted: how do you know? Others have to be able to judge it") }
+    let source: know.Source = if agent { .Agent } else { .Person }
+    if a.command == "undo" {
+        let c = know.Change { kind: .Undo, source, author: who.clone(), value: a.words[0].clone(), reason }
+        // An undo names a record; it has to be one of this program, so that the right names are laid down again.
+        let of = d.log.lock.with { mut i => { let k = i.base.by_id(know.read_hex(std.bytes.of_str(a.words[0])) ?? 0); if k == know.NO { 0 } else { let r = i.base.record(k); if r.program == know.ALL && r.kind is .Type { id } else { r.program } } } }
+        if of != id { fail query.Stop { code: query.NOTHING, why: "${p.id} has no record ${plain.quoted(a.words[0])}. history ADDRESS shows them with their ids" } }
+        let w = d.log.write([c], micros()) catch { e => { fail as_stop(e) } }
+        d.put_records(w.ids, p, mut o)?
+        // The id says nothing to whoever reads this: what was it?
+        let gone = d.log.lock.with { mut i => { let b = i.base; let k = b.by_id(know.read_hex(std.bytes.of_str(a.words[0])) ?? 0); let y = b.record(k); let l = b.line(k); "${y.kind.word()} ${if know.has_no_address(y.kind) { plain.quoted(y.part(l)) } else { "0x${query.hex(y.at)}" }} ${plain.quoted(y.value(l))} by ${plain.quoted(y.author(l))}" } }
+        if o.form is .Text { o.note("taken back: $gone", "", 0)? } else { o.row(); o.quoted("taken_back", std.bytes.of_str(gone), 400); o.end()? }
+        let s = d.shapes.try_pop() ?? Shapes.new()
+        let n = d.age(g.programs[i], p, mut s, w.moved)
+        d.shapes.push(move s)
+        say_aged(n, mut o)?
+        return
+    }
+    // Nothing is written to a place that nobody has named clearly.
+    let rva = query.resolve(p.db, a.words[0])?
+    let at = address_of(p, rva)
+    let value = a.words[1].clone()
+    let kind: know.Kind = .Name
+    let part = ""
+    if a.command == "name" {
+        // A name for a place inside a function is a label; a function is meant when its start is.
+        if value == "-" { value = "" }
+    } else {
+        kind = .Comment
+        part = if a.has("line") || start_of(p, rva) != rva { "line" } else { "function" }
+        if value == "-" { value = "" }
+    }
+    let told = d.log.lock.with_try { mut i => settled(a, i.base, id, p, rva)? }
+    let now = d.log.lock.with { mut i => { let t = i.base.thing(id, kind, at, part, who); if t == know.NO { "" } else { i.base.value(i.base.things[t].best) } } }
+    if a.get("was") is .Some(w) { if now != (if w == "-" { "" } else { w.clone() }) { fail query.Stop { code: CONFLICT, why: "it is ${if now.is_empty() { "-" } else { plain.quoted(now) }} by now, not ${plain.quoted(w)}. history 0x${query.hex(at)} says who changed it" } } }
+    let c = know.Change { kind, program: id, at, part, source, author: who.clone(), value: value.clone(), reason }
+    let w = d.log.write([c], micros()) catch { e => { fail as_stop(e) } }
+    d.put_records(w.ids, p, mut o)?
+    say_stand(at, told, mut o)?
+    // The C of callers has the old name. It is shown below their C at once, so nothing is said about it here.
+    let s = d.shapes.try_pop() ?? Shapes.new()
+    let _ = d.age(g.programs[i], p, mut s, w.moved)
+    d.shapes.push(move s)
+    if kind is .Name {
+        d.say_alike(p, id, .Name, at, value, mut o)?
+        let holds = d.log.lock.with { mut i => { let k = i.base.name_of(id, at); if k == know.NO { ("", "") } else { (i.base.value(k), i.base.record(k).author(i.base.line(k))) } } }
+        if holds.0 != value { o.note("${plain.quoted(holds.0)} by ${plain.quoted(holds.1)} still holds: their word counts more. Yours is kept beside it", "still_holds", 1)? }
+    }
+}
+
+fn Desk.put_records(mut d: Desk, ids: Vec<u64>, p: Program, mut o: query.Out) fails { query.Stop } {
+    let verdicts = Verdicts.of(p)
+    // The same for everybody who listens: see news.blood.
+    for x in ids {
+        let one = query.Out.new(.Json)
+        columns(mut one, HISTORY)
+        d.log.lock.with_try { mut i => put_record(i.base, i.base.by_id(x), p, verdicts, mut one)? }
+        let s = std.text.from_utf8_lossy(one.bytes()).trim().clone()
+        if s.starts_with("{") && !s.contains("\n") { d.fresh.push("{\"program\":${quoted_json(p.id)},${s[1..]}") }
+    }
+    columns(mut o, HISTORY)
+    d.log.lock.with_try { mut i => { for x in ids { put_record(i.base, i.base.by_id(x), p, verdicts, mut o)? } } }
+}
+
+const HISTORY: str = "id time address kind source author counts value reason"
+
+fn put_record(b: know.Base, k: u32, p: Program, w: Verdicts, mut o: query.Out) fails { query.Stop } {
+    if k == know.NO { return }
+    let r = b.record(k)
+    let l = b.line(k)
+    o.row()
+    let t = std.bytes.Bytes.new()
+    t.push_hex(r.id, 16, .Lower)
+    o.word("id", t)
+    t.clear()
+    know.put_time(mut t, r.time)
+    // To the second.
+    o.word("time", t.view_of()[0..19])
+    if know.has_no_address(r.kind) { o.none("address") } else { o.address("address", r.at) }
+    o.word("kind", r.kind.word())
+    o.word("source", r.source.word())
+    o.word("author", r.author(l).replace(" ", "_"))
+    let against = contradicted(b, k, p, w)
+    let open: Option<u64> = if b.is_undone(k) || b.is_void(k) { .None } else { unproven(b, k, p, w) }
+    o.word("counts", if against is .Some(x) && !x.kept && !b.is_undone(k) { "contradicted" } else if b.is_void(k) { "never" } else if b.is_undone(k) { "undone" } else if open is .Some(_) { "unproven" } else { "yes" })
+    let edit = r.word(l, "edit")
+    // Of a structure where one member changed, that member.
+    if edit.len() > 0 && r.kind is .Type { o.quoted("value", std.bytes.of_str("${r.part(l)} ${know.text_of(edit)}"), 300) } else { o.quoted("value", std.bytes.of_str(r.value(l)), 300) }
+    o.quoted("reason", std.bytes.of_str(r.reason(l)), 300)
+    if !(o.form is .Text) { if against is .Some(x) { o.address("contradicted_at", p.db.image.base + x.by.to_u64()) }; if open is .Some(at) { o.address("unproven_at", at) } }
+    o.end()?
+    if o.form is .Text { if against is .Some(x) { o.note("the code contradicts this: ${say_against(x, p)}${if x.kept { ". But a person has said it, so it holds" } else { ". So it does not count" }}", "contradicted", 1)? }; if open is .Some(at) { o.note("the code does not prove this, nor contradict it: nobody can follow it at 0x${query.hex(at)}. So it counts", "unproven", 1)? } }
+}
+/// What was found about such claims when the C that is here was made. Unpacked once for a question, not for every record in its answer.
+struct Verdicts { judged: Vec<aged.Judged>, unproven: Vec<(u32, u32)> }
+fn Verdicts.of(p: Program) -> Verdicts { Verdicts { judged: aged.last_judged(p.book), unproven: aged.last_unproven(p.book) } }
+/// Whether it is a claim that a function never returns.
+fn says_never(b: know.Base, k: u32, p: Program) -> bool { let one: [u8] = b"1"; let r = b.record(k); r.kind is .Flag && r.part(b.line(k)) == "noreturn" && b.raw_value(k) == one && r.at >= p.db.image.base }
+/// Where nobody could follow the code, if it left such a claim open when the C that is here was made.
+fn unproven(b: know.Base, k: u32, p: Program, w: Verdicts) -> Option<u64> {
+    if !says_never(b, k, p) { return .None }
+    for x in w.unproven { if p.db.image.base + x.0.to_u64() == b.record(k).at { return .Some(p.db.image.base + x.1.to_u64()) } }
+    .None
+}
+/// What the code had against a claim that a function never returns when the C that is here was made. `None` also for a claim that came later.
+fn contradicted(b: know.Base, k: u32, p: Program, w: Verdicts) -> Option<aged.Judged> {
+    let r = b.record(k)
+    if !says_never(b, k, p) { return .None }
+    for x in w.judged { if p.db.image.base + x.at.to_u64() == r.at && x.kept == (r.source is .Person) { return .Some(x) } }
+    .None
+}
+fn say_against(x: aged.Judged, p: Program) -> str {
+    let at = "0x${query.hex(p.db.image.base + x.by.to_u64())}"
+    match x.how { .Returns => "the function returns at $at", .Used => "what stands behind the call at $at takes its result", .Expected => "callers of it have code behind the call, such as at $at" }
+}
+
+/// Everything that was ever said about an address, or lately by somebody.
+fn Desk.history(d: Desk, a: query.Args, p: Program, id: u64, mut o: query.Out) fails { query.Stop } {
+    let page = query.Page.of(a, 50)?
+    let by = std.text.ascii_lower_str(a.get("by") ?? "")
+    let since = a.get("since") ?? ""
+    let from = if since.is_empty() { 0 } else { know.read_time(std.bytes.of_str(if since.len() == 10 { "${since}T00:00:00.000000Z" } else { since.clone() })) ?? { fail no("--since is a day such as 2026-12-24") } }
+    // A type by its name; everything else has an address.
+    let types: Vec<u32> = []
+    if !a.words.is_empty() { d.log.lock.with { mut i => for pass in [id, know.ALL] { let t = i.base.thing(pass, .Type, 0, a.words[0], ""); if t != know.NO { types.push(t) } } } }
+    let at: Option<u64> = if a.words.is_empty() || !types.is_empty() { .None } else { .Some(address_of(p, query.resolve(p.db, a.words[0])?)) }
+    page.head(mut o, HISTORY)
+    let verdicts = Verdicts.of(p)
+    d.log.lock.with_try { mut i => {
+        let b = i.base
+        let v: Vec<u32> = []
+        // About an address the oldest first, as it came about; otherwise the latest first.
+        if !types.is_empty() { for t in types { let w: Vec<u32> = []; b.history_of(t, mut w); v.append_copy(w) } } else if at is .Some(x) { b.history(id, x, mut v) } else { let k = b.records(); while k > 0 { k -= 1; if b.record(k.to_u32()).program == id { v.push(k.to_u32()) } } }
+        // By the time, not by the order in which they were read: after a restart what our tools found out, which has no time, was read last, and would hide what people wrote.
+        if types.is_empty() && at is .None { v.sort_by { x, y => b.record(y).time.cmp(b.record(x).time) } } else { v.sort_by { x, y => b.record(x).time.cmp(b.record(y).time) } }
+        for k in v {
+            let r = b.record(k)
+            if r.time < from || (r.kind is .Program && at is .None) { continue }
+            if !by.is_empty() && !std.text.ascii_lower_str(r.author(b.line(k))).contains(by) { continue }
+            if page.next(o) { put_record(b, k, p, verdicts, mut o)? }
+        }
+    } }
+    if !types.is_empty() { if (try query.resolve(p.db, a.words[0])) is .Ok(rva) { o.note("this is about the type ${plain.quoted(a.words[0])}. 0x${query.hex(address_of(p, rva))} has that name too: ask with the address for it", "also_at", address_of(p, rva))? } }
+    page.close(mut o, "nobody has written anything about it")?
+}
+
+/// Lines with a text in names and comments: these are few enough to go through one by one.
+fn search_known(h: Hunt, p: Program, names: bool, comments: bool, mut found: Vec<(u64, u64)>) {
+    let b = std.bytes.Bytes.new()
+    let m: Vec<Machine> = []
+    if !h.regex.is_empty() { m.push(Machine.new(h.regex[0])) }
+    if names { for i in 0..p.db.names() { b.clear(); b.push_bytes(p.db.name(i).2); b.push_byte('\n'); let hit = false; h.lines(mut m, b) { _, _ => { hit = true } }; if hit { found.push((NAMES, i)) } } }
+    if comments { for i in 0..p.remarks.len() { b.clear(); b.push_bytes(p.remarks.get(i).text); b.push_byte('\n'); let hit = false; h.lines(mut m, b) { _, _ => { hit = true } }; if hit { found.push((COMMENTS, i)) } } }
+}

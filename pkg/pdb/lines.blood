@@ -1,0 +1,436 @@
+namespace pdb
+
+// Source files and lines of code, from the line tables of each module, and for code of functions that were compiled into others from the notes
+// at S_INLINESITE. Forms from microsoft-pdb (cvinfo.h, dumpsym7.cpp) and LLVM's DebugInfo/CodeView.
+
+/// A stretch of code and the line it comes from: the start in bytes from the start of the image, the place of the file's name in the table of
+/// names, and the line, or 0 where the compiler says that the code belongs to none.
+@derive(Copy)
+pub struct Line { pub rva: u32, pub size: u32, pub file: u32, pub line: u32, pub statement: bool = true }
+
+/// Code of one function that lies inside another: how deep, and which record names it.
+@derive(Copy)
+struct Within { depth: u32, item: u32, from: u32, to: u32, file: u32, line: u32 }
+
+/// Code of a function: 0 is where it begins, the others are parts that the linker put elsewhere, in the order of their symbols.
+@derive(Copy)
+struct Chunk { rva: u32, size: u32, function: u32, number: u32 }
+
+/// Where one instruction comes from: a function and a line in it.
+pub struct Spot { pub name: str, pub file: str, pub line: u32 }
+
+/// Answers for one module after the other. One for each thread.
+pub struct Source {
+    /// The module it has read, from 1.
+    module: u32 = 0
+    reading: u32 = 0
+    lines: Vec<Line> = []
+    /// Where the record of each file is among them, in order, and where its name is.
+    files: Vec<(u32, u32)> = []
+    /// Functions that were compiled into others: record, file and first line. In order.
+    bodies: Vec<(u32, u32, u32)> = []
+    /// Code of the module's functions, in order of address.
+    chunks: Vec<Chunk> = []
+    /// The symbol of the function it has read, and what lies inside of it.
+    function: u32 = NONE
+    within: Vec<Within> = []
+    names: dmang.Symbol = dmang.Symbol.new(dmang.Options {})
+}
+pub fn Source.new() -> Source { Source {} }
+
+const LINES: u32 = 0xf2
+const FILES: u32 = 0xf4
+const BODIES: u32 = 0xf6
+/// Lines that stand for "none": a debugger steps over the code, or never stops there.
+const NO_LINE: u32 = 0xf0_0000
+
+/// Read the line tables of a module.
+priv fn Source.read(mut s: Source, p: Pdb, d: [u8], module: u32) fails { Bad } {
+    if s.module == module { return }
+    // Half a module is none: it is read again by whoever asks next.
+    s.module = NONE
+    s.read_module(p, d, module)?
+    s.module = module
+}
+priv fn Source.read_module(mut s: Source, p: Pdb, d: [u8], module: u32) fails { Bad } {
+    s.reading = module
+    s.function = NONE
+    s.lines.clear()
+    s.files.clear()
+    s.bodies.clear()
+    s.chunks.clear()
+    if module == 0 || module > p.modules.len() { return }
+    let m = p.modules[module - 1]
+    let stream = p.msf.stream(m.stream)
+    let at = m.symbols.wrapping_add(m.old_lines)
+    if m.lines == 0 || at > stream.size || m.lines > stream.size - at { return }
+    let buf = std.bytes.Bytes.new()
+    let r = p.msf.whole(d, stream, Piece { at, size: m.lines }, mut buf)?
+    // Names of files first: the tables point into them.
+    for want in [FILES, LINES, BODIES] {
+        let k: u64 = 0
+        while k + 8 <= r.len() {
+            let kind = u32_at(r, k)?
+            let size = u32_at(r, k + 4)?.to_u64()
+            if size > r.len() - k - 8 { return bad("a table of lines is cut off")? }
+            let part = r[k + 8..k + 8 + size]
+            if kind == want { if want == FILES { s.read_files(part)? } else if want == LINES { s.read_lines(p, d, part)? } else { s.read_bodies(part)? } }
+            k += 8 + ((size + 3) & ~3u64)
+        }
+    }
+    s.lines.sort_by { x, y => x.rva.cmp(y.rva) }
+    s.bodies.sort_unstable()
+    s.read_chunks(p, d, module)?
+}
+priv fn Source.read_chunks(mut s: Source, p: Pdb, d: [u8], module: u32) fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    let w = p.walk(module)
+    let function = NONE
+    let number: u32 = 0
+    while p.next_symbol(d, mut w, mut buf)? is .Some((at, x)) {
+        if is_procedure(x.kind) { function = at; number = 0; if p.rva(d, x.section, x.offset) is .Some(rva) { s.chunks.push(Chunk { rva, size: x.size, function, number }) } }
+        // They follow the function, and name the place in it that they belong to.
+        else if x.kind == S_SEPCODE { if function != NONE { number += 1; if p.rva(d, x.section, x.offset) is .Some(rva) { s.chunks.push(Chunk { rva, size: x.size, function, number }) } } }
+        else if !ends_scope(x.kind) { function = NONE }
+    }
+    // Of several functions at one address, the first that the module names.
+    s.chunks.sort_by { x, y => if x.rva != y.rva { x.rva.cmp(y.rva) } else { y.function.cmp(x.function) } }
+}
+/// Position in `chunks` of the code around an address, or `NONE`.
+priv fn Source.chunk_at(s: Source, rva: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = s.chunks.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.chunks[mid].rva <= rva { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 || rva - s.chunks[lo - 1].rva >= s.chunks[lo - 1].size { NONE } else { (lo - 1).to_u32() }
+}
+priv fn Source.read_files(mut s: Source, r: [u8]) fails { Bad } {
+    let k: u64 = 0
+    while k + 6 <= r.len() { s.files.push((k.to_u32(), u32_at(r, k)?)); k = (k + 6 + r[k + 4].to_u64() + 3) & ~3u64 }
+}
+/// Where the name of the file with this record is, or `NONE`.
+priv fn Source.file(s: Source, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = s.files.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.files[mid].0 < at { lo = mid + 1 } else { hi = mid } }
+    if lo < s.files.len() && s.files[lo].0 == at { s.files[lo].1 } else { NONE }
+}
+priv fn Source.read_lines(mut s: Source, p: Pdb, d: [u8], r: [u8]) fails { Bad } {
+    let (start, section, size) = (u32_at(r, 0)?, u16_at(r, 4)?, u32_at(r, 8)?)
+    let columns = u16_at(r, 6)? & 1 != 0
+    let .Some(base) = p.rva(d, section, start) else { return }
+    let k: u64 = 12
+    let first = s.lines.len()
+    while k + 12 <= r.len() {
+        let file = s.file(u32_at(r, k)?)
+        let count = u32_at(r, k + 4)?.to_u64()
+        if count > (r.len() - k - 12) / (if columns { 12 } else { 8 }) { return bad("a table of lines is cut off")? }
+        for i in 0..count {
+            let v = u32_at(r, k + 12 + 8 * i + 4)?
+            let line = v & 0xff_ffff
+            s.lines.push(Line { rva: base.wrapping_add(u32_at(r, k + 12 + 8 * i)?), size: 0, file, line: if line >= NO_LINE { 0 } else { line }, statement: v >> 31 != 0 })
+        }
+        let next = u32_at(r, k + 8)?.to_u64()
+        // The length of the block is said too; what is there counts.
+        k += std.num.max(next, 12 + count * (if columns { 12 } else { 8 }))
+    }
+    // Each goes on to the next, in order of address.
+    let end = base.wrapping_add(size)
+    let mine: Vec<Line> = s.lines.view_of()[first..].to_vec()
+    mine.sort_by { x, y => x.rva.cmp(y.rva) }
+    s.lines.truncate(first)
+    for i in 0..mine.len() { let x = mine[i]; let to = if i + 1 < mine.len() { mine[i + 1].rva } else { end }; if to > x.rva { x.size = to - x.rva; s.lines.push(x) } }
+}
+priv fn Source.read_bodies(mut s: Source, r: [u8]) fails { Bad } {
+    let more = u32_at(r, 0)? == 1
+    let k: u64 = 4
+    while k + 12 <= r.len() {
+        s.bodies.push((u32_at(r, k)?, u32_at(r, k + 4)?, u32_at(r, k + 8)?))
+        k += 12
+        if more { let n = u32_at(r, k)?.to_u64(); if n > (r.len() - k - 4) / 4 { return bad("a table of lines is cut off")? }; k += 4 + 4 * n }
+    }
+}
+
+/// Read what was compiled into the function whose symbol is at `at`.
+priv fn Source.look_inside(mut s: Source, p: Pdb, d: [u8], at: u32) fails { Bad } {
+    if s.function == at { return }
+    s.function = NONE
+    s.read_inside(p, d, at)?
+    s.function = at
+}
+priv fn Source.read_inside(mut s: Source, p: Pdb, d: [u8], at: u32) fails { Bad } {
+    s.within.clear()
+    let parts: Vec<(u32, u32)> = []
+    for x in s.chunks { if x.function == at { parts.push((x.number, x.rva)) } }
+    parts.sort_unstable()
+    let buf = std.bytes.Bytes.new()
+    let (stream, end) = p.symbols_of(s.reading)
+    let near = Near {}
+    let r = p.msf.symbol(d, stream, at, end, mut near, mut buf)?
+    let f = read_symbol(r)?
+    if !is_procedure(f.kind) { return }
+    let stop = std.num.min(f.end, end)
+    let pos = at + 2 + r.len().to_u32()
+    let scopes: Vec<bool> = []
+    let depth: u32 = 0
+    while pos < stop {
+        let r = p.msf.symbol(d, stream, pos, end, mut near, mut buf)?
+        pos += 2 + r.len().to_u32()
+        let y = read_symbol(r)?
+        if opens_scope(y.kind) {
+            let inner = y.kind == S_INLINESITE || y.kind == S_INLINESITE2
+            scopes.push(inner)
+            if inner { depth += 1; s.walk_site(r, y, parts, depth)? }
+        } else if ends_scope(y.kind) { if scopes.try_pop() is .Some(x) { if x { depth -= 1 } } else { break } }
+    }
+}
+/// The notes of one place where a function was compiled in: steps through its code and its lines.
+///
+/// Operation 2 goes on in another part of the function's code: "nth separated code chunk (main code chunk == 0)" (cvinfo.h), and places count from
+/// its start then. LLVM 18 takes the number for a distance, and passes S_INLINESITE2 over.
+priv fn Source.walk_site(mut s: Source, r: [u8], y: Symbol, parts: Vec<(u32, u32)>, depth: u32) fails { Bad } {
+    let base = if parts.is_empty() { 0 } else { parts[0].1 }
+    let lo: u64 = 0
+    let hi = s.bodies.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.bodies[mid].0 < y.ty { lo = mid + 1 } else { hi = mid } }
+    let file = NONE
+    let line: i32 = 0
+    if lo < s.bodies.len() && s.bodies[lo].0 == y.ty { file = s.file(s.bodies[lo].1); line = s.bodies[lo].2.to_i32() }
+    // S_INLINESITE2 counts how often it is called first.
+    let k: u64 = if y.kind == S_INLINESITE2 { 18 } else { 14 }
+    let code: u32 = 0
+    let open: Option<Within> = .None
+    while k < r.len() {
+        let op = packed(r, mut k)?
+        if op == 0 { break }
+        let a = packed(r, mut k)?
+        let b: u32 = if op == 12 { packed(r, mut k)? } else { 0 }
+        if op == 11 { b = a & 15; a = a >> 4 }
+        match op {
+            5 => { file = s.file(a); continue }
+            6 => { line = line.wrapping_add(signed(a)); continue }
+            4 => {
+                if open is .Some(x) { let z = x; z.to = base.wrapping_add(code).wrapping_add(a); s.within.push(z); open = .None }
+                code = code.wrapping_add(a)
+                continue
+            }
+            2 => {
+                if open is .Some(x) { let z = x; z.to = z.from.wrapping_add(1); s.within.push(z); open = .None }
+                code = 0
+                base = NONE
+                for x in parts { if x.0 == a { base = x.1 } }
+                // A part that is not in the file.
+                if base == NONE { return }
+                continue
+            }
+            1 => { code = a }
+            3 => { code = code.wrapping_add(a) }
+            11 => { code = code.wrapping_add(b); line = line.wrapping_add(signed(a)) }
+            12 => { code = code.wrapping_add(b) }
+            _ => continue,
+        }
+        let from = base.wrapping_add(code)
+        if open is .Some(x) { let z = x; z.to = from; s.within.push(z) }
+        let z = Within { depth, item: y.ty, from, to: from, file, line: if line < 0 { 0 } else { line.to_u32() } }
+        if op == 12 { z.to = from.wrapping_add(a); s.within.push(z); open = .None } else { open = .Some(z) }
+    }
+    // One without an end is as long as the instruction there, which nobody knows here.
+    if open is .Some(x) { let z = x; z.to = z.from.wrapping_add(1); s.within.push(z) }
+}
+
+/// The name of a function by its record among the items: with its class or its scope.
+fn Source.item_name(mut s: Source, p: Pdb, d: [u8], item: u32) -> str fails { Bad } {
+    let buf = std.bytes.Bytes.new()
+    let r = p.items.record(p.msf, d, item, mut buf)?
+    let kind = u16_at(r, 0)?
+    if kind != LF_FUNC_ID && kind != LF_MFUNC_ID { return "" }
+    let outer = u32_at(r, 2)?
+    let t = Take { at: 10 }
+    let name = tame(t.text(r)?.of(r))
+    if outer == 0 { return move name }
+    let more = std.bytes.Bytes.new()
+    let scope = ""
+    if kind == LF_FUNC_ID {
+        let q = p.items.record(p.msf, d, outer, mut more)?
+        if u16_at(q, 0)? == LF_STRING_ID { let t = Take { at: 6 }; scope = tame(t.text(q)?.of(q)) }
+    } else if !is_simple(outer) {
+        let q = p.types.record(p.msf, d, outer, mut more)?
+        if is_tag(u16_at(q, 0)?) { let g = read_tag(q)?; scope = std.text.join(type_path(mut s.names, tame(g.name.of(q)), g.unique.of(q)), "::") }
+    }
+    if scope.is_empty() { name } else { "$scope::$name" }
+}
+
+/// Where the instruction at `rva` comes from: the function it was written in first, then the one that this was compiled into, and so on; the last
+/// is the function itself, whose name is left empty. Nothing if the PDB has no lines there.
+pub fn Source.at(mut s: Source, p: Pdb, d: [u8], rva: u32) -> Vec<Spot> fails { Bad } {
+    let out: Vec<Spot> = []
+    let .Some((section, offset)) = p.section_of(rva) else { return move out }
+    let .Some(module) = p.module_of(d, section, offset)? else { return move out }
+    s.read(p, d, module)?
+    let own = s.line_at(rva)
+    if own == NONE { return move out }
+    let buf = std.bytes.Bytes.new()
+    {
+        let c = s.chunk_at(rva)
+        if c != NONE {
+            let f = s.chunks[c].function
+            s.look_inside(p, d, f)?
+            let depth: u32 = 0
+            // Sites are in order: an inner one follows the one around it.
+            for i in 0..s.within.len() {
+                let x = s.within[i]
+                if rva < x.from || rva >= x.to || x.depth <= depth { continue }
+                depth = x.depth
+                // A few records of node.exe are not in the file. The line is known all the same.
+                let name = (try s.item_name(p, d, x.item)).ok() ?? "?"
+                out.push(Spot { name: move name, file: if x.file == NONE { "" } else { tame_file(p.name(d, x.file, mut buf)?) }, line: x.line })
+            }
+        }
+    }
+    out.reverse()
+    let x = s.lines[own]
+    out.push(Spot { name: "", file: if x.file == NONE { "" } else { tame_file(p.name(d, x.file, mut buf)?) }, line: x.line })
+    move out
+}
+/// Position in `lines` of the stretch with this address, or `NONE`.
+priv fn Source.line_at(s: Source, rva: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.lines[mid].rva <= rva { lo = mid + 1 } else { hi = mid } }
+    // Of several functions at one address, the last that begins there.
+    if lo == 0 || rva - s.lines[lo - 1].rva >= s.lines[lo - 1].size { NONE } else { (lo - 1).to_u32() }
+}
+/// The lines of the code from `first` on, `size` bytes, in order of address: those of the function that was compiled, not of the ones in it.
+pub fn Source.lines_of(mut s: Source, p: Pdb, d: [u8], first: u32, size: u32) -> Vec<Line> fails { Bad } {
+    let out: Vec<Line> = []
+    let .Some((section, offset)) = p.section_of(first) else { return move out }
+    let .Some(module) = p.module_of(d, section, offset)? else { return move out }
+    s.read(p, d, module)?
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.lines[mid].rva < first { lo = mid + 1 } else { hi = mid } }
+    while lo < s.lines.len() && s.lines[lo].rva - first < size { out.push(s.lines[lo]); lo += 1 }
+    move out
+}
+/// A stretch of code with the line that it was written in: of the innermost function there, whose name is empty for the function itself.
+pub struct Written { pub rva: u32, pub size: u32, pub at: Spot }
+/// The code from `first` on, `size` bytes, a function or a part of one, in stretches of one line each.
+pub fn Source.written(mut s: Source, p: Pdb, d: [u8], first: u32, size: u32) -> Vec<Written> fails { Bad } {
+    let out: Vec<Written> = []
+    let cuts: Vec<u32> = [x.rva for x in s.lines_of(p, d, first, size)?]
+    let c = s.chunk_at(first)
+    if c != NONE { let f = s.chunks[c].function; s.look_inside(p, d, f)?; for x in s.within { for c in [x.from, x.to] { if c >= first && c - first < size { cuts.push(c) } } } }
+    cuts.push(first)
+    cuts.sort_unstable()
+    cuts.dedup()
+    for i in 0..cuts.len() {
+        let end = if i + 1 < cuts.len() { cuts[i + 1] } else { first.wrapping_add(size) }
+        let v = s.at(p, d, cuts[i])?
+        if v.is_empty() { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].rva.wrapping_add(out[n - 1].size) == cuts[i] && out[n - 1].at.line == v[0].line && out[n - 1].at.file == v[0].file && out[n - 1].at.name == v[0].name { out[n - 1].size = end.wrapping_sub(out[n - 1].rva); continue }
+        out.push(Written { rva: cuts[i], size: end.wrapping_sub(cuts[i]), at: Spot { name: v[0].name.clone(), file: v[0].file.clone(), line: v[0].line } })
+    }
+    move out
+}
+/// All lines of a module for a file of `pkg/lines`: what `Source.at` says of every address, in one walk over its code.
+pub fn Source.flatten(mut s: Source, p: Pdb, d: [u8], module: u32, mut out: lines.Part) fails { Bad } {
+    s.read(p, d, module)?
+    let buf = std.bytes.Bytes.new()
+    // Names of functions by record, once for each module.
+    let named: Map<u32, u32> = Map.new()
+    let filed: Map<u32, u32> = Map.new()
+    let none = out.text("")
+    let at: u64 = 0
+    while at < s.lines.len() {
+        // The stretch of code that goes on without a gap, and is one part of one function or of none.
+        let first = s.lines[at].rva
+        let c = s.chunk_at(first)
+        let end = if c == NONE { NONE } else { s.chunks[c].rva.wrapping_add(s.chunks[c].size) }
+        // A part of a function that lies elsewhere can begin in the middle of a line.
+        let stop = at
+        while stop < s.lines.len() && s.lines[stop].rva < end && s.chunk_at(s.lines[stop].rva) == c { stop += 1 }
+        let sites: Vec<Within> = []
+        if c != NONE {
+            let f = s.chunks[c].function
+            s.look_inside(p, d, f)?
+            for x in s.within { if x.to > first && x.from < end { sites.push(x) } }
+        }
+        let cuts: Vec<u32> = []
+        for i in at..stop { let x = s.lines[i]; cuts.push(x.rva); cuts.push(std.num.min(x.rva.wrapping_add(x.size), end)) }
+        for x in sites { cuts.push(std.num.max(x.from, first)); if x.to < end { cuts.push(x.to) } }
+        cuts.sort_unstable()
+        cuts.dedup()
+        // Sites by where they begin, and those that hold the current place, both by position in `sites`: an inner one stands behind the one around it.
+        let order: Vec<u32> = [i.to_u32() for i in 0..sites.len()]
+        order.sort_by { x, y => sites[x].from.cmp(sites[y].from) }
+        let next: u64 = 0
+        let open: Vec<u32> = []
+        for cut in cuts {
+            open.retain { i => sites[i].to > cut }
+            let more = false
+            while next < order.len() && sites[order[next]].from <= cut { if sites[order[next]].to > cut { open.push(order[next]); more = true }; next += 1 }
+            if more { open.sort_unstable() }
+            let own = s.line_at(cut)
+            let here = own != NONE
+            if here { if p.section_of(cut) is .Some((section, offset)) { if p.module_of(d, section, offset)? != .Some(module) { here = false } } else { here = false } }
+            if !here { out.stretch(cut, lines.NONE); continue }
+            let x = s.lines[own]
+            let frame = out.add(lines.Frame { up: lines.NONE, name: none, file: p.file_text(d, x.file, mut filed, mut out, mut buf)?, line: x.line })
+            let depth: u32 = 0
+            for i in open {
+                let y = sites[i]
+                if y.depth <= depth { continue }
+                depth = y.depth
+                let name = named.lookup(y.item) ?? lines.NONE
+                if name == lines.NONE { let t = (try s.item_name(p, d, y.item)).ok() ?? "?"; name = out.text(t); named.insert(y.item, name) }
+                frame = out.add(lines.Frame { up: frame, name, file: p.file_text(d, y.file, mut filed, mut out, mut buf)?, line: y.line })
+            }
+            out.stretch(cut, frame)
+        }
+        at = std.num.max(stop, at + 1)
+    }
+}
+/// The file `lines` of a program, for `pkg/lines`. Gives how many compiled files have line tables that cannot be read; they are left out.
+pub fn Pdb.lines_file(p: Pdb, d: [u8], stamp: lines.Stamp, from: u64, mut out: std.bytes.Bytes) -> u64 needs { std.tasks.Tasks } {
+    let modules: Vec<u32> = [m for m in 1..p.modules.len().to_u32() + 1 if p.modules[m - 1].lines > 0]
+    let made = std.tasks.par_map_dynamic(modules, 4) { m => { let part = lines.Part {}; let s = Source.new(); let ok = (try s.flatten(p, d, m, mut part)).is_ok(); (move part, ok) } }
+    let bad: u64 = 0
+    let parts: Vec<lines.Part> = []
+    for (part, ok) in move made { if ok { parts.push(move part) } else { bad += 1 } }
+    lines.write(parts, stamp, from, mut out)
+    bad
+}
+priv fn Pdb.file_text(p: Pdb, d: [u8], file: u32, mut known: Map<u32, u32>, mut out: lines.Part, mut buf: std.bytes.Bytes) -> u32 fails { Bad } {
+    if file == NONE { return out.text("") }
+    if known.lookup(file) is .Some(i) { return i }
+    let i = out.text(tame_file(p.name(d, file, mut buf)?))
+    known.insert(file, i)
+    i
+}
+
+/// For all functions of a module: stretches of code that were compiled in from elsewhere, how many of them are not in the function's own code, and how
+/// many deeper ones do not lie inside of one around them. For comparing: LLVM has no answer for S_INLINESITE2.
+pub fn Source.astray(mut s: Source, p: Pdb, d: [u8], module: u32) -> (u64, u64, u64) fails { Bad } {
+    s.read(p, d, module)?
+    let n: (u64, u64, u64) = (0, 0, 0)
+    for k in 0..s.chunks.len() {
+        if s.chunks[k].number != 0 { continue }
+        let f = s.chunks[k].function
+        s.look_inside(p, d, f)?
+        for i in 0..s.within.len() {
+            let x = s.within[i]
+            n.0 += 1
+            let own = false
+            for c in s.chunks { if c.function == f && x.from >= c.rva && x.to.wrapping_sub(c.rva) <= c.size { own = true; break } }
+            if !own { n.1 += 1 }
+            if x.depth > 1 {
+                let inside = false
+                for y in s.within { if y.depth + 1 == x.depth && x.from >= y.from && x.from < y.to { inside = true; break } }
+                if !inside { n.2 += 1 }
+            }
+        }
+    }
+    n
+}
+/// The lines of a whole module, from 1, in order of address: for comparing.
+pub fn Source.lines_in(mut s: Source, p: Pdb, d: [u8], module: u32) -> [Line] from { s } fails { Bad } { s.read(p, d, module)?; s.lines.view_of() }

@@ -1,0 +1,129 @@
+namespace elf
+
+// Relocations: what the loader writes into the program before it runs. Four ways to store them: plain tables, RELR (a list of places with
+// relative ones, as bits), and Android's packed table.
+
+/// `kind` is the processor's number. `addend` counts only if `given`; otherwise it is what stands at the place.
+@derive(Copy)
+pub struct Reloc { pub address: u64, pub kind: u32, pub symbol: u32, pub addend: u64, pub given: bool }
+
+/// Numbers of the relocations that a finished program can have. `NEVER` is not used by the processor.
+@derive(Copy)
+pub struct Kinds { pub relative: u32, pub absolute: u32, pub cell: u32, pub jump: u32, pub copy: u32, pub indirect: u32 }
+const NEVER: u32 = 0xffffffff
+
+pub fn kinds(machine: u32) -> Kinds {
+    if machine == AARCH64 { Kinds { relative: 1027, absolute: 257, cell: 1025, jump: 1026, copy: 1024, indirect: 1032 } }
+    else if machine == X86_64 { Kinds { relative: 8, absolute: 1, cell: 6, jump: 7, copy: 5, indirect: 37 } }
+    else if machine == ARM { Kinds { relative: 23, absolute: 2, cell: 21, jump: 22, copy: 20, indirect: 160 } }
+    else if machine == I386 { Kinds { relative: 8, absolute: 1, cell: 6, jump: 7, copy: 5, indirect: 42 } }
+    else { Kinds { relative: NEVER, absolute: NEVER, cell: NEVER, jump: NEVER, copy: NEVER, indirect: NEVER } }
+}
+
+/// All relocations but those of RELR, in the order of the file.
+pub fn File.relocations(f: File, d: [u8], mut out: Vec<Reloc>) {
+    if f.apple.on { for r in f.apple.relocs { out.push(r) }; return }
+    let had = out.len()
+    f.plain(d, f.tag(D_RELA), f.tag(RELASZ), true, mut out)
+    f.plain(d, f.tag(D_REL), f.tag(RELSZ), false, mut out)
+    if f.tag(ANDROID_RELA) != 0 { f.packed(f.bytes(d, f.tag(ANDROID_RELA), f.tag(ANDROID_RELASZ)), true, mut out) }
+    if f.tag(ANDROID_REL) != 0 { f.packed(f.bytes(d, f.tag(ANDROID_REL), f.tag(ANDROID_RELSZ)), false, mut out) }
+    // Some linkers count the table of the PLT to the other one as well.
+    let jumps = f.tag(JMPREL)
+    let rela = f.tag(D_RELA)
+    let rel = f.tag(D_REL)
+    if jumps != 0 && !(rela != 0 && jumps >= rela && jumps - rela < f.tag(RELASZ)) && !(rel != 0 && jumps >= rel && jumps - rel < f.tag(RELSZ)) { f.plain(d, jumps, f.tag(PLTRELSZ), f.tag(PLTREL) == D_RELA, mut out) }
+    // A program that is loaded by nobody has them in sections only.
+    if out.len() == had && f.dynamic.is_empty() && f.kind != OBJECT {
+        for s in f.sections { if s.flags & S_ALLOC != 0 && (s.kind == RELA || s.kind == REL) { f.plain(d, s.address, s.size, s.kind == RELA, mut out) } }
+    }
+}
+
+fn File.plain(f: File, d: [u8], address: u64, size: u64, given: bool, mut out: Vec<Reloc>) {
+    if address == 0 { return }
+    let b = f.bytes(d, address, size)
+    f.table(b, given, mut out)
+}
+/// The relocations of a table that is `b`.
+pub fn File.table(f: File, b: [u8], given: bool, mut out: Vec<Reloc>) {
+    let w = f.step()
+    let each = if given { 3 * w } else { 2 * w }
+    let n = b.len() / each
+    out.reserve(n)
+    for i in 0..n { let r = f.reloc(b, i * each, given); out.push(r) }
+}
+@inline
+fn File.reloc(f: File, b: [u8], at: u64, given: bool) -> Reloc {
+    let w = f.step()
+    let info = f.word(b, at + w)
+    let addend = if !given { 0 } else if f.wide { f.word(b, at + 16) } else { f.u32(b, at + 8).to_i32().to_i64().to_u64() }
+    Reloc { address: f.word(b, at), kind: if f.wide { info.to_u32() } else { (info & 255).to_u32() }, symbol: if f.wide { (info >> 32).to_u32() } else { (info >> 8).to_u32() }, addend, given }
+}
+
+/// Numbers of the kind SLEB128 out of `b`. `bad` once one was read that is not there.
+struct Leb { b: [u8], at: u64 = 0, bad: bool = false }
+fn Leb.signed(mut p: Leb) -> u64 {
+    let v: u64 = 0
+    let sh: u32 = 0
+    loop {
+        if p.at >= p.b.len() || sh > 63 { p.bad = true; return 0 }
+        let c = p.b[p.at]
+        p.at += 1
+        v = v | ((c & 127).to_u64() << sh)
+        sh += 7
+        if c & 128 == 0 { return if c & 64 != 0 && sh < 64 { v | (~0u64 << sh) } else { v } }
+    }
+}
+
+const BY_INFO: u64 = 1
+const BY_DELTA: u64 = 2
+const BY_ADDEND: u64 = 4
+const HAS_ADDEND: u64 = 8
+
+/// Android's packed table: `APS2`, how many, where the first is; then groups that share what they have in common.
+fn File.packed(f: File, b: [u8], given: bool, mut out: Vec<Reloc>) {
+    if b.len() < 4 || b[0] != 'A' || b[1] != 'P' || b[2] != 'S' || b[3] != '2' { return }
+    let p = Leb { b, at: 4 }
+    let left = p.signed()
+    // A group can say everything once for all of its entries, so these need not take room. But each has a place in the file, and a place has one.
+    if left > f.length { return }
+    let address = p.signed()
+    let addend: u64 = 0
+    let mask = if f.wide { std.u64.MAX } else { 0xffff_ffff }
+    while left > 0 && !p.bad {
+        let n = p.signed()
+        let how = p.signed()
+        if n == 0 || n > left { return }
+        let delta = if how & BY_DELTA != 0 { p.signed() } else { 0 }
+        let info = if how & BY_INFO != 0 { p.signed() } else { 0 }
+        if how & HAS_ADDEND == 0 { addend = 0 } else if how & BY_ADDEND != 0 { addend = addend.wrapping_add(p.signed()) }
+        for _ in 0..n {
+            address = address.wrapping_add(if how & BY_DELTA != 0 { delta } else { p.signed() })
+            let i = if how & BY_INFO != 0 { info } else { p.signed() }
+            if how & HAS_ADDEND != 0 && how & BY_ADDEND == 0 { addend = addend.wrapping_add(p.signed()) }
+            if p.bad { return }
+            out.push(Reloc { address: address & mask, kind: if f.wide { i.to_u32() } else { (i & 255).to_u32() }, symbol: if f.wide { (i >> 32).to_u32() } else { (i >> 8).to_u32() }, addend, given })
+        }
+        left -= n
+    }
+}
+
+/// The places that RELR names, in order: each holds an address to which the difference between the address the program was made for and
+/// the one where it is gets added.
+pub fn File.relative(f: File, d: [u8], mut out: Vec<u64>) {
+    let at = f.tag(RELR)
+    let size = f.tag(RELRSZ)
+    if at == 0 { at = f.tag(ANDROID_RELR); size = f.tag(ANDROID_RELRSZ) }
+    if at == 0 { return }
+    let b = f.bytes(d, at, size)
+    let w = f.step()
+    let next: u64 = 0
+    for i in 0..b.len() / w {
+        let v = f.word(b, i * w)
+        if v & 1 == 0 { out.push(v); next = v.wrapping_add(w); continue }
+        let bits = v >> 1
+        let k = next
+        while bits != 0 { if bits & 1 != 0 { out.push(k) }; bits >>= 1; k = k.wrapping_add(w) }
+        next = next.wrapping_add((8 * w - 1) * w)
+    }
+}

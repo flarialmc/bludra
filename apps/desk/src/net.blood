@@ -1,0 +1,393 @@
+/// The connections to the server. Each thread owns one, kept open, with many questions on it at once
+/// (HTTP/2); finished answers go into the `Mail` that the window empties, and an event wakes it.
+namespace desk
+
+/// `blood_ui_post_event` may be called from any thread; the rest of `ui.WindowHost` may not.
+shareable extern service Bell {
+    fn ring(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+pub struct Ask { pub id: u64, pub path: str, pub sent: u64 = 0, pub tried: u8 = 0 }
+
+/// `status` is 0 if there was no answer: `problem` says why. `ms` is from the question to the last byte.
+pub struct Reply { pub id: u64, pub status: u16, pub body: Vec<u8> = [], pub ms: u64 = 0, pub problem: str = "" }
+
+/// What the threads have for the window.
+pub struct Mail {
+    pub replies: Vec<Reply> = []
+    pub lists: Vec<Index> = []
+    /// What the thread for the lists is doing, for the last line of the window; empty when done.
+    pub busy: str = ""
+    pub stop: bool = false
+}
+
+
+struct Open { ask: Ask, stream: u32, status: u16 = 0, coding: u8 = 0, body: Vec<u8> = [] }
+
+/// One connection and what is asked on it.
+linear struct Wire {
+    host: str
+    socket: Option<http.H2Socket> = .None
+    roots: Option<tls.TrustStore> = .None
+    open: Vec<Open> = []
+    waiting: Vec<Ask> = []
+}
+
+const ROOM: u64 = 12
+const LARGEST: u64 = 64_000_000
+const PATIENCE: u64 = 20_000_000_000
+
+fn millis(from: u64, to: u64) -> u64 { if to > from { (to - from) / 1_000_000 } else { 0 } }
+
+fn unpack(coding: u8, move body: Vec<u8>) -> Option<Vec<u8>> {
+    if coding == 1 { return try { .Some(std.compress.gzip.decompress(body.view_of(), LARGEST)?) } catch { _ => .None } }
+    if coding == 2 { return try { .Some(std.compress.zstd.decompress(body.view_of(), LARGEST)?) } catch { _ => .None } }
+    .Some(move body)
+}
+
+fn finish(move o: Open, now: u64) -> Reply {
+    let Open { ask, stream: _, status, coding, body } = move o
+    match move unpack(coding, move body) {
+        .Some(b) => Reply { id: ask.id, status, body: move b, ms: millis(ask.sent, now) }
+        .None => Reply { id: ask.id, status: 0, ms: millis(ask.sent, now), problem: "the answer is damaged" }
+    }
+}
+
+/// The usual port is not written out: Blood's HTTP/2 refuses it in a question.
+fn wire(host: str) -> Wire { Wire { host: if host.ends_with(":443") { host[0..host.len() - 4].clone() } else { host.clone() } } }
+
+fn Wire.dial(mut w: Wire) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if w.roots is .None {
+        w.roots = trusted()
+    }
+    let .Some(roots) = w.roots.clone() else { return "this computer's list of certificates cannot be read." }
+    let url = try { http.parse_url("https://${w.host}/")? } catch { http.BadUrl { .. } => return "`${w.host}` is no name of a server." }
+    let config = http.H2Config { ..http.H2Config.streaming() }
+    let until = http.read_deadline(std.sys.Clock.now(), 8000)
+    try {
+        // The tailnet's addresses (100.64.0.0/10) count as private ones.
+        let s = http.H2Socket.connect(url, http.H2Policy { allow_private_ips: true }, roots, config, until)?
+        w.put(.Some(move s))
+        // The time of a question is not the time that the connection took.
+        let now = std.sys.Clock.now()
+        for a in mut w.waiting { a.sent = now }
+        ""
+    } catch {
+        http.FetchError.Timeout {} => "the server does not answer. Is Tailscale on?"
+        http.FetchError.NoAddress { .. } => "this computer does not know the server's name. Is Tailscale on?"
+        http.FetchError.Network { err } => said("the network says ${err}")
+        http.FetchError.Tls { err } => said("the server's certificate is not accepted (${err})")
+        _ => "the connection cannot be made."
+    }
+}
+
+/// The first word of an error is its kind, and that is enough to go on with.
+fn said(s: str) -> str {
+    let n = std.num.min<u64>(s.len(), 80)
+    s[0..s.floor_char_boundary(n)]
+}
+
+/// Puts another connection in place, and closes the one that was there.
+fn Wire.put(mut w: Wire, move next: Option<http.H2Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move std.mem.replace(mut w.socket, move next) { .Some(s) => http.H2Socket.close(move s), .None => {} }
+}
+
+fn Wire.drop(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { w.put(.None) }
+
+fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Wire { socket, .. } = move w
+    match move socket { .Some(s) => http.H2Socket.close(move s), .None => {} }
+}
+
+/// The connection is gone. What was asked is asked once more on a new one: all of it only reads.
+fn Wire.again(mut w: Wire, why: str, now: u64, mut done: Vec<Reply>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.drop()
+    for o in move std.mem.take(mut w.open) {
+        let ask = move o.ask
+        if ask.tried > 0 { done.push(Reply { id: ask.id, status: 0, ms: millis(ask.sent, now), problem: why.clone() }) }
+        else { ask.tried += 1; w.waiting.push(move ask) }
+    }
+}
+
+fn Wire.give_up(mut w: Wire, why: str, now: u64, mut done: Vec<Reply>) {
+    for ask in move std.mem.take(mut w.waiting) { done.push(Reply { id: ask.id, status: 0, ms: millis(ask.sent, now), problem: why.clone() }) }
+}
+
+fn Wire.idle(w: Wire) -> bool { w.open.len() == 0 && w.waiting.len() == 0 }
+
+fn Wire.ask(mut w: Wire, move a: Ask) needs { std.sys.Clock } { a.sent = std.sys.Clock.now(); w.waiting.push(move a) }
+
+/// Sends what waits and takes what comes, for `wait` ms at most.
+fn Wire.step(mut w: Wire, wait: u64, mut done: Vec<Reply>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if w.idle() { return }
+    if w.socket is .None {
+        let why = w.dial()
+        if why != "" { w.give_up(why, std.sys.Clock.now(), mut done); return }
+    }
+    let .Some(s) = move std.mem.replace(mut w.socket, Option<http.H2Socket>.None) else { return }
+    let broken = ""
+    try {
+        while w.waiting.len() > 0 && w.open.len() < ROOM {
+            let ask = w.waiting.remove(0) ?? break
+            let headers: Vec<http.H2Field> = [
+                http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https"), http.H2Field.new(":authority", w.host), http.H2Field.new(":path", ask.path),
+                http.H2Field.new("accept-encoding", "zstd, gzip"), http.H2Field.new("user-agent", "ghidra-blood-desk"),
+            ]
+            // If this fails the question is still among the open ones, so that somebody hears of it.
+            w.open.push(Open { ask: move ask, stream: 0u32 })
+            let stream = s.open_stream(move headers, true)?
+            let last = w.open.len() - 1
+            w.open[last].stream = stream
+        }
+        let until = http.read_deadline(std.sys.Clock.now(), wait)
+        loop {
+            // A write that runs over its time ends the connection, a read does not. So what is to be sent goes
+            // out first, with time enough, and only then is there the short wait for something to read.
+            s.flush(http.read_deadline(std.sys.Clock.now(), 10_000))?
+            match move s.poll_stream(until)? {
+                .Timeout => break
+                .Progress => {}
+                .Eof => { broken = "the server has closed the connection."; break }
+                .Event(e) => {
+                    let (stream, ended) = w.took(move e, mut s)?
+                    if ended {
+                        for i in 0..w.open.len() {
+                            if w.open[i].stream == stream { let o = w.open.remove(i) ?? break; done.push(finish(move o, std.sys.Clock.now())); break }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    } catch {
+        http.FetchError.Network { err } => broken = said("the network: ${err}").clone()
+        http.H2Error { code, .. } => broken = said("the connection: ${code}").clone()
+        _ => broken = "the connection broke off"
+    }
+    let now = std.sys.Clock.now()
+    if broken == "" && w.open.len() > 0 && now > w.open[0].ask.sent + PATIENCE && w.open[0].body.len() == 0 { broken = "no answer for 20 seconds." }
+    w.put(.Some(move s))
+    if broken != "" { w.again(broken, now, mut done) }
+}
+
+/// Which stream an event was about, and whether it is at its end.
+fn Wire.took(mut w: Wire, move e: http.H2StreamEvent, mut s: http.H2Socket) -> (u32, bool) fails { http.H2Error } {
+    match move e {
+        .Headers { stream, headers, end_stream } => {
+            for o in mut w.open {
+                if o.stream != stream { continue }
+                for h in headers {
+                    let v = std.text.from_utf8_slice(h.value.view_of()) ?? ""
+                    if h.named(":status") { o.status = (std.num.parse_u64(v) ?? 0).to_u16() }
+                    if h.named("content-encoding") { o.coding = if v == "gzip" { 1u8 } else if v == "zstd" { 2u8 } else { 0u8 } }
+                }
+            }
+            (stream, end_stream)
+        }
+        .Data { stream, bytes, end_stream } => {
+            let n = bytes.len()
+            for o in mut w.open { if o.stream == stream && o.body.len() + n <= LARGEST { o.body.push_bytes(bytes.view_of()) } }
+            if n > 0 && !end_stream { s.release_stream_capacity(stream, n)? }
+            (stream, end_stream)
+        }
+        .Trailers { stream, .. } => (stream, true)
+        .Informational { stream, .. } => (stream, false)
+        .Reset { stream, .. } => {
+            for o in mut w.open { if o.stream == stream { o.status = 0; o.coding = 0; o.body.clear() } }
+            (stream, true)
+        }
+        .GoAway { .. } => fail http.H2Error { stream: 0, code: .NoError }
+    }
+}
+
+fn stopped(mail: Shared<Mutex<Mail>>) -> bool { std.sync.Shared.with_mutex(mail, { mut m => m.stop }) }
+
+fn ring(win: u64) needs { Bell } { if win != 0 { let _ = Bell.ring(win, ui.engine.EV_TICK.to_u64(), 0, 0, 0) } }
+
+/// The thread for what somebody waits for.
+pub fn talk(host: str, asks: std.sync.Channel<Ask>, move mail: Shared<Mutex<Mail>>, win: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Bell } {
+    let w = wire(host)
+    let done: Vec<Reply> = []
+    loop {
+        if stopped(mail) { break }
+        if w.idle() {
+            let first: Option<Ask> = asks.recv_timeout(500_000_000).ok()
+            let .Some(ask) = move first else { continue }
+            w.ask(move ask)
+        }
+        loop {
+            let more: Option<Ask> = asks.try_recv().ok()
+            let .Some(ask) = move more else { break }
+            w.ask(move ask)
+        }
+        w.step(3, mut done)
+        if done.len() > 0 {
+            std.sync.Shared.with_mutex(mail, { mut m => m.replies.append_move(std.mem.take(mut done)) })
+            ring(win)
+        }
+    }
+    w.close()
+    Shared.release_mutex(move mail)
+}
+
+fn tell(mail: Shared<Mutex<Mail>>, win: u64, s: str) needs { Bell } {
+    std.sync.Shared.with_mutex(mail, { mut m => m.busy = s.clone() })
+    ring(win)
+}
+
+/// Asks `paths` all at once and waits for the answers, in that order. `None` if one is missing.
+fn Wire.all(mut w: Wire, paths: [str], mail: Shared<Mutex<Mail>>) -> Option<Vec<Vec<u8>>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for i in 0..paths.len() { w.waiting.push(Ask { id: i, path: paths[i].clone(), sent: std.sys.Clock.now() }) }
+    let got: Vec<Reply> = []
+    while !w.idle() {
+        if stopped(mail) { w.open.clear(); w.waiting.clear(); w.drop(); return .None }
+        w.step(50, mut got)
+    }
+    got.sort_by { a, b => a.id.cmp(b.id) }
+    let out: Vec<Vec<u8>> = []
+    for r in move got {
+        if r.status != 200 { return .None }
+        out.push(move r.body)
+    }
+    .Some(move out)
+}
+
+/// The last line of a long answer, `# 5 of 383076; next: --skip 5`, or 0 if everything is there.
+fn total_of(b: [u8]) -> u64 {
+    let end = b.len()
+    while end > 0 && b[end - 1] == '\n' { end -= 1 }
+    let i = end
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    if end - i < 3 || b[i] != '#' { return 0 }
+    let k = i + 2
+    let _ = number(b, mut k)
+    let of: [u8] = "of "
+    if !begins(b[k..end], of) { return 0 }
+    k += 3
+    number(b, mut k)
+}
+
+const PAGE: u64 = 25_000
+
+/// Where an answer that is not the last one says to go on: `# 5 of 9; next: --skip 5`. 0 if it says nothing.
+fn next_of(b: [u8]) -> u64 {
+    let mark: [u8] = "; next: --skip "
+    let from = if b.len() > 200 { b.len() - 200 } else { 0 }
+    let i = std.bytes.find(b, from, b.len(), mark)
+    if i >= b.len() { return 0 }
+    let k = i + mark.len()
+    number(b, mut k)
+}
+
+/// All rows of a list, page after page, some at once. An answer may stop before its page is full, because
+/// it is long: then the rest is asked for from where it says.
+fn Wire.whole(mut w: Wire, path: str, mail: Shared<Mutex<Mail>>, win: u64, what: str) -> Option<(Vec<Vec<u8>>, u64)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Bell } {
+    let first = w.all(["${path}&limit=1"], mail)?
+    let total = std.num.max<u64>(total_of(first[0].view_of()), 1)
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < total {
+        let some: Vec<str> = []
+        let from = at
+        while at < total && some.len() < 4 { some.push("${path}&limit=${PAGE}&skip=${at}&max=4000000"); at += PAGE }
+        tell(mail, win, if from == 0 { what.clone() } else { "${what} ${from * 100 / total}%" })
+        for page in move w.all(some.view_of(), mail)? {
+            let end = std.num.min<u64>(from + PAGE, total)
+            let next = next_of(page.view_of())
+            out.push(move page)
+            while next > from && next < end {
+                let more = w.all(["${path}&limit=${end - next}&skip=${next}&max=4000000"], mail)?
+                let after = next_of(more[0].view_of())
+                out.append_move(move more)
+                if after <= next { break }
+                next = after
+            }
+            from += PAGE
+        }
+    }
+    .Some((move out, total))
+}
+
+pub struct Wanted { pub program: str, pub state: str, pub base: u64 }
+
+/// The thread for the lists: from the disk at once, then from the server what is new.
+pub fn collect(host: str, folder: str, wants: std.sync.Channel<Wanted>, move mail: Shared<Mutex<Mail>>, win: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, Bell } {
+    let w = wire(host)
+    loop {
+        if stopped(mail) { break }
+        let next: Option<Wanted> = wants.recv_timeout(500_000_000).ok()
+        let .Some(x) = move next else { continue }
+        w.collect_one(folder, x, mail, win)
+        tell(mail, win, "")
+    }
+    w.close()
+    Shared.release_mutex(move mail)
+}
+
+fn Wire.collect_one(mut w: Wire, folder: str, want: Wanted, mail: Shared<Mutex<Mail>>, win: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, Bell } {
+    let p = want.program
+    let file = "${folder}/${file_name(p)}.list"
+    let kept: Option<Index> = try { load(std.sys.Fs.read(file)?.view_of()) } catch { _ => .None }
+    let q = path_text(p)
+    let same = false
+    if move kept is .Some(x) {
+        same = want.state == "" || x.state == want.state
+        let again: Option<Index> = if same { .Some(twin(x)) } else { .None }
+        hand_over(move x, mail, win)
+        if same && want.state != "" {
+            // The program is the same; what people have named since then is not.
+            tell(mail, win, "names")
+            if w.whole("/v1/names?given&program=${q}", mail, win, "names") is .Some((parts, _)) {
+                if move again is .Some(y) {
+                    y.forget_given()
+                    for b in parts { y.add_names(b.view_of()) }
+                    y.finish()
+                    keep(file, y.store())
+                    hand_over(move y, mail, win)
+                }
+            }
+        }
+    }
+    if same || want.state == "" { return }
+    let x = Index { program: p.clone(), state: want.state.clone(), base: want.base }
+    tell(mail, win, "functions")
+    let .Some(functions) = w.all(["/v1/list?program=${q}"], mail) else { return }
+    let _ = x.add_list(functions[0].view_of())
+    let all_functions = said_in_head(functions[0].view_of(), "rows=")
+    x.finish()
+    // The functions are worth something before the strings are here.
+    hand_over(twin(x), mail, win)
+    tell(mail, win, "strings")
+    let .Some(strings) = w.all(["/v1/list?program=${q}&what=strings"], mail) else { return }
+    let _ = x.add_strings(strings[0].view_of())
+    let all_strings = said_in_head(strings[0].view_of(), "rows=")
+    x.whole = x.functions() == all_functions && x.strings() == all_strings
+    x.finish()
+    // A list with holes is shown, but not kept: the next start asks again.
+    if all_functions > 0 && x.functions() == all_functions && x.strings() == all_strings { keep(file, x.store()) }
+    hand_over(move x, mail, win)
+}
+
+/// The window keeps one, this thread goes on with the other.
+fn twin(x: Index) -> Index { x.clone() }
+
+fn hand_over(move x: Index, mail: Shared<Mutex<Mail>>, win: u64) needs { Bell } {
+    let slot: Vec<Index> = []
+    slot.push(move x)
+    std.sync.Shared.with_mutex(mail, { mut m => m.lists.append_move(std.mem.take(mut slot)) })
+    ring(win)
+}
+
+/// A program or a name as a part of an address.
+pub fn path_text(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in s {
+        if goes_on(c) && c < 128 && c != '`' || c == '.' || c == '-' { out.push(c) }
+        else { out.push('%'); out.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}

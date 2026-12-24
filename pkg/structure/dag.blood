@@ -1,0 +1,405 @@
+namespace structure
+
+// Follows all paths through the graph without its loops, opens a branch where every way in has been followed, and closes it
+// when its paths meet. An edge that keeps this from going on is a likely goto. Ported from TraceDAG in blockaction.cc.
+//
+// The original goes round all active traces until none of them can go on, after every step. Here a trace that could not go on is `stuck` until
+// something happens that it asks about: another way into the block it leads to was given up, or, for the first path of a branch, one of the
+// other paths changed. Stuck traces are passed over, so the others are met in the same order.
+
+/// A path out of a branch that has got as far as the edge from `bottom` to `dest`.
+@derive(Copy)
+priv struct Trace {
+    /// The branch, and which of its paths this is.
+    top: u32 = 0
+    path: u32 = 0
+    bottom: u32 = NO
+    dest: u32 = NO
+    /// How many edges into `dest` it stands for.
+    lump: i32 = 1
+    /// The branch opened at `dest`.
+    derived: u32 = NO
+    active: bool = false
+    stuck: bool = false
+    /// All ways on end without meeting the others.
+    terminal: bool = false
+    prev: u32 = NO
+    next: u32 = NO
+}
+/// `top` is `NONE` for the branch above all roots.
+@derive(Copy)
+priv struct Branch {
+    parent: u32 = NO
+    path: u32 = 0
+    top: u32 = NO
+    /// Its slice of `paths`.
+    at: u32 = 0
+    len: u32 = 0
+    depth: i32 = 0
+}
+/// How much a trace looks like a goto. The original sorts them by the index of the block a trace leads to, then of the block of its branch, or
+/// -1, both in `key`, then by `path`, and takes the first of equal ones. `same` is the one before it that leads to the same block, by its
+/// number from 1, or 0.
+@derive(Copy)
+priv struct Score { key: u64, path: u32, trace: u32, top: u32, dest: u32, same: u32, depth: i32, distance: i32 = -1, siblings: i32 = 0, terminal: bool = false }
+/// More traces to one block than this are not compared two by two.
+priv const PAIRS: u32 = 12
+/// Of the traces to one block below a branch, the two that are closest to it, by their number in `scores`, and how far they are; and how many are of the
+/// branch itself. Only true with the `stamp` of now.
+@derive(Copy)
+priv struct Near { stamp: u32 = 0, own: i32 = 0, a: u32 = NO, b: u32 = NO, far_a: i32 = std.i32.MAX, far_b: i32 = std.i32.MAX }
+@inline
+priv fn Score.before(a: Score, b: Score) -> bool { a.key < b.key || (a.key == b.key && a.path < b.path) }
+
+/// The search for a goto may move its traces so often for each block and edge of the graph, and then it goes round for ever. Each move uses up a root or an
+/// edge, so once is enough unless a loop has lost its back edge.
+priv const MOST_MOVES: u64 = 100
+
+@derive(Default)
+struct Dag {
+    /// A branch that all of the graph goes to and that is not followed further, or `NONE`.
+    finish: u32 = NO
+    traces: Vec<Trace> = []
+    branches: Vec<Branch> = []
+    paths: Vec<u32> = []
+    /// Active traces, a linked list.
+    first: u32 = NO
+    last: u32 = NO
+    active: u32 = 0
+    /// Active traces that are not stuck.
+    fresh: u32 = 0
+    scores: Vec<Score> = []
+    /// By block: edges into it that became gotos; edges into it that count, or -1 if not counted yet.
+    gone: Vec<i32> = []
+    needed: Vec<i32> = []
+    /// While traces are compared: the last of `scores` that leads to it, by its number from 1.
+    chosen: Vec<u32> = []
+    /// How many of `scores` lead there, at the last one; and by branch, for `compare_many`.
+    near: Vec<Near> = []
+    stamp: u32 = 0
+    /// Blocks for which those two are set.
+    touched: Vec<u32> = []
+    /// How often traces were moved over an edge, and may be.
+    moves: u64 = 0
+    most_moves: u64 = 0
+    /// Do not fail where the original goes round for ever: give up an edge of that round.
+    answer: bool = false
+}
+
+fn Dag.start(mut g: Dag, blocks: u64, edges: u64) {
+    g.moves = 0
+    g.most_moves = (blocks + edges) * MOST_MOVES
+    g.finish = NO
+    g.traces.clear()
+    g.branches.clear()
+    g.paths.clear()
+    g.first = NO
+    g.last = NO
+    g.active = 0
+    g.fresh = 0
+    // A trace often sees only one loop, so clear no more than the last one used.
+    for bl in g.touched { g.gone[bl] = 0; g.needed[bl] = -1 }
+    g.touched.clear()
+    while g.gone.len() < blocks { g.gone.push(0); g.needed.push(-1); g.chosen.push(0) }
+    g.branches.push(Branch {})
+}
+fn Dag.add_root(mut g: Dag, bl: u32) {
+    let t = g.traces.len().to_u32()
+    g.traces.push(Trace { path: t, dest: bl })
+    g.paths.push(t)
+    g.branches[0].len += 1
+    g.insert_active(t)
+}
+priv fn Dag.insert_active(mut g: Dag, t: u32) {
+    g.traces[t].prev = g.last
+    g.traces[t].next = NO
+    g.traces[t].active = true
+    g.traces[t].stuck = false
+    g.fresh += 1
+    if g.last == NO { g.first = t } else { g.traces[g.last].next = t }
+    g.last = t
+    g.active += 1
+}
+priv fn Dag.remove_active(mut g: Dag, t: u32) {
+    let x = g.traces[t]
+    if x.prev == NO { g.first = x.next } else { g.traces[x.prev].next = x.next }
+    if x.next == NO { g.last = x.prev } else { g.traces[x.next].prev = x.prev }
+    g.traces[t].active = false
+    if !x.stuck { g.fresh -= 1 }
+    g.active -= 1
+}
+/// Let an active trace be looked at again.
+@inline
+priv fn Dag.wake(mut g: Dag, t: u32) { if g.traces[t].stuck && g.traces[t].active { g.traces[t].stuck = false; g.fresh += 1 } }
+/// Whether a branch can be closed is asked by its first path.
+@inline
+priv fn Dag.wake_first(mut g: Dag, top: u32) { if g.branches[top].len > 0 { g.wake(g.paths[g.branches[top].at]) } }
+priv fn Dag.set_terminal(mut g: Dag, t: u32) {
+    g.wake(t)
+    g.wake_first(g.traces[t].top)
+    g.traces[t].terminal = true
+    g.traces[t].bottom = NO
+    g.traces[t].dest = NO
+    g.traces[t].lump = 0
+}
+/// Follow everything and put the likely gotos in `likely`. `pushBranches`.
+fn Dag.push_branches(mut g: Dag, pl: [Place], ar: [ir.Arc], mut likely: Vec<(u32, u32)>) fails { ir.Lowlevel } {
+    let at = g.first
+    while g.active > 0 {
+        if g.fresh == 0 {
+            g.remove_trace(g.select_bad_edge(pl, ar)?, mut likely)
+            at = g.first
+            continue
+        }
+        if at == NO { at = g.first }
+        if g.traces[at].stuck { at = g.traces[at].next; continue }
+        let t = g.traces[at]
+        if t.path == 0 {
+            let exit: Option<u32> = g.retirement(t.top)
+            if exit is .Some(x) { at = g.retire(t.top, x); continue }
+        }
+        if !g.can_open(pl, ar, t) {
+            g.traces[at].stuck = true
+            g.fresh -= 1
+            at = t.next
+            continue
+        }
+        // With one way on, the original opens a branch with one path and closes it in the next step. Then the trace is one block further. It is
+        // also the last in the list then, but in which order traces are looked at changes nothing: those of equal rank are told apart by `before`.
+        g.moves += 1
+        if g.moves > g.most_moves {
+            if !g.answer { fail ir.Lowlevel { why: "the search for a goto goes round for ever: a loop has lost the edge that closes it" } }
+            // Every trace beside the roots leads over an edge that is still there. This one keeps moving, so its edge is in the round or behind it.
+            // The caller adds what else leads out of the loop and back, which has been enough so far; with this one there is always an edge to take.
+            likely.clear()
+            likely.push((t.bottom, t.dest))
+            return
+        }
+        let on = only_way(pl, ar, t.dest)
+        if on == NO { at = g.open(pl, ar, at); continue }
+        g.traces[at].bottom = t.dest
+        g.traces[at].dest = on
+        g.traces[at].lump = 1
+        g.wake_first(t.top)
+    }
+}
+/// Where the only edge that a trace follows from `p` leads, or `NO` if there is none or more than one.
+@inline
+priv fn only_way(pl: [Place], ar: [ir.Arc], p: u32) -> u32 {
+    let to = NO
+    let e = pl[p].first_out
+    while e != NO {
+        let a = ar[e]
+        e = a.next_out
+        if (a.label & AWAY) != 0 { continue }
+        if to != NO { return NO }
+        to = a.to
+    }
+    to
+}
+/// If all paths of a branch have ended or come to one block, that block, or `NONE`. `checkRetirement`.
+priv fn Dag.retirement(g: Dag, top: u32) -> Option<u32> {
+    let b = g.branches[top]
+    let out = NO
+    for i in b.at..b.at + b.len {
+        let t = g.traces[g.paths[i]]
+        if !t.active { return .None }
+        if t.terminal { continue }
+        if b.depth == 0 { return .None }
+        if out == t.dest { continue }
+        if out != NO { return .None }
+        out = t.dest
+    }
+    .Some(out)
+}
+/// Close a branch and go on with the trace that led to it. Returns the trace to look at next. `retireBranch`.
+priv fn Dag.retire(mut g: Dag, top: u32, exit: u32) -> u32 {
+    let b = g.branches[top]
+    let bottom = NO
+    let lump: i32 = 0
+    for i in b.at..b.at + b.len {
+        let t = g.paths[i]
+        if !g.traces[t].terminal {
+            lump += g.traces[t].lump
+            if bottom == NO { bottom = g.traces[t].bottom }
+        }
+        g.remove_active(t)
+    }
+    if b.depth == 0 { return g.first }
+    let up = g.paths[g.branches[b.parent].at + b.path]
+    g.traces[up].derived = NO
+    if bottom == NO { g.set_terminal(up) } else {
+        g.traces[up].bottom = bottom
+        g.traces[up].dest = exit
+        g.traces[up].lump = lump
+    }
+    g.insert_active(up)
+    g.wake_first(b.parent)
+    up
+}
+/// Whether every edge into the block a trace leads to has been followed or given up. `checkOpen`.
+priv fn Dag.can_open(mut g: Dag, pl: [Place], ar: [ir.Arc], t: Trace) -> bool {
+    if t.terminal { return false }
+    let root = g.branches[t.top].depth == 0
+    if root && t.bottom == NO { return true }
+    if t.dest == g.finish && !root { return false }
+    if g.needed[t.dest] < 0 {
+        let n: i32 = 0
+        let e = pl[t.dest].first_in
+        while e != NO { if (ar[e].label_in & AWAY) == 0 { n += 1 }; e = ar[e].next_in }
+        g.needed[t.dest] = n
+        g.touched.push(t.dest)
+    }
+    g.needed[t.dest] <= t.lump + g.gone[t.dest]
+}
+/// Make a branch of the block a trace leads to, or end the trace if nothing leads on. `openBranch`.
+priv fn Dag.open(mut g: Dag, pl: [Place], ar: [ir.Arc], at: u32) -> u32 {
+    let t = g.traces[at]
+    let me = g.branches.len().to_u32()
+    let first = g.traces.len().to_u32()
+    let start = g.paths.len().to_u32()
+    let e = pl[t.dest].first_out
+    while e != NO {
+        let a = ar[e]
+        e = a.next_out
+        if (a.label & AWAY) != 0 { continue }
+        let x = g.traces.len().to_u32()
+        g.traces.push(Trace { top: me, path: x - first, bottom: t.dest, dest: a.to })
+        g.paths.push(x)
+    }
+    let n = g.traces.len().to_u32() - first
+    if n == 0 { g.set_terminal(at); return at }
+    g.traces[at].derived = me
+    g.branches.push(Branch { parent: t.top, path: t.path, top: t.dest, at: start, len: n, depth: g.branches[t.top].depth + 1 })
+    g.remove_active(at)
+    for x in first..first + n { g.insert_active(x) }
+    first
+}
+/// Give up the edge a trace is at. `removeTrace`.
+priv fn Dag.remove_trace(mut g: Dag, at: u32, mut likely: Vec<(u32, u32)>) {
+    let t = g.traces[at]
+    likely.push((t.bottom, t.dest))
+    g.gone[t.dest] += t.lump
+    g.touched.push(t.dest)
+    let other = g.first
+    while other != NO { if g.traces[other].dest == t.dest { g.wake(other) }; other = g.traces[other].next }
+    let b = g.branches[t.top]
+    // Past the first block of its path, it ends here and stays active.
+    if t.bottom != b.top { g.set_terminal(at); return }
+    g.remove_active(at)
+    for i in t.path + 1..b.len {
+        let x = g.paths[b.at + i]
+        g.traces[x].path -= 1
+        if g.traces[x].derived != NO { g.branches[g.traces[x].derived].path -= 1 }
+        g.paths[b.at + i - 1] = x
+    }
+    g.branches[t.top].len -= 1
+    g.wake_first(t.top)
+}
+
+// ---- Which edge to give up
+
+/// Edges between two branches by way of the closest one above both.
+@inline
+priv fn Dag.distance(g: Dag, x: u32, y: u32) -> i32 {
+    let a = x
+    let b = y
+    let n: i32 = 0
+    while a != b { if g.branches[a].depth >= g.branches[b].depth { a = g.branches[a].parent } else { b = g.branches[b].parent }; n += 1 }
+    n
+}
+/// Compare two traces that lead to one block. `processExitConflict`.
+@inline
+priv fn Dag.compare_pair(mut g: Dag, i: u64, j: u64) {
+    let a = g.scores[i].top
+    let b = g.scores[j].top
+    if a == b { g.scores[i].siblings += 1; g.scores[j].siblings += 1 }
+    let d = g.distance(a, b)
+    if g.scores[i].distance == -1 || g.scores[i].distance > d { g.scores[i].distance = d }
+    if g.scores[j].distance == -1 || g.scores[j].distance > d { g.scores[j].distance = d }
+}
+/// The same for all traces that lead to the block of the last one, `last`, at once: a block that hundreds of cases go to has tens of thousands of pairs.
+priv fn Dag.compare_many(mut g: Dag, last: u64) {
+    while g.near.len() < g.branches.len() { g.near.push(Near {}) }
+    g.stamp = g.stamp.wrapping_add(1)
+    // Each goes up and says how far away it is, until somewhere two others are as close.
+    let i = last.to_u32() + 1
+    while i != 0 {
+        let me = i - 1
+        i = g.scores[me].same
+        let at = g.scores[me].top
+        let far: i32 = 0
+        loop {
+            let x = if g.near[at].stamp == g.stamp { g.near[at] } else { Near { stamp: g.stamp } }
+            if far == 0 { x.own += 1 }
+            let close = true
+            if far < x.far_a { x.b = x.a; x.far_b = x.far_a; x.a = me; x.far_a = far } else if far < x.far_b { x.b = me; x.far_b = far } else { close = false }
+            g.near[at] = x
+            if !close || at == 0 { break }
+            at = g.branches[at].parent
+            far += 1
+        }
+    }
+    // The closest other one is met below the lowest branch above both.
+    i = last.to_u32() + 1
+    while i != 0 {
+        let me = i - 1
+        i = g.scores[me].same
+        let at = g.scores[me].top
+        g.scores[me].siblings = g.near[at].own - 1
+        let far: i32 = 0
+        let best = std.i32.MAX
+        while far < best {
+            let x = g.near[at]
+            let other = if x.a != me { x.far_a } else { x.far_b }
+            if other != std.i32.MAX { best = std.num.min(best, far + other) }
+            if at == 0 { break }
+            at = g.branches[at].parent
+            far += 1
+        }
+        g.scores[me].distance = best
+    }
+}
+/// Whether `a` is less likely to be a goto than `b`, or as likely and later in the original's order. `compareFinal`.
+@inline
+priv fn less_bad(a: Score, b: Score) -> bool {
+    if a.siblings != b.siblings { return b.siblings < a.siblings }
+    if a.terminal != b.terminal { return !a.terminal }
+    if a.distance != b.distance { return a.distance < b.distance }
+    if a.depth != b.depth { return a.depth < b.depth }
+    b.before(a)
+}
+priv fn Dag.select_bad_edge(mut g: Dag, pl: [Place], ar: [ir.Arc]) -> u32 fails { ir.Lowlevel } {
+    let _ = ar.len()
+    g.scores.clear()
+    let at = g.first
+    while at != NO {
+        let me = at
+        at = g.traces[me].next
+        let top = g.traces[me].top
+        if g.traces[me].terminal || (top == 0 && g.traces[me].bottom == NO) { continue }
+        let dest = g.traces[me].dest
+        let block = g.branches[top].top
+        g.scores.push(Score { key: (pl[dest].index.to_u64() << 32) | (if block == NO { 0 } else { pl[block].index.to_u64() + 1 }), path: g.traces[me].path, trace: me, top, dest, same: g.chosen[dest], depth: g.branches[top].depth, terminal: pl[dest].outs == 0 })
+        g.chosen[dest] = g.scores.len().to_u32()
+    }
+    let n = g.scores.len()
+    if n == 0 { fail ir.Lowlevel { why: "no edge to give up" } }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let dest = g.scores[i].dest
+        // The last one of each block.
+        if g.chosen[dest] == 0 { continue }
+        g.chosen[dest] = 0
+        let many: u32 = 1
+        let j = g.scores[i].same
+        while j != 0 { many += 1; j = g.scores[j - 1].same }
+        if many > PAIRS { g.compare_many(i); continue }
+        let k = i.to_u32() + 1
+        while k != 0 { let m = g.scores[k - 1].same; let l = m; while l != 0 { g.compare_pair(l.to_u64() - 1, k.to_u64() - 1); l = g.scores[l - 1].same }; k = m }
+    }
+    let worst: u64 = 0
+    for i in 1..n { if less_bad(g.scores[worst], g.scores[i]) { worst = i } }
+    g.scores[worst].trace
+}

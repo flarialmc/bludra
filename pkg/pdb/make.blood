@@ -1,0 +1,286 @@
+namespace pdb
+
+// From the PDB's data types to those of the decompiler. What Ghidra's Java side sends for a type, from PcodeDataTypeManager and
+// FunctionPrototype, but the members of a structure only when somebody looks at it: see `types/lazy.blood`.
+
+/// Types made so far in one lower factory.
+struct Maker {
+    /// The factory's number for each data type, and the other way round.
+    made: Map<u32, u32> = Map.new()
+    back: Map<u32, u32> = Map.new()
+    /// Bodies being filled, against data that contains itself.
+    busy: Set<u32> = Set.new()
+    depth: u32 = 0
+    exact: bool = false
+    /// Those that were declared and not filled, if all are to be filled: to compare with.
+    eager: bool = false
+    pending: Vec<u32> = []
+    full_names: bool = false
+    /// How many got their members, and how many types the factory had at the end.
+    filled: u32 = 0
+    held: u32 = 0
+}
+fn Maker.forget(mut m: Maker) { m.made.clear(); m.back.clear(); m.busy.clear(); m.held = 0 }
+
+/// Ids tell types of one name apart. They come from the record's number and the path, never from the order of questions.
+priv fn id_of(d: Dt) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ (if d.record == NONE { d.inside } else { d.record }).to_u64()
+    let a: [u8] = d.space
+    for c in a { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    let b: [u8] = d.name
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h = (h ^ d.kind.ord()).wrapping_mul(0x100_0000_01b3)
+    h | (1 << 62)
+}
+priv fn DtKind.ord(k: DtKind) -> u64 { match k { .Struct => 1, .Union => 2, .Enum => 3, .Typedef => 4, .Function => 5, _ => 0 } }
+
+fn Maker.shown(m: Maker, d: Dt) -> str { if m.exact { return legal_name(d.name) }; if m.full_names && d.space.len() > 0 { "${d.space.replace("/", "::")}::${type_word(d.name)}" } else { type_word(d.name) } }
+
+/// The factory's type for data type `i`.
+fn Maker.of(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, i: u32) -> u32 fails { Bad, types.Bad } {
+    if m.made.lookup(i) is .Some(k) { return k }
+    let kind = t.dts[i].kind
+    let r = match kind {
+        .Plain => m.plain(t.dts[i], mut f)?,
+        .Bits => { let of = t.dts[i].of; m.of(mut t, p, d, mut f, mut c, of)? }
+        .Typedef => {
+            let of = t.dts[i].of
+            // Over an unfilled structure it would stay empty.
+            let base = m.whole(mut t, p, d, mut f, mut c, of)?
+            let name = m.shown(t.dts[i])
+            if !m.exact && t.dts[i].record == NONE {
+                // Ghidra has these two without what they are: a `long`, and a number without a sign.
+                if name == "T_HRESULT" { base = f.base(4, types.TYPE_INT); name = "HRESULT" } else if name == "ulong128" { base = f.base(16, types.TYPE_UINT) }
+            }
+            f.typedef(base, name, id_of(t.dts[i]), 0)?
+        }
+        .Pointer => {
+            let of = t.dts[i].of
+            let to = if of == NONE { f.base(1, types.TYPE_UNKNOWN) } else if t.dts[of].kind == .Array && t.dts[of].count == 0 { let e = t.dts[of].of; m.of(mut t, p, d, mut f, mut c, e)? } else { m.of(mut t, p, d, mut f, mut c, of)? }
+            // A type can lead back to itself over a function's parameters.
+            if m.made.lookup(i) is .Some(k) { return k }
+            f.pointer(t.dts[i].len, to, 1)
+        }
+        .Array => {
+            let (of, count) = (t.dts[i].of, t.dts[i].count)
+            if count <= 0 { f.base(1, types.TYPE_UNKNOWN) } else { let e = m.whole(mut t, p, d, mut f, mut c, of)?; f.array(count, e)? }
+        }
+        .Enum => m.enumeration(t.dts[i], mut f)?,
+        .Function => m.function(mut t, p, d, mut f, mut c, i)?,
+        .Struct | .Union => {
+            // What the record says; its alignment shows only with its members.
+            let size = p.tag_size(d, t.dts[i].record)?
+            let k = f.declare(kind == .Union, m.shown(t.dts[i]), id_of(t.dts[i]), std.num.max(if size > 0 { size } else { t.dts[i].len }, 1), 1)?
+            m.back.insert(k, i)
+            if m.eager { m.pending.push(i) }
+            k
+        }
+    }
+    m.made.insert(i, r)
+    r
+}
+
+/// The same with everything in it that its size depends on: for a member, an element, a variable.
+fn Maker.whole(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, i: u32) -> u32 fails { Bad, types.Bad } {
+    let k = m.of(mut t, p, d, mut f, mut c, i)?
+    if f.at(k).has(types.T_UNFILLED) { m.fill(mut t, p, d, mut f, mut c, i)? }
+    k
+}
+
+priv fn Maker.plain(m: Maker, d: Dt, mut f: types.Factory) -> u32 fails { types.Bad } {
+    // The program's own `int` is the one that everything else uses, whatever its id.
+    let there = f.find(d.name, 0)
+    if there != NONE && f.at(there).has(types.T_CORE) && f.at(there).size == d.len { return there }
+    // Characters to Ghidra, though PDBs do not say so.
+    if d.name == "schar" || d.name == "uchar" {
+        let (meta, sub) = if d.name == "schar" { (types.TYPE_INT, types.SUB_INT_CHAR) } else { (types.TYPE_UINT, types.SUB_UINT_CHAR) }
+        return f.add(types.Type { kind: .Char, flags: types.T_CHAR, meta, sub, size: 1, align_size: 1, id: id_of(d), name: d.name.clone(), display: d.name.clone() })?
+    }
+    match d.plain {
+        .Void => f.void(),
+        .Bool => if d.len == 1 { f.base(1, types.TYPE_BOOL) } else { f.base_named(d.len, types.TYPE_BOOL, d.name)? },
+        .Char => f.char_named(d.name)?,
+        .Wide => f.unicode_named(d.name, d.len, types.TYPE_INT)?,
+        .Int => f.base_named(d.len, types.TYPE_INT, d.name)?,
+        .Uint => f.base_named(d.len, types.TYPE_UINT, d.name)?,
+        .Float => f.base_named(d.len, types.TYPE_FLOAT, d.name)?,
+        _ => f.base(std.num.max(d.len, 1), types.TYPE_UNKNOWN),
+    }
+}
+
+priv fn Maker.enumeration(m: Maker, d: Dt, mut f: types.Factory) -> u32 fails { types.Bad } {
+    let below = false
+    for v in d.values { if v.value < 0 { below = true } }
+    let size = std.num.max(d.len, 1)
+    let mask = if size >= 8 { std.u64.MAX } else { (1u64 << (8 * size.to_u64())) - 1 }
+    let list: Vec<(u64, u64)> = [(d.values[k].value.to_u64() & mask, k) for k in 0..d.values.len()]
+    list.sort()
+    let values: Vec<types.Value> = []
+    for x in list {
+        let n = values.len()
+        // Of several names for one value the first in the file is shown. Ghidra takes the first by name.
+        if n > 0 && values[n - 1].value == x.0 { if m.exact && d.values[x.1].name < values[n - 1].name { values[n - 1].name = d.values[x.1].name.clone() }; continue }
+        values.push(types.Value { value: x.0, name: d.values[x.1].name.clone() })
+    }
+    // Ghidra goes by the values. To C an enum is what it is stored as, and that is an int if nobody says anything else: `e > 2` asks for the sign.
+    if !m.exact { below = d.plain is .Int }
+    let name = m.shown(d)
+    // Ghidra marks an enum with two names for one value, and warns of it in the C.
+    let twice = m.exact && values.len() < d.values.len()
+    f.add(types.Type { kind: .Enum, meta: if below { types.TYPE_INT } else { types.TYPE_UINT }, sub: if below { types.SUB_INT_ENUM } else { types.SUB_UINT_ENUM }, flags: types.T_ENUM | (if twice { types.T_WARNING } else { 0 }), size, id: id_of(d), name: name.clone(), display: move name, values: move values })?
+}
+
+priv fn model_name(convention: u8) -> str { if convention == 1 { "__thiscall" } else if convention == 0 { "__cdecl" } else { "" } }
+
+/// Return value and parameters of a function type, `this` first.
+fn Maker.signature(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, i: u32) -> types.Pieces fails { Bad, types.Bad } {
+    let x = types.Pieces { model: model_name(t.dts[i].convention) }
+    let (of, this, by_memory) = (t.dts[i].of, t.dts[i].this, t.dts[i].by_memory)
+    let params = t.dts[i].params.clone()
+    x.out = m.whole(mut t, p, d, mut f, mut c, of)?
+    if this != NONE || t.dts[i].convention == 1 {
+        let void = f.void()
+        x.types.push(if this == NONE { f.pointer(8, void, 1) } else { m.of(mut t, p, d, mut f, mut c, this)? })
+        x.names.push("this")
+    }
+    // The conventions know that a big structure is returned through memory, but not that C++ does it with small ones too. Ghidra's `__thiscall` does not know it of
+    // 3, 5, 6 and 7 bytes either.
+    if by_memory && !m.exact {
+        let size = f.at(x.out).size
+        if f.at(x.out).meta != types.TYPE_PTR && (size == 1 || size == 2 || size == 4 || size == 8 || size < 8 && t.dts[i].convention == 1) {
+            x.out = f.pointer(8, x.out, 1)
+            x.types.push(x.out)
+            x.names.push(RETURNED.clone())
+        }
+    }
+    for a in params { let k = m.whole(mut t, p, d, mut f, mut c, a)?; x.types.push(k); x.names.push("") }
+    // Whoever makes a whole object says so with a number that the record leaves out. One that makes the object as a base of another gives 0.
+    if t.dts[i].makes_bases && !t.dts[i].varargs && !m.exact { let k = t.of(p, d, INT)?; x.types.push(m.whole(mut t, p, d, mut f, mut c, k)?); x.names.push(MAKES_BASES.clone()) }
+    if t.dts[i].varargs && !m.exact { x.varargs = x.types.len().to_i32() }
+    x
+}
+/// Ghidra's name for the address at which a returned structure goes.
+const RETURNED: str = "__return_storage_ptr__"
+/// `$initVBases` in the words of the compiler.
+const MAKES_BASES: str = "init_vbases"
+priv const INT: u32 = 0x74
+
+priv fn Maker.function(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, i: u32) -> u32 fails { Bad, types.Bad } {
+    // Something in its parameters can lead back here.
+    if !m.busy.insert(i) { return f.code() }
+    let x = m.signature(mut t, p, d, mut f, mut c, i)?
+    // For no parameters Ghidra says that there may be any.
+    if m.exact && x.types.is_empty() { x.varargs = 0 }
+    for k in 0..x.names.len() { x.names[k] = "" }
+    let k = f.code_of(mut c, x)?
+    let _ = m.busy.remove(i)
+    // Ghidra makes up a name, from the types, for each. Without it C shows the types themselves.
+    if !m.exact { return k }
+    let (proto, flags, name) = (f.at(k).proto.clone(), f.at(k).flags, t.dts[i].name.clone())
+    f.add(types.Type { kind: .Code, meta: types.TYPE_CODE, sub: types.SUB_CODE, size: 1, align: 1, align_size: 1, flags, id: id_of(t.dts[i]), name: name.clone(), display: move name, proto: move proto })?
+}
+
+/// Give a structure or union its members.
+fn Maker.fill(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, i: u32) fails { Bad, types.Bad } {
+    let k = m.made.lookup(i) ?? NONE
+    if k == NONE || !f.at(k).has(types.T_UNFILLED) { return () }
+    if m.depth > 100 { return bad("structures are nested too deep")? }
+    if !m.busy.insert(i) { return () }
+    m.depth += 1
+    defer { m.depth -= 1; let _ = m.busy.remove(i) }
+    let good = (try t.complete(p, d, i)).is_ok()
+    m.filled += 1
+    let size = std.num.max(t.dts[i].len, 1)
+    let align = std.num.max(t.dts[i].align, 1)
+    let union = t.dts[i].kind == .Union
+    let count = if good { t.composite(i).parts.len() } else { 0 }
+    let fields: Vec<types.Field> = []
+    let bits: Vec<types.BitField> = []
+    let end: i32 = 0
+    for at in 0..count {
+        let x = t.composite(i).parts[at].place()
+        // What only fills a gap has no name in the source.
+        if x.len <= 0 || (!m.exact && t.composite(i).parts[at].name == PADDING) { continue }
+        let ty = m.whole(mut t, p, d, mut f, mut c, x.ty)?
+        let name = part_name(t.composite(i).parts[at], union)
+        if m.exact { name = legal_name(name) }
+        let have = f.at(ty).size
+        if union { if x.offset + have <= size && have > 0 { fields.push(types.Field { ident: x.ordinal, offset: x.offset, name: move name, ty }) }; continue }
+        if x.bits >= 0 {
+            let r = types.BitRange { byte_offset: x.offset, byte_size: (x.bit + x.bits + 7) / 8, low: x.bit, count: x.bits }
+            if x.bits == 0 || x.offset + r.byte_size > size { continue }
+            if x.offset < end { let n = bits.len(); if n < 1 || bits[n - 1].bits.overlap(r) != types.BEFORE { continue } }
+            end = x.offset + r.byte_size
+            if !r.is_bytes() { bits.push(types.BitField { ident: x.ordinal, name: move name, ty, bits: r }); continue }
+            // Whole bytes make an ordinary member.
+            r.minimize()
+            let meta = f.at(ty).meta
+            let whole = if f.at(ty).size == r.byte_size { ty } else { f.base(r.byte_size, if meta == types.TYPE_INT || meta == types.TYPE_UINT { meta } else { types.TYPE_UNKNOWN }) }
+            fields.push(types.Field { ident: r.byte_offset, offset: r.byte_offset, name: move name, ty: whole })
+            continue
+        }
+        // Of members that lie over each other the decompiler takes the first. Ghidra's layout has none; ours may, with odd bases.
+        if x.offset < end || have <= 0 || x.offset + have > size { continue }
+        end = x.offset + have
+        fields.push(types.Field { ident: x.offset, offset: x.offset, name: move name, ty })
+    }
+    f.fill(k, move fields, move bits, size, align)?
+}
+
+/// What a member is called in the C, also one without a name.
+fn part_name(x: Part, union: bool) -> str {
+    if x.name.len() > 0 { return x.name.clone() }
+    if union { return "field${x.ordinal}" }
+    let h = std.bytes.Bytes.new()
+    h.push_hex(x.offset.to_u32().to_u64(), 1, .Lower)
+    "field${x.ordinal}_0x${std.text.from_utf8_lossy(h.view_of())}"
+}
+
+/// Fill the factory's type `k`, which somebody looked at.
+fn Maker.fill_type(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, k: u32) fails { Bad, types.Bad } {
+    let i = m.back.lookup(k) ?? NONE
+    if i != NONE { m.fill(mut t, p, d, mut f, mut c, i)? }
+}
+fn Maker.fill_all(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions) fails { Bad, types.Bad } { while m.pending.try_pop() is .Some(i) { m.fill(mut t, p, d, mut f, mut c, i)? } }
+/// Fill what `ty` points to: a type that values are about to have.
+fn Maker.near(mut m: Maker, mut t: Types, p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions, ty: u32) fails { Bad, types.Bad } {
+    let x = f.at(ty)
+    if x.meta == types.TYPE_PTR && x.elem != NONE && f.at(x.elem).has(types.T_UNFILLED) { let k = x.elem; m.fill_type(mut t, p, d, mut f, mut c, k)? }
+}
+/// The size that a record gives a class, or 0.
+priv fn Pdb.tag_size(p: Pdb, d: [u8], record: u32) -> i32 fails { Bad } {
+    if record == NONE { return 0 }
+    let buf = std.bytes.Bytes.new()
+    let r = p.types.record(p.msf, d, record, mut buf)?
+    if !is_tag(u16_at(r, 0)?) { return 0 }
+    let g = read_tag(r)?
+    if g.size > 0x7fff_ffff { 0 } else { g.size.to_i32() }
+}
+
+/// For tools/oracle/ctypes: every number type that a PDB can name without describing it, and every enum of this one. The type in the factory, its name in the PDB,
+/// and for an enum the number of what it is stored as, else 0.
+pub fn number_types(p: Pdb, d: [u8], mut f: types.Factory, mut c: proto.Conventions) -> Vec<(u32, str, u32)> {
+    let out: Vec<(u32, str, u32)> = []
+    let t = Types.new(Options {})
+    let m = Maker {}
+    for s in SIMPLE {
+        let r: Option<u32> = (try { let k = t.of(p, d, s.number)?; m.of(mut t, p, d, mut f, mut c, k)? }).ok()
+        if r is .Some(k) { let name = s.name.clone(); for x in SIMPLE_NAMES { if x.number == s.number { name = x.name.clone() } }; out.push((k, name, 0)) }
+    }
+    let buf = std.bytes.Bytes.new()
+    for j in 0..p.links.len() {
+        let i = p.types.first + j.to_u32()
+        let r: Option<(u32, str, u32)> = (try {
+            let b = p.types.record(p.msf, d, i, mut buf)?
+            if !is_enum(u16_at(b, 0)?) { fail Bad { why: "" } }
+            let g = read_tag(b)?
+            let of = g.base
+            if p.full(i) != i { fail Bad { why: "" } }
+            let k = t.of(p, d, i)?
+            let y = m.of(mut t, p, d, mut f, mut c, k)?
+            (y, std.text.from_utf8_lossy(g.name.of(b)), of)
+        }).ok()
+        if r is .Some(x) { out.push(x) }
+    }
+    move out
+}

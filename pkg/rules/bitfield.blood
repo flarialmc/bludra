@@ -1,0 +1,1216 @@
+namespace rules
+
+// Bit fields of structures: turning masks and shifts into the ops INSERT, ZPULL and SPULL. Ported from bitfield.cc.
+// The rules are enabled in pieces.blood.
+
+/// `InsertExpression::getLSBMask`: as many low bits as an INSERT writes.
+@inline
+priv fn inserted_bits(fd: ir.Traced, insert: u32) -> u64 { low_bits(fd.v(fd.arg(insert, 3)).off(fd.plain()).to_i32()) }
+/// The `n` lowest bits. C++ compares a negative count as a huge one.
+@inline
+priv fn low_bits(n: i32) -> u64 { if n < 0 || n >= 64 { std.u64.MAX } else { (1u64 << n.to_u32()) - 1 } }
+
+/// Take away what an INSERT ignores of the value it writes: truncation, masks, and shifts that cancel.
+pub fn rule_insert_absorb(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 1)
+    let v = fd.v(vn)
+    if !v.is_written() { return 0 }
+    let by = v.def
+    let code = fd.o(by).code
+    let done = if code == ir.opc.SUBPIECE { insert_subpiece(mut fd, op, by)? }
+        else { if code == ir.opc.INT_AND { insert_and(mut fd, op, by)? }
+        else { if code == ir.opc.INT_RIGHT || code == ir.opc.INT_SRIGHT { insert_shift(mut fd, op, by)? }
+        else { if code == ir.opc.INT_ADD || code == ir.opc.INT_OR || code == ir.opc.INT_XOR || code == ir.opc.INT_MULT { insert_nested_and(mut fd, op, by)? }
+        else { false } } } }
+    if done { 1 } else { 0 }
+}
+priv fn insert_subpiece(mut fd: ir.Traced, op: u32, sub: u32) -> bool fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(sub, 1)).equals(fd.plain(), 0) { return false }
+    let vn = fd.arg(op, 1)
+    fd.op_set_input(op, fd.arg(sub, 0), 1)?
+    fd.destroy_varnode_recursive(vn)?
+    true
+}
+/// `INSERT(x & #mask, #p, #n)` to `INSERT(x, #p, #n)`.
+priv fn insert_and(mut fd: ir.Traced, op: u32, and: u32) -> bool fails { ir.Lowlevel } {
+    let c = fd.v(fd.arg(and, 1))
+    let mask = inserted_bits(fd, op)
+    if !c.is_constant() || (mask & c.off(fd.plain())) != mask { return false }
+    fd.op_set_input(op, fd.arg(and, 0), 1)?
+    fd.destroy_varnode_recursive(fd.o(and).out)?
+    true
+}
+priv fn insert_shift(mut fd: ir.Traced, op: u32, right: u32) -> bool fails { ir.Lowlevel } {
+    let by = fd.v(fd.arg(right, 1))
+    if !by.is_constant() { return false }
+    let from = fd.arg(right, 0)
+    let code = fd.def_code(from)
+    let next = fd.v(from).def
+    if code == ir.opc.INT_ADD { return insert_shifted_sum(mut fd, op, right, next)? }
+    if code == ir.opc.SUBPIECE {
+        if !fd.v(fd.arg(next, 1)).equals(fd.plain(), 0) || fd.def_code(fd.arg(next, 0)) != ir.opc.INT_LEFT { return false }
+        next = fd.v(fd.arg(next, 0)).def
+    } else { if code != ir.opc.INT_LEFT { return false } }
+    // `INSERT((x << #c) >> #c, #p, #n)` to `INSERT(x, #p, #n)`, also with a truncation between the shifts.
+    let left_by = fd.v(fd.arg(next, 1))
+    let sa = by.off(fd.plain()).to_i32()
+    if !left_by.is_constant() || left_by.off(fd.plain()).to_i32() != sa { return false }
+    if fd.v(fd.arg(op, 3)).off(fd.plain()).to_i32() > fd.v(fd.arg(op, 1)).size.to_i32().wrapping_mul(8).wrapping_sub(sa) { return false }
+    fd.op_set_input(op, fd.arg(next, 0), 1)?
+    fd.destroy_varnode_recursive(fd.o(right).out)?
+    true
+}
+/// `RuleInsertAbsorb::leftShiftVarnode`: `x` if `vn` is `x` shifted left by `sa`. For an op with one input the original reads
+/// past the end of the list of inputs before it looks at the opcode.
+priv fn unshifted(fd: ir.Traced, vn: u32, sa: i32) -> u32 {
+    let code = fd.def_code(vn)
+    if code != ir.opc.INT_MULT && code != ir.opc.INT_LEFT { return ir.NONE }
+    let op = fd.v(vn).def
+    let want = if code == ir.opc.INT_MULT { 1u64 << sa.to_u32() } else { sa.to_u64() }
+    if fd.v(fd.arg(op, 1)).is_value(fd.plain(), want) { fd.arg(op, 0) } else { ir.NONE }
+}
+/// `INSERT((a * #c + b * #c) >> #n)` to `INSERT(a + b)`.
+priv fn insert_shifted_sum(mut fd: ir.Traced, op: u32, right: u32, add: u32) -> bool fails { ir.Lowlevel } {
+    let sa = fd.v(fd.arg(right, 1)).off(fd.plain()).to_i32()
+    if sa <= 0 || sa >= 64 { return false }
+    let a = unshifted(fd, fd.arg(add, 0), sa)
+    if a == ir.NONE { return false }
+    let other = fd.arg(add, 1)
+    let b = ir.NONE
+    if fd.v(other).is_constant() {
+        let val = fd.v(other).off(fd.plain()) >> sa.to_u32()
+        if val << sa.to_u32() != fd.v(other).off(fd.plain()) { return false }
+        // The original makes this constant before its last test, and leaves it behind if that fails.
+        b = fd.new_constant(fd.v(a).size, val)
+        let _ = fd.update_type(b, fd.ty(other))
+    } else {
+        b = unshifted(fd, other, sa)
+        if b == ir.NONE { return false }
+    }
+    // No carry may reach the field.
+    if fd.v(fd.arg(op, 3)).off(fd.plain()).to_i32() > fd.v(a).size.to_i32().wrapping_mul(8).wrapping_sub(sa) {
+        // One more constant on every pass.
+        if fd.v(other).is_constant() { fd.track_again() }
+        return false
+    }
+    fd.op_set_opcode(right, ir.opc.INT_ADD)
+    fd.op_set_input(right, a, 0)?
+    fd.op_set_input(right, b, 1)?
+    fd.destroy_varnode_recursive(fd.o(add).out)?
+    true
+}
+/// `INSERT((x & #0xff) + y)` to `INSERT(x + y)`, for ops whose high bits do not reach the low ones.
+priv fn insert_nested_and(mut fd: ir.Traced, op: u32, by: u32) -> bool fails { ir.Lowlevel } {
+    if fd.lone_descend(fd.o(by).out) != op { return false }
+    for i in 0..2u64 {
+        let vn = fd.arg(by, i)
+        if fd.def_code(vn) != ir.opc.INT_AND { continue }
+        let and = fd.v(vn).def
+        let c = fd.v(fd.arg(and, 1))
+        // Only a run of bits from the lowest.
+        if !c.is_constant() || (c.off(fd.plain()) & 1) == 0 || num.covering_mask(c.off(fd.plain())) != c.off(fd.plain()) { continue }
+        if c.off(fd.plain()).popcount().to_i32() < fd.v(fd.arg(op, 3)).off(fd.plain()).to_i32() { continue }
+        fd.op_set_input(by, fd.arg(and, 0), i)?
+        fd.destroy_varnode_recursive(fd.o(and).out)?
+        return true
+    }
+    false
+}
+
+// ---- What a varnode holds of a structure's bit fields
+
+/// Ghidra's BitFieldNodeState: a field, or the hole between two, followed through the ops that move it.
+@derive(Copy)
+struct Traced {
+    /// Bits of `vn` that count, and those of the field.
+    used: types.BitRange
+    bits: types.BitRange
+    vn: u32 = ir.NONE
+    /// Type of the field and how many bits it has; `NONE` for a hole.
+    ty: u32 = ir.NONE
+    count: i32 = 0
+    /// Lowest bit of the field where the walk started.
+    start: i32 = 0
+    /// The bits above the field are copies of its sign.
+    extended: bool = false
+}
+/// Ghidra's BitFieldTransform: the structure and the place in it of the varnode at the root.
+@derive(Copy)
+struct Container { parent: u32 = ir.NONE, offset: i32 = -1, size: i32 = -1, big: bool = false }
+
+@inline
+priv fn has_bitfields(fd: ir.Traced, ty: u32) -> bool { fd.now.types.at(ty).has(types.T_BITFIELDS) }
+@inline
+priv fn meta_of(fd: ir.Traced, ty: u32) -> u8 { fd.now.types.at(ty).meta }
+@inline
+priv fn const_at(fd: ir.Traced, op: u32, slot: u64) -> i32 { fd.v(fd.arg(op, slot)).off(fd.plain()).to_i32() }
+/// The container of a varnode of type `ty`, which starts `off` bytes into it. `parent` stays `NONE` if `ty` is no structure.
+priv fn container_of(fd: ir.Traced, env: ir.Env, ty: u32, off: i32) -> Container {
+    let c = Container { big: fd.is_big_endian(env.arch.machine.data) }
+    let t = fd.now.types.at(ty)
+    if t.meta == types.TYPE_STRUCT { c.parent = ty; c.offset = off }
+    if t.meta == types.TYPE_PARTIALSTRUCT && meta_of(fd, t.parent) == types.TYPE_STRUCT { c.parent = t.parent; c.offset = off.wrapping_add(t.offset) }
+    c
+}
+/// `establishFields`: the fields that lie in `vn` whole, from the lowest, and with `holes` also what is between and beside them.
+@overflow(wrap)
+priv fn fields_in(fd: ir.Traced, c: Container, vn: u32, holes: bool) -> Vec<Traced> {
+    let list: Vec<Traced> = []
+    let hits: Vec<types.BitHit> = []
+    let size = fd.v(vn).size.to_i32()
+    let end = size * 8
+    let all = types.BitRange.of_bytes(c.offset, size, c.big)
+    fd.now.types.bits_in(c.parent, 0, c.offset, size, mut hits)
+    hits.sort_by { a, b => fd.now.types.bit_order(a, b) }
+    let pos: i32 = 0
+    for h in hits {
+        // The original forgets where a structure inside the structure starts.
+        let field = fd.now.types.at(h.holder).bits[h.bit].bits
+        let ty = fd.now.types.at(h.holder).bits[h.bit].ty
+        let from = all.translate(field)
+        let to = from + field.count
+        if from > end { from = end }
+        if to > end { to = end }
+        if from > pos {
+            if holes { list.push(hole(all, vn, pos, from - pos)) }
+            pos = from
+        }
+        let how = all.overlap(field)
+        if how == types.SAME || how == types.AROUND {
+            let bits = field.within(all.byte_offset, all.byte_size)
+            list.push(Traced { used: all, bits, vn, ty, count: field.count, start: bits.low, extended: meta_of(fd, ty) == types.TYPE_INT && bits.is_top() })
+        } else { if holes { list.push(hole(all, vn, pos, to - pos)) } }
+        pos = to
+    }
+    if pos < end && holes { list.push(hole(all, vn, pos, end - pos)) }
+    move list
+}
+priv fn hole(all: types.BitRange, vn: u32, low: i32, count: i32) -> Traced { Traced { used: all, bits: types.BitRange { low, count, ..all }, vn, start: low } }
+/// `isFieldAligned`: the varnode is the field and nothing else that counts.
+@inline
+priv fn Traced.is_alone(s: Traced) -> bool { s.bits.low == 0 && s.bits.count == s.used.count }
+/// `buildPartialType`: the type of the root.
+priv fn Container.part(c: Container, mut fd: ir.Traced) -> u32 {
+    if c.size == fd.now.types.at(c.parent).size { c.parent } else { fd.now.types.partial_struct(c.parent, c.offset, c.size) }
+}
+/// `InsertExpression::getRangeMask`: the bits an INSERT writes.
+priv fn insert_mask(fd: ir.Traced, insert: u32) -> u64 { inserted_bits(fd, insert) << (const_at(fd, insert, 2).to_u32() & 63) }
+/// `Address::containedBy`.
+@overflow(wrap)
+priv fn is_inside(a: ir.Addr, size: i32, b: ir.Addr, size2: u32) -> bool {
+    a.space == b.space && b.offset <= a.offset && b.offset + (size2 - 1).to_u64() >= a.offset + (size - 1).to_i64().to_u64()
+}
+/// `findOverwrite`: whether some bits of `vn` are written over later in block `bl`, before anything reads them.
+@overflow(wrap)
+priv fn overwritten_later(fd: ir.Traced, vn: u32, bl: u32, range: types.BitRange) -> bool {
+    let least = range
+    least.minimize()
+    let at = fd.addr_add(fd.v(vn).at(fd.plain()), (least.byte_offset - range.byte_offset).to_i64())
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let now = vn
+        let left = range
+        while op != ir.NONE {
+            let o = fd.o(op)
+            if o.block != bl { if left.count != 0 { return false }; break }
+            let c = o.code
+            if c == ir.opc.PIECE {
+                let high = fd.arg(op, 0) == now
+                let size = fd.v(fd.arg(op, if high { 1 } else { 0 })).size.to_i32()
+                left.extend(size)
+                if high { left.shift(size * 8) }
+            } else { if c == ir.opc.INT_LEFT || c == ir.opc.INT_RIGHT {
+                if !fd.v(fd.arg(op, 1)).is_constant() { return false }
+                let by = const_at(fd, op, 1)
+                left.shift(if c == ir.opc.INT_LEFT { by } else { 0 - by })
+            } else { if c == ir.opc.INT_AND {
+                let mask = fd.v(fd.arg(op, 1))
+                if mask.is_constant() { left.intersect_mask(mask.off(fd.plain())) }
+            } else { if c == ir.opc.INSERT { left.intersect_mask(~insert_mask(fd, op)) }
+            else { if c == ir.opc.INDIRECT { return is_inside(at, least.byte_size, fd.v(o.out).at(fd.plain()), fd.v(o.out).size) && left.count == 0 }
+            else { if c != ir.opc.COPY && c != ir.opc.INT_OR && c != ir.opc.INT_XOR && c != ir.opc.INT_NEGATE {
+                // Read for good, or nothing of it.
+                if left.count != 0 { return false }
+                break
+            } } } } } }
+            now = o.out
+            if left.count == 0 && is_inside(at, least.byte_size, fd.v(now).at(fd.plain()), fd.v(now).size) { return true }
+            op = fd.lone_descend(now)
+        }
+    }
+    false
+}
+
+// ---- Writing fields: INSERT
+
+/// Ghidra's InsertRecord: a value written to one field. `vn` is `NONE` for the constant `val` of type `ty`.
+@derive(Copy)
+struct Insert { vn: u32 = ir.NONE, val: u64 = 0, ty: u32 = ir.NONE, pos: i32 = 0, count: i32 = 0, shift: i32 = 0 }
+/// Ghidra's BitFieldInsertTransform.
+struct Inserter {
+    c: Container
+    /// The op that writes all fields at once: a STORE, or one whose output is `mapped`, a variable at an address.
+    last: u32 = ir.NONE
+    mapped: u32 = ir.NONE
+    /// The value before, from which bits that no field gets are kept.
+    original: u32 = ir.NONE
+    traced: Vec<Traced> = []
+    found: Vec<Insert> = []
+}
+/// Ops that may write bit fields of a variable: `allowedFinalWrites`.
+@inline
+priv fn may_write_fields(code: u8) -> bool {
+    if code == ir.opc.COPY || code == ir.opc.SUBPIECE { return true }
+    if code < ir.opc.INT_EQUAL || code > ir.opc.FLOAT_NAN { return false }
+    code != ir.opc.INT_SUB && code != ir.opc.INT_SBORROW && code != ir.opc.INT_2COMP && code != ir.opc.INT_NEGATE && (code < ir.opc.INT_DIV || code > ir.opc.INT_SREM)
+}
+priv fn inserter(fd: ir.Traced, env: ir.Env, op: u32, ty: u32, off: i32) -> Inserter {
+    let t = Inserter { c: container_of(fd, env, ty, off), last: op }
+    if t.c.parent == ir.NONE { return move t }
+    let root = ir.NONE
+    let code = fd.o(op).code
+    if code == ir.opc.STORE { root = fd.arg(op, 2) } else {
+        t.mapped = fd.o(op).out
+        root = t.mapped
+        if code == ir.opc.INDIRECT {
+            // Its input is the root, and the op behind that writes the fields.
+            root = fd.arg(op, 0)
+            t.last = fd.v(root).def
+            if t.last == ir.NONE || !may_write_fields(fd.o(t.last).code) { return move t }
+        }
+        if !fd.v(t.mapped).is_addr_tied() { return move t }
+    }
+    t.c.size = fd.v(root).size.to_i32()
+    t.traced = fields_in(fd, t.c, root, true)
+    move t
+}
+@inline
+priv fn Inserter.stores(t: Inserter, fd: ir.Traced) -> bool { fd.o(t.last).code == ir.opc.STORE }
+/// `isOverwrittenPartial`: a part of a field that does not matter, because it is written again.
+priv fn Inserter.is_overwritten(t: Inserter, fd: ir.Traced, s: Traced) -> bool {
+    if s.ty != ir.NONE || s.bits.byte_size > 8 || t.stores(fd) { return false }
+    overwritten_later(fd, t.mapped, fd.o(t.last).block, types.BitRange { byte_offset: t.c.offset, byte_size: fd.v(t.mapped).size.to_i32(), low: s.start, count: s.bits.count, big: t.c.big })
+}
+/// `checkOriginalBase`: whether `vn` is the value that the fields are put into.
+priv fn Inserter.is_base(mut t: Inserter, fd: ir.Traced, vn: u32) -> bool {
+    let v = fd.v(vn)
+    if t.stores(fd) {
+        if fd.def_code(vn) != ir.opc.LOAD || fd.o(v.def).block != fd.o(t.last).block || !expr.pointer_equality(fd, fd.arg(v.def, 1), fd.arg(t.last, 1)) { return false }
+    } else {
+        let m = fd.v(t.mapped)
+        if t.mapped == vn || !m.is_same_place(fd.plain(), v) || m.size != v.size || !v.is_addr_tied() { return false }
+    }
+    t.original = vn
+    true
+}
+/// `isOriginalValue`: the bits are where they were in the value before.
+priv fn Inserter.is_original(mut t: Inserter, fd: ir.Traced, s: Traced) -> bool {
+    if s.bits.low != s.start { return false }
+    if s.vn == t.original { return true }
+    let c = fd.def_code(s.vn)
+    if c == ir.opc.ZPULL || c == ir.opc.SPULL {
+        let op = fd.v(s.vn).def
+        if const_at(fd, op, 1) == s.bits.low && const_at(fd, op, 2) == s.bits.count && t.is_base(fd, fd.arg(op, 0)) { return true }
+    }
+    t.is_base(fd, s.vn)
+}
+priv fn Inserter.add_zero(mut t: Inserter, s: Traced) -> bool {
+    if s.ty != ir.NONE { t.found.push(Insert { ty: s.ty, pos: s.start, count: s.count }) }
+    s.ty != ir.NONE
+}
+priv fn Inserter.add_constant(mut t: Inserter, fd: ir.Traced, s: Traced) -> bool {
+    if s.ty == ir.NONE || s.bits.byte_size > 8 { return false }
+    let val = (fd.v(s.vn).off(fd.plain()) & s.bits.mask()) >> (s.bits.low.to_u32() & 63)
+    if meta_of(fd, s.ty) == types.TYPE_INT { val = num.sext_bits(val, s.bits.count.to_u32(), s.bits.byte_size.to_u32()) }
+    t.found.push(Insert { val, ty: s.ty, pos: s.start, count: s.count })
+    true
+}
+priv fn Inserter.add_value(mut t: Inserter, fd: ir.Traced, s: Traced) {
+    t.found.push(Insert { vn: s.vn, pos: s.start, count: s.count, shift: s.bits.low })
+}
+/// What one step back through an op gives.
+@derive(Copy, Eq)
+priv enum Step { Followed, Stuck, Done, Failed }
+/// Move the bits by `left` and go on in `vn`, if all of them stay inside.
+priv fn Traced.slide(mut s: Traced, left: i32, vn: u32) -> bool {
+    let now = s.bits
+    now.shift(left)
+    if now.count != s.bits.count { return false }
+    s.bits = now
+    s.used.shift(left)
+    s.vn = vn
+    true
+}
+/// Go back through the op that writes the bits, `processBackward` and its helpers.
+@overflow(wrap)
+priv fn Inserter.step(mut t: Inserter, fd: ir.Traced, mut s: Traced) -> Step {
+    let op = fd.v(s.vn).def
+    let c = fd.o(op).code
+    let a = fd.arg(op, 0)
+    let small = s.bits.byte_size <= 8
+    if c == ir.opc.COPY { s.vn = a; return .Followed }
+    if c == ir.opc.INT_ADD || c == ir.opc.INT_OR {
+        let b = fd.arg(op, 1)
+        if !small || (c == ir.opc.INT_ADD && (fd.nzm(a) & fd.nzm(b)) != 0) { return .Stuck }
+        let mask = s.bits.mask()
+        let clear_a = (fd.nzm(a) & mask) == 0
+        let clear_b = (fd.nzm(b) & mask) == 0
+        if clear_a == clear_b {
+            // An OR that sets every bit.
+            if c == ir.opc.INT_ADD || !fd.v(b).is_constant() || (fd.nzm(b) & mask) != mask { return .Stuck }
+            s.vn = b
+        } else { s.vn = if clear_a { b } else { a } }
+        return .Followed
+    }
+    if c == ir.opc.INT_AND {
+        let m = fd.v(fd.arg(op, 1))
+        if !m.is_constant() || !small { return .Stuck }
+        let left = s.bits.mask() & m.off(fd.plain())
+        if left == s.bits.mask() { s.vn = a; s.used.intersect_mask(m.off(fd.plain())); return .Followed }
+        return if left != 0 { .Stuck } else { if t.add_zero(s) { .Done } else { .Failed } }
+    }
+    if c == ir.opc.INT_LEFT || c == ir.opc.INT_SRIGHT {
+        let m = fd.v(fd.arg(op, 1))
+        let sa = m.off(fd.plain()).to_i32()
+        if !m.is_constant() || sa < 0 || sa >= 64 { return .Stuck }
+        if s.slide(if c == ir.opc.INT_LEFT { 0 - sa } else { sa }, a) { return .Followed }
+        // Zeros shifted in.
+        let gone = s.bits
+        gone.shift(0 - sa)
+        return if c == ir.opc.INT_SRIGHT || gone.count != 0 { .Stuck } else { if t.add_zero(s) { .Done } else { .Failed } }
+    }
+    if c == ir.opc.INT_MULT {
+        let m = fd.v(fd.arg(op, 1))
+        if !m.is_constant() || m.off(fd.plain()).popcount() != 1 { return .Stuck }
+        // The original means to look for zeros shifted in, here and at INT_ZEXT, but asks whether the field was empty before,
+        // which it never is.
+        return if s.slide(0 - num.low_bit(m.off(fd.plain())), a) { .Followed } else { .Stuck }
+    }
+    if c == ir.opc.INT_ZEXT {
+        let more = fd.v(s.vn).size.to_i32() - fd.v(a).size.to_i32()
+        let now = s.bits
+        now.drop_high_bytes(more)
+        if now.count != s.bits.count { return .Stuck }
+        s.bits = now
+        s.used.drop_high_bytes(more)
+        s.vn = a
+        return .Followed
+    }
+    if c == ir.opc.SUBPIECE {
+        let more = fd.v(a).size.to_i32() - fd.v(s.vn).size.to_i32()
+        let by = const_at(fd, op, 1) * 8
+        let now = s
+        now.bits.extend(more)
+        now.used.extend(more)
+        // The wrong way, as in the original: it only works for the lowest bytes.
+        if !now.slide(0 - by, a) { return .Stuck }
+        s = now
+        return .Followed
+    }
+    // `testCallOriginal` would take what a call returned as the value before, but refuses a variable that is tied to its
+    // address, and only for those does the transform begin.
+    .Stuck
+}
+/// `processBackward`: find what is written to one field. False if that cannot be told.
+priv fn Inserter.trace(mut t: Inserter, fd: ir.Traced, mut s: Traced) -> bool {
+    loop {
+        let v = fd.v(s.vn)
+        if v.is_constant() { return t.add_constant(fd, s) }
+        if t.is_original(fd, s) { return true }
+        if s.ty != ir.NONE && s.is_alone() { t.add_value(fd, s); return true }
+        if !v.is_written() { return false }
+        match t.step(fd, mut s) {
+            .Followed => continue,
+            .Done => return true,
+            .Failed => {}
+            .Stuck => {}
+        }
+        if s.ty == ir.NONE || s.bits.byte_size > 8 { return false }
+        let set = s.bits
+        set.intersect_mask(fd.nzm(s.vn))
+        if set.count == 0 { return t.add_zero(s) }
+        s.used.intersect_mask(fd.nzm(s.vn))
+        if set.count != s.used.count { return false }
+        t.add_value(fd, s)
+        return true
+    }
+}
+/// `verifyOriginalValueBits`: nothing between the read of the value before and the last write changes the bits that are kept.
+priv fn Inserter.keeps_original(t: Inserter, fd: ir.Traced) -> bool {
+    if t.original == ir.NONE { return true }
+    let mask: u64 = 0
+    for r in t.found { mask |= low_bits(r.count) << (r.pos.to_u32() & 63) }
+    mask = ~mask & num.mask(fd.v(t.original).size)
+    if mask == 0 { return true }
+    let store = t.stores(fd)
+    let load = fd.v(t.original).def
+    let to = if store { expr.root_pointer(fd, fd.arg(t.last, 1)) } else { (ir.NONE, 0u64) }
+    let op = fd.prev_in_block(t.last)
+    while op != ir.NONE {
+        let o = fd.o(op)
+        let vn = o.out
+        if if store { op == load } else { vn == t.original } { return true }
+        if store {
+            if o.is_call() { return false }
+        } else {
+            if vn != ir.NONE && o.is_call() { return false }
+        }
+        let other = op
+        op = fd.prev_in_block(op)
+        if store {
+            if o.code != ir.opc.STORE || !fd.v(fd.arg(other, 0)).has_offset_of(fd.plain(), fd.v(fd.arg(load, 0))) { continue }
+            let p = expr.root_pointer(fd, fd.arg(other, 1))
+            // A pointer that may lead to the same place.
+            if p.0 != to.0 { return false }
+            if p.1 != to.1 { continue }
+            vn = fd.arg(other, 2)
+        } else { if vn == ir.NONE || !fd.v(vn).is_same_place(fd.plain(), fd.v(t.original)) || fd.v(vn).size != fd.v(t.original).size { continue } }
+        if fd.def_code(vn) != ir.opc.INSERT || (insert_mask(fd, fd.v(vn).def) & mask) != 0 { return false }
+    }
+    true
+}
+/// `doTrace`.
+priv fn Inserter.search(mut t: Inserter, fd: ir.Traced) -> bool {
+    let list = std.mem.take(mut t.traced)
+    if list.len() == 0 { return false }
+    for i in 0..list.len() {
+        let s = list[i]
+        if !t.trace(fd, mut s) && !t.is_overwritten(fd, s) { return false }
+    }
+    t.found.len() > 0 && t.keeps_original(fd)
+}
+/// `setInsertInputs`: make `op`, or a new op if that is `NONE`, the INSERT for a record.
+priv fn Inserter.make(t: Inserter, mut fd: ir.Traced, at: u32, r: Insert) -> u32 fails { ir.Lowlevel } {
+    let op = if at == ir.NONE { fd.new_op(4, fd.op_addr(t.last)) } else { at }
+    while fd.o(op).num_input() < 4 { fd.op_insert_input(op, ir.NONE, fd.o(op).num_input())? }
+    fd.op_set_opcode(op, ir.opc.INSERT)
+    fd.op_set_input(op, t.original, 0)?
+    let val = r.vn
+    if val == ir.NONE {
+        val = fd.new_constant(if r.ty != ir.NONE { fd.now.types.at(r.ty).size.to_u32() } else { t.c.size.to_u32() }, r.val)
+        if r.ty != ir.NONE { let _ = fd.update_type(val, r.ty) }
+    }
+    fd.op_set_input(op, val, 1)?
+    fd.op_set_input(op, fd.new_constant(4, r.pos.to_i64().to_u64()), 2)?
+    fd.op_set_input(op, fd.new_constant(4, r.count.to_i64().to_u64()), 3)?
+    fd.op_mark_special_print(op)
+    op
+}
+/// `addFieldShift`: shift the value first if the field is not at its lowest bit.
+priv fn shift_field(mut fd: ir.Traced, insert: u32, r: Insert) fails { ir.Lowlevel } {
+    if r.shift == 0 { return }
+    let val = fd.arg(insert, 1)
+    let op = fd.new_op(2, fd.op_addr(insert))
+    fd.op_set_opcode(op, ir.opc.INT_RIGHT)
+    let out = fd.new_unique_out(fd.v(val).size, op)?
+    fd.op_set_input(insert, out, 1)?
+    fd.op_set_input(op, val, 0)?
+    fd.op_set_input(op, fd.new_constant(4, r.shift.to_i64().to_u64()), 1)?
+    fd.op_insert_before(op, insert)
+}
+/// `apply`: one INSERT for each field, with a LOAD and a STORE of its own if it goes to memory.
+priv fn Inserter.apply(mut t: Inserter, mut fd: ir.Traced) fails { ir.Lowlevel } {
+    let part = t.c.part(mut fd)
+    let size = t.c.size.to_u32()
+    if t.stores(fd) {
+        let dead = fd.arg(t.last, 2)
+        let load = ir.NONE
+        let load_ty = ir.NONE
+        if t.original == ir.NONE { t.original = fd.new_constant(size, 0) } else {
+            load = fd.v(t.original).def
+            load_ty = expr.def_type(fd, t.original)
+        }
+        for i in 0..t.found.len() {
+            let store = t.last
+            if i > 0 {
+                store = fd.new_op(3, fd.op_addr(t.last))
+                fd.op_set_opcode(store, ir.opc.STORE)
+                fd.op_set_input(store, fd.arg(t.last, 0), 0)?
+                fd.op_set_input(store, fd.arg(t.last, 1), 1)?
+                fd.op_insert_after(store, t.last)
+                if load != ir.NONE {
+                    let again = fd.new_op(2, fd.op_addr(load))
+                    fd.op_set_opcode(again, ir.opc.LOAD)
+                    fd.op_set_input(again, fd.arg(load, 0), 0)?
+                    fd.op_set_input(again, fd.arg(load, 1), 1)?
+                    t.original = fd.new_unique_out(size, again)?
+                    let _ = fd.update_type(t.original, load_ty)
+                    fd.op_insert_before(again, store)
+                    fd.op_mark_non_printing(again)
+                }
+            }
+            let insert = t.make(mut fd, ir.NONE, t.found[i])?
+            let out = fd.new_unique_out(size, insert)?
+            let _ = fd.update_type(out, part)
+            fd.op_set_input(store, out, 2)?
+            fd.op_insert_before(insert, store)
+            fd.op_mark_special_print(store)
+            shift_field(mut fd, insert, t.found[i])?
+        }
+        fd.destroy_varnode_recursive(dead)?
+        if load != ir.NONE && fd.o(load).code == ir.opc.LOAD && fold_load(mut fd, load, t.last) { fold_ptrsub(mut fd, load, true) }
+    } else {
+        let dead: Vec<u32> = []
+        for i in 0..fd.o(t.last).num_input() { dead.push(fd.arg(t.last, i)) }
+        if t.original == ir.NONE { t.original = fd.new_constant(size, 0) }
+        let insert = t.make(mut fd, t.last, t.found[0])?
+        let _ = fd.update_type(fd.o(insert).out, part)
+        shift_field(mut fd, insert, t.found[0])?
+        for i in 1..t.found.len() {
+            let after = insert
+            fd.op_unset_input(after, 0)
+            insert = t.make(mut fd, ir.NONE, t.found[i])?
+            let out = fd.new_varnode_out(size, fd.v(t.mapped).at(fd.plain()), insert)?
+            let _ = fd.update_type(out, part)
+            fd.op_set_input(after, out, 0)?
+            fd.op_insert_before(insert, after)
+            shift_field(mut fd, insert, t.found[i])?
+        }
+        // One that is there twice, or that another one needed, is gone by its turn; the original then looks at freed memory.
+        for vn in dead { if fd.v(vn).is_live() { fd.destroy_varnode_recursive(vn)? } }
+    }
+    for r in t.found { drop_second_store(mut fd, t.last, r) }
+}
+/// `foldLoad`: do not print a LOAD whose value only goes into bit field ops, or to `store`.
+priv fn fold_load(mut fd: ir.Traced, load: u32, store: u32) -> bool {
+    let it = fd.begin_descend(fd.o(load).out)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(op).code
+        if op != store && c != ir.opc.INSERT && c != ir.opc.ZPULL && c != ir.opc.SPULL { return false }
+    }
+    fd.op_mark_non_printing(load)
+    true
+}
+/// `foldPtrsub`: nor the pointer to it, if nothing that is printed uses that.
+priv fn fold_ptrsub(mut fd: ir.Traced, load: u32, stores: bool) {
+    let ptr = fd.arg(load, 1)
+    if fd.def_code(ptr) != ir.opc.PTRSUB { return }
+    let it = fd.begin_descend(ptr)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.o(op)
+        if !(o.code == ir.opc.LOAD && o.not_printed()) && !(stores && o.code == ir.opc.STORE && fd.op_does_special_printing(op)) { return }
+    }
+    fd.op_mark_non_printing(fd.v(ptr).def)
+}
+/// `checkRedundancy`: a value stored twice in the same field of the same place is stored once.
+priv fn drop_second_store(mut fd: ir.Traced, last: u32, r: Insert) {
+    if r.vn == ir.NONE { return }
+    let first = ir.NONE
+    let it = fd.begin_descend(r.vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(op).code != ir.opc.INSERT {
+            if fd.o(op).code != ir.opc.INT_RIGHT { continue }
+            op = fd.lone_descend(fd.o(op).out)
+            if op == ir.NONE || fd.o(op).code != ir.opc.INSERT { continue }
+        }
+        if first == ir.NONE { first = op; continue }
+        if !fd.v(fd.arg(op, 2)).has_offset_of(fd.plain(), fd.v(fd.arg(first, 2))) || !fd.v(fd.arg(op, 3)).has_offset_of(fd.plain(), fd.v(fd.arg(first, 3))) { continue }
+        if fd.o(last).code != ir.opc.STORE { return }
+        let a = fd.lone_descend(fd.o(op).out)
+        let b = fd.lone_descend(fd.o(first).out)
+        if a == ir.NONE || b == ir.NONE || fd.o(a).code != ir.opc.STORE || fd.o(b).code != ir.opc.STORE || fd.o(a).block != fd.o(b).block { continue }
+        if !expr.pointer_equality(fd, fd.arg(a, 1), fd.arg(b, 1)) { continue }
+        fd.op_destroy_recursive(if fd.o(a).order < fd.o(b).order { b } else { a })
+        return
+    }
+}
+/// Bit fields of a structure in memory that a STORE writes.
+pub fn rule_bitfield_store(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let to = fd.now.types.points_into(fd.read_type(fd.arg(op, 1), op))
+    if to.ty == types.NONE || !has_bitfields(fd, to.ty) || fd.def_code(fd.arg(op, 2)) == ir.opc.INSERT { return 0 }
+    let t = inserter(fd, env, op, to.ty, to.off.to_i32())
+    if !t.search(fd) { return 0 }
+    t.apply(mut fd)?
+    1
+}
+/// Bit fields of a variable that an op writes.
+pub fn rule_bitfield_out(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let ty = expr.def_type(fd, fd.o(op).out)
+    if !has_bitfields(fd, ty) { return 0 }
+    let t = inserter(fd, env, op, ty, 0)
+    if !t.search(fd) { return 0 }
+    t.apply(mut fd)?
+    1
+}
+
+// ---- Reading fields: ZPULL and SPULL
+
+/// Ghidra's PullRecord: a read that is about one field.
+@derive(Copy)
+struct Pull {
+    /// The varnode with the field, and the op that reads it; `NONE` if the varnode is the field itself, for every reader.
+    vn: u32 = ir.NONE
+    op: u32 = ir.NONE
+    ty: u32 = ir.NONE
+    compare: bool = false
+    pos: i32 = 0
+    count: i32 = 0
+    left: i32 = 0
+    /// For a comparison: the bits of the varnode that are the field.
+    mask: u64 = 0
+}
+/// Ghidra's BitFieldPullTransform.
+struct Puller { c: Container, root: u32 = ir.NONE, load: u32 = ir.NONE, traced: Vec<Traced> = [], found: Vec<Pull> = [] }
+
+priv fn pull_of(s: Traced, op: u32) -> Pull { Pull { vn: s.vn, op, ty: s.ty, pos: s.start, count: s.count, left: s.bits.low } }
+priv fn puller(fd: ir.Traced, env: ir.Env, root: u32, ty: u32, off: i32) -> Puller {
+    let t = Puller { c: container_of(fd, env, ty, off), root }
+    if t.c.parent == ir.NONE { return move t }
+    t.c.size = fd.v(root).size.to_i32()
+    if fd.def_code(root) == ir.opc.LOAD { t.load = fd.v(root).def }
+    t.traced = fields_in(fd, t.c, root, false)
+    move t
+}
+/// `testConsumed`: nobody wants more of `vn` than these bits.
+priv fn wants_only(fd: ir.Traced, vn: u32, bits: types.BitRange) -> bool { bits.byte_size <= 8 && (fd.consumed(vn) & ~bits.mask()) == 0 }
+/// The reader `op` shifts the field left by `left`: go on behind it, or take the field here.
+priv fn Puller.shifted(mut t: Puller, fd: ir.Traced, s: Traced, op: u32, left: i32, extended: bool, spread: bool, may_cut: bool) {
+    let bits = s.bits
+    bits.shift(left)
+    if bits.count == 0 { return }
+    let out = fd.o(op).out
+    if bits.count == s.bits.count {
+        let used = s.used
+        used.shift(left)
+        if spread { used.expand_to_top() }
+        t.traced.push(Traced { bits, used, vn: out, extended: extended || (fd.o(op).code != ir.opc.INT_RIGHT && fd.o(op).code != ir.opc.INT_SRIGHT && bits.is_top()), ..s })
+    } else { if may_cut && wants_only(fd, out, bits) { t.found.push(pull_of(s, op)) } }
+}
+/// `handleLessForward`: a comparison that depends on nothing but the field at the top.
+@overflow(wrap)
+priv fn is_field_compare(fd: ir.Traced, s: Traced, op: u32) -> bool {
+    if !s.bits.is_top() { return false }
+    let slot = fd.get_slot(op, s.vn)
+    let c = fd.v(fd.arg(op, 1 - slot))
+    if !c.is_constant() { return false }
+    let zeros = (c.off(fd.plain()) & 1) == 0
+    // How many of the constant's lowest bits are alike.
+    let alike = num.low_bit(if zeros { c.off(fd.plain()) } else { ~c.off(fd.plain()) })
+    if alike < 0 { alike = 64 }
+    let code = fd.o(op).code
+    let strict: u64 = if code == ir.opc.INT_LESS || code == ir.opc.INT_SLESS { 0 } else { 1 }
+    if zeros { if slot != strict { return false } } else {
+        // With ones there must be a bit that is known to be 0.
+        if slot == strict && (low_bits(alike) & fd.nzm(s.vn)) == low_bits(alike) { return false }
+    }
+    s.bits.low <= alike
+}
+/// `processForward`: follow a field into everything that reads the varnode.
+@overflow(wrap)
+priv fn Puller.follow(mut t: Puller, fd: ir.Traced, s: Traced) {
+    if s.is_alone() && s.extended == (meta_of(fd, s.ty) == types.TYPE_INT) { t.found.push(pull_of(s, ir.NONE)); return }
+    let it = fd.begin_descend(s.vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let o = fd.o(op)
+        let c = o.code
+        let first = fd.arg(op, 0) == s.vn
+        let by = if o.num_input() > 1 { fd.arg(op, 1) } else { ir.NONE }
+        let known = by != ir.NONE && fd.v(by).is_constant()
+        let val = if by != ir.NONE { fd.v(by).off(fd.plain()) } else { 0 }
+        let low_op = c == ir.opc.INT_ADD || c == ir.opc.INT_OR || c == ir.opc.INT_XOR || c == ir.opc.INT_2COMP || c == ir.opc.INT_NEGATE
+        if c == ir.opc.INT_MULT {
+            if !first || !known { continue }
+            if val.popcount() != 1 { low_op = true } else { t.shifted(fd, s, op, num.low_bit(val), s.extended, false, false) }
+        }
+        if low_op {
+            // Higher bits do not reach the lower ones.
+            if s.bits.low == 0 && wants_only(fd, o.out, s.bits) { t.found.push(pull_of(s, op)) }
+            continue
+        }
+        if c == ir.opc.INT_LEFT { if first && known { t.shifted(fd, s, op, val.to_i32(), s.extended, false, true) } }
+        if c == ir.opc.INT_RIGHT { if first && known { t.shifted(fd, s, op, 0 - val.to_i32(), false, false, true) } }
+        if c == ir.opc.INT_SRIGHT { if first && known { t.shifted(fd, s, op, 0 - val.to_i32(), s.extended, !s.extended, true) } }
+        if c == ir.opc.INT_AND {
+            if !first || !known || s.bits.byte_size > 8 { continue }
+            let mask = s.bits.mask()
+            if (val & mask) == mask {
+                let used = s.used
+                used.intersect_mask(val)
+                t.traced.push(Traced { used, vn: o.out, extended: s.bits.is_top(), ..s })
+            } else { if (val & mask) != 0 && wants_only(fd, o.out, s.bits) { t.found.push(pull_of(s, op)) } }
+        }
+        if c == ir.opc.INT_ZEXT || c == ir.opc.INT_SEXT {
+            let more = fd.v(o.out).size.to_i32() - fd.v(s.vn).size.to_i32()
+            let now = Traced { vn: o.out, extended: c == ir.opc.INT_SEXT && s.extended, ..s }
+            now.bits.extend(more)
+            now.used.extend(more)
+            if c == ir.opc.INT_SEXT && !s.extended { now.used.expand_to_top() }
+            t.traced.push(now)
+        }
+        if c == ir.opc.SUBPIECE {
+            if !first { continue }
+            let low = val.to_i32()
+            let high = s.bits.byte_size - low - fd.v(o.out).size.to_i32()
+            let bits = s.bits
+            bits.drop_low_bytes(low)
+            bits.drop_high_bytes(high)
+            if bits.count == 0 { continue }
+            if bits.count == s.bits.count {
+                let used = s.used
+                used.drop_low_bytes(low)
+                used.drop_high_bytes(high)
+                t.traced.push(Traced { bits, used, vn: o.out, ..s })
+            } else { if wants_only(fd, o.out, bits) { t.found.push(pull_of(s, op)) } }
+        }
+        if c == ir.opc.INSERT { if by == s.vn && s.bits.low == 0 && const_at(fd, op, 3) <= s.bits.count { t.found.push(pull_of(s, op)) } }
+        if c == ir.opc.INT_LESS || c == ir.opc.INT_LESSEQUAL || c == ir.opc.INT_SLESS || c == ir.opc.INT_SLESSEQUAL { if is_field_compare(fd, s, op) { t.found.push(pull_of(s, op)) } }
+        if c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL {
+            if s.bits.byte_size > 8 || !known { continue }
+            // The original has a mark for part of a field, which would stop every pull into this comparison, but fields are
+            // only followed whole.
+            t.found.push(Pull { compare: true, mask: s.bits.mask(), ..pull_of(s, op) })
+        }
+    }
+}
+/// `PullRecord::operator<`. Two records without an op are each before the other, which the sort has to copy.
+priv fn pull_before(fd: ir.Traced, a: Pull, b: Pull) -> bool {
+    if a.op == ir.NONE { return true }
+    if b.op == ir.NONE || a.op == b.op { return false }
+    let p = fd.op_addr(a.op)
+    let q = fd.op_addr(b.op)
+    if p == q { a.op < b.op } else { p.lt(q) }
+}
+/// `std::list::sort` of libstdc++: merges runs of 1, 2, 4 ... as they come.
+priv fn list_sort(fd: ir.Traced, mut list: Vec<Pull>) {
+    let runs: Vec<Vec<Pull>> = []
+    for x in list {
+        let carry: Vec<Pull> = [x]
+        let i: u64 = 0
+        while i < runs.len() && runs[i].len() > 0 {
+            carry = merge(fd, runs[i], carry)
+            runs[i].clear()
+            i += 1
+        }
+        if i == runs.len() { runs.push(move carry) } else { runs[i] = move carry }
+    }
+    for i in 1..runs.len() { runs[i] = merge(fd, runs[i], runs[i - 1]) }
+    let n = runs.len()
+    list.clear()
+    if n > 0 { for x in runs[n - 1] { list.push(x) } }
+}
+/// `std::list::merge`: elements of `b` go before those of `a` only if they are less.
+priv fn merge(fd: ir.Traced, a: Vec<Pull>, b: Vec<Pull>) -> Vec<Pull> {
+    let out: Vec<Pull> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() { if pull_before(fd, b[j], a[i]) { out.push(b[j]); j += 1 } else { out.push(a[i]); i += 1 } }
+    while i < a.len() { out.push(a[i]); i += 1 }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    move out
+}
+/// `doTrace`.
+priv fn Puller.collect(mut t: Puller, fd: ir.Traced) -> bool {
+    let i: u64 = 0
+    while i < t.traced.len() { let s = t.traced[i]; t.follow(fd, s); i += 1 }
+    if t.found.len() == 0 { return false }
+    list_sort(fd, mut t.found)
+    // `testCompareGroup`: a comparison must be about whole fields and nothing else.
+    let kept: Vec<Pull> = []
+    i = 0
+    while i < t.found.len() {
+        if !t.found[i].compare { kept.push(t.found[i]); i += 1; continue }
+        let from = i
+        let op = t.found[i].op
+        let mask: u64 = 0
+        while i < t.found.len() && t.found[i].op == op {
+            mask |= t.found[i].mask
+            i += 1
+        }
+        if (~mask & fd.v(fd.arg(op, 1)).off(fd.plain())) != 0 || (~mask & fd.nzm(t.found[from].vn)) != 0 { continue }
+        for k in from..i { kept.push(t.found[k]) }
+    }
+    t.found = move kept
+    t.found.len() > 0
+}
+/// `applyRecord`: the op that pulls the field, and a LOAD of its own for every pull but the first.
+priv fn Puller.pull(t: Puller, mut fd: ir.Traced, record: Pull, part: u32, first: bool) fails { ir.Lowlevel } {
+    let vn = record.vn
+    let by = if record.op != ir.NONE && vn == t.root { record.op } else { fd.v(vn).def }
+    if by == ir.NONE { fail ir.Lowlevel { why: "the original follows a null pointer: a bit field as big as an input" } }
+    if record.op == ir.NONE { fd.op_unset_output(by) } else {
+        let slot = fd.get_slot(record.op, vn)
+        // Two copies of a structure in one put two fields on the same bits. The original then writes a second pull behind the
+        // last input of the op.
+        if slot == fd.o(record.op).num_input() { return }
+        vn = fd.new_unique(fd.v(vn).size)
+        fd.op_set_input(record.op, vn, slot)?
+    }
+    let from = t.root
+    let size = t.c.size.to_u32()
+    if t.load != ir.NONE && !first {
+        let again = fd.new_op(2, fd.op_addr(t.load))
+        fd.op_set_opcode(again, ir.opc.LOAD)
+        fd.op_set_input(again, fd.arg(t.load, 0), 0)?
+        fd.op_set_input(again, fd.arg(t.load, 1), 1)?
+        from = fd.new_unique_out(size, again)?
+        fd.op_insert_after(again, t.load)
+        fd.op_mark_non_printing(again)
+    }
+    let _ = fd.update_type(from, part)
+    let meta = meta_of(fd, record.ty)
+    let pull = fd.new_op(3, fd.op_addr(by))
+    fd.op_set_opcode(pull, if meta == types.TYPE_INT { ir.opc.SPULL } else { ir.opc.ZPULL })
+    fd.op_set_input(pull, from, 0)?
+    fd.op_set_input(pull, fd.new_constant(4, record.pos.to_i64().to_u64()), 1)?
+    fd.op_set_input(pull, fd.new_constant(4, record.count.to_i64().to_u64()), 2)?
+    if by != record.op { fd.op_insert_after(pull, by) } else { fd.op_insert_before(pull, by) }
+    if record.left != 0 {
+        let whole = fd.new_unique_out(size, pull)?
+        let shift = fd.new_op(2, fd.op_addr(by))
+        fd.op_set_opcode(shift, ir.opc.INT_LEFT)
+        fd.op_set_input(shift, whole, 0)?
+        fd.op_set_input(shift, fd.new_constant(4, record.left.to_i64().to_u64()), 1)?
+        fd.op_insert_after(shift, pull)
+        fd.op_set_output(shift, vn)?
+    } else { fd.op_set_output(pull, vn)? }
+    let out = fd.o(pull).out
+    let out_size = fd.v(out).size.to_i32()
+    if meta_of(fd, fd.ty(out)) == types.TYPE_UNKNOWN {
+        let ty = fd.now.types.resize_integer(record.ty, out_size)
+        let _ = fd.update_type(out, ty)
+    } else { if meta == types.TYPE_BOOL && out_size == 1 && record.count == 1 { let _ = fd.update_type(out, record.ty) } }
+    if by != record.op {
+        let left = fd.o(by).out
+        if left == ir.NONE || fd.no_descend(left) { fd.op_destroy_recursive(by) }
+    }
+}
+/// `applyCompareRecord`: a comparison of several fields becomes one for each, joined by a logical op, and each compares with its
+/// own part of the constant.
+@overflow(wrap)
+priv fn Puller.split_compare(mut t: Puller, mut fd: ir.Traced, from: u64) fails { ir.Lowlevel } {
+    let op = t.found[from].op
+    let val = fd.v(fd.arg(op, 1)).off(fd.plain())
+    let end = from
+    while end < t.found.len() && t.found[end].op == op { end += 1 }
+    if end - from > 1 {
+        let code = fd.o(op).code
+        let join = if code == ir.opc.INT_EQUAL { ir.opc.BOOL_AND } else { ir.opc.BOOL_OR }
+        let vn = fd.arg(op, 0)
+        let at = op
+        fd.op_set_opcode(at, join)
+        for i in from..end {
+            let one = fd.new_op(2, fd.op_addr(at))
+            fd.op_set_opcode(one, code)
+            let out = fd.new_unique_out(1, one)?
+            fd.op_set_input(one, vn, 0)?
+            fd.op_insert_before(one, at)
+            if i == from { fd.op_set_input(at, out, 0)? } else { if i + 1 < end {
+                let more = fd.new_op(2, fd.op_addr(at))
+                fd.op_set_opcode(more, join)
+                let both = fd.new_unique_out(1, more)?
+                fd.op_set_input(at, both, 1)?
+                fd.op_set_input(more, out, 0)?
+                fd.op_insert_before(more, at)
+                at = more
+            } else { fd.op_set_input(at, out, 1)? } }
+            t.found[i].op = one
+        }
+    }
+    for i in from..end {
+        let r = t.found[i]
+        let size = fd.v(r.vn).size
+        let part = (val & r.mask) >> (r.left.to_u32() & 63)
+        if meta_of(fd, r.ty) == types.TYPE_INT { part = num.sext_bits(part, r.count.to_u32(), size) }
+        let c = fd.new_constant(size, part)
+        let ty = fd.now.types.resize_integer(r.ty, size.to_i32())
+        let _ = fd.update_type(c, ty)
+        fd.op_set_input(r.op, c, 1)?
+        t.found[i].compare = false
+        t.found[i].left = 0
+    }
+}
+/// `apply`.
+priv fn Puller.pull_all(mut t: Puller, mut fd: ir.Traced) fails { ir.Lowlevel } {
+    let part = t.c.part(mut fd)
+    for i in 0..t.found.len() {
+        if t.found[i].compare { t.split_compare(mut fd, i)? }
+        t.pull(mut fd, t.found[i], part, i == 0)?
+    }
+    if t.load != ir.NONE && fold_load(mut fd, t.load, ir.NONE) { fold_ptrsub(mut fd, t.load, false) }
+}
+/// Bit fields read from a structure in memory.
+pub fn rule_bitfield_load(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let to = fd.now.types.points_into(fd.read_type(fd.arg(op, 1), op))
+    if to.ty == types.NONE || !has_bitfields(fd, to.ty) || fd.o(op).not_printed() { return 0 }
+    let t = puller(fd, env, fd.o(op).out, to.ty, to.off.to_i32())
+    if !t.collect(fd) { return 0 }
+    t.pull_all(mut fd)?
+    1
+}
+/// Bit fields read from a variable.
+pub fn rule_bitfield_in(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    let ty = fd.read_type(vn, op)
+    if !has_bitfields(fd, ty) { return 0 }
+    let t = puller(fd, env, vn, ty, 0)
+    if !t.collect(fd) { return 0 }
+    t.pull_all(mut fd)?
+    1
+}
+
+// ---- Expressions that a pull can absorb
+
+/// `getPullField`: the type of the bit field that a ZPULL or SPULL reads, or `NONE`.
+@overflow(wrap)
+priv fn pulled_type(fd: ir.Traced, pull: u32) -> u32 {
+    let vn = fd.arg(pull, 0)
+    let low = const_at(fd, pull, 1)
+    let big = fd.is_big_endian(fd.v(vn).space)
+    let ty = fd.read_type(vn, pull)
+    let size = fd.now.types.at(ty).size
+    let from: i32 = 0
+    if meta_of(fd, ty) == types.TYPE_PARTIALSTRUCT { from = fd.now.types.at(ty).offset; ty = fd.now.types.at(ty).parent }
+    if meta_of(fd, ty) != types.TYPE_STRUCT { return ir.NONE }
+    // Go down to the structure that has the field itself.
+    let at = types.Sub { ty, off: (from + if big { size - low / 8 - 1 } else { low / 8 }).to_i64() }
+    let start: i64 = 0
+    loop {
+        let next = fd.now.types.sub_type(at.ty, at.off)
+        if next.ty == types.NONE || meta_of(fd, next.ty) != types.TYPE_STRUCT { break }
+        start += at.off - next.off
+        at = next
+    }
+    let k = fd.now.types.bit_field(at.ty, types.BitRange { byte_offset: from - start.to_i32(), byte_size: fd.v(vn).size.to_i32(), low, count: const_at(fd, pull, 2), big })
+    if k < 0 { ir.NONE } else { fd.now.types.at(at.ty).bits[k.to_u32()].ty }
+}
+/// Simplify what is done with a field that was pulled.
+pub fn rule_pull_absorb(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
+    let it = fd.begin_descend(fd.o(op).out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(r).code
+        let done = if c == ir.opc.INT_RIGHT || c == ir.opc.INT_SRIGHT { pull_right(mut fd, r, op)? }
+            else { if c == ir.opc.INT_LEFT { pull_left(mut fd, r, op)? }
+            else { if c == ir.opc.INT_AND { pull_and(mut fd, r, op)? }
+            else { if c == ir.opc.INT_ZEXT || c == ir.opc.INT_SEXT { pull_extended(mut fd, r, op)? }
+            else { if c == ir.opc.SUBPIECE { pull_cut(mut fd, r, op)? }
+            else { if c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL { pull_flag(mut fd, r, op)? }
+            else { false } } } } } }
+        if done { return 1 }
+    }
+    0
+}
+/// `((field >> #n) & #1) == #0` to `#0 <= field`, and with `!=` to `field < #0`, where `n` leads to the sign bit.
+@overflow(wrap)
+priv fn pull_right(mut fd: ir.Traced, right: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    let by = fd.v(fd.arg(right, 1))
+    if fd.o(pull).code != ir.opc.SPULL || !by.is_constant() || const_at(fd, pull, 2) - 1 != by.off(fd.plain()).to_i32() { return false }
+    let it = fd.begin_descend(fd.o(right).out)
+    while it != ir.NONE {
+        let and = fd.reader(it)
+        it = fd.next_descend(it)
+        if fd.o(and).code != ir.opc.INT_AND || !fd.v(fd.arg(and, 1)).is_value(fd.plain(), 1) { continue }
+        let bit = fd.o(and).out
+        let comp = zero_test(fd, bit)
+        if comp == ir.NONE { continue }
+        let vn = fd.o(pull).out
+        if fd.o(comp).code == ir.opc.INT_EQUAL {
+            // Unsigned, as in the original.
+            fd.op_set_opcode(comp, ir.opc.INT_LESSEQUAL)
+            let zero = fd.arg(comp, 1)
+            fd.op_set_input(comp, vn, 1)?
+            fd.op_set_input(comp, zero, 0)?
+        } else {
+            fd.op_set_opcode(comp, ir.opc.INT_SLESS)
+            fd.op_set_input(comp, vn, 0)?
+        }
+        fd.destroy_varnode_recursive(bit)?
+        return true
+    }
+    false
+}
+/// The first reader of `vn` that tests it against 0.
+priv fn zero_test(fd: ir.Traced, vn: u32) -> u32 {
+    let it = fd.begin_descend(vn)
+    while it != ir.NONE {
+        let op = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(op).code
+        if (c == ir.opc.INT_EQUAL || c == ir.opc.INT_NOTEQUAL) && fd.v(fd.arg(op, 1)).is_value(fd.plain(), 0) { return op }
+    }
+    ir.NONE
+}
+priv fn pull_left(mut fd: ir.Traced, left: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    let it = fd.begin_descend(fd.o(left).out)
+    while it != ir.NONE {
+        let r = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(r).code
+        let done = if c == ir.opc.INT_SLESS { pull_compare(mut fd, r, left, pull)? }
+            else { if c == ir.opc.INT_RIGHT { pull_left_right(mut fd, r, left, pull)? }
+            else { if c == ir.opc.INT_AND { pull_left_and(mut fd, r, left)? } else { false } } }
+        if done { return true }
+    }
+    false
+}
+/// `(field << #c) >> #d` to one shift, or none.
+@overflow(wrap)
+priv fn pull_left_right(mut fd: ir.Traced, right: u32, left: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    let a = fd.v(fd.arg(left, 1))
+    let b = fd.v(fd.arg(right, 1))
+    if !a.is_constant() || !b.is_constant() || a.off(fd.plain()).to_i32() + const_at(fd, pull, 2) > fd.v(fd.arg(pull, 0)).size.to_i32() * 8 { return false }
+    let by = b.off(fd.plain()).to_i32() - a.off(fd.plain()).to_i32()
+    if by == 0 {
+        fd.total_replace(fd.o(right).out, fd.o(pull).out)?
+        fd.destroy_varnode_recursive(fd.o(right).out)?
+        return true
+    }
+    if by < 0 { fd.op_set_opcode(right, ir.opc.INT_LEFT); by = 0 - by }
+    fd.op_set_input(right, fd.new_constant(b.size, by.to_i64().to_u64()), 1)?
+    fd.op_set_input(right, fd.o(pull).out, 0)?
+    fd.destroy_varnode_recursive(fd.o(left).out)?
+    true
+}
+/// `((field << #c) & #b) == #d` to `(field & #b >> c) == #d >> c`.
+priv fn pull_left_and(mut fd: ir.Traced, and: u32, left: u32) -> bool fails { ir.Lowlevel } {
+    let by = fd.v(fd.arg(left, 1))
+    let sa = by.off(fd.plain()).to_i32()
+    let mask_vn = fd.arg(and, 1)
+    let mask = fd.v(mask_vn)
+    if !by.is_constant() || sa < 0 || sa >= 64 || !mask.is_constant() { return false }
+    let it = fd.begin_descend(fd.o(and).out)
+    while it != ir.NONE {
+        let comp = fd.reader(it)
+        it = fd.next_descend(it)
+        let c = fd.o(comp).code
+        if c != ir.opc.INT_EQUAL && c != ir.opc.INT_NOTEQUAL { continue }
+        let with = fd.arg(comp, 1)
+        let old = fd.v(with)
+        let val = old.off(fd.plain()) >> sa.to_u32()
+        if !old.is_constant() || val << sa.to_u32() != old.off(fd.plain()) { continue }
+        let now = fd.new_constant(mask.size, mask.off(fd.plain()) >> sa.to_u32())
+        let _ = fd.update_type(now, fd.ty(mask_vn))
+        fd.op_set_input(and, now, 1)?
+        if val != old.off(fd.plain()) {
+            let small = fd.new_constant(old.size, val)
+            let _ = fd.update_type(small, fd.ty(with))
+            fd.op_set_input(comp, small, 1)?
+        }
+        fd.op_set_input(and, fd.arg(left, 0), 0)?
+        fd.destroy_varnode_recursive(fd.o(left).out)?
+        return true
+    }
+    false
+}
+/// `field & #signbit == #0` to `#0 <= field`, and with `!=` to `field < #0`.
+@overflow(wrap)
+priv fn pull_and(mut fd: ir.Traced, and: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    if fd.o(pull).code != ir.opc.SPULL || !fd.v(fd.arg(and, 1)).is_value(fd.plain(), 1u64 << ((const_at(fd, pull, 2) - 1).to_u32() & 63)) { return false }
+    let comp = zero_test(fd, fd.o(and).out)
+    if comp == ir.NONE { return false }
+    let vn = fd.o(pull).out
+    let size = fd.v(vn).size
+    let zero = fd.new_constant(size, 0)
+    let ty = fd.now.types.resize_integer(fd.ty(vn), size.to_i32())
+    let _ = fd.update_type(zero, ty)
+    let equal = fd.o(comp).code == ir.opc.INT_EQUAL
+    fd.op_set_opcode(comp, if equal { ir.opc.INT_SLESSEQUAL } else { ir.opc.INT_SLESS })
+    fd.op_set_input(comp, if equal { zero } else { vn }, 0)?
+    fd.op_set_input(comp, if equal { vn } else { zero }, 1)?
+    fd.destroy_varnode_recursive(fd.o(and).out)?
+    true
+}
+/// Signed comparisons of a field that `left` moves to the top of its register. The original also tries comparisons of the pull
+/// itself, but those would need a field of one bit that is as big as its register.
+@overflow(wrap)
+priv fn pull_compare(mut fd: ir.Traced, comp: u32, left: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(left, 1)).is_constant() { return false }
+    let sa = const_at(fd, left, 1)
+    let count = const_at(fd, pull, 2)
+    if count + sa != fd.v(fd.arg(pull, 0)).size.to_i32() * 8 { return false }
+    let field = fd.o(pull).out
+    let vn = fd.o(left).out
+    let size = fd.v(vn).size
+    let a = fd.arg(comp, 0)
+    let b = fd.arg(comp, 1)
+    if count == 1 {
+        // The sign is the field.
+        if a == vn && fd.v(b).is_value(fd.plain(), 0) {
+            let old = fd.o(comp).out
+            fd.total_replace(old, field)?
+            fd.destroy_varnode_recursive(old)?
+            return true
+        }
+        if b == vn && fd.v(a).is_value(fd.plain(), num.mask(size)) {
+            fd.op_remove_input(comp, 0)
+            fd.op_set_opcode(comp, ir.opc.BOOL_NEGATE)
+            fd.op_set_input(comp, field, 0)?
+            fd.destroy_varnode_recursive(vn)?
+            return true
+        }
+    }
+    if sa <= 0 || sa >= 64 { return false }
+    let mask = (1u64 << sa.to_u32()) - 1
+    // `field << sa < c` and `c < field << sa`: compare with `c >> sa`, rounded as `<=` would be.
+    for slot in 0..2u64 {
+        let c = fd.v(fd.arg(comp, 1 - slot))
+        if fd.arg(comp, slot) != vn || !c.is_constant() { continue }
+        let low = c.off(fd.plain()) & mask
+        let val = c.off(fd.plain()) >> sa.to_u32()
+        if slot == 0 {
+            if low > 1 { continue }
+            if low == 1 { val = (((c.off(fd.plain()) - 1) >> sa.to_u32()) + 1) & num.mask(size) }
+        } else {
+            if low != 0 && low != mask { continue }
+            if low == mask { val = (((c.off(fd.plain()) + 1) >> sa.to_u32()) - 1) & num.mask(size) }
+        }
+        fd.op_set_input(comp, field, slot)?
+        fd.op_set_input(comp, fd.new_constant(size, val), 1 - slot)?
+        fd.destroy_varnode_recursive(vn)?
+        return true
+    }
+    false
+}
+/// Make `op`, which reads only the field, the pull itself. Input 1 of `op` is replaced if it has one.
+priv fn become_pull(mut fd: ir.Traced, op: u32, pull: u32) fails { ir.Lowlevel } {
+    let vn = fd.arg(op, 0)
+    fd.op_set_opcode(op, fd.o(pull).code)
+    fd.op_set_input(op, fd.arg(pull, 0), 0)?
+    if fd.o(op).num_input() == 1 { fd.op_insert_input(op, fd.arg(pull, 1), 1)? } else { fd.op_set_input(op, fd.arg(pull, 1), 1)? }
+    fd.op_insert_input(op, fd.arg(pull, 2), 2)?
+    fd.destroy_varnode_recursive(vn)?
+}
+/// An extension that does what the pull does already.
+priv fn pull_extended(mut fd: ir.Traced, ext: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    if (fd.o(ext).code == ir.opc.INT_SEXT) != (fd.o(pull).code == ir.opc.SPULL) || fd.lone_descend(fd.arg(ext, 0)) != ext { return false }
+    become_pull(mut fd, ext, pull)?
+    true
+}
+/// A truncation that leaves the field whole.
+priv fn pull_cut(mut fd: ir.Traced, sub: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    if !fd.v(fd.arg(sub, 1)).equals(fd.plain(), 0) || const_at(fd, pull, 2) > fd.v(fd.o(sub).out).size.to_i32() * 8 || fd.lone_descend(fd.arg(sub, 0)) != sub { return false }
+    become_pull(mut fd, sub, pull)?
+    true
+}
+/// A boolean field compared with 0 is itself, or its opposite.
+priv fn pull_flag(mut fd: ir.Traced, comp: u32, pull: u32) -> bool fails { ir.Lowlevel } {
+    let vn = fd.arg(comp, 0)
+    let v = fd.v(vn)
+    if !fd.v(fd.arg(comp, 1)).is_value(fd.plain(), 0) || const_at(fd, pull, 2) != 1 || fd.lone_descend(vn) != comp || v.is_addr_tied() || fd.o(pull).code == ir.opc.SPULL { return false }
+    let ty = pulled_type(fd, pull)
+    if ty == ir.NONE || meta_of(fd, ty) != types.TYPE_BOOL { return false }
+    if fd.o(comp).code != ir.opc.INT_EQUAL { become_pull(mut fd, comp, pull)?; return true }
+    if v.size > 1 {
+        let at = if fd.is_big_endian(v.space) { fd.addr_add(v.at(fd.plain()), (v.size - 1).to_i64()) } else { v.at(fd.plain()) }
+        fd.op_unset_output(pull)
+        let small = fd.new_varnode_out(1, at, pull)?
+        let bool_ty = fd.now.types.base(1, types.TYPE_BOOL)
+        let _ = fd.update_type(small, bool_ty)
+        fd.op_set_input(comp, small, 0)?
+        fd.delete_unused(vn)?
+    }
+    fd.op_set_opcode(comp, ir.opc.BOOL_NEGATE)
+    fd.op_remove_input(comp, 1)
+    true
+}

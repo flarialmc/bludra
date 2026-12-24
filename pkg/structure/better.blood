@@ -1,0 +1,485 @@
+namespace structure
+
+// Fewer gotos: `ir.Better.gotos`. Not Ghidra's.
+//
+// Where no rule applies, Ghidra makes a goto of the edge that looks worst, and never comes back to that. Here, in a function that has gotos in its C, the
+// graph is structured again in other ways, and the best one stays:
+//
+// - Before an edge is given up, each of the likely ones is tried, and the rules go on from there. The one after which the least of the graph is left wins.
+// - A loop goes on to the place where its ways out meet, not to the first of them. What lies between becomes part of the loop, in front of a `break`.
+//
+// How good a structure is, is counted on the finished one: gotos that are really written, then nesting. A function without a goto costs one test.
+//
+// Most of the time goes into making structures, so few are made. There are two rounds: before variables are merged, for conditions and early exits, and after it. The first
+// finds the best way, the second keeps it, and copies short blocks. The best structure is held while others are tried (`Work.hold`), and is never made twice. The ways
+// with other ends of loops are left out if no loop would end elsewhere, and what `block_structure` has made is the first way if no condition was turned round for it.
+
+/// What a structured graph looks like in C. `weight` is the sum over all statements of how deep they stand.
+@derive(Copy)
+pub struct Looks { pub gotos: u32 = 0, pub deepest: u32 = 0, pub nesting: u32 = 0, pub weight: u32 = 0 }
+/// One goto less is worth so many statements one level deeper, and a deepest level less so many. A loop that takes in thirty lines behind it, to save one goto, reads
+/// worse than with the goto.
+priv const GOTO_COSTS: u32 = 25
+priv const LEVEL_COSTS: u32 = 4
+/// How hard it is to read. Less is better.
+fn Looks.cost(l: Looks) -> u32 { l.gotos * GOTO_COSTS + l.deepest * LEVEL_COSTS + l.weight }
+
+/// Where control goes from a place by itself, by `break` and by `continue`, as front leaves; `NO` if nowhere.
+@derive(Copy)
+struct Scope { next: u32 = NO, leave: u32 = NO, again: u32 = NO }
+
+/// Count what `bl` shows. The rules are those of `settle_gotos` and `Fd.goto_prints`.
+priv fn look(fd: ir.Fd, bl: u32, s: Scope, deep: u32, mut l: Looks) {
+    let b = fd.blocks[bl]
+    let n = b.parts.len()
+    let inner = deep + 1
+    match b.kind {
+        .Plain | .Basic | .Copy | .Condition => {}
+        .Graph | .List => for i in 0..n {
+            if b.kind is .Graph { l.gotos += open_switch(fd, b.parts[i]) }
+            look(fd, b.parts[i], Scope { next: if i + 1 == n { s.next } else { fd.get_front_leaf(b.parts[i + 1]) }, ..s }, deep, mut l)
+        },
+        .Goto => {
+            let to = fd.get_front_leaf(b.target)
+            look(fd, b.parts[0], Scope { next: to, ..s }, deep, mut l)
+            if to != s.leave && to != s.again && to != s.next { l.gotos += 1 }
+        }
+        .MultiGoto => look(fd, b.parts[0], Scope { next: NO, ..s }, deep, mut l),
+        .IfGoto => {
+            look(fd, b.parts[0], Scope { next: NO, ..s }, deep, mut l)
+            let to = fd.get_front_leaf(b.target)
+            if to != s.leave && to != s.again { l.gotos += 1 }
+        }
+        .If | .IfElse | .IfNoExit => {
+            l.enter(inner)
+            // Without an exit, the second is what follows the `if`.
+            for i in 1..n { look(fd, b.parts[i], if b.kind is .IfNoExit && i == 1 { Scope { next: fd.get_front_leaf(b.parts[2]), ..s } } else { s }, if b.kind is .IfNoExit && i == 2 { deep } else { inner }, mut l) }
+            look(fd, b.parts[0], Scope { next: NO, ..s }, deep, mut l)
+        }
+        .WhileDo => {
+            l.enter(inner)
+            let head = fd.get_front_leaf(b.parts[0])
+            look(fd, b.parts[1], Scope { next: head, leave: s.next, again: head }, inner, mut l)
+        }
+        .DoWhile => { l.enter(inner); look(fd, b.parts[0], Scope { next: NO, leave: s.next, again: test_of(fd, bl) }, inner, mut l) }
+        .InfLoop => { l.enter(inner); l.gotos += open_switch(fd, b.parts[0]); let head = fd.get_front_leaf(b.parts[0]); look(fd, b.parts[0], Scope { next: head, leave: s.next, again: head }, inner, mut l) }
+        .Switch => {
+            l.enter(inner)
+            look(fd, b.parts[0], Scope { next: NO, ..s }, deep, mut l)
+            for c in b.cases {
+                // Which case comes behind one that does not leave is not settled yet.
+                if c.goto_type == 0 { look(fd, c.block, Scope { next: if c.is_exit { s.next } else { NO }, leave: s.next, again: s.again }, inner, mut l) }
+                else { let to = fd.get_front_leaf(c.block); if to != s.next && to != s.again { l.gotos += 1 } }
+            }
+        }
+    }
+}
+/// The gotos that `close_switches` will write for this block.
+priv fn open_switch(fd: ir.Fd, bl: u32) -> u32 { if fd.blocks[bl].kind is .MultiGoto { fd.blocks[bl].extra.len().to_u32() - 1 } else { 0 } }
+@inline
+priv fn Looks.enter(mut l: Looks, deep: u32) { if deep > l.deepest { l.deepest = deep }; l.nesting += deep }
+/// The leaf at the end of a `do` body, if it only has the condition: `continue` goes there. Otherwise `NO`.
+fn test_of(fd: ir.Fd, bl: u32) -> u32 {
+    let at = fd.blocks[bl].parts[0]
+    while fd.blocks[at].kind is .List { let p = fd.blocks[at].parts; at = p[p.len() - 1] }
+    if !(fd.blocks[at].kind is .Copy) { return NO }
+    let op = fd.begin_op(fd.blocks[at].copy_of)
+    while op != NO {
+        let o = fd.ops[op]
+        if !o.is_marker() && (o.out == NO && o.code != ir.opc.CBRANCH || o.is_call() || o.out != NO && !fd.no_descend(o.out) && !stays_inside(fd, op)) { return NO }
+        op = fd.next_in_block(op)
+    }
+    at
+}
+/// Whether a value is only read where it is made, so that it needs no statement.
+fn stays_inside(fd: ir.Fd, op: u32) -> bool {
+    let out = fd.ops[op].out
+    if fd.vars[out].is_addr_tied() { return false }
+    let r = fd.begin_descend(out)
+    let n: u32 = 0
+    while r != NO { let u = fd.ops[fd.reader(r)]; n += 1; if u.is_marker() || u.block != fd.ops[op].block || n > 1 { return false }; r = fd.next_descend(r) }
+    true
+}
+/// How the structured graph of a function looks.
+pub fn looks(fd: ir.Fd) -> Looks { let l = Looks {}; look(fd, fd.structure, Scope {}, 0, mut l); l.weight = weigh(fd, [], fd.structure, 0); l }
+/// The same, with the statements of each block from `counts`.
+fn Work.looks(w: Work, fd: ir.Fd) -> Looks { let l = Looks {}; look(fd, fd.structure, Scope {}, 0, mut l); l.weight = weigh(fd, w.counts, fd.structure, 0); l }
+/// Count the statements of every block of the flow graph, if that is not done yet. Ways to structure it only turn branches round, which changes none of them.
+fn Work.count_once(mut w: Work, fd: ir.Fd) {
+    if w.counts.len() > 0 { return }
+    w.counts.reserve(fd.blocks.len())
+    for i in 0..fd.blocks.len() { let _ = i; w.counts.push(0) }
+    for bl in fd.blocks[fd.flow].parts { w.counts[bl] = statements(fd, bl) }
+}
+/// Whether the C has a goto.
+priv fn has_gotos(fd: ir.Fd) -> bool { let l = Looks {}; look(fd, fd.structure, Scope {}, 0, mut l); l.gotos > 0 }
+
+// ---- `break` and `continue`
+
+/// Say how each goto is written: `break` or `continue` where these lead to the same place. In place of `Fd.scope_break`, which knows a group by the smallest
+/// number of its blocks, and takes a goto into the middle of what follows a loop for a `break` if that block has it. The scopes are those of `look`.
+fn settle_gotos(mut fd: ir.Fd, bl: u32, s: Scope) {
+    let kind = fd.blocks[bl].kind
+    let n = fd.blocks[bl].parts.len()
+    match kind {
+        .Plain | .Basic | .Copy | .Condition => {}
+        .Graph | .List => for i in 0..n { let next = if i + 1 == n { s.next } else { fd.get_front_leaf(fd.blocks[bl].parts[i + 1]) }; settle_gotos(mut fd, fd.blocks[bl].parts[i], Scope { next, ..s }) },
+        .Goto | .IfGoto => {
+            let to = fd.get_front_leaf(fd.blocks[bl].target)
+            if to != NO && to == s.leave { fd.set_goto_kind(bl, ir.bf.BREAK_GOTO) } else if to != NO && to == s.again { fd.set_goto_kind(bl, ir.bf.CONTINUE_GOTO) }
+            // `Fd.next_flow_after` is wrong behind `A` in `if (c) { A } B`, and does not know what comes behind a case.
+            if kind is .Goto { fd.set_goto_shown(bl, to != s.next) }
+            settle_gotos(mut fd, fd.blocks[bl].parts[0], Scope { next: if kind is .Goto { to } else { NO }, ..s })
+        }
+        .MultiGoto => settle_gotos(mut fd, fd.blocks[bl].parts[0], Scope { next: NO, ..s }),
+        .If | .IfElse | .IfNoExit => for i in 0..n {
+            let next = if i == 0 { NO } else if kind is .IfNoExit && i == 1 { fd.get_front_leaf(fd.blocks[bl].parts[2]) } else { s.next }
+            settle_gotos(mut fd, fd.blocks[bl].parts[i], Scope { next, ..s })
+        },
+        .WhileDo => {
+            let head = fd.get_front_leaf(fd.blocks[bl].parts[0])
+            // `continue` would run the step of a `for`.
+            settle_gotos(mut fd, fd.blocks[bl].parts[1], Scope { next: head, leave: s.next, again: if fd.get_iterate_op(bl) == NO { head } else { NO } })
+        }
+        .DoWhile => settle_gotos(mut fd, fd.blocks[bl].parts[0], Scope { next: NO, leave: s.next, again: test_of(fd, bl) }),
+        .InfLoop => { let head = fd.get_front_leaf(fd.blocks[bl].parts[0]); settle_gotos(mut fd, fd.blocks[bl].parts[0], Scope { next: head, leave: s.next, again: head }) }
+        .Switch => {
+            settle_gotos(mut fd, fd.blocks[bl].parts[0], Scope { next: NO, ..s })
+            let cases = fd.take_cases(bl)
+            for i in 0..cases.len() {
+                let c = cases[i]
+                if c.goto_type == 0 {
+                    // Behind a case that does not leave comes the next one: `break` in a switch at its end goes there. `scope_break` takes it for the end of this one.
+                    let next = if c.is_exit || i + 1 == cases.len() { s.next } else { fd.get_front_leaf(cases[i + 1].block) }
+                    settle_gotos(mut fd, c.block, Scope { next, leave: s.next, again: s.again })
+                    continue
+                }
+                let to = fd.get_front_leaf(c.block)
+                if to != NO && to == s.next { cases[i].goto_type = ir.bf.BREAK_GOTO } else if to != NO && to == s.again { cases[i].goto_type = ir.bf.CONTINUE_GOTO }
+            }
+            fd.set_cases(bl, move cases)
+        }
+    }
+}
+
+/// Make a switch of each block below `bl` that switches and is in none, because its exits are gotos, but for one that may lead to itself. The original makes nothing of
+/// it if no way leads there but gotos, or a loop, and prints `switch(x);` and what comes behind it. `in_switch`: `bl` is what a switch begins with. Whether there was one.
+fn close_switches(mut fd: ir.Fd, bl: u32, in_switch: bool) -> bool {
+    let kind = fd.blocks[bl].kind
+    if kind is .MultiGoto && !in_switch { fd.close_switch(bl); return true }
+    let n = fd.blocks[bl].parts.len()
+    let found = false
+    for i in 0..n {
+        let inside = match kind { .Switch => i == 0, .List => in_switch && i + 1 == n, .Goto | .IfGoto | .MultiGoto => in_switch, _ => false }
+        if close_switches(mut fd, fd.blocks[bl].parts[i], inside) { found = true }
+    }
+    found
+}
+
+// ---- Trying
+
+/// What the rules change, to go back to.
+@derive(Default)
+struct Saved {
+    places: Vec<Place> = []
+    arcs: Vec<ir.Arc> = []
+    list: Vec<u32> = []
+    kept: Vec<ir.Kept> = []
+    groups: Vec<ir.Group> = []
+    more: Vec<(u32, u32)> = []
+    // These only grow.
+    parts: u64 = 0
+    cases: u64 = 0
+    marks: Vec<Marks> = []
+    used: u32 = 0
+    stamp: u32 = 0
+    kinds: u32 = 0
+    settled: u32 = 0
+    changes: i32 = 0
+    turned: u64 = 0
+}
+@inline
+priv fn refill<T: std.Copy>(mut to: Vec<T>, from: Vec<T>) { to.clear(); to.append_copy(from) }
+priv fn Work.save(w: Work, mut s: Saved, g: Graph) {
+    refill(mut s.places, g.places)
+    // Those in use: the list itself is as long as the largest function so far has made it.
+    s.arcs.clear()
+    s.arcs.reserve(w.net.used.to_u64())
+    s.arcs.items.copy_from_slice(0, g.arcs.view_of(), 0, w.net.used.to_u64())
+    refill(mut s.list, w.net.list)
+    refill(mut s.kept, w.net.kept)
+    refill(mut s.marks, w.marks)
+    refill(mut s.groups, w.net.groups)
+    refill(mut s.more, w.net.more)
+    s.parts = w.net.parts.len()
+    s.cases = w.net.cases.len()
+    s.used = w.net.used
+    s.stamp = w.net.stamp
+    s.kinds = w.kinds
+    s.settled = w.settled
+    s.changes = w.changes
+    s.turned = w.turned.len()
+}
+priv fn Work.restore(mut w: Work, s: Saved, mut g: Graph, mut fd: ir.Fd) {
+    refill(mut g.places, s.places)
+    refill(mut g.arcs, s.arcs)
+    refill(mut w.net.list, s.list)
+    refill(mut w.net.kept, s.kept)
+    refill(mut w.net.groups, s.groups)
+    refill(mut w.net.more, s.more)
+    w.net.parts.truncate(s.parts)
+    w.net.cases.truncate(s.cases)
+    w.net.left.clear()
+    refill(mut w.marks, s.marks)
+    w.net.used = s.used
+    w.make_room(mut g)
+    w.net.stamp = s.stamp
+    w.kinds = s.kinds
+    w.settled = s.settled
+    w.changes = s.changes
+    w.turn_back(mut fd, s.turned)
+}
+/// Negate conditions again that were negated since there were `n` in the list.
+fn Work.turn_back(mut w: Work, mut fd: ir.Fd, n: u64) {
+    while w.turned.len() > n { let bl = w.turned[w.turned.len() - 1]; w.turned.truncate(w.turned.len() - 1); let _ = fd.negate_condition(bl, true) }
+}
+/// How much of the graph no rule has taken yet.
+priv fn Work.left_over(w: Work, pl: [Place]) -> u32 {
+    let n: u32 = 0
+    let at = next_live(w.marks, 0)
+    while at != NO {
+        let p = pl[w.net.list[at]]
+        if p.ins != 0 || p.outs != 0 { n += 1 + p.outs }
+        at = next_live(w.marks, at + 1)
+    }
+    n
+}
+
+/// No more edges than this are tried in one place.
+priv const MOST_TRIED: u64 = 12
+/// Bytes that may be copied for one function to try edges. Beyond that Ghidra's choice stands.
+const MOST_COPIED: u64 = 24 << 20
+
+/// Make a goto of the likely edge after which the rules get furthest. The place it leaves, or `NO`: the graph is as after `collapse` then.
+fn Work.best_goto(mut w: Work, mut g: Graph, mut fd: ir.Fd, mut saved: Saved) -> bool fails { ir.Lowlevel } {
+    let l = std.mem.take(mut w.loops)
+    let r = try w.likely_now(mut l, mut g.places, mut g.arcs)
+    w.loops = move l
+    let n = r?
+    if n == 0 { return false }
+    if n == 1 { let e = w.trials[0]; w.goto_edge(mut g.places, mut g.arcs, e); let from = g.arcs[e].from; w.collapse(mut g, mut fd, from)?; return true }
+    w.save(mut saved, g)
+    let best: u32 = 0xffff_ffff
+    let which: u64 = 0
+    for i in 0..n {
+        let e = w.trials[i]
+        w.goto_edge(mut g.places, mut g.arcs, e)
+        let from = g.arcs[e].from
+        w.collapse(mut g, mut fd, from)?
+        let left = w.left_over(g.places)
+        w.copied += saved.places.len() * 64 + saved.arcs.len() * 40 + saved.kept.len() * 28 + saved.groups.len() * 52
+        if left < best { best = left; which = i }
+        // The last one tried stays if it is the best.
+        if best == 0 || i + 1 == n && which == i { return true }
+        w.restore(saved, mut g, mut fd)
+    }
+    let e = w.trials[which]
+    w.goto_edge(mut g.places, mut g.arcs, e)
+    let from = g.arcs[e].from
+    w.collapse(mut g, mut fd, from)?
+    true
+}
+/// Fill `w.trials` with the edges that Ghidra would give up next, one after another, as far as they are there.
+priv fn Work.likely_now(mut w: Work, mut l: LoopWork, mut pl: [Place], mut ar: [ir.Arc]) -> u64 fails { ir.Lowlevel } {
+    w.trials.clear()
+    // The list is made for the graph as it is now.
+    l.full = false
+    l.last_trace = false
+    while w.trials.is_empty() && w.update_loop_body(mut l, mut pl, mut ar)? {
+        while l.likely_at < l.likely.len() && w.trials.len() < MOST_TRIED {
+            let e = current_edge(pl, ar, mut l.likely[l.likely_at])
+            l.likely_at += 1
+            if e != NO && (ar[e].label & GOTO) == 0 && !w.trials.contains(e) { w.trials.push(e) }
+        }
+    }
+    w.trials.len()
+}
+
+// ---- Holding the best
+
+/// A finished structure, as `Fd.put_structure` takes it, while others are tried. With the conditions that were turned round for it, and where its copies are.
+@derive(Default)
+struct Held {
+    flow: Vec<u32> = []
+    kept: Vec<ir.Kept> = []
+    groups: Vec<ir.Group> = []
+    arcs: Vec<ir.Arc> = []
+    parts: Vec<u32> = []
+    tops: Vec<u32> = []
+    more: Vec<(u32, u32)> = []
+    cases: Vec<ir.Case> = []
+    turned: Vec<u32> = []
+    copies: Vec<u32> = []
+    kinds: u32 = 0
+    changes: i32 = 0
+}
+/// Change the lists of the last structure for those that are held. The next one begins with empty ones anyway.
+priv fn Work.swap_held(mut w: Work) {
+    std.mem.swap(mut w.held.flow, mut w.net.flow)
+    std.mem.swap(mut w.held.kept, mut w.net.kept)
+    std.mem.swap(mut w.held.groups, mut w.net.groups)
+    std.mem.swap(mut w.held.arcs, mut w.arcs)
+    std.mem.swap(mut w.held.parts, mut w.net.parts)
+    std.mem.swap(mut w.held.tops, mut w.net.left)
+    std.mem.swap(mut w.held.more, mut w.net.more)
+    std.mem.swap(mut w.held.cases, mut w.net.cases)
+}
+/// Hold the structure that is there, before another one is tried.
+fn Work.hold(mut w: Work) {
+    w.swap_held()
+    refill(mut w.held.turned, w.turned)
+    w.held.copies.clear()
+    for x in w.copies_wanted { w.held.copies.push(x.last_copy) }
+    w.held.kinds = w.kinds
+    w.held.changes = w.changes
+}
+/// Put the structure that is held in the place of the one that is there. `copies_wanted` has to be as it was, but for `last_copy`.
+fn Work.put_back(mut w: Work, mut fd: ir.Fd) {
+    w.turn_back(mut fd, 0)
+    for bl in w.held.turned { w.turned.push(bl); let _ = fd.negate_condition(bl, true) }
+    fd.clear_graph(fd.structure)
+    w.swap_held()
+    fd.put_structure(w.net.flow, w.net.kept, w.net.groups, mut w.arcs, w.net.parts, w.net.left, w.net.more, w.net.cases)
+    for i in 0..w.copies_wanted.len() { w.copies_wanted[i].last_copy = w.held.copies[i] }
+    w.kinds = w.held.kinds
+    w.changes = w.held.changes
+    w.kinds_of = fd.flow_version()
+}
+
+// ---- Ways out of a loop
+
+/// Of several places that a loop leaves to, the one that the others lead to, if there is one. `targets` has them without repeats.
+fn LoopWork.meeting_place(mut l: LoopWork, pl: [Place], ar: [ir.Arc], targets: [u32]) -> u32 {
+    let best = NO
+    let most: u64 = 0
+    for t in targets {
+        let n: u64 = 0
+        for x in targets { if x != t && l.reaches(pl, ar, x, t) { n += 1 } }
+        if n > most { most = n; best = t }
+    }
+    best
+}
+/// Whether `to` can be reached from `from` in a few steps, without the loop, whose blocks have a mark, and without closing another one.
+priv fn LoopWork.reaches(mut l: LoopWork, pl: [Place], ar: [ir.Arc], from: u32, to: u32) -> bool {
+    l.extension.clear()
+    l.extension.push(from)
+    let i: u64 = 0
+    while i < l.extension.len() && i < 64 {
+        let e = pl[l.extension[i]].first_out
+        i += 1
+        while e != NO {
+            let a = ar[e]
+            e = a.next_out
+            if a.to == to { l.extension.clear(); return true }
+            if (a.label & TURN) != 0 || l.mark[a.to] || l.extension.contains(a.to) { continue }
+            l.extension.push(a.to)
+        }
+    }
+    l.extension.clear()
+    false
+}
+
+// ---- The pass
+
+/// Ways to structure a graph, tried one after another: whether edges are tried, and whether loops go on where their ways out meet.
+priv const WAYS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)]
+
+/// Structure the graph again if its C has gotos, or statements deeper than needed, and keep what looks best. `early`: conditions are not turned yet, and
+/// variables not merged, so that blocks may still be split. 2 if that was done.
+pub fn fewer_gotos(mut fd: ir.Fd, env: ir.Env, mut w: Work, early: bool) -> i32 fails { ir.Lowlevel } {
+    w.joins = env.options.better.early_exits
+    if fd.has_no_struct_blocks() || w.best_for == fd.flow_version() && !(w.owes && !early) { return 0 }
+    if !early { w.owes = false }
+    w.settle(mut fd)
+    let max_ref = env.options.max_implied_ref.to_u32()
+    // A way to structure it that does not come to an end by itself gets gotos until it does. What is there now did.
+    let whole = std.mem.replace(mut w.whole, true)
+    let r = try w.improve(mut fd, max_ref, env.options.better, early)
+    w.whole = whole
+    w.look = false
+    w.meet = false
+    w.turned.clear()
+    w.copies_wanted.clear()
+    w.ways.clear()
+    let n = r?
+    if n == 2 {
+        // The graph is another one: from the beginning, but blocks are not split a second time.
+        fd.clear_graph(fd.structure)
+        w.whole = true
+        let again = try w.collapse_all(mut fd, max_ref)
+        w.whole = whole
+        let _ = again?
+        return fewer_gotos(mut fd, env, mut w, false)? + 2
+    }
+    if n > 0 { w.best_for = fd.flow_version() }
+    n
+}
+priv fn Work.improve(mut w: Work, mut fd: ir.Fd, max_ref: u32, b: ir.Better, early: bool) -> i32 fails { ir.Lowlevel } {
+    let made = w.made(fd)?
+    w.counts.clear()
+    w.turned.clear()
+    w.copies_wanted.clear()
+    w.ways.clear()
+    let which: u64 = 0
+    let done: i32 = 0
+    if b.gotos && (made & (GOTOS | SWITCHES)) != 0 && has_gotos(fd) {
+        done = 1
+        w.count_once(fd)
+        // What is there is the first way. But if making it turned conditions round, it would not come out the same again, so it is made anew.
+        let there = w.fresh && w.changes == 0 && w.kinds_of == fd.flow_version()
+        let best = Looks {}
+        // When variables are merged, the graph is nearly the same as before. So is the best way.
+        let from: u64 = if w.way < 4 { w.way } else { 0 }
+        let ways: u64 = if w.way < 4 { w.way + 1 } else { WAYS.len() }
+        let last = from
+        let meets = false
+        which = from
+        for at in from..ways {
+            // The last two are the first two if no loop would go on somewhere else.
+            if at == 2 && from == 0 && !meets { break }
+            if at != 0 || !there {
+                if at != from && which == last { w.hold() }
+                w.turn_back(mut fd, 0)
+                w.asks = at < 2
+                let r = try w.one_way(mut fd, max_ref, at)
+                w.asks = false
+                let _ = r?
+                if at < 2 { meets = w.net.loops && w.loops.differs }
+            }
+            last = at
+            let l = w.looks(fd)
+            if at == from || l.cost() < best.cost() { best = l; which = at }
+            if best.gotos == 0 { break }
+        }
+        w.way = which
+        if best.gotos != 0 || which != last {
+            if which != last { w.put_back(mut fd) }
+            // The first round only looks for the way: the second one is final, and copies blocks.
+            if early { w.owes = true } else { let _ = w.copy_short_blocks(mut fd, max_ref, which, mut best)? }
+        }
+    }
+    if b.early_exits && (made & (SIDES | OTHERS)) != 0 { if w.exit_early(mut fd, max_ref, which, early)? { return 2 }; done = 1 }
+    done
+}
+fn Work.one_way(mut w: Work, mut fd: ir.Fd, max_ref: u32, way: u64) -> i32 fails { ir.Lowlevel } {
+    fd.clear_graph(fd.structure)
+    // For each way anew, so that one that is done again ends the same.
+    w.copied = 0
+    w.look = WAYS[way].0
+    w.meet = WAYS[way].1
+    // What comes out is looked at right away.
+    let later = std.mem.replace(mut w.later, false)
+    let r = try w.collapse_all(mut fd, max_ref)
+    w.later = later
+    r?
+}
