@@ -7,6 +7,8 @@ struct FloatFlow {
     /// Size of the value in bytes, and how many ops take it in that size.
     size: i32 = 0
     ends: i32 = 0
+    /// Not in the original, `better.corrections`: only what gives the same number. See `rounds_alike`.
+    exact: bool = false
     work: Vec<u32> = []
     /// `maxPrecisionMap`: precision by op.
     known: OpMap
@@ -80,7 +82,9 @@ priv fn FloatFlow.reach(mut s: FloatFlow, mut p: Plan, mut fd: ir.Traced, vn: u3
     if v.is_constant() {
         let .Some(from) = num.FloatFormat.of(v.size) else { return ir.NONE }
         let .Some(to) = num.FloatFormat.of(s.size.to_u32()) else { return ir.NONE }
-        return p.new_constant(s.size, to.convert(v.off(fd.plain()), from))
+        let short = to.convert(v.off(fd.plain()), from)
+        if s.exact && from.convert(short, to) != v.off(fd.plain()) { return ir.NONE }
+        return p.new_constant(s.size, short)
     }
     let same = v.size.to_i32() == s.size
     if v.is_free() || (v.is_addr_force() && !same) || locked_other(fd, vn, s.size.to_u32()) || (v.is_input() && !same) { return ir.NONE }
@@ -190,6 +194,54 @@ priv fn FloatFlow.backward(mut s: FloatFlow, mut p: Plan, mut fd: ir.Traced, v: 
         _ => false,
     }
 }
+/// Whether an op's result in the bigger format may have more digits than the smaller one holds.
+priv fn FloatFlow.is_rounded(s: FloatFlow, fd: ir.Traced, op: u32) -> bool {
+    match fd.o(op).code {
+        ir.opc.FLOAT_ADD | ir.opc.FLOAT_SUB | ir.opc.FLOAT_MULT | ir.opc.FLOAT_DIV | ir.opc.FLOAT_SQRT => true,
+        ir.opc.FLOAT_INT2FLOAT => fd.v(fd.arg(op, 0)).size.to_i32() >= s.size,
+        _ => false,
+    }
+}
+/// Whether a whole number has 32 bits at most.
+priv fn is_short(fd: ir.Traced, vn: u32) -> bool {
+    let v = fd.v(vn)
+    if v.size <= 4 { return true }
+    if v.def == ir.NONE { return false }
+    let c = fd.o(v.def).code
+    (c == ir.opc.INT_ZEXT || c == ir.opc.INT_SEXT) && fd.v(fd.arg(v.def, 0)).size <= 4
+}
+/// Whether the plan calculates the same numbers. `(float)((double)a * b)` is `a * b`: a `double` has more than twice the digits of a `float`, so rounding twice is
+/// as good as once. But `(float)((double)a * b * c)` is not `a * b * c`, and `(float)(1.0 / (double)a * b)` is 0 for a tiny `a` and `b` of 0, where
+/// `1.0 / a` is too big for a `float` and the whole no number (bullet 13b608). So whatever has been rounded in the plan may only go where the program rounds it too.
+priv fn FloatFlow.rounds_alike(mut s: FloatFlow, p: Plan, mut fd: ir.Traced) -> bool {
+    let seen: Vec<u32> = []
+    for v in p.vars {
+        if (v.kind != PIECE && v.kind != PIECE_TEMP) || fd.v(v.vn).def == ir.NONE || !s.is_rounded(fd, fd.v(v.vn).def) || fd.v(v.vn).is_mark() { continue }
+        // An i64 has more digits than a `double`, which would round it before the `float` does. One made of an i32 has not.
+        let d = fd.v(v.vn).def
+        if s.size == 4 && fd.o(d).code == ir.opc.FLOAT_INT2FLOAT && !is_short(fd, fd.arg(d, 0)) { for x in seen { fd.clear_mark(x) }; return false }
+        fd.set_mark(v.vn)
+        seen.push(v.vn)
+    }
+    let good = true
+    let i: u64 = 0
+    while good && i < seen.len() {
+        let vn = seen[i]
+        i += 1
+        let it = fd.begin_descend(vn)
+        while it != ir.NONE {
+            let o = fd.o(fd.reader(it))
+            it = fd.next_descend(it)
+            match o.code {
+                ir.opc.FLOAT_FLOAT2FLOAT => if fd.v(o.out).size.to_i32() > s.size { good = false; break },
+                ir.opc.MULTIEQUAL | ir.opc.COPY | ir.opc.FLOAT_NEG | ir.opc.FLOAT_ABS => if !fd.v(o.out).is_mark() { fd.set_mark(o.out); seen.push(o.out) },
+                _ => { good = false; break }
+            }
+        }
+    }
+    for x in seen { fd.clear_mark(x) }
+    good
+}
 /// A conversion between formats: do everything around it in the smaller one, if nothing there needs the bigger.
 pub fn rule_subfloat_convert(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i32 fails { ir.Lowlevel } {
     let from = fd.arg(op, 0)
@@ -201,6 +253,8 @@ pub fn rule_subfloat_convert(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u3
     w.plan.start(true)
     w.flow.size = size.to_i32()
     w.flow.ends = 0
+    // The 80 bits of the old processor are less than twice a `double`, but Windows and most compilers have them round as one anyway.
+    w.flow.exact = env.options.better.corrections && a != 10 && b != 10
     w.flow.work.clear()
     w.flow.known.list.clear()
     let _ = w.flow.reach(mut w.plan, mut fd, if b > a { to } else { from })?
@@ -211,7 +265,7 @@ pub fn rule_subfloat_convert(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u3
         good = w.flow.backward(mut w.plan, mut fd, v)? && w.flow.forward(mut w.plan, mut fd, v)?
     }
     w.plan.clear_marks(mut fd)
-    if !good || w.flow.ends == 0 { return 0 }
+    if !good || w.flow.ends == 0 || w.flow.exact && !w.flow.rounds_alike(w.plan, mut fd) { return 0 }
     w.plan.apply(mut fd, env)?
     1
 }
