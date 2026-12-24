@@ -29,6 +29,7 @@ fn Work.remove_markers(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails
         if fd.ops[op].code == ir.opc.INDIRECT {
             let target = fd.vars[fd.input(op, 1)].off(fd).to_u32()
             pos = fd.next_in_block(if fd.ops[target].is_dead() { op } else { target })
+            if w.keep_reads && !fd.ops[target].is_dead() && !fd.ops[op].is_indirect_creation() { w.again.push((target, fd.ops[op].flags & ir.of.INDIRECT_STORE, fd.vars[vn].is_addr_force())) }
             fd.clear_addr_force(vn)
         } else if fd.ops[op].code == ir.opc.MULTIEQUAL {
             pos = fd.next_in_block(op)
@@ -52,6 +53,24 @@ fn Work.remove_markers(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails
         fd.op_insert(op, bl, pos)
         fd.set_write_mask(vn)
     }
+}
+
+/// What `remove_markers` leaves is a part of what was there before the call, and the original does not say again that a call may change a place it has linked before:
+/// what is stored for the call is dead then. Make an INDIRECT of the whole range for each op that had one for a part.
+fn Work.mark_again(mut w: Work, mut fd: ir.Fd, at: ir.Addr, size: u32) fails { ir.Lowlevel } {
+    if w.again.len() == 0 { return }
+    let m = w.shape(mut fd, at, size)?
+    for i in 0..w.again.len() {
+        let (by, extra, force) = w.again[i]
+        let had = false
+        for k in 0..i { if w.again[k].0 == by { had = true } }
+        for vn in w.writes { let d = fd.vars[vn].def; if fd.vars[vn].size == size && fd.ops[d].code == ir.opc.INDIRECT && fd.vars[fd.input(d, 1)].off(fd).to_u32() == by { had = true } }
+        if had { continue }
+        w.loosen(fd, by)
+        let out = w.carry(mut fd, m, by, fd.instruction(fd.op_addr(by)), extra)
+        if force { fd.set_addr_force(out) }
+    }
+    w.again.clear()
 }
 
 /// What new varnodes of the range have in common; looked up once for all of them.
@@ -346,7 +365,7 @@ fn Work.cut_wide(mut w: Work, mut fd: ir.Fd, env: ir.Env, task: Task) -> bool fa
         }
     }
     if !small { return false }
-    // 8: somebody reads all 16 bytes on the stack, and no other wide access lies across them, so they stay one variable, with fields. See
+    // 8: somebody uses all 16 bytes on the stack, and no other wide access lies across them, so they stay one variable, with fields. See
     // `keep_whole`.
     if keep {
         for i in 0..w.reads.len() {
@@ -355,7 +374,9 @@ fn Work.cut_wide(mut w: Work, mut fd: ir.Fd, env: ir.Env, task: Task) -> bool fa
             if v.size != 16 { continue }
             let across = false
             for k in from + 1..from + 16 { if w.refine[k] & 1 != 0 { across = true } }
-            if !across { for k in from + 1..from + 16 { w.refine[k] = w.refine[k] | 8 } }
+            // What is only copied can go in two halves: then this is no reason.
+            let half = if is_moved(fd, w.reads[i]) && w.wants_half(fd, v.off(fd)) { from + 8 } else { 0 }
+            if !across { for k in from + 1..from + 16 { if k != half { w.refine[k] = w.refine[k] | 8 } } }
         }
     }
     w.refine.truncate(size)
@@ -392,7 +413,9 @@ priv fn Work.keep_whole(mut w: Work, fd: ir.Fd, at: ir.Addr) {
             let v = fd.vars[vn]
             if v.size > 16 || v.size < 2 || list == 1 && (v.size > 8 || writes_constant(fd, vn)) { continue }
             let from = v.off(fd) - at.offset
-            for k in from + 1..from + v.size.to_u64() { if k < n { w.uncut[k] = 1; if w.refine[k] != 0 { some = true } } }
+            // 16 bytes that are only copied can go in two halves, if something else wants one of them.
+            let half = if v.size == 16 && list == 0 && is_moved(fd, vn) && w.wants_half(fd, v.off(fd)) { from + 8 } else { 0 }
+            for k in from + 1..from + v.size.to_u64() { if k < n && (k != half || half == 0) { w.uncut[k] = 1; if w.refine[k] != 0 { some = true } } }
         }
     }
     if !some { return }
@@ -403,6 +426,36 @@ priv fn Work.keep_whole(mut w: Work, fd: ir.Fd, at: ir.Addr) {
         last = k
     }
     for k in 1..n { if w.uncut[k] != 0 { w.refine[k] = 0 } }
+}
+/// Whether somebody reads or writes 8 bytes as one of the halves of the 16 at `off`. Single floats are no reason to cut: with them it stays one `vec4`.
+@overflow(wrap)
+priv fn Work.wants_half(mut w: Work, fd: ir.Fd, off: u64) -> bool {
+    if w.half_at == off && w.half_reads == w.reads.len() && w.half_writes == w.writes.len() { return w.half }
+    w.half_at = off
+    w.half_reads = w.reads.len()
+    w.half_writes = w.writes.len()
+    w.half = false
+    for list in [0u64, 1] {
+        for i in 0..(if list == 0 { w.reads.len() } else { w.writes.len() }) {
+            let vn = if list == 0 { w.reads[i] } else { w.writes[i] }
+            if fd.vars[vn].size == 8 && (fd.vars[vn].off(fd) - off) & ~8 == 0 && !(list == 1 && writes_constant(fd, vn)) { w.half = true; return true }
+        }
+    }
+    false
+}
+/// Whether what is read is only stored or copied, on the way through a register too.
+priv fn is_moved(fd: ir.Fd, vn: u32) -> bool {
+    let v = vn
+    for _ in 0..4 {
+        let r = fd.begin_descend(v)
+        if r == ir.NONE { return true }
+        let op = fd.reader(r)
+        let o = fd.ops[op]
+        if o.code == ir.opc.STORE { return fd.input(op, 2) == v }
+        if o.code != ir.opc.COPY || fd.next_descend(r) != ir.NONE { return false }
+        v = o.out
+    }
+    false
 }
 /// `refinement`: cut the range where every access begins or ends, and the accesses with it. The parts are then waiting in
 /// `Work.parts`. False if there is nothing to cut.

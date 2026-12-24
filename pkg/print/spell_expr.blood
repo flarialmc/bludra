@@ -230,7 +230,7 @@ fn Printer.x_integer(mut p: Printer, fd: ir.Fd, value: u64, size: i32, signed: b
 fn Printer.n_number(mut p: Printer, v: u64, first: u32) -> u32 {
     let a = p.tree.value(v)
     // In C, `-0x80000000` is the negative of an unsigned number, which is positive again. With `LL` it is what it looks like.
-    let b = if first & NUM_MINUS != 0 && v > 0x7fff_ffff && p.tree.better.short_numbers { first | NUM_LONG } else { first }
+    let b = if first & NUM_MINUS != 0 && v > 0x7fff_ffff && (p.tree.better.short_numbers || p.tree.better.stack_fields && first & 255 == 8 && v <= 0xffff_ffff) { first | NUM_LONG } else { first }
     p.tree.add(Node { kind: K_NUMBER, a, b, ct: ct_of_number(v, b) })
 }
 
@@ -256,6 +256,10 @@ fn Printer.x_float(mut p: Printer, value: u64, size: i32, m: u32) -> u32 {
     if p.tree.on && p.tree.better.float_bits && (size == 4 || size == 8) && value & low != 0 && value & mask(size) >> 1 & ~low == 0 {
         let n = p.n_number(value & mask(size), size.to_u32() | how_of(value & mask(size)))
         return p.n_bits(n, CT_FLOAT | size.to_u16())
+    }
+    // `-NAN` is one number, and 0xffffffff another.
+    if p.tree.on && p.tree.better.stack_fields && p.tree.better.float_bits && (size == 4 || size == 8) && value & low & low >> 1 != 0 && value & ~low & mask(size) >> 1 == ~low & mask(size) >> 1 {
+        return p.n_bits(p.n_number(value & mask(size), size.to_u32() | how_of(value & mask(size))), CT_FLOAT | size.to_u16())
     }
     let at = p.tree.words.len()
     if num.FloatFormat.of(size.to_u32()) is .Some(f) {
@@ -351,6 +355,11 @@ priv fn Printer.is_address_in_lanes(p: Printer, fd: ir.Fd, env: ir.Env, t: types
     if env.facts.is_place(value) { return true }
     fd.types.at(t.fields[0].ty).meta == types.TYPE_FLOAT && value > env.facts.base && value - env.facts.base < 0x1_0000_0000 && (value >> 32) < 0x100 && env.memory.bytes(ir.Addr { space: env.arch.machine.data, offset: value }, 1).len() > 0
 }
+/// Whether a field that is a `bool` would get something other than 0 and 1, of which C makes 1: then the number is written whole.
+priv fn is_odd_bool(fd: ir.Fd, t: types.Type, value: u64) -> bool {
+    for x in t.fields { if fd.types.at(x.ty).meta == types.TYPE_BOOL && x.offset < 8 && (value >> (8 * x.offset).to_u32().to_u64()) & 0xff > 1 { return true } }
+    false
+}
 /// `push_constant`.
 @overflow(wrap)
 fn Printer.x_constant(mut p: Printer, fd: ir.Fd, env: ir.Env, value: u64, ty: u32, vn: u32, m: u32, display: u32) -> u32 fails { ir.Lowlevel } {
@@ -416,7 +425,7 @@ fn Printer.x_constant(mut p: Printer, fd: ir.Fd, env: ir.Env, value: u64, ty: u3
         p.tree.nodes[c].val = p.tree.value(value)
         return c
     }
-    if p.tree.on && meta == types.TYPE_STRUCT && (t.has(types.T_WHOLE) || t.name.starts_with("fields_")) && t.size <= 8 {
+    if p.tree.on && meta == types.TYPE_STRUCT && (t.has(types.T_WHOLE) || t.name.starts_with("fields_")) && t.size <= 8 && !is_odd_bool(fd, t, value) {
         // A few numbers stored at once (`stack_fields`): each by itself, without the zeros at the end.
         let at = p.tree.words.len()
         p.tree.words.push_byte('{')
@@ -426,7 +435,16 @@ fn Printer.x_constant(mut p: Printer, fd: ir.Fd, env: ir.Env, value: u64, ty: u3
             if i > 0 { p.tree.words.push_str(", ") }
             let v = (value >> (8 * t.fields[i].offset).to_u32().to_u64()) & mask(fd.types.at(t.fields[i].ty).size)
             // A field with a fraction: these bits, not this number.
-            if v != 0 && fd.types.at(t.fields[i].ty).meta == types.TYPE_FLOAT { let _ = p.x_float(v, fd.types.at(t.fields[i].ty).size, m); continue }
+            let size = fd.types.at(t.fields[i].ty).size
+            if v != 0 && fd.types.at(t.fields[i].ty).meta == types.TYPE_FLOAT && (size == 4 || size == 8) {
+                // Not only the letters of `x_float`: of a number near 0 it makes a call, and of every NaN the same word.
+                let e = if size == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000 }
+                if v & e != 0 && !(v & e == e && v & (e - 1) & mask(size) >> 1 != 0) { let _ = p.x_float(v, size, m); continue }
+                p.tree.words.push_str(if size == 4 { "asfloat(0x" } else { "asdouble(0x" })
+                num.push_hex(mut p.tree.words, v, 0)
+                p.tree.words.push_byte(')')
+                continue
+            }
             if v <= 10 || num.is_decimal(v) { p.tree.words.push_u64(v) } else { p.tree.words.push_str("0x"); num.push_hex(mut p.tree.words, v, 0) }
         }
         p.tree.words.push_byte('}')
@@ -581,6 +599,8 @@ priv fn Printer.x_made(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, reader: 
             let part = p.tree.on && fd.vars[vn].is_written() && fd.vars[vn].is_implied() && fd.ops[fd.vars[vn].def].code == ir.opc.SUBPIECE && p.tree.nodes[a].kind == K_CALL
             if part && signed && (p.tree.better.c_signs || p.tree.strict) && (fd.vars[vn].size == 4 || fd.vars[vn].size == 8) { a = p.n_cast(fd, fd.types.known_base(fd.vars[vn].size.to_i32(), types.TYPE_INT), a) }
             else if p.tree.better.c_signs || p.tree.strict { a = p.g_extended(fd, a, fd.vars[vn].size, signed) }
+            // C has no way from a pointer to a float.
+            if p.tree.better.stack_fields && p.tree.nodes[a].ct == CT_POINTER && fd.vars[vn].size == 8 { a = p.g_as(fd, a, 8, signed) }
             // Nobody knows what `raw64` is, so it says how it is taken: `(float)(u64)a1[3]`.
             let raw = p.tree.nodes[a].ty
             if p.tree.on && p.tree.better.any_spelling() && p.tree.nodes[a].kind != K_CAST && is_whole(p.tree.nodes[a].ct) && raw != ir.NONE && raw < WIDTH_1 && fd.types.at(raw).meta == types.TYPE_UNKNOWN { a = p.g_as(fd, a, ct_size(p.tree.nodes[a].ct), false) }
@@ -621,6 +641,12 @@ fn Printer.x_binary(mut p: Printer, fd: ir.Fd, env: ir.Env, oper: u8, op: u32, m
     if p.tree.better.corrections { let x = p.x_same_bits(fd, env, op, m, a, b)?; if x != ir.NONE { return x } }
     if takes_float(fd.ops[op].code) { a = p.n_real(a); b = p.n_real(b) }
     if p.tree.better.c_signs || p.tree.strict { let s = p.g_signs(fd, op, a, b); a = s.0; b = s.1 }
+    // `ZEXT816(0xc2) << i` for 16 bytes: a number has 8 in C, and what goes beyond them is lost.
+    if p.tree.on && fd.ops[op].code == ir.opc.INT_LEFT && fd.vars[fd.ops[op].out].size == 16 && p.tree.nodes[a].kind == K_NUMBER {
+        let f = p.tree.text("ZEXT816")
+        p.tree.nodes[f].val = (8 << 8) | 16
+        a = p.tree.call(f, a)
+    }
     p.n_two(fd, o, a, b)
 }
 /// Two values of 16 or 32 bytes that are the same or not, `VPTEST` and a jump. They have the type of an array, and C would compare where two arrays are. So the function that
@@ -788,6 +814,14 @@ fn Printer.x_bits(mut p: Printer, fd: ir.Fd, op: u32, ty: u32, a: u32, m: u32) -
     }
     // A float into a place with fields, or into lanes: its bits go there.
     if float && to == CT_OTHER && (size == 4 || size == 8) && fd.types.at(ty).size.to_u32() == size { return p.n_cast(fd, ty, p.n_bits(a, CT_UINT | size.to_u16())) }
+    // Fields, or two lanes, that are read as one float: `asfloat((uint)s.f0)`, `asdouble(ivec2(a, b))`.
+    if (p.tree.better.packed || p.tree.better.stack_fields) && ct_kind(to) == CT_FLOAT && (size == 4 || size == 8) && ct_size(to) == size && ct_kind(p.tree.nodes[a].ct) != CT_FLOAT {
+        let t = fd.types.at(type_read(fd, vn, op)?)
+        if t.has(types.T_LANES) { return p.n_bits(a, to) }
+        if t.has(types.T_WHOLE) && t.meta == types.TYPE_STRUCT { return p.n_bits(p.n_cast(fd, fd.types.known_base(size.to_i32(), types.TYPE_UINT), a), to) }
+    }
+    // Bytes in the middle of a place with fields, `asfloat(s._3_4_)`.
+    if p.tree.better.stack_fields && ct_kind(to) == CT_FLOAT && (size == 4 || size == 8) && ct_size(to) == size && fd.types.at(type_read(fd, vn, op)?).meta == types.TYPE_PARTIALSTRUCT && ct_kind(p.tree.nodes[a].ct) != CT_FLOAT { return p.n_bits(a, to) }
     if (size != 4 && size != 8) || float == (ct_kind(to) == CT_FLOAT) || !(is_whole(if float { to } else { from }) || (if float { to } else { from }) == CT_POINTER) || ct_size(to) != size { return ir.NONE }
     if fd.vars[vn].is_constant() {
         p.pin(number_of(fd, vn))
@@ -949,6 +983,44 @@ fn Printer.x_subpiece(mut p: Printer, fd: ir.Fd, env: ir.Env, op: u32, m: u32) -
         }
         let f = p.x_func(fd, env, op, m)?
         return p.n_cast(fd, to, f)
+    }
+    // Bytes of a vector: `(u8)(x >> 8)` would shift every lane, and `(u8)x` is no C.
+    if p.tree.on && p.tree.better.packed && fd.vars[vn].size == 16 {
+        let from = vn
+        let at = low
+        if low == 0 && fd.vars[vn].is_implied() && fd.vars[vn].is_written() && fd.ops[fd.vars[vn].def].code == ir.opc.INT_RIGHT {
+            let by = fd.input(fd.vars[vn].def, 1)
+            if fd.vars[by].is_constant() && fd.vars[by].off(fd) % 8 == 0 { from = fd.input(fd.vars[vn].def, 0); at = fd.vars[by].off(fd) / 8 }
+        }
+        let t = fd.types.at(type_read(fd, from, if from == vn { op } else { fd.vars[vn].def })?)
+        // Lanes of 1 and 2 bytes are a number with a name: `lanes_named`.
+        let small = t.has(types.T_WHOLE) && t.meta == types.TYPE_UINT
+        // `vec4(a)` is lanes in C, whatever type its value got.
+        let made = fd.vars[from].is_implied() && fd.vars[from].is_written() && fd.ops[fd.vars[from].def].code == ir.opc.CALLOTHER && ir.packed.is_one(fd.vars[fd.input(fd.vars[from].def, 0)].off(fd))
+        if (small || (made || t.has(types.T_LANES)) && from != vn) && at + fd.vars[out].size.to_u64() <= 16 {
+            let a = p.x_value(fd, env, from, if from == vn { op } else { fd.vars[vn].def }, m)?
+            // Three lanes: `((vec4)x).yzw`.
+            if !small && fd.vars[out].size == 12 && at % 4 == 0 {
+                let all = fd.types.find("vec4", 0)
+                if all != types.NONE { return p.lanes_of(p.n_cast(fd, all, a), 0x3210, (at / 4).to_u32(), 3) }
+            }
+            let start = p.tree.words.len()
+            p.tree.words.push_str("SUB16")
+            p.tree.words.push_u64(fd.vars[out].size.to_u64())
+            let f = p.tree.text_from(start)
+            p.tree.nodes[f].val = (16 << 8) | fd.vars[out].size
+            p.tree.nodes[a].next = p.n_number(at, 4)
+            let n = p.tree.call(f, a)
+            return if fd.types.at(to).meta == types.TYPE_INT { p.n_cast(fd, to, n) } else { n }
+        }
+    }
+    // The low bytes of a field: `(i16)s.f_0`.
+    if p.tree.better.stack_fields && fd.types.at(whole).has(types.T_WHOLE) && fd.types.at(whole).meta == types.TYPE_STRUCT && fd.vars[vn].is_explicit() && fd.spaces[fd.vars[vn].space].flags & ir.sf.BIG_ENDIAN == 0 && is_whole(ct_of(fd, to)) {
+        if find_truncation(fd, whole, low.to_i64(), fd.vars[out].size.to_i32(), op, 1) is .Some(f) && f.off == 0 && is_whole(ct_of(fd, fd.types.at(f.holder).fields[f.field].ty)) {
+            let a = p.x_value(fd, env, vn, op, m)?
+            let b = p.tree.text(fd.types.at(f.holder).fields[f.field].name)
+            return p.n_cast(fd, to, p.n_field(fd, MEMBER, a, b, fd.types.at(f.holder).fields[f.field].ty, fd.types.at(f.holder).fields[f.field].offset, f.holder))
+        }
     }
     if fd.types.is_subpiece_cast(to, whole, low.to_u32()) { return p.x_cast(fd, env, op, m)? }
     let n = p.x_func(fd, env, op, m)?
