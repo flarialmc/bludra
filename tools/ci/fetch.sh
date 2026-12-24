@@ -2,21 +2,23 @@
 # fetch.sh program NAME DIR: a program of programs.txt as DIR/NAME.exe, checked by its hash. Libraries are called .exe there too.
 # fetch.sh ghidra DIR: the processor descriptions of Ghidra 12.2 for x86, as DIR/Ghidra/Processors, from its release.
 set -euo pipefail
+# Not local: they are still needed when the function is over.
+t='' zip=''; trap 'rm -rf "$t" "$zip"' EXIT
 main() {
   local here; here=$(cd "$(dirname "$0")" && pwd)
   case ${1:-} in
     program)
-      local name=$2 dir=$3 sum url inside t; mkdir -p "$dir"
+      local name=$2 dir=$3 sum url inside; mkdir -p "$dir"
       read -r _ sum url inside < <(awk -v n="$name" '$1 == n' "$here/programs.txt") || { echo "no program $name in programs.txt" >&2; exit 2; }
       if ! echo "$sum  $dir/$name.exe" | sha256sum -c - > /dev/null 2>&1; then
-        t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; curl -fsSL --retry 3 "$url" -o "$t/got"
+        t=$(mktemp -d); curl -fsSL --retry 3 "$url" -o "$t/got"
         if [ -n "$inside" ]; then 7z x -bd -y -o"$t/all" "$t/got" "$inside" > /dev/null; mv "$t/all/$inside" "$t/got"; fi
         echo "$sum  $t/got" | sha256sum -c - > /dev/null; mv "$t/got" "$dir/$name.exe"
       fi ;;
     ghidra)
-      local dir=$2 sum=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67 zip
+      local dir=$2 sum=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67
       [ ! -s "$dir/Ghidra/Processors/x86/data/languages/x86-64.sla" ] || exit 0
-      zip=$(mktemp); trap 'rm -f "$zip"' EXIT
+      zip=$(mktemp)
       curl -fsSL --retry 3 https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip -o "$zip"
       echo "$sum  $zip" | sha256sum -c - > /dev/null
       mkdir -p "$dir"; (cd "$dir"; unzip -q "$zip" 'ghidra_12.2_PUBLIC/Ghidra/Processors/x86/*'; mv ghidra_12.2_PUBLIC/Ghidra .; rmdir ghidra_12.2_PUBLIC)
