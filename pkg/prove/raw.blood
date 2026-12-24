@@ -10,6 +10,12 @@ pub const OTHER: u8 = 2
 /// The end of a locked instruction: from here on others may change what it wrote.
 pub const LOCKED: u8 = 3
 pub const RETURN: u8 = 4
+/// An instruction in a `__try` raises an exception: `target` is the word that it cannot use, or `DIVIDED`.
+pub const RAISED: u8 = 5
+/// The filter of an `__except` has decided: `target` is 1 if it takes the exception, 0 if it goes on to the block around, 2 if the function goes on where it was.
+pub const FILTERED: u8 = 6
+pub const DIVIDED: u64 = 1
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
 
 /// How a run ended.
 @derive(Copy, Eq)
@@ -107,6 +113,14 @@ pub struct Log {
     pub gone: Vec<(u64, u64, u64)> = []
     /// Where the stack pointer went down by a number in a register: how far, and to where. See `Text.room`.
     pub rooms: Vec<(u64, u64)> = []
+    /// Of each event `RAISED` its number and the word; the filters that have run, with the number of the event that comes first in each; and all that the function has.
+    pub raises: Vec<(u64, u64)> = []
+    pub filters: Vec<(u64, u64)> = []
+    pub known_filters: Vec<u64> = []
+    /// An exception was taken by nobody, or the function would go on where it was.
+    pub over: bool = false
+    /// What a filter has written into the frame of its function: before which event `FILTERED`, address, size, value.
+    pub marks: Vec<(u64, u64, u32, u64)> = []
 }
 /// The value of a register or a stacked argument at an event.
 pub fn Log.value(l: Log, e: Event, g: Ground, p: ir.Place) -> Option<u64> {
@@ -586,7 +600,7 @@ priv fn Machine.note_saved(mut m: Machine, g: Ground, x: Ins, a: u64, size: u32)
     }
 }
 /// Note an event with everything written before it.
-priv fn Machine.event(mut m: Machine, w: World, g: Ground, mut log: Log, kind: u8, at: u64, target: u64, quiet: bool, through: u64) {
+fn Machine.event(mut m: Machine, w: World, g: Ground, mut log: Log, kind: u8, at: u64, target: u64, quiet: bool, through: u64) {
     let sp = m.regs.get(g.shape.sp, 8)
     let first = g.shape.stacked
     let e = Event { kind, quiet, through, at, target, sp, snap: log.snaps.len().to_u32(), widths: m.narrow, stale: m.stale, nobody: m.nobody, lanes: m.lanes, tall: m.tall }
@@ -907,6 +921,12 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
     log.rooms.clear()
     log.effects.clear()
     log.behind.clear()
+    log.raises.clear()
+    log.filters.clear()
+    log.known_filters.clear()
+    if m.throws.scopes { for x in m.throws.data.scopes { if x.target != 0 { log.known_filters.push(x.filter) } } }
+    log.over = false
+    log.marks.clear()
     log.end = .Cut
     log.why.clear()
     log.fault = 0
@@ -952,6 +972,9 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
     m.lock_pc = 0
     m.inside = 0
     m.throws.pad = false
+    m.throws.filtering = false
+    m.throws.over = false
+    m.throws.words.clear()
     m.recent = [Compared {}, Compared {}, Compared {}, Compared {}]
     for i in 0..shape.words { m.regs.w[i] = 0 }
     let first = shape.general / 8
@@ -1001,6 +1024,7 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                 ir.opc.LOAD => {
                     let a = m.get(w, g, m.code.vars[v + 1])
                     let r = m.code.vars[o.first]
+                    if m.throws.scopes { let to = if m.code.vars[v + 1].space == 0 { 0u64 } else { m.faults(w, g, env, mut log, x, a, r.size, false) }; if m.throws.over { return }; if to != 0 { next = to; i = x.end; continue } }
                     if a < LEAST || a >= LIMIT { log.end = .Fault; log.fault = a; return }
                     if locked == 0 { locked = a }
                     if m.taking { m.touch(w, g, a, r.size) }
@@ -1012,9 +1036,11 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                 ir.opc.STORE => {
                     let a = m.get(w, g, m.code.vars[v + 1])
                     let r = m.code.vars[v + 2]
+                    if m.throws.scopes { let to = if m.code.vars[v + 1].space == 0 { 0u64 } else { m.faults(w, g, env, mut log, x, a, r.size, true) }; if m.throws.over { return }; if to != 0 { next = to; i = x.end; continue } }
                     if a < LEAST || a >= LIMIT || g.has(a) { log.end = .Fault; log.fault = a; return }
                     if locked == 0 { locked = a }
                     if m.taking { m.touch(w, g, a, r.size) }
+                    if m.throws.filtering && in_frame(a) && a >= STACK - m.throws.data.depth && r.size <= 8 && log.marks.len() < 1000 { log.marks.push((log.events.len(), a, r.size, m.get(w, g, r))) }
                     if in_frame(a) {
                         m.wander(sites, pc, i - x.first, a, log.events.len())
                         m.trample(g, mut log, pc, i - x.first, a, r.size, shape.arm, x, false)
@@ -1072,6 +1098,7 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                     if !back && !(m.throws.on && log.end is .Gone && log.events[log.events.len() - 1].target == m.throws.thrower) { return }
                     if m.throws.on && !log.events[log.events.len() - 1].quiet {
                         let to = m.raises(w, g, env, mut log, x.next, !back)
+                        if m.throws.over { return }
                         if to != 0 { log.end = .Cut; next = to; i = x.end; continue }
                     }
                     if !back { return }
@@ -1079,6 +1106,12 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                 }
                 ir.opc.RETURN => {
                     let t = m.get(w, g, m.code.vars[v])
+                    if m.throws.scopes && m.throws.filtering && t == RUNTIME {
+                        next = m.decided(w, g, env, mut log, pc)
+                        if m.throws.over { return }
+                        i = x.end
+                        continue
+                    }
                     if m.throws.on && t == RUNTIME {
                         next = m.goes_on(w, g, env)
                         if next == 0 { log.end = .Lost; log.why = "a handler that does not say where the function goes on"; return }
@@ -1146,7 +1179,7 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                         if shape.arm && o.code == ir.opc.INT_RIGHT && a.size >= 4 && q == (8 * a.size - 1).to_u64() { m.note_compared(p, 0, a.size, ir.opc.INT_SBORROW) }
                         if o.code == ir.opc.INT_MULT && q == 4 && r.size == 8 { m.scaled = p; m.scaled_at = pc }
                         if !g.shape.arm && (o.code == ir.opc.INT_DIV || o.code == ir.opc.INT_SDIV) && r.size > 1 && !fits_half(Value.of(small(o.code, r.size, a.size, b.size, p, q) ?? 0), r.size, o.code == ir.opc.INT_SDIV) { log.end = .Trapped; return }
-                        let y = small(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { log.end = .Trapped; return }; m.guess(o.code, a.size, p, q, r.size).w[0] } }
+                        let y = small(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { let to = m.divides(w, g, env, mut log, x); if to != 0 { next = to; i = x.end; continue }; if !m.throws.over { log.end = .Trapped }; return }; m.guess(o.code, a.size, p, q, r.size).w[0] } }
                         m.put(w, g, r, y)
                         if o.code == ir.opc.INT_SUB && r.offset == g.shape.sp && a.offset == g.shape.sp && b.space != 0 && r.space == a.space && r.space == b.space && !probed(g, pc) {
                             // Nobody makes a room of gigabytes: ask for a small one, and go no further with this.
@@ -1160,7 +1193,7 @@ pub fn Machine.run(mut m: Machine, w: World, g: Ground, env: view ir.Env, sites:
                     } else {
                         let p = m.get_wide(w, g, a)
                         let q = if o.ins > 1 { m.get_wide(w, g, b) } else { Value {} }
-                        let y = wide(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { log.end = .Trapped; return }; m.miss(o.code, a.size); some(1000 + o.code.to_u64(), [p, q], r.size) } }
+                        let y = wide(o.code, r.size, a.size, b.size, p, q) catch { e => { if e is .Division { let to = m.divides(w, g, env, mut log, x); if to != 0 { next = to; i = x.end; continue }; if !m.throws.over { log.end = .Trapped }; return }; m.miss(o.code, a.size); some(1000 + o.code.to_u64(), [p, q], r.size) } }
                         if !g.shape.arm && (o.code == ir.opc.INT_DIV || o.code == ir.opc.INT_SDIV) && r.size == 16 && !fits_half(y, r.size, o.code == ir.opc.INT_SDIV) { log.end = .Trapped; return }
                         m.put_wide(w, g, r, y)
                     }

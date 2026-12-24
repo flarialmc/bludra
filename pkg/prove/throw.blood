@@ -7,10 +7,24 @@ namespace prove
 //
 // What is destroyed on the way is not run: the C has it as a note, and nobody compares it. A handler that gets a whole object is not chosen,
 // because nothing here says how big that is.
+//
+// In a `__try` a call can raise an exception as well, and so can an instruction: one that uses an address where nothing is, one that divides by zero, and now and
+// then one that uses good memory for the first time, as if its page could not be read. That is an event of its own, `RAISED`, with the word: the C has to use that
+// word at the same place, between the same calls. Then the machine runs the code of the filter, with the record of the exception in memory and the frame of the
+// function; what it calls are events, and so is what it decides, `FILTERED`. The C works out what it has in the brackets of `__except` and has to come to the same.
+// Both go on in the handler, or ask the block around. If nobody takes it, or the function would go on where it was, the run ends. A `__finally` is not run, for the C
+// has it as a note.
 
 /// Where a handler returns to: the runtime.
 const RUNTIME: u64 = 0x7ff6_5678_0000
 priv const CHANCE: u64 = 0x7468_726f_7721
+priv const PAGE: u64 = 0x7061_6765
+/// What `GetExceptionInformation()` gives: the address of two pointers, to the record and to the registers.
+const INFO: u64 = 0x7ff6_5679_0000
+priv const RECORD: u64 = INFO + 0x100
+/// Codes that a called function raises: no such memory, a C++ exception, a division, a breakpoint, a library or function that cannot be loaded, the end of the stack, the name of
+/// a thread, .NET, and one that nobody knows.
+priv const CODES: [u64; 10] = [0xc000_0005, 0xe06d_7363, 0xc000_0094, 0x8000_0003, 0xc06d_007e, 0xc06d_007f, 0xc000_00fd, 0x406d_1388, 0xe043_4352, 0x2000_0001]
 
 @derive(Default)
 pub struct Throws {
@@ -29,10 +43,21 @@ pub struct Throws {
     /// How often it happened, and how often no handler could be chosen.
     pub thrown: u64 = 0
     pub avoided: u64 = 0
+    /// The blocks are `__try`. The one whose filter is asked, whether that runs now, the code of the exception, and the registers as they were.
+    scopes: bool = false
+    trying: u32 = ir.NONE
+    filtering: bool = false
+    code: u64 = 0
+    kept: Vec<u64> = []
+    /// Nobody takes it: the run is over.
+    over: bool = false
+    /// Words that the function has used in this run: a page that could be read once can be read again.
+    words: std.Set<u64> = std.Set.new()
 }
 /// Before the first run of a function, whose finished graph is `fd`.
 pub fn Machine.know_throws(mut m: Machine, env: view ir.Env, fd: view ir.Fd, entry: u64, on: bool) {
     m.throws.on = false
+    m.throws.scopes = false
     if !on { return }
     // Blocks that are left as branches cannot be followed in the text.
     for c in fd.comments { if c.text.contains("Not shown as a try block") || c.text.contains("goes on after this handler") { return } }
@@ -46,7 +71,9 @@ pub fn Machine.know_throws(mut m: Machine, env: view ir.Env, fd: view ir.Fd, ent
 /// The same for C that shows every block of the tables. `thrower`: which of the called functions is the one that throws, or 0.
 pub fn Machine.let_throw(mut m: Machine, env: view ir.Env, entry: u64, thrower: u64) {
     m.throws.on = false
-    if !m.throws.data.read(env, entry) || m.throws.data.tries.is_empty() || m.throws.data.kind is .Scopes { return }
+    m.throws.scopes = false
+    if !m.throws.data.read(env, entry) || m.throws.data.tries.is_empty() { return }
+    m.throws.scopes = m.throws.data.kind is .Scopes
     m.throws.late.clear()
     m.throws.register = 0
     if eh.frame_register(env, entry) is .Some(r) { m.throws.register = if r.0 < 8 { r.0.to_u64() * 8 } else { 0x80 + (r.0.to_u64() - 8) * 8 }; m.throws.above = r.1 }
@@ -62,9 +89,15 @@ fn Machine.raises(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log
     let n = log.events.len() - 1
     let r = mix(w.seed ^ CHANCE, n)
     if !always && r & 3 != 0 { return 0 }
+    if m.throws.filtering { return 0 }
     for x in m.throws.late { if x < next && next - x <= 15 { return 0 } }
     let k = m.throws.data.block_at(next)
     if k == ir.NONE { return 0 }
+    if m.throws.scopes {
+        log.events[n].threw = 1
+        m.throws.code = if r & 0x30 == 0 { CODES[0] } else { CODES[(r >> 8) % CODES.len()] }
+        return m.asks(w, g, env, mut log, k, next, 0, 0)
+    }
     // The last entry of the table says nothing about a handler that lies behind the function.
     let i = m.throws.data.place_at(next)
     for c in m.throws.data.catches { if next > c.handler && next - c.handler < 0x1_0000 && g.facts.function_at(c.handler) != ir.NONE && next <= c.handler + g.facts.sizes[g.facts.function_at(c.handler)].to_u64() && m.throws.data.places[i].at < c.handler { return 0 } }
@@ -121,6 +154,95 @@ fn Machine.goes_by(mut m: Machine, w: World, g: Ground, env: view ir.Env, to: u6
     if k == ir.role.BEGIN && m.throws.pad { m.set_register(w, g, g.shape.arg(0), m.throws.caught); m.throws.pad = false; return true }
     k == ir.role.END || m.throws.pad && k == 0
 }
+/// Instruction `x` uses `size` bytes at `a`, which is no constant: a global by its name is there. If it raises an exception there, where the machine goes on, else 0.
+fn Machine.faults(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, x: Ins, a: u64, size: u32, writes: bool) -> u64 {
+    if m.throws.filtering || in_frame(a) || a >= GS_BASE && a < GS_BASE + 0x1_0000 { return 0 }
+    let word = a & ~7u64
+    let none = a < LEAST || a >= LIMIT
+    if !none {
+        let new = m.throws.words.insert(word)
+        let next = (a + size.to_u64() - 1) & ~7u64
+        if next != word { let _ = m.throws.words.insert(next) }
+        if !new || mix(w.seed ^ PAGE, word) & 15 != 0 { return 0 }
+    }
+    // Copies that go round in one instruction are one statement of the C, whose order nobody knows.
+    for i in x.first..x.end { let o = m.code.ops[i]; if (o.code == ir.opc.BRANCH || o.code == ir.opc.CBRANCH) && m.code.vars[o.first + o.outs.to_u32()].space == 0 { return 0 } }
+    m.throws.code = if none || mix(w.seed ^ PAGE, word) & 0x70 != 0 { CODES[0] } else { 0xc000_0006 }
+    m.starts(w, g, env, mut log, x.at, word, if writes { 1 } else { 0 }, a)
+}
+fn Machine.divides(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, x: Ins) -> u64 {
+    if !m.throws.scopes || m.throws.filtering { return 0 }
+    m.throws.code = CODES[2]
+    m.starts(w, g, env, mut log, x.at, DIVIDED, 0, 0)
+}
+priv fn Machine.starts(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, at: u64, what: u64, writes: u64, a: u64) -> u64 {
+    for x in m.throws.late { if x == at { return 0 } }
+    let k = m.throws.data.block_at(at)
+    if k == ir.NONE { return 0 }
+    log.raises.push((log.events.len(), what))
+    m.event(w, g, mut log, RAISED, at, what, false, 0)
+    log.events[log.events.len() - 1].threw = 1
+    m.asks(w, g, env, mut log, k, at, writes, a)
+}
+/// The last event has raised an exception in block `k`: the record of it, and the filter that comes first.
+priv fn Machine.asks(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, k: u32, at: u64, writes: u64, a: u64) -> u64 {
+    m.throws.thrown += 1
+    let n = log.events.len() - 1
+    log.events[n].caught = m.throws.code
+    for x in [(INFO, RECORD), (INFO + 8, INFO + 0x200), (RECORD, m.throws.code), (RECORD + 8, 0u64), (RECORD + 0x10, at), (RECORD + 0x18, 2), (RECORD + 0x20, writes), (RECORD + 0x28, a)] {
+        m.mem.write(w, g, x.0, 8, x.1)
+        log.effects.push((x.0, 8, x.1))
+    }
+    log.events[n].effects.to = log.effects.len().to_u32()
+    m.throws.kept.clear()
+    m.throws.kept.append_copy(m.regs.w)
+    m.throws.trying = k
+    m.next_filter(w, g, env, mut log)
+}
+priv fn Machine.next_filter(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log) -> u64 {
+    let k = m.throws.trying
+    m.throws.filtering = false
+    if k == ir.NONE { m.throws.over = true; log.over = true; return 0 }
+    let s = m.throws.data.scopes[m.throws.data.tries[k].low.to_u64()]
+    if s.filter == 1 { m.event(w, g, mut log, FILTERED, s.target, 1, false, 0); return m.enters(w, g, log) }
+    // Some filters hardly ever take what is made up here. So that their handlers are seen too, one in four is not asked: `through` says so to the text.
+    if mix(w.seed ^ PAGE, log.events.len()) & 3 == 0 { m.event(w, g, mut log, FILTERED, s.target, 1, false, s.filter); return m.enters(w, g, log) }
+    log.filters.push((log.events.len(), s.filter))
+    let frame = STACK - m.throws.data.depth
+    m.loses(w, g, log)
+    m.set_register(w, g, 8, INFO)
+    m.set_register(w, g, 0x10, frame)
+    m.set_register(w, g, 0x20, (frame & ~15u64) - 0x2008)
+    m.mem.write(w, g, (frame & ~15u64) - 0x2008, 8, RUNTIME)
+    m.throws.filtering = true
+    s.filter
+}
+/// Registers that a call may change have anything in them.
+priv fn Machine.loses(mut m: Machine, w: World, g: Ground, log: Log) {
+    let n = log.events.len() - 1
+    let s = g.shape
+    let first = s.general / 8
+    for i in 0..s.count { let k = first + i; if s.lost(k) { m.narrow[i] = 8; m.regs.w[k] = w.left(n, k) } }
+    for k in m.lost { m.regs.w[k.to_u64()] = w.left(n, k.to_u64()) }
+    m.consts = 0
+}
+/// A filter has returned.
+fn Machine.decided(mut m: Machine, w: World, g: Ground, env: view ir.Env, mut log: Log, pc: u64) -> u64 {
+    let v = (m.regs.w[0] & 0xffff_ffff).to_u32().to_i32()
+    m.event(w, g, mut log, FILTERED, pc, if v > 0 { 1 } else if v == 0 { 0 } else { 2 }, false, 0)
+    if v > 0 { return m.enters(w, g, log) }
+    m.throws.trying = if v == 0 { m.throws.data.around(m.throws.trying) } else { ir.NONE }
+    m.next_filter(w, g, env, mut log)
+}
+/// Into the handler of block `trying`: what a call must keep is as it was, and the code of the exception is in EAX.
+priv fn Machine.enters(mut m: Machine, w: World, g: Ground, log: Log) -> u64 {
+    m.throws.filtering = false
+    for i in 0..m.throws.kept.len() { m.regs.w[i] = m.throws.kept[i] }
+    m.loses(w, g, log)
+    m.set_register(w, g, 0x20, STACK - m.throws.data.depth)
+    m.set_register(w, g, 0, m.throws.code)
+    m.throws.data.scopes[m.throws.data.tries[m.throws.trying].low.to_u64()].target
+}
 /// A handler returns: where the function goes on, or 0 if that is nowhere. The runtime sets the stack pointer and the frame register.
 fn Machine.goes_on(mut m: Machine, w: World, g: Ground, env: view ir.Env) -> u64 {
     let to = m.regs.w[0]
@@ -147,11 +269,11 @@ fn Machine.goes_on(mut m: Machine, w: World, g: Ground, env: view ir.Env) -> u64
 /// A block of the C: its first step and the one behind it, and its handlers, in `Text.hands`.
 @derive(Copy)
 struct Tried { first: u32 = 0, end: u32 = 0, from: u32 = 0, count: u32 = 0 }
-/// Where a handler begins, and the variable for what it catches, or `NONE`. `address`: that is a reference.
+/// `asks`: what stands in the brackets of an `__except`. Else: where a handler begins, and the variable for what it catches, or `NONE`. `address`: that is a reference.
 @derive(Copy)
-struct Hand { step: u32 = 0, name: u32 = ir.NONE, address: bool = false }
+struct Hand { step: u32 = 0, name: u32 = ir.NONE, address: bool = false, asks: u32 = ir.NONE }
 
-/// `try` and its handlers. The word `try` is next, or `__try`, whose handler nobody ever enters: faults are not made.
+/// `try` and its handlers. The word `try` is next, or `__try`.
 fn Text.tried(mut t: Text, fd: view ir.Fd, env: view ir.Env, mut loops: Vec<Loop>) fails { Unread } {
     t.p += 1
     let x = Tried { first: t.steps.len().to_u32() }
@@ -163,9 +285,19 @@ fn Text.tried(mut t: Text, fd: view ir.Fd, env: view ir.Env, mut loops: Vec<Loop
     t.step(Step { k: S_JUMP, to: after })
     let mine: Vec<Hand> = []
     while t.sees_name("catch") || t.sees_name("__except") {
+        let scoped = t.sees_name("__except")
         t.p += 1
         t.need('(')?
         let h = Hand {}
+        if scoped {
+            h.asks = t.expression(fd, env)?
+            t.need(')')?
+            h.step = t.steps.len().to_u32()
+            t.statement(fd, env, mut loops)?
+            t.step(Step { k: S_JUMP, to: after })
+            mine.push(h)
+            continue
+        }
         // `T &e`, `T e`, `T` or `...`: only the name counts, and it is one that the function gives to what it catches.
         let from = t.p
         let depth: u64 = 1
@@ -275,4 +407,75 @@ fn Text.catches(mut t: Text, c: Case) -> u32 {
     let h = t.hands[found.from + k]
     if h.name != ir.NONE { if h.address { t.names[h.name].home = e.caught } else { t.put_own(t.names[h.name].slot.to_u64(), 0, t.tys.list[t.names[h.name].ty].size, Value.of(e.caught)) } }
     h.step
+}
+/// The name for `GetExceptionCode()`.
+fn Text.code_name(mut t: Text) -> u32 {
+    if t.code_is == ir.NONE { t.names.push(Name { name: "GetExceptionCode()", ty: t.tys.plain(T_UINT, 4) }); t.code_is = t.names.len().to_u32() - 1; t.settle(t.code_is) }
+    t.code_is
+}
+/// The text has come to an exception: the step to go on with, or `NONE`.
+fn Text.raised(mut t: Text, c: Case, g: Ground) -> u32 {
+    if t.f.hit != NOWHERE {
+        let what = t.f.hit
+        t.f.hit = NOWHERE
+        t.f.done = false
+        let _ = t.f.meet(c, g, RAISED, what, [])
+        if !t.f.thrown { return ir.NONE }
+    }
+    if c.log.raises.is_empty() && c.log.filters.is_empty() && !(t.f.n < c.log.events.len() && c.log.events[t.f.n].kind == FILTERED) { return t.catches(c) }
+    let code = c.log.events[t.f.n - 1].caught
+    let at = t.now.to_u32()
+    let least: u32 = 0
+    t.f.thrown = false
+    t.f.done = t.f.n >= c.log.events.len()
+    while !t.f.done {
+        let found = Tried {}
+        for x in t.tried { let size = x.end - x.first; if at >= x.first && at < x.end && size > least && (found.end == 0 || size < found.end - found.first) { found = x } }
+        if found.end == 0 { t.f.part(c, .NotCaught, "the machine asks a filter, the C has no `__try` around this"); return ir.NONE }
+        least = found.end - found.first
+        if found.count == 0 { continue }
+        let h = t.hands[found.from]
+        if h.asks == ir.NONE { t.f.part(c, .NotCaught, "the machine asks a filter, the C has a `catch` here"); return ir.NONE }
+        if t.code_is != ir.NONE { t.put_own(t.names[t.code_is].slot.to_u64(), 0, 4, Value.of(code)) }
+        let v: u64 = 0
+        // `__except (FUN_filter(GetExceptionInformation()))`: the C only names the filter. Then what it does is not for the C to say.
+        let n = t.nodes[h.asks]
+        let begun = t.f.n
+        // Only the filter that runs here: if the C names another one, that is called, and the machine does not.
+        let says = if n.k == K_CALL { t.constant(n.a) ?? 0 } else { 0 }
+        let named = says != 0 && c.log.filters.contains((t.f.n, says))
+        if t.f.n < c.log.events.len() && c.log.events[t.f.n].kind == FILTERED && c.log.events[t.f.n].through != 0 {
+            let real = c.log.events[t.f.n].through
+            if says != real && c.log.known_filters.contains(says) { t.f.part(c, .NotCaught, "the C names the filter ${hex(says)}, the machine has ${hex(real)}"); return ir.NONE }
+            v = 1
+        } else if named {
+            while t.f.n < c.log.events.len() && c.log.events[t.f.n].kind != FILTERED {
+                let e = c.log.events[t.f.n]
+                for i in e.words.from..e.words.to { let x = c.log.words[i]; t.f.mem.write(c.world, g, x.0, 8, x.2) }
+                if !e.quiet { t.f.mem.settle(c.world, g); if e.kind == CALL || e.kind == LOCKED { t.f.mem.epoch += 1 } }
+                for i in e.effects.from..e.effects.to { let x = c.log.effects[i]; t.f.mem.write(c.world, g, x.0, x.1, x.2) }
+                t.f.n += 1
+            }
+            // It may have changed variables of the function, which the C says in a comment. If the C does not take them for memory, it does not get to see that.
+            for x in c.log.marks { if x.0 <= t.f.n && x.0 >= begun { t.f.mem.write(c.world, g, x.1, x.2, x.3) } }
+            if t.f.n >= c.log.events.len() { t.f.done = true; return ir.NONE }
+            v = c.log.events[t.f.n].target
+            let e = c.log.events[t.f.n]
+            for i in e.words.from..e.words.to { let x = c.log.words[i]; t.f.mem.write(c.world, g, x.0, 8, x.2) }
+        } else {
+            let x = t.value(c, g, h.asks)
+            if t.f.done { return ir.NONE }
+            let s = (x.w[0] & 0xffff_ffff).to_u32().to_i32()
+            if t.ty(h.asks).size < 4 { s = if x.w[0] & ones(t.ty(h.asks).size) != 0 { 1 } else { 0 } }
+            v = if s > 0 { 1 } else if s == 0 { 0 } else { 2 }
+        }
+        let _ = t.f.meet(c, g, FILTERED, v, [])
+        // Nobody takes it on the machine. Then the C may not have another block around that would.
+        if v == 0 && t.f.done && (t.f.kind is .Same) && c.log.over && t.f.n >= c.log.events.len() {
+            for x in t.tried { if at >= x.first && at < x.end && x.end - x.first > least && x.count > 0 { t.f.done = false; t.f.part(c, .NotCaught, "nobody takes the exception, the C has another `__try` around"); break } }
+        }
+        if t.f.done { return ir.NONE }
+        if v == 1 { return h.step }
+    }
+    ir.NONE
 }
