@@ -28,6 +28,7 @@ main() {
   fi
   # Its packages have names that ours have too (pdb, elf): so the app is built among them, and not among ours.
   rsync -a --delete --exclude .blood "$here/src/" "$work/src/apps/desk/"
+  rsync -a --delete --exclude .blood "$here/../../pkg/words/" "$work/src/pkg/words/"
   local own=${DESK_SERVER-$HOME/.config/ghidra-blood/desk-server} address
   if [ -n "$own" ] && [ -f "$own" ]; then
     address=$(head -1 "$own")
