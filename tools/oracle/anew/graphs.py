@@ -4,7 +4,8 @@ flow graphs: loops in loops and beside each other, circles with several ways in,
 about anywhere, one of them on the stack in half of the functions. A third have a cookie of the stack whose failing check goes on in some block that others reach too:
 that way is taken out after the blocks were put in order. $TMP/anew makes C of them. Then both are run, the graph and the C, with the same answers to every question: they have to call the same functions with the same
 numbers in the same order, and give back the same. In a third of them two floating numbers are compared, of which one may be no number (NaN). Four parts side by side. Prints totals, and the smallest that are different. Exit status 1 if there is one, or if a function
-took over LIMIT seconds (10). OUT=FILE keeps the smallest. PROG=FILE is another program than $TMP/anew. STYLE=1 prints what the C is like: gotos and levels."""
+took over LIMIT seconds (10). OUT=FILE keeps the smallest. PROG=FILE is another program than $TMP/anew. STYLE=1 prints what the C is like: gotos and levels.
+ONLY=PART:NUMBER, as the line BAD says it, with the same COUNT, SEED and BLOCKS: that function alone."""
 import os, random, re, struct, subprocess, sys
 REGS = ['esi', 'edi', 'ebx']; NUM = {'eax': 0, 'ecx': 1, 'edx': 2, 'ebx': 3, 'esi': 6, 'edi': 7}
 F, G, CELLS, COOKIE = 0x20000, 0x20010, 0x20800, 0x20900
@@ -519,23 +520,27 @@ def check_as(blocks, text, runs, cell):
     except RecursionError: return 'too deep for this script'
 def part(k, count, seed, most):
     import time
-    sys.setrecursionlimit(20000); r = random.Random(seed * 1000 + k); made = [make(r, most) for _ in range(count)]; code = [assemble(r, x) for x in made]; prog = os.environ.get('PROG', os.environ.get('TMP', '/tmp') + '/anew')
+    sys.setrecursionlimit(20000); r = random.Random(seed * 1000 + k); made = [make(r, most) for _ in range(count)]; code = [assemble(r, x) for x in made]; first = 0; prog = os.environ.get('PROG', os.environ.get('TMP', '/tmp') + '/anew')
+    if os.environ.get('ONLY'): first = int(os.environ['ONLY'].split(':')[1]); made, code = made[first:first + 1], code[first:first + 1]; count = 1
     t = time.time(); p = subprocess.run([prog, '-', '-', '-', 'graphs'], input='\n'.join(code) + '\n', capture_output=True, text=True, timeout=float(os.environ.get('LIMIT', 10)) + count / 100); out = re.split(r'(?m)^@', p.stdout)[1:]
     if len(out) != count: print(f'part {k}: {len(out)} of {count} came out: {p.stderr[-300:]}'); open(os.environ.get('TMP', '/tmp') + f'/graphs.bad{k}', 'w').write(code[len(out)] if len(out) < count else ''); return 1
     why, bad, gotos, levels, lines, switches, whiles = {}, [], 0, 0, 0, 0, 0
-    for x, text in zip(made, out):
+    for number, (x, text) in enumerate(zip(made, out), first):
         head, text = text.split('\n', 1)
         if head: why[head] = why.get(head, 0) + 1; continue
-        e = check(x, text, 12); gotos += text.count('goto '); switches += text.count('switch ('); whiles += len(re.findall(r'(?m)^ *(?:while \((?!true)|for \()', text)); s = [l for l in text.split('\n') if len(l.strip()) > 1]; lines += len(s); levels += sum((len(l) - len(l.lstrip())) // 2 for l in s)
-        if e: bad.append((len(x), e, x, text))
+        try: e = check(x, text, 12)
+        except (ValueError, IndexError, KeyError) as no: e = f'the C cannot be read: {no}'
+        gotos += text.count('goto '); switches += text.count('switch ('); whiles += len(re.findall(r'(?m)^ *(?:while \((?!true)|for \()', text)); s = [l for l in text.split('\n') if len(l.strip()) > 1]; lines += len(s); levels += sum((len(l) - len(l.lstrip())) // 2 for l in s)
+        if e: bad.append((len(x), e, x, text, number))
     bad.sort(key=lambda y: y[0]); print('part', k, count, len(bad), sum(why.values()), gotos, lines, levels, sum(len(x) for x in made), switches, whiles)
-    for y in bad[:int(os.environ.get('SHOW_', 3))]: print(f'BAD {y[0]} blocks: {y[1]}\n' + '\n'.join(f'  // {i}: {z}' for i, z in enumerate(y[2])) + '\n' + y[3])
+    for y in bad[:int(os.environ.get('SHOW_', 3))]: print(f'BAD {y[0]} blocks, ONLY={k + 1}:{y[4]}: {y[1]}\n' + '\n'.join(f'  // {i}: {z}' for i, z in enumerate(y[2])) + '\n' + y[3])
     for y, z in why.items(): print('why', z, y)
     return 0
 def main():
     a = [int(x) for x in sys.argv[1:]] + [2000, 1, 40, 3][len(sys.argv) - 1:]
     if os.environ.get('PART'): sys.exit(part(int(os.environ['PART']) - 1, *a[:3]))
-    ps = [subprocess.Popen([sys.executable, __file__] + [str(a[0] // 4)] + sys.argv[2:], env=dict(os.environ, PART=str(k + 1), SHOW_=str(a[3])), stdout=subprocess.PIPE, text=True) for k in range(4)]
+    parts = [int(os.environ['ONLY'].split(':')[0]) - 1] if os.environ.get('ONLY') else range(4)
+    ps = [subprocess.Popen([sys.executable, __file__] + [str(a[0] // 4)] + sys.argv[2:], env=dict(os.environ, PART=str(k + 1), SHOW_=str(a[3])), stdout=subprocess.PIPE, text=True) for k in parts]
     outs = [p.communicate()[0] for p in ps]; sums = [0] * 9; ok = 0; bad = []; whys = {}
     for o in outs:
         for l in re.split(r'(?m)^(?=BAD |why |part )', o):
@@ -545,7 +550,7 @@ def main():
             elif l.startswith('BAD '): bad.append((int(l.split()[1]), l))
     bad.sort(key=lambda y: y[0]); text = ''.join(l for _, l in bad[:a[3]]); print(text, end='')
     if os.environ.get('OUT') and bad: open(os.environ['OUT'], 'w').write(bad[0][1])
-    n, d, no, gotos, lines, levels, blocks, switches, whiles = sums; print(f'parts {ok} of 4, functions {n}, blocks {blocks}, different {d}, refused {no}' + (f' ({"; ".join(f"{y} {x}" for x, y in whys.items())})' if whys else ''))
+    n, d, no, gotos, lines, levels, blocks, switches, whiles = sums; print(f'parts {ok} of {len(parts)}, functions {n}, blocks {blocks}, different {d}, refused {no}' + (f' ({"; ".join(f"{y} {x}" for x, y in whys.items())})' if whys else ''))
     if os.environ.get('STYLE'): print(f'switches {switches}, while {whiles}, gotos {gotos}, lines {lines}, levels {levels / max(lines, 1):.2f}')
-    sys.exit(ok < 4 or d > 0 or n == 0)
+    sys.exit(ok < len(parts) or d > 0 or n == 0)
 main()
