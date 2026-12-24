@@ -11,9 +11,12 @@ C = {
     0x140001100: 'int FUN_140001100(int a1, char *a2) {\n  puts(a2);\n  return a1 * 2;\n}\n',
     0x140001200: 'void FUN_140001200(void) {\n' + ''.join(f'  FUN_140001000({i});\n' for i in range(400)) + '}\n',
 }
+# The version before: at other addresses, with other numbers of variables, and with two changes.
+OLD = {0x140000100: 'int FUN_140000100(int a1) {\n  int v4 = 0;\n  if (a1 > 2) v4 = FUN_140000900(a1, "too many cakes");\n  g_140004000 += v4;\n  puts("done");\n  return v4;\n}\n'}
+TWIN = {0x140001000: 0x140000100}
 ASM = {a: ''.join(f'0x{a + 4 * i:x} {t}\n' for i, t in enumerate(['SUB RSP,0x28', 'MOV RBX,RCX', 'CALL 0x140001100', 'ADD RSP,0x28', 'RET'])) for a in C}
 TEXTS = {0x140004000: 'too many cakes', 0x140004020: 'the oven is off'}
-lock = threading.Condition()
+lock = threading.Condition(); people = {'cyd@example.com/desk': (P, '0x140001100')}
 log, names, seen = [], {}, set()
 def callers(a): return [b for b in C if b != a and f'FUN_{a:x}(' in C[b]]
 def rows(d): return ''.join(json.dumps(x) + '\n' for x in [{'program': P}, *d])
@@ -30,21 +33,24 @@ class H(BaseHTTPRequestHandler):
         b = body.encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         u = urlsplit(self.path); q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        C_ = OLD if q.get('program') == 'older' else C
         at = int(q['at'].split(',')[0], 16) if 'at' in q else 0
         if u.path == '/health': self.say('ok\n')
-        elif u.path == '/v1/programs': self.say(json.dumps({'program': P, 'base': '0x140000000', 'functions': len(C), 'c': len(C), 'made_by': '1', 'state': 'ready', 'sha256': '0'}) + '\n')
+        elif u.path == '/v1/programs': self.say(''.join(json.dumps({'program': p, 'base': '0x140000000', 'functions': len(c), 'c': len(c), 'made_by': '1', 'state': 'ready', 'sha256': p}) + '\n' for p, c in ((P, C), ('older', OLD))))
+        elif u.path == '/v1/here': self.say(rows({'who': w, 'program': p, 'at': a} for w, (p, a) in people.items()))
+        elif u.path == '/v1/same': self.say(rows([{'program': 'older', 'fate': 'same', 'address': f'0x{TWIN[at]:x}', 'score': '0.999', 'reasons': 'code,caller', 'size': 64} if at in TWIN else {'program': 'older', 'fate': 'gone'}]))
         elif u.path == '/v1/list' and q.get('what') == 'strings': self.say(f'# program={P} state={len(log) + 1} rows={len(TEXTS)} address refs text\n' + ''.join(f'0x{a:x}\t1\t{t}\n' for a, t in TEXTS.items()))
         elif u.path == '/v1/list':
             time.sleep(float(os.environ.get('SLOW', 0)))
-            self.say(f'# program={P} state={len(log) + 1} rows={len(C)} address size callers kind name\n' + ''.join(f'0x{a:x}\t64\t{len(callers(a))}\t{"given" if a in names else "-"}\t{names.get(a, "")}\n' for a in C))
+            self.say(f'# program={P} state={len(log) + 1} rows={len(C_)} address size callers kind name\n' + ''.join(f'0x{a:x}\t64\t{len(callers(a))}\t{"given" if a in names else "-"}\t{names.get(a, "")}\n' for a in C_))
         elif u.path == '/v1/function' and 'marks' in q.get('parts', ''): self.say('gb: there is no part "marks"\n', 400)
         elif u.path == '/v1/function':
             out = []
             for t in q['at'].split(','):
                 a = int(t, 16)
-                if a not in C: out.append({'asked': t, 'error': 'nothing is known there'}); continue
+                if a not in C_: out.append({'asked': t, 'error': 'nothing is known there'}); continue
                 around = lambda l: {'total': len(l), 'rows': [{'address': f'0x{x:x}', 'sites': 1, 'first': f'0x{x + 8:x}'} for x in l]}
-                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'state': {'c': 'ok'}, 'stamp': '1'})
+                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C_[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'state': {'c': 'ok'}, 'stamp': '1'})
             self.say(''.join(json.dumps(x) + '\n' for x in out))
         elif u.path == '/v1/search':
             t = q['text'] if 'regex' in q else re.escape(q['text']); t = rf'\b(?:{t})\b' if 'word' in q else t
@@ -81,8 +87,10 @@ class H(BaseHTTPRequestHandler):
         return out
     def do_POST(self):
         b = json.loads(self.body())
-        with open(sys.argv[2], 'a') as f: f.write(f'{self.path} {json.dumps(b)}\n')
-        if self.path != '/v1/name': self.say('gb: only names can be written here\n', 400); return
+        if self.path != '/v1/here':
+          with open(sys.argv[2], 'a') as f: f.write(f'{self.path} {json.dumps(b)}\n')
+        if self.path not in ('/v1/name', '/v1/here'): self.say('gb: only names can be written here\n', 400); return
+        if self.path == '/v1/here': self.say('{}\n'); return
         a = int(b['at'], 16); was = b.get('was', '-')
         with lock:
             if a == 0x140001100 and a not in seen: seen.add(a); record(b['at'], 'bob@example.com/desk', 'Oven::theirs', 'faster by a moment')
