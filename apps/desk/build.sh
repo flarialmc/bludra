@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build.sh OUT [FLAGS]: builds the desktop app with Blood 0.0.22, for the system it runs on. build.sh --test [FILES] runs its tests.
 # Blood and its sources go into $DESK_BUILD (~/.cache/ghidra-blood-desk-build unless set), 500 MB; delete it at any time.
+# DESK_SERVER=FILE: the address of a server in that file goes into the program, which then does not ask for one. Unless set: ~/.config/ghidra-blood/desk-server, if it is there; for none, DESK_SERVER= .
 # Linux also needs clang 19, wgpu-native 29 in /usr/local and the headers that pkg/ui/linux/AGENTS.md of Blood names.
 set -euo pipefail
 main() {
@@ -27,6 +28,13 @@ main() {
   fi
   # Its packages have names that ours have too (pdb, elf): so the app is built among them, and not among ours.
   rsync -a --delete --exclude .blood "$here/src/" "$work/src/apps/desk/"
+  local own=${DESK_SERVER-$HOME/.config/ghidra-blood/desk-server} address
+  if [ -n "$own" ] && [ -f "$own" ]; then
+    address=$(head -1 "$own")
+    [[ $address =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "$own has no address of a server" >&2; exit 1; }
+    sed "s/^pub const HOST: str = \"\"/pub const HOST: str = \"$address\"/" "$here/src/host.blood" > "$work/src/apps/desk/host.blood"
+    echo "with the address of the server out of $own" >&2
+  fi
   cd "$work/src"
   [ "$(uname -s)" = Darwin ] || export BLOOD_CC=${BLOOD_CC:-clang-19}
   if [ "${1:-}" = --test ]; then shift; HOME=$work/home exec "$work/blood/blood" test "${@:-apps/desk}"; fi
