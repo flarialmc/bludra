@@ -92,6 +92,8 @@ for p in "${list[@]}"; do say "$p with $id"; m=$B/made/$p; own mkdir "$m"
   opts=(); [ ! -f "$SRV/pdb/$p.pdb" ] || opts+=(--pdb "$SRV/pdb/$p.pdb")
   # Everything that `gb all` wants of the index at once, or it makes a part of it again; and the structures that `type NAME --from` offers, also for a program with a PDB.
   GB_DIR=$m own "$LIB/$id/gb" index -p "$m/program.exe" --options usual,whole_types "${opts[@]}" > "$B/$p.log" 2>&1 || { tail -5 "$B/$p.log"; no "gb index for $p failed"; }
+  # A few very large functions take nearly the 60 s that gb gives one if nobody says more.
+  opts+=(--time 200)
   # Always one, or the C of the new engine has no list of its variables. `-` is an empty log.
   if [ -s "$B/trial/people/know.log" ]; then opts+=(--known "$B/trial/people/know.log"); else opts+=(--known -); fi
   GB_DIR=$m own "$LIB/$id/gb" all -p "$m/program.exe" "${opts[@]}" > "$B/$p.log" 2>&1 || { c=$?; [ $c = 4 ] || { tail -5 "$B/$p.log"; no "gb all for $p ended with $c"; }; }
