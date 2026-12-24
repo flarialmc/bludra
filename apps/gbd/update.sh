@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# gbd-update ID FOLDER [--program NAME=FILE.exe]... [--made NAME=FOLDER]...
+# gbd-update ID FOLDER [--same] [--program NAME=FILE.exe]... [--made NAME=FOLDER]...
 #                                                     make everything with another build beside the running server, look at it, then take over. FOLDER has gbd, gb and, for
 #                                                     comparing versions, gbmatch, all of one commit. ID names the build, best by its commit.
 #                                                     --made takes what make.sh made on another machine with this very gb. Where $SRV/makes-nothing is, everything has to come that way.
+#                                                     --same: only the server is another one, and gb is the very same: every program that is not given, and matches, are taken over as they are.
 # gbd-update --back                                   the build before, with everything that belongs to it.
 # As root. What people wrote (the log, access, tokens) lies in $SRV/people, is never copied back and never touched here. What is worked out from the programs belongs to one build and lies
 # in $SRV/builds/ID; `$LIB/now` says which one answers. Nothing is deleted. If the new one does not get ready, the old one answers again. docs/DEPLOY.md, Updating the server.
@@ -36,7 +37,8 @@ if [ "${1:-}" = --back ]; then b=$(readlink "$LIB/before" 2>/dev/null) || no "th
   own "$LIB/$b/gbd" check "$LIB/$b/data" --people "$SRV/people" > /dev/null || no "$b cannot read everything that is there: $LIB/$b/gbd check $LIB/$b/data --people $SRV/people"; take "$b" "$old"; exit; fi
 [ $# -ge 2 ] || no "gbd-update ID FOLDER [--program NAME=FILE]..., or gbd-update --back"; id=$1 from=$2; shift 2; more=()
 named() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,39}$ ]] && [ "$1" != all ] || no "$1 is no name for a program. It has letters, digits, dots and dashes, such as 26.70"; }
-declare -A made; while [ $# -gt 0 ]; do
+same=; declare -A made; while [ $# -gt 0 ]; do
+  if [ "$1" = --same ]; then [ -n "$old" ] && cmp -s "$LIB/$old/gb" "$from/gb" || no "--same is for a build with the very gb that made what is there, and $from/gb is another one"; same=1; shift; continue; fi
   if [ "$1" = --made ]; then [[ ${2:-} == ?*=/* ]] || no "--made NAME=/FULL/FOLDER, not ${2:-}"; named "${2%%=*}"; "$(dirname "$(readlink -f "$0")")/gbd-made" "${2#*=}" "$from/gb" || no "${2#*=} cannot be used"
     made[${2%%=*}]=${2#*=}; more+=("${2%%=*}=${2#*=}/program.exe"); shift 2; continue; fi
   [ "$1" = --program ] && [[ ${2:-} == ?*=/* ]] && [ -f "${2#*=}" ] || no "--program NAME=/FULL/PATH.exe, not ${2:-}"
@@ -67,12 +69,15 @@ declare -A sha; for p in "${list[@]}"; do sha[$p]=$(if [ -n "${given[$p]:-}" ]; 
   x=$([ ! -f "$SRV/people/know.log" ] || own awk -F'\t' -v p="$p" -v h="${sha[$p]:0:16}" '$3 == "program" && $6 == p && $4 != h {print $4; exit}' "$SRV/people/know.log")
   [ -z "$x" ] || no "$p is the name of another executable in the log, $x; this one is ${sha[$p]:0:16} (the first 16 digits of the SHA-256). Give it a name of its own, such as $p-2"
   for q in "${!sha[@]}"; do [ "$q" = "$p" ] || [ "${sha[$q]}" != "${sha[$p]}" ] || say "ATTENTION: $p and $q are the same executable. Both are answered for, and what is written about one goes for the other"; done; done
-if [ -e "$SRV/makes-nothing" ]; then for p in "${list[@]}"; do [ -n "${made[$p]:-}" ] || no "no C is made on this machine, and $p is not given: --made $p=/FULL/FOLDER, made by make.sh with this gb"; done; fi
-need=2048; for p in "${list[@]}"; do if [ -n "${made[$p]:-}" ]; then need=$((need + $(du -smL "${made[$p]}" | cut -f1))); else need=$((need + 12 * $(stat -c %s "${exe[$p]}") / 1048576)); fi; done; install -d "$SRV/builds"; free=$(df -Pm "$SRV/builds" | awk 'NR == 2 {print $4}'); [ "$free" -ge "$need" ] || no "$free MB are free on the disk, and $need may be needed"
+kept() { [ -n "$same" ] && [ -z "${given[$1]:-}" ]; }
+if [ -e "$SRV/makes-nothing" ]; then for p in "${list[@]}"; do [ -n "${made[$p]:-}" ] || kept "$p" || no "no C is made on this machine, and $p is not given: --made $p=/FULL/FOLDER, made by make.sh with this gb"; done; fi
+need=2048; for p in "${list[@]}"; do if [ -n "${made[$p]:-}" ]; then need=$((need + $(du -smL "${made[$p]}" | cut -f1))); elif kept "$p"; then need=$((need + $(own du -smL "$LIB/$old/data/programs/$p" | cut -f1))); else need=$((need + 12 * $(stat -c %s "${exe[$p]}") / 1048576)); fi; done; install -d "$SRV/builds"; free=$(df -Pm "$SRV/builds" | awk 'NR == 2 {print $4}'); [ "$free" -ge "$need" ] || no "$free MB are free on the disk, and $need may be needed"
 install -d -m 755 "$LIB/$id"; : > "$LIB/$id/unfinished"; for f in gbd gb gbmatch; do [ ! -x "$from/$f" ] || install -m 755 "$from/$f" "$LIB/$id/$f"; done; install -d -g "$g" -m 750 "$B"; install -d -o "$uid" -g "$g" -m 750 "$D" "$B/made" "$B/trial"; own mkdir -m 750 "$D/matches" "$B/trial/people"; ln -s "$D" "$LIB/$id/data"
 copy() { local f; for f in know.log access tokens; do [ ! -f "$SRV/people/$f" ] || own install -m 600 "$SRV/people/$f" "$B/trial/people/$f"; done; }; copy
 for p in "${list[@]}"; do say "$p with $id"; m=$B/made/$p; own mkdir "$m"
   if [ -n "${made[$p]:-}" ]; then while read -r _ f; do own tee "$m/$f" < "${made[$p]}/$f" > /dev/null; done < <(tail -n +2 "${made[$p]}/made")
+    own "$LIB/$id/gbd" add "$D" "$p" "$m" --link --people "$B/trial/people" > /dev/null; rm -rf "$m"; continue; fi
+  if kept "$p"; then own bash -c 'for f in "$1"/*; do [ -f "$f" ] && [ ! -L "$f" ] && install -m 640 "$f" "$2/" || exit 1; done' - "$LIB/$old/data/programs/$p" "$m"
     own "$LIB/$id/gbd" add "$D" "$p" "$m" --link --people "$B/trial/people" > /dev/null; rm -rf "$m"; continue; fi
   if [ -n "${given[$p]:-}" ]; then own tee "$m/program.exe" < "${exe[$p]}" > /dev/null; else own install -m 640 "${exe[$p]}" "$m/program.exe"; fi; o=; [ -z "$old" ] || o=$(readlink -f "$LIB/$old/data/programs/$p" || true)
   [ -z "$o" ] || for f in "$o"/*.types; do [ ! -f "$f" ] || own install -m 640 "$f" "$m/"; done
@@ -86,7 +91,8 @@ for p in "${list[@]}"; do say "$p with $id"; m=$B/made/$p; own mkdir "$m"
   GB_DIR=$m own "$LIB/$id/gb" all --whole -p "$m/program.exe" "${opts[@]}" >> "$B/$p.log" 2>&1 || { c=$?; [ $c = 4 ] && ! tail -1 "$B/$p.log" | grep -q "too little memory" || say "ATTENTION: some functions of $p stay cut short: $(tail -1 "$B/$p.log")"; }
   own "$LIB/$id/gbd" prepare "$m"; own "$LIB/$id/gbd" add "$D" "$p" "$m" --link --people "$B/trial/people" > /dev/null; rm -rf "$m"; done; rmdir "$B/made"
 if [ -n "$old" ]; then for f in "$LIB/$old/data/matches"/*.match; do [ -f "$f" ] || continue; n=$(basename "$f" .match); a= b=; for x in "${list[@]}"; do for y in "${list[@]}"; do [ "$x-$y" = "$n" ] && a=$x b=$y; done; done
-  [ -n "$a" ] && [ -x "$LIB/$id/gbmatch" ] || { say "ATTENTION: $n.match is not made again: $([ -n "$a" ] && echo "$from has no gbmatch" || echo "its name does not say which two programs")"; continue; }
+  [ -n "$a" ] && { [ -x "$LIB/$id/gbmatch" ] || { kept "$a" && kept "$b"; }; } || { say "ATTENTION: $n.match is not made again: $([ -n "$a" ] && echo "$from has no gbmatch" || echo "its name does not say which two programs")"; continue; }
+  if kept "$a" && kept "$b"; then own install -m 640 "$f" "$D/matches/"; continue; fi
   own "$LIB/$id/gbmatch" make "$D/programs/$a/program.exe" "$D/programs/$a/index" "$D/programs/$b/program.exe" "$D/programs/$b/index" "$D/matches/$n.match" > /dev/null; done; fi
 # It looks at itself: opens everything, reads the whole log, and answers questions from a copy of what people wrote.
 own "$LIB/$id/gbd" check "$D" --people "$B/trial/people"; t=$(own "$LIB/$id/gbd" token add "$B/trial/people" "$(own awk '$1 ~ /@/ {print $1; exit}' "$SRV/people/access")" --label update)
