@@ -90,8 +90,8 @@ for p in "${list[@]}"; do say "$p with $id"; m=$B/made/$p; own mkdir "$m"
   if [ -n "${given[$p]:-}" ]; then own tee "$m/program.exe" < "${exe[$p]}" > /dev/null; else own install -m 640 "${exe[$p]}" "$m/program.exe"; fi; o=; [ -z "$old" ] || o=$(readlink -f "$LIB/$old/data/programs/$p" || true)
   [ -z "$o" ] || for f in "$o"/*.types; do [ ! -f "$f" ] || own install -m 640 "$f" "$m/"; done
   opts=(); [ ! -f "$SRV/pdb/$p.pdb" ] || opts+=(--pdb "$SRV/pdb/$p.pdb")
-  # With the structures that `type NAME --from` offers.
-  GB_DIR=$m own "$LIB/$id/gb" index -p "$m/program.exe" --options whole_types "${opts[@]}" > "$B/$p.log" 2>&1 || { tail -5 "$B/$p.log"; no "gb index for $p failed"; }
+  # Everything that `gb all` wants of the index at once, or it makes a part of it again; and the structures that `type NAME --from` offers, also for a program with a PDB.
+  GB_DIR=$m own "$LIB/$id/gb" index -p "$m/program.exe" --options usual,whole_types "${opts[@]}" > "$B/$p.log" 2>&1 || { tail -5 "$B/$p.log"; no "gb index for $p failed"; }
   # Always one, or the C of the new engine has no list of its variables. `-` is an empty log.
   if [ -s "$B/trial/people/know.log" ]; then opts+=(--known "$B/trial/people/know.log"); else opts+=(--known -); fi
   GB_DIR=$m own "$LIB/$id/gb" all -p "$m/program.exe" "${opts[@]}" > "$B/$p.log" 2>&1 || { c=$?; [ $c = 4 ] || { tail -5 "$B/$p.log"; no "gb all for $p ended with $c"; }; }

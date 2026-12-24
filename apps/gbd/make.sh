@@ -12,7 +12,8 @@ export GB_GHIDRA=${GB_GHIDRA:-$build/ghidra}; mkdir -p "$out/$name"; d=$(cd "$ou
 g=$(sha256sum < "$build/gb" | head -c 64); [ "$(cat "$d/.by" 2>/dev/null)" = "$g" ] || { rm -f "$d"/{index,text,marks,lines} "$d"/code* "$d"/*.know "$d"/*.image; echo "$g" > "$d/.by"; }
 export GB_DIR=$d; # Without a log C of the new engine has no list of its variables, and nobody could name one on the server. `-` is an empty log.
 k=(--known -); [ -z "$known" ] || k=(--known "$(readlink -f "$known")")
-"$build/gb" index -p "$d/program.exe" --options whole_types "${pdb[@]}" > "$d/.log" 2>&1 || { tail -5 "$d/.log" >&2; exit 1; }
+# Everything that `gb all` wants of the index at once, or it makes a part of it again; and the structures that `type NAME --from` offers, also for a program with a PDB.
+"$build/gb" index -p "$d/program.exe" --options usual,whole_types "${pdb[@]}" > "$d/.log" 2>&1 || { tail -5 "$d/.log" >&2; exit 1; }
 if [ ${#older[@]} != 0 ]; then
   m=$out/$name.matches; rm -rf "$m"; mkdir -p "$m"; words=(); bad=0; for x in "${older[@]}"; do "$build/gbmatch" make "${x#*=}/program.exe" "${x#*=}/index" "$d/program.exe" "$d/index" "$m/${x%%=*}-$name.match" > "$m/.${x%%=*}.log" 2>&1 & words+=("${x%%=*}" "${x#*=}" "$m/${x%%=*}-$name.match"); done
   for j in $(jobs -p); do wait "$j" || bad=1; done; [ $bad = 0 ] || { tail -3 "$m"/.*.log >&2; exit 1; }; rm -f "$m"/.*.log
