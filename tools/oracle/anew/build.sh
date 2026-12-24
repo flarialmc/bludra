@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh: build $TMP/anew. All packages but pkg/anew and pkg/way are copied once into $TMP/anew-ws; FRESH=1 copies them again
+# build.sh: build $TMP/anew. The packages are copied into $TMP/anew-ws, later only what has changed; FRESH=1 copies all of them again
 # and empties what the compiler has kept there. Without that the same source can give another program, by up to 70 instructions for each x86
 # instruction, because what is put in line depends on what was built before. So count.sh wants one of these two:
 #   FRESH=1            one source, one program, on every machine: for numbers that stand alone, such as limits
@@ -19,10 +19,16 @@ main() {
   }
   rm -f "$out.base" "$out.base.made"; [ -z "${BASE:-}" ] || [ -d "$BASE/anew" ] || { echo "BASE=$BASE has no anew in it"; exit 1; }
   how="after others"; [ -z "${FRESH:-}${BASE:-}" ] || { how=fresh; rm -rf "${ws:?}"; }
-  if [ ! -e "$ws/workspace.blood" ]; then
-    for p in "$root"/pkg/*/; do n=$(basename "$p"); put "$p" "pkg/$n"; done
-    echo 'Workspace { members: ["pkg/*", "tool"] }' > "$ws/workspace.blood"
-  fi
+  # What is another since the last time is copied again, file by file, so that the compiler does only that again. Until 24 December the others were copied only once, and an engine of
+  # now stood on a pkg/program of before: same.sh found functions with other C that nobody had changed.
+  for p in "$root"/pkg/*/; do
+    n=$(basename "$p"); [ "$n" != anew ] && [ "$n" != way ] || continue
+    if [ ! -d "$ws/pkg/$n" ]; then put "$p" "pkg/$n"; continue; fi
+    for f in "$p"*.blood; do case $f in *_tests.blood) continue;; esac; cmp -s "$f" "$ws/pkg/$n/${f##*/}" || cp -p "$f" "$ws/pkg/$n/"; done
+    for f in "$ws/pkg/$n"/*.blood; do [ -e "$p${f##*/}" ] || rm -f "$f"; done
+  done
+  for p in "$ws"/pkg/*/; do [ -d "$root/pkg/$(basename "$p")" ] || rm -rf "${p:?}"; done
+  [ -e "$ws/workspace.blood" ] || echo 'Workspace { members: ["pkg/*", "tool"] }' > "$ws/workspace.blood"
   put "$root/tools/oracle/anew" tool
   # The packages that work out what is in the index. `ir` only lends them its records.
   made=$(cd "$ws/pkg" && cat facts/*.blood params/*.blood program/*.blood sign/*.blood sleigh/*.blood pe/*.blood elf/*.blood classes/*.blood winapi/*.blood | sha256sum | cut -c1-15)
