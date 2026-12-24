@@ -135,8 +135,13 @@ extern uint _tls_index;
 
 /* One step that no other thread can see half done; they give the value from before. The type of p says how many bytes. */
 #define atomic_fetch_add(p, n) __atomic_fetch_add(p, n, __ATOMIC_SEQ_CST)
+#define atomic_fetch_sub(p, n) __atomic_fetch_sub(p, n, __ATOMIC_SEQ_CST)
+#define atomic_fetch_and(p, n) __atomic_fetch_and(p, n, __ATOMIC_SEQ_CST)
 #define atomic_fetch_or(p, n) __atomic_fetch_or(p, n, __ATOMIC_SEQ_CST)
+#define atomic_fetch_xor(p, n) __atomic_fetch_xor(p, n, __ATOMIC_SEQ_CST)
 #define atomic_exchange(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+/* Stores n if *p is `was`; the result is what was there before. */
+#define atomic_compare_exchange(p, was, n) ({ __typeof__(*(p)) before_ = (was); __atomic_compare_exchange_n(p, &before_, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); before_; })
 
 /* Writes a text with instructions for numbers: no more than the n bytes of it, and nothing behind them. */
 #define builtin_strncpy(to, text, n) memcpy(to, text, n)
