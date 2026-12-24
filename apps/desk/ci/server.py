@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""server.py PORT LOG: a server with a small made-up program, for trying the window without a gbd. It speaks as much of docs/API as the window asks.
+What is written to it goes into the file LOG, a line for each: the path and the body. The first name for 0x140001100 is refused, as if somebody else had been faster."""
+import json, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+P = 'made-up'
+C = {
+    0x140001000: 'int FUN_140001000(int a1) {\n  int v1 = 0;\n  if (a1 > 3) v1 = FUN_140001100(a1, "too many cakes");\n  g_140005000 += v1;\n  return v1;\n}\n',
+    0x140001100: 'int FUN_140001100(int a1, char *a2) {\n  puts(a2);\n  return a1 * 2;\n}\n',
+    0x140001200: 'void FUN_140001200(void) {\n' + ''.join(f'  FUN_140001000({i});\n' for i in range(400)) + '}\n',
+}
+ASM = {a: ''.join(f'0x{a + 4 * i:x} {t}\n' for i, t in enumerate(['SUB RSP,0x28', 'MOV RBX,RCX', 'CALL 0x140001100', 'ADD RSP,0x28', 'RET'])) for a in C}
+TEXTS = {0x140004000: 'too many cakes', 0x140004020: 'the oven is off'}
+lock = threading.Condition()
+log, names, seen = [], {}, set()
+def callers(a): return [b for b in C if b != a and f'FUN_{a:x}(' in C[b]]
+def rows(d): return ''.join(json.dumps(x) + '\n' for x in [{'program': P}, *d])
+def record(at, who, name, reason):
+    for r in log:
+        if r['address'] == at: r['counts'] = 'no'
+    names[int(at, 16)] = name
+    log.append({'id': f'{len(log) + 1:016x}', 'time': time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()), 'address': at, 'kind': 'name', 'source': 'person', 'author': who, 'counts': 'yes', 'value': name, 'reason': reason})
+    lock.notify_all()
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def say(self, body, code=200):
+        b = body.encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        u = urlsplit(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        at = int(q['at'].split(',')[0], 16) if 'at' in q else 0
+        if u.path == '/health': self.say('ok\n')
+        elif u.path == '/v1/programs': self.say(json.dumps({'program': P, 'base': '0x140000000', 'functions': len(C), 'c': len(C), 'made_by': '1', 'state': 'ready', 'sha256': '0'}) + '\n')
+        elif u.path == '/v1/list' and q.get('what') == 'strings': self.say(f'# program={P} state={len(log) + 1} rows={len(TEXTS)} address refs text\n' + ''.join(f'0x{a:x}\t1\t{t}\n' for a, t in TEXTS.items()))
+        elif u.path == '/v1/list':
+            self.say(f'# program={P} state={len(log) + 1} rows={len(C)} address size callers kind name\n' + ''.join(f'0x{a:x}\t64\t{len(callers(a))}\t{"given" if a in names else "-"}\t{names.get(a, "")}\n' for a in C))
+        elif u.path == '/v1/function' and 'marks' in q.get('parts', ''): self.say('gb: there is no part "marks"\n', 400)
+        elif u.path == '/v1/function':
+            out = []
+            for t in q['at'].split(','):
+                a = int(t, 16)
+                if a not in C: out.append({'asked': t, 'error': 'nothing is known there'}); continue
+                around = lambda l: {'total': len(l), 'rows': [{'address': f'0x{x:x}', 'sites': 1, 'first': f'0x{x + 8:x}'} for x in l]}
+                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'state': {'c': 'ok'}, 'stamp': '1'})
+            self.say(''.join(json.dumps(x) + '\n' for x in out))
+        elif u.path == '/v1/asm': self.say(f'== {P}\n' + ASM.get(at, ''))
+        elif u.path == '/v1/refs': self.say(f'== {P}\n# from kind function\n' + ''.join(f'0x{b + 8:x} call 0x{b:x}\n' for b in callers(at)))
+        elif u.path == '/v1/names': self.say(rows({'address': f'0x{a:x}', 'name': n} for a, n in names.items()))
+        elif u.path == '/v1/vars': self.say(rows([{'name': 'a1', 'size': 4, 'place': 'param:0'}]))
+        elif u.path == '/v1/history': self.say(rows(r for r in log if not at or r['address'] == f'0x{at:x}'))
+        elif u.path == '/v1/news':
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.send_header('Connection', 'close'); self.end_headers()
+            n = len(log); said = f'event: hello\ndata: {json.dumps({"interface": 2, "last": n + 1, "programs": [P]})}\n\n'
+            try:
+                while True:
+                    self.wfile.write(said.encode()); self.wfile.flush()
+                    with lock:
+                        if len(log) == n: lock.wait(10)
+                        said = ''.join(f'id: {i + 2}\nevent: change\ndata: {json.dumps({"program": P, **log[i]})}\n\n' for i in range(n, len(log))) or ': still here\n\n'; n = len(log)
+            except OSError: pass
+        else: self.say('gb: there is no such question\n', 404)
+    def body(self):
+        if 'Content-Length' in self.headers: return self.rfile.read(int(self.headers['Content-Length']))
+        out = b''
+        while n := int(self.rfile.readline(), 16): out += self.rfile.read(n); self.rfile.readline()
+        self.rfile.readline()
+        return out
+    def do_POST(self):
+        b = json.loads(self.body())
+        with open(sys.argv[2], 'a') as f: f.write(f'{self.path} {json.dumps(b)}\n')
+        if self.path != '/v1/name': self.say('gb: only names can be written here\n', 400); return
+        a = int(b['at'], 16); was = b.get('was', '-')
+        with lock:
+            if a == 0x140001100 and a not in seen: seen.add(a); record(b['at'], 'bob@example.com/desk', 'Oven::theirs', 'faster by a moment')
+            now = names.get(a, '-')
+            if was == now: record(b['at'], 'ann@example.com/desk', b['name'], b['reason']); self.say(rows([log[-1]])); return
+        self.say(f'gb: it is "{now}" by now, not "{was}". history {b["at"]} says who changed it\n', 409)
+if __name__ == '__main__': ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# window.sh PROGRAM OUT: the real window on Linux, on a screen of its own, against server.py: keys are pressed, and what arrived at the server is held against what should have.
+# As root on a machine that is thrown away: a certificate made here is trusted afterwards. Pictures go into the new folder OUT, all else into OUT.work.
+set -euo pipefail
+main() {
+  local here program out work root
+  here=$(cd "$(dirname "$0")" && pwd); program=$(realpath "$1"); mkdir "$2" "$2.work"; out=$(realpath "$2"); work=$(realpath "$2.work"); cd "$out"
+  export HOME=$work XDG_DATA_HOME=$work/data DISPLAY=:91
+  trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
+  python3 "$here/server.py" 7777 "$work/written" &
+  caddy run --config "$here/Caddyfile" --adapter caddyfile 2> "$work/caddy.log" &
+  Xvfb :91 -screen 0 1280x800x24 2> /dev/null &
+  root=$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt
+  for _ in $(seq 100); do [ -s "$root" ] && curl -sk -m 2 https://localhost:8446/health > /dev/null && break; sleep 0.1; done
+  cp "$root" /usr/local/share/ca-certificates/desk-window.crt; update-ca-certificates > /dev/null 2>&1
+  openbox 2> /dev/null & sleep 1
+  "$program" --cache "$work/cache" > "$work/desk.log" 2>&1 & local id=$!
+  sleep 3; pic start; typed localhost:8446; k Return; sleep 3; pic connected
+  k ctrl+p; sleep 0.5; typed 140001100; sleep 0.3; k Return; sleep 1
+  k n; sleep 0.5; k ctrl+a; typed Oven::double; k Return; sleep 1.5; pic conflict
+  k Escape; sleep 0.3; k n; sleep 0.5; k ctrl+a; typed Oven::twice; k Return; sleep 1.5; pic named
+  k b; sleep 1; pic both; k h; sleep 1; pic history; k Escape
+  kill -0 $id || { echo "the program has ended"; cat "$work/desk.log"; exit 1; }
+  python3 "$here/written.py" "$work/written"
+}
+k() { xdotool key "$1"; }
+typed() { xdotool type --delay 30 "$1"; }
+pic() { import -window root "$1.png"; }
+main "$@"; exit
