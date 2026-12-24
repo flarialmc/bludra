@@ -1,0 +1,513 @@
+namespace anew_tool
+
+// The C of pkg/anew judged by pkg/prove: both run in the same made-up worlds. What the C does not say comes from the engine.
+
+/// As apps/prove has it.
+fn prove_ground(env: ir.Env, db: program.Db) -> prove.Ground from { db } {
+    let g = prove.Ground { exe: db.exe }
+    let m = db.image
+    for s in m.sections { if s.flags & program.WRITE == 0 { g.zones.push(prove.Zone { first: m.base + s.rva.to_u64(), size: s.size.to_u64(), at: s.at, len: s.stored.to_u64() }) } }
+    let iat = m.dirs[12]
+    g.imports = prove.Span { from: m.base + iat.rva.to_u64(), to: m.base + (iat.rva + iat.size).to_u64() }
+    if m.dirs[9].rva != 0 { let b = m.bytes(db.exe, m.dirs[9].rva); if b.len() >= 24 { g.tls_index = std.bytes.load_u64_le(b, 16); g.first_slot = prove.is_program(db.exe) } }
+    g.code = env.arch.machine.code
+    g.stack = env.arch.machine.stack
+    g.register = env.facts.target.space
+    g.facts = env.facts.clone()
+    g.wants = prove.wants(facts.named_imports(db), env)
+    move g
+}
+fn type_name(t: u8) -> str {
+    if t & 8 != 0 { return anew.lanes_name(t).clone() }
+    let l = t & 15
+    if l == 5 { return "b256" }
+    match t & 0xf0 { 0x10 => (["char", "i16", "int", "i64", "i128"][l]).clone(), 0x20 => (["byte", "u16", "uint", "u64", "u128"][l]).clone(), 0x40 => if l == 2 { "float" } else { "double" }, 0x60 => "bool", _ => (["raw8", "raw16", "raw32", "raw64", "raw128"][l]).clone() }
+}
+/// Functions that somebody has told to give a `bool`: here they give 0 or 1, in the lowest byte, and no other number (`Sites.answers`).
+fn tell_truths(mut e: anew.Engine, g: anew.Ground, mut s: prove.Sites) {
+    let kinds: Vec<(u32, u64)> = []
+    for x in e.fx {
+        if x.kind != anew.E_CALL || e.vals[x.a].op != anew.V_CONST { continue }
+        let to = e.vals[x.a].number()
+        if to < g.base || to - g.base >= 0x8000_0000 || (for k in kinds { if k.1 == to { break true } } else { false }) { continue }
+        for t in e.told.things { if t.at.to_u64() == to - g.base && t.kind != 0 { kinds.push((t.kind, to)); break } }
+    }
+    for k in kinds { let f = e.types.at(g, k.0); if f.what == anew.K_CODE && f.of != 0 && e.kind_text(g, f.of) == "bool" { s.answers.push(prove.Answers { to: k.1, list: [0u64, 1], whole: false }) } }
+}
+/// What the engine knows of the function it has just done.
+fn tell(e: anew.Engine, g: anew.Ground, spaces: prove.Ground, mut s: prove.Sites, mut own: Vec<prove.Own>, mut calls: Vec<prove.OwnCall>) {
+    s.list.clear()
+    s.args.clear()
+    s.by.clear()
+    s.objects.clear()
+    s.frees.clear()
+    s.answers.clear()
+    own.clear()
+    calls.clear()
+    for k in 0..e.fx.len() {
+        let x = e.fx[k]
+        if x.kind == anew.E_NAMED && ir.idiom.frees(anew.library_of(x.a)) { s.frees.push(g.base + x.at.to_u64()) }
+        if x.kind != anew.E_CALL { continue }
+        let at = g.base + x.at.to_u64()
+        let z = prove.Site { at, first: s.args.len().to_u32(), count: x.count, ends: e.fx[k + 1].kind == anew.E_TRAP, unset: x.unset }
+        for i in 0..x.count { s.args.push(if i < 32 && (x.unset >> i) & 1 != 0 { ir.Place {} } else { where_is(spaces, i, i < 31 && (x.floats >> i) & 1 != 0, e.vals[e.args[x.first + i]].size.to_u32()) }) }
+        let c = prove.OwnCall { at }
+        if x.value != 0 {
+            let v = e.vals[x.value]
+            let real = x.floats >> 31 != 0
+            z.out = ir.Place { space: spaces.register, offset: if real { 0x1200 } else { 0 }, size: v.size.to_u32() }
+            c.ty = type_name((if real { anew.T_REAL } else { anew.T_RAW }) | anew.log2(v.size))
+        }
+        for y in e.lines { if y.call && y.rva == x.at { c.text = y.at } }
+        let t = e.vals[x.a]
+        if t.op == anew.V_CONST { c.to = t.a.to_u64() | (t.b.to_u64() << 32) }
+        else if t.op == anew.V_LOAD { let y = e.vals[t.a]; if y.op == anew.V_CONST { c.cell = y.a.to_u64() | (y.b.to_u64() << 32) } }
+        if !s.by.contains(at) { s.by.insert(at, s.list.len().to_u32()) }
+        s.list.push(move z)
+        calls.push(move c)
+    }
+    s.out = match e.own.result() { .None => ir.Place {}, .Integer => ir.Place { space: spaces.register, offset: 0, size: e.own.result_bytes() }, .Float => ir.Place { space: spaces.register, offset: 0x1200, size: std.num.max(e.own.result_bytes(), 4) } }
+    for i in 0..e.own.count() {
+        let k = if i.to_u64() < e.params.len() { e.params[i] } else { anew.NONE }
+        let size = if k != anew.NONE { e.vars[e.web(k)].size.to_u32() } else { e.own.bytes(i) }
+        let p = where_is(spaces, i, e.own.kind(i) is .Float, size)
+        if p.space == spaces.stack { p = ir.Place { offset: prove.STACK + p.offset, size } }
+        own.push(prove.Own { name: e.param_name(i), ty: "raw64", init: p })
+    }
+    // Registers that are no arguments.
+    for x in e.vars {
+        let v = e.vals[x.value]
+        if v.op != anew.V_THREAD || v.a == 0 { continue }
+        let r = v.a.to_u64() - 1
+        own.push(prove.Own { name: anew.STRANGE[r].clone(), ty: if x.size == 16 { "raw128" } else { "raw64" }, init: ir.Place { space: spaces.register, offset: if r >= 16 { 0x1200 + 0x40 * (r - 16) } else if r >= 8 { 0x40 + 8 * r } else { 8 * r }, size: x.size.to_u32() } })
+    }
+    // The frame.
+    for o in e.objects {
+        s.objects.push((o.off.to_i64(), o.size.to_u64()))
+        let home = prove.STACK.wrapping_add(o.off.to_i64().to_u64())
+        if e.is_param(o) { let i = ((o.off - 0x28) / 8).to_u64() + 4; if i < own.len() { own[i].home = home } }
+        else { own.push(prove.Own { name: e.object_name(o), ty: "raw64", home }) }
+    }
+    // Those with a type that somebody gave are found where that was laid.
+    for x in e.globals { if e.is_told(x.at) { continue }; let code = x.ty == anew.T_CODE; own.push(prove.Own { name: e.name_at(g, x.at), ty: if code { "code" } else { type_name(x.ty) }, stars: if code { 1 } else { 0 }, home: g.base + x.at.to_u64() }) }
+}
+fn where_is(g: prove.Ground, i: u32, real: bool, size: u32) -> ir.Place {
+    if i >= 4 { return ir.Place { space: g.stack, offset: 0x28 + 8 * (i - 4).to_u64(), size } }
+    ir.Place { space: g.register, offset: if real { 0x1200 + 0x40 * i.to_u64() } else { [8u64, 0x10, 0x80, 0x88][i] }, size }
+}
+fn Telling.run(mut x: Telling, mut f: way.Front, db: program.Db, rva: u32) -> u8 { x.t.run(x.w, mut f, db, rva) }
+
+/// `findings` and `port`: function, and what `Seen.line` says of it, for the new engine and for better mode; those that are right are not there. `asked`: of how
+/// many functions better mode was judged. Then in how many functions each engine leaves out an argument that the called function reads, and a check of the
+/// stack cookie where the cookie is whole.
+struct Verdict { unsaid: Vec<(u64, u64, u64, u32)> = [], unrepeated: Vec<u64> = [], passed: u64 = 0, deep: u64 = 0, halved: u64 = 0, shallow: u64 = 0, hides: [u64; 6] = [0, 0, 0, 0, 0, 0], found: Vec<u64> = [], with_throws: u64 = 0, thrown: u64 = 0, avoided: u64 = 0, asks: Vec<u64> = [], texts: Vec<(u64, u64)> = [], stubs: [u64; 2] = [0, 0], traces: Vec<str> = [], lacks: Vec<(u8, u64, u64, u32)> = [], big: u64 = 0, cut: u64 = 0, planted: u64 = 0, functions: u64 = 0, done: u64 = 0, compared: u64 = 0, events: u64 = 0, lines: u64 = 0, all_lines: u64 = 0, ways: u64 = 0, all_ways: u64 = 0, asked: u64 = 0, missing: [u64; 2] = [0, 0], unchecked: [u64; 2] = [0, 0], open: [u64; 5] = [0, 0, 0, 0, 0], findings: Vec<(u64, str)> = [], port: Vec<(u64, str)> = [], kinds: std.Map<str, u64> = std.Map.new() }
+/// Where a difference hides easily, a bit for each: such functions get `deep=N` times as many worlds.
+const HIDES: [str; 6] = ["left-by-a-call", "undefined-or-maybe", "result-not-proved", "read-before-set", "known", "loop-not-repeated"]
+/// No more steps of the machine than this for one function, however many worlds there are to try.
+const DEEPEST: u64 = 20_000_000
+fn hiding(e: anew.Engine, open: u32, rva: u64, known: std.Set<u64>) -> u32 {
+    let r: u32 = 0
+    for i in 0..e.vals.len() { let v = e.vals[i]; if v.op == anew.V_BAD && v.a == anew.W_LEFT.to_u32() && i < e.fates.len() && e.fates[i].uses > 0 { r = r | 1 } }
+    let c = std.text.from_utf8_lossy(e.out)
+    if c.contains("maybe */") || c.contains("undefined") { r = r | 2 }
+    // The machine leaves more in rax than was put there, or somebody reads more of a result than the signature says.
+    if e.loose || e.wide_calls.len() > 0 { r = r | 4 }
+    // The value a loop begins with, too, if the C shows none.
+    if open & prove.O_UNSET != 0 { r = r | 8 }
+    if known.contains(rva) { r = r | 16 }
+    r
+}
+fn judge_some(w: batch.World, g: anew.Ground, exe: [u8], env: view ir.Env, base: prove.Ground, image: u64, list: [u64], o: Options, db: program.Db, mut telling: Vec<Telling>) -> Verdict {
+    let r = Verdict {}
+    let front = way.Front.new(g)
+    // Where each call stands in the text.
+    front.e.want = anew.CALLS
+    let d = decomp.Decompiler.new(env)
+    let m = prove.Machine.new(env)
+    let t = prove.Text.new(env)
+    let c = prove.Case.new()
+    let a = prove.Aim { by_chance: o.runs, most: o.aim }
+    let own: Vec<prove.Own> = []
+    let calls: Vec<prove.OwnCall> = []
+    let junk = prove.Junk.new(env)
+    let typed = way.Typed.new()
+    let layer = typing.Layer.default()
+    // A copy of all that the program names, for each piece of work: only if there are types to lay over it.
+    let own_env: Vec<ir.Env> = []
+    if w.has_types() { own_env.push(env.to_owned()) }
+    let watched: std.Set<u64> = std.Set.new()
+    for x in o.watch { let _ = watched.insert(x) }
+    for rva in list {
+        r.functions += 1
+        // As `gb` asks it, or with what somebody said. What the port would do says nothing about the new engine.
+        let why = if telling.is_empty() { w.ask_new(mut front, mut typed, db, rva.to_u32()) } else {
+            if telling[0].t.tell(db, mut telling[0].w, rva.to_u32(), mut front.e) != 0 { continue }
+            front.e.told.tell_apart(image)
+            telling[0].run(mut front, db, rva.to_u32())
+        }
+        if why != way.DONE { continue }
+        r.done += 1
+        tell(front.e, g, base, mut c.sites, mut own, mut calls)
+        front.e.tell_writers(g, exe, mut c.sites.leaves)
+        if telling.len() > 0 { tell_truths(mut front.e, g, mut c.sites) }
+        let at = image + rva
+        m.begin(base, at)
+        // The port takes gigabytes for these: left out for both, so that the two are still held against each other on the same functions.
+        if o.both == 2 && m.own.to - m.own.from > o.most { r.done -= 1; r.big += 1; continue }
+        let small = m.own.to - m.own.from <= o.most
+        m.throws.on = false
+        if o.throws > 0 && !front.e.handlers.tries.is_empty() {
+            let to = 0u64
+            for x in front.e.fx { if x.kind == anew.E_CALL && front.e.vals[x.a].op == anew.V_CONST && eh.goes_to(env, front.e.vals[x.a].number(), eh.THROWER) { to = front.e.vals[x.a].number() } }
+            m.let_throw(env, at, to)
+            for x in front.e.late { m.does_not_throw(image + x.0.to_u64()) }
+            if m.throws.on { r.with_throws += 1 }
+        }
+        // The members of its structures, for whoever reads the C.
+        if w.has_types() && telling.is_empty() { let _ = try d.begin(env, at); let _ = w.lay_types_over(db, rva.to_u32(), mut layer, mut own_env[0], mut d.fd.now) }
+        if telling.len() > 0 { telling[0].t.lay_types(db, mut telling[0].w, rva.to_u32()) }
+        // What a `throw` in the C stands for.
+        d.fd.now.tries.thrown.clear()
+        // What its handlers call what they catch.
+        d.fd.now.tries.caught.clear()
+        for h in front.e.handlers.hands { if h.name.count > 0 { d.fd.now.tries.caught.push(ir.Caught { name: std.text.from_utf8_lossy(front.e.handlers.letters.view_of()[h.name.first.to_u64()..(h.name.first + h.name.count).to_u64()]), address: h.size == 0 }) } }
+        for k in 0..front.e.fx.len() { let x = front.e.fx[k]; if x.kind == anew.E_CALL && x.count == 2 && front.e.vals[x.a].op == anew.V_CONST { for y in front.e.handlers.thrown { if !y.good { continue }
+            let to = front.e.vals[x.a].number()
+            let info = if front.e.vals[front.e.args[x.first + 1]].op == anew.V_CONST { front.e.vals[front.e.args[x.first + 1]].number() } else { 0 }
+            if image + y.at.to_u64() == info || image + y.at.to_u64() == to { d.fd.now.tries.thrown.push(ir.Thrown { to, info: if image + y.at.to_u64() == to { 0 } else { info }, type: std.text.from_utf8_lossy(front.e.handlers.letters.view_of()[y.name.first.to_u64()..(y.name.first + y.name.count).to_u64()]) }) }
+        } } }
+        if telling.len() > 0 { telling[0].t.thrown(d.fd.now.tries.thrown.clone(), d.fd.now.tries.caught.clone()) }
+        let texts: Vec<ir.Text> = []
+        for q in front.e.quoted { texts.push(ir.Text { at: ir.Addr { space: base.code, offset: image + q.to_u64() } }) }
+        if telling.len() > 0 { telling[0].t.texts(move texts) } else { d.fd.now.texts = move texts }
+        let planted: Vec<u8> = []
+        if o.mutate > 0 { let place: u64 = 0; planted = prove.plant(front.e.out, o.mutate, rva, mut place); if planted.is_empty() { continue }; r.planted += 1; for i in 0..calls.len() { calls[i].text = ir.NONE } }
+        let src: [u8] = if planted.is_empty() { front.e.out } else { planted }
+        // Where somebody knows something, names and types are found where they were laid.
+        if telling.len() > 0 { t.load_own(src, own, calls, telling[0].t.fd(), env) } else { t.load_own(src, own, calls, d.fd.now, env) }
+        let s = Seen {}
+        if t.bad.len() > 0 { s.kind = if is_strange(t.bad) { .NoMeaning } else { .NotC }; s.why = t.bad.clone(); note(mut r, rva, s); if small { r.asks.push(rva) }; continue }
+        if o.unset > 0 {
+            // No run: which variables some way of the C reads before it sets them, and the machine code does not leave open too. In the frame it may well be so.
+            let open = front.e.left_open()
+            let dead: Vec<u64> = []
+            for k in 1..front.e.fx.len() {
+                let x = front.e.fx[k - 1]
+                if x.kind != anew.E_CALL || front.e.fx[k].kind != anew.E_TRAP { continue }
+                // Of an import the cell in which its address lies.
+                let f = front.e.vals[x.a]
+                if f.op == anew.V_LOAD { f = front.e.vals[f.a] }
+                if f.op == anew.V_CONST { dead.push(f.number()) }
+            }
+            // The same the other way round: C goes past the operand that sets it, and the machine code never does. node.exe d545b0.
+            for x in t.passed(dead) {
+                r.passed += 1
+                let y = front.e.surely_set(x.name, x.at, x.here)
+                if y != 0 { r.findings.push((rva, "unset passed ${x.name}: LOST ${prove.hex(y.to_u64())} , where the machine always comes by, in an operand that C may skip: ${x.line}")) }
+            }
+            for x in t.never_set(dead) {
+                let why: str = ""
+                for y in open { if y.name == x.name { why = " open at ${prove.hex(y.at.to_u64())} from ${prove.hex(y.from.to_u64())}, ${anew.WHYS[y.why]} ${y.what} ${y.place}"; if y.lost != 0 { why = " LOST ${prove.hex(y.lost.to_u64())}$why" } else if y.behind != 0 { why = " BEHIND ${if y.behind == 1 { "a pointer" } else { prove.hex(g.starts[y.behind - 2].to_u64()) }}$why" } } }
+                r.findings.push((rva, "unset ${if !why.is_empty() { "open" } else if x.loose { "switch" } else if x.name.starts_with("s") { "place" } else { "value" }} ${x.name}:$why ${x.line}"))
+            }
+            continue
+        }
+        t.count_arguments(base)
+        a.begin(at, o.seed)
+        let open: u32 = 0
+        let steps: u64 = 0
+        let told = false
+        // Other worlds if nothing was compared in the first ones: every run may have ended at a made-up address before the first call.
+        for turn in 0..prove.STARTS {
+        if turn > 0 { if s.events > 0 { break }; m.begin(base, at); a.begin(at, o.seed + 100 * turn) }
+        while a.step(mut m, base, env, mut c, at) {
+            steps += c.log.steps
+            // Long loops, over and over: what was seen up to here has to do.
+            if o.steps > 0 && steps > o.steps { r.cut += 1; break }
+            if !a.fresh { continue }
+            r.compared += 1
+            t.run(c, base)
+            junk.settle(c, mut t.f, base, env, at)
+            open = open | t.open
+            s.take(c, t)
+            if o.trace > 0 && !told && t.f.kind.standing() is .Wrong { told = true; r.traces.push(trace(mut m, mut t, mut c, env, base, at, rva, o.trace)) }
+        }
+        }
+        // deep=N: N times as many worlds where a difference hides easily. The judge begins anew with another seed, so all that it aims at comes again, too.
+        let hides = if o.deep > 1 && !(s.standing() is .Wrong) { hiding(front.e, open, rva, watched) | if s.leant { 1u32 } else { 0 } | if m.unrepeated() != 0 { 32u32 } else { 0 } } else { 0 }
+        // half=1: only a random half of them, by the address, but all that somebody has written down.
+        if o.half != 0 && hides & 16 == 0 && prove.mix(rva, 7) & 1 != 0 { r.halved += if hides != 0 { 1 } else { 0 }; hides = 0 }
+        if hides != 0 {
+            for i in 0..HIDES.len() { if (hides >> i.to_u32()) & 1 != 0 { r.hides[i] += 1 } }
+            r.deep += 1
+            let before = s.standing() is .Right
+            m.begin(base, at)
+            a.by_chance = o.runs * o.deep; a.most = o.aim * o.deep
+            a.begin(at, o.seed + 1)
+            steps = 0
+            while a.step(mut m, base, env, mut c, at) {
+                steps += c.log.steps
+                if o.steps > 0 && steps > o.steps * o.deep || steps > DEEPEST { r.shallow += 1; break }
+                if !a.fresh { continue }
+                r.compared += 1
+                t.run(c, base)
+                junk.settle(c, mut t.f, base, env, at)
+                open = open | t.open
+                s.take(c, t)
+            }
+            a.by_chance = o.runs; a.most = o.aim
+            // Only the many worlds have shown it: for a person.
+            if (s.standing() is .Wrong) || before && !(s.standing() is .Right) { r.found.push(rva) }
+        }
+        s.end(t)
+        r.events += s.events
+        if s.missing { r.missing[0] += 1; r.lacks.push((0, rva, s.lacks_at, s.lacks_what)) }
+        for x in s.unsaid { r.unsaid.push((0, rva, x.0, x.1)) }
+        if s.unchecked { r.unchecked[0] += 1 }
+        if s.stub { r.stubs[0] += 1 }
+        if m.unrepeated() != 0 { r.unrepeated.push(rva) }
+        for v in m.cover.values_view() { r.all_ways += 2; r.ways += (v & (3 * prove.JUDGED)).popcount() }
+        r.all_lines += t.hit.len()
+        for h in t.hit { if h { r.lines += 1 } }
+        for i in 0..5u32 { if (open >> i) & 1 != 0 { r.open[i] += 1 } }
+        let good = s.standing() is .Right
+        if !good { note(mut r, rva, s) }
+        if small && (o.both == 2 || !good) { r.asks.push(rva) }
+    }
+    r.thrown = m.throws.thrown
+    r.avoided = m.throws.avoided
+    move r
+}
+/// trace=N: both once more in the world of the first mistake, for a person: the last N things that the machine code read or wrote before they part, and what
+/// the C assigned. Without it one sees only what a word holds, and has to guess from where.
+fn trace(mut m: prove.Machine, mut t: prove.Text, mut c: prove.Case, env: view ir.Env, base: prove.Ground, at: u64, rva: u64, n: u64) -> str {
+    let last = t.f.n
+    let s = "${prove.hex(rva)} at event $last: ${t.f.why}\n  the machine code:\n"
+    m.tracing = true
+    m.run(c.world, base, env, c.sites, at, mut c.log)
+    m.tracing = false
+    let lines: Vec<str> = []
+    let k: u64 = 0
+    for x in m.path {
+        // A call is an event when it is met; what lies behind the one where they part says nothing.
+        while k <= last && k < c.log.events.len() && c.log.events[k].at == x.0 && (x.1 == ir.opc.CALL || x.1 == ir.opc.CALLIND || x.1 == ir.opc.RETURN) { lines.push("    ${prove.hex(x.0)} event $k, to ${prove.hex(c.log.events[k].target)}\n"); k += 1 }
+        if k > last { break }
+        if x.1 == ir.opc.LOAD || x.1 == ir.opc.STORE { lines.push("    ${prove.hex(x.0)} ${ir.opc.NAMES[x.1]} ${prove.hex(x.2)} at ${prove.hex(x.3)}\n") }
+    }
+    for i in (if lines.len() > n { lines.len() - n } else { 0 })..lines.len() { s.push(lines[i]) }
+    s.push("  the C:\n")
+    t.tracing = true
+    t.run(c, base)
+    t.tracing = false
+    let all = t.path.len()
+    for i in (if all > n { all - n } else { 0 })..all { let x = t.path[i]; s.push("    ${prove.hex(x.1)}${if x.2 != 0 { " at ${prove.hex(x.2)}" } else { "" }}   ${t.statement_text(x.0)}\n") }
+    move s
+}
+/// The C was not read because of the name of an instruction that the engine writes as it is and pkg/prove does not calculate: nobody knows whether it is right.
+fn is_strange(why: str) -> bool {
+    if !why.starts_with("the name `") { return false }
+    let end = why.len()
+    for i in 10..why.len() { if why[i..i + 1] == "`" { end = i; break } }
+    anew.is_named(std.bytes.of_str(why[10..end]))
+}
+/// What somebody knows of the program, told to the new engine before each function as `gb` does: with `known=FILE.know` and `pdb=FILE`. Its world is its own, because
+/// what lies around a function is put into it, so all functions are done one after another then: `part=I/N` splits them over processes.
+struct Telling { w: batch.World, t: batch.Teller }
+/// The port beside the new engine, judged in the same worlds by the same rules: with `both=1` the functions where the new engine is not right, with `both=2` all
+/// that it does, so that the shares of the two can be compared. It is told of each function what `gb` tells it, so this is the C that a user gets, and with
+/// `better=exact` the C of the application. Each thread has a world of its own, because what lies around a function is put into it.
+struct Port { w: batch.World, p: batch.Porter, list: Vec<u64> = [], r: Verdict = Verdict {} }
+fn beside(mut ports: Vec<Port>, base: prove.Ground, image: u64, list: [u64], o: Options, db: program.Db) needs { std.tasks.Tasks } {
+    for i in 0..list.len() { let k = i % ports.len(); ports[k].list.push(list[i]) }
+    std.tasks.par_for_chunks_mut(mut ports, 1) { _, mut x => x[0].judge(base, image, o, db) }
+}
+fn Port.judge(mut p: Port, base: prove.Ground, image: u64, o: Options, db: program.Db) {
+    let junk = prove.Junk.new(p.w.env)
+    let m = prove.Machine.new(p.w.env)
+    let t = prove.Text.new(p.w.env)
+    let a = prove.Aim { by_chance: o.runs, most: o.aim }
+    let c = prove.Case.new()
+    for rva in p.list {
+        p.r.asked += 1
+        let s = Seen {}
+        if p.p.run(db, mut p.w, rva.to_u32()) is .Some(_) { s.kind = .NoMeaning; s.why = "no text" }
+        else { look(mut p, mut junk, mut m, mut t, mut a, mut c, base, image + rva, mut s, o) }
+        if s.missing { p.r.missing[1] += 1; p.r.lacks.push((1, rva, s.lacks_at, s.lacks_what)) }
+        for x in s.unsaid { p.r.unsaid.push((1, rva, x.0, x.1)) }
+        if s.unchecked { p.r.unchecked[1] += 1 }
+        if s.stub { p.r.stubs[1] += 1 }
+        // why=9: the text that was judged, for a person or for diff.
+        if o.why == 9 { p.r.traces.push("@@@ ${prove.hex(rva)}\n${std.text.from_utf8_lossy(p.p.text())}") }
+        p.r.texts.push((rva, std.bytes.load_u64_be(std.crypto.sha256(p.p.text().trim_ascii()), 0)))
+        if !(s.standing() is .Right) { p.r.port.push((rva, s.line())) }
+    }
+}
+fn look(mut p: Port, mut junk: prove.Junk, mut m: prove.Machine, mut t: prove.Text, mut a: prove.Aim, mut c: prove.Case, base: prove.Ground, at: u64, mut s: Seen, o: Options) {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(p.p.text())
+    c.sites.fill(p.p.d.d.fd.now, p.w.env)
+    m.begin(base, at)
+    t.ask(mut p.p.d.d.printer, p.p.d.d.fd.now)
+    try_text(mut p, mut junk, mut m, mut t, mut a, mut c, base, at, text, mut s, o)
+    // Is it only that C converts operands in its own way, as in `0x1f < (lVar1 - lVar4) - 8U`? Then the same text agrees if it is read as Ghidra means it.
+    if (s.standing() is .Wrong) && !(s.kind is .ReadAgain) && !(s.kind is .NotC) {
+        let again = Seen {}
+        t.loose = true
+        m.begin(base, at)
+        try_text(mut p, mut junk, mut m, mut t, mut a, mut c, base, at, text, mut again, o)
+        t.loose = false
+        if !(again.standing() is .Wrong) { s.kind = .Conversion }
+    }
+    if t.doubt && s.standing() is .Wrong { s.kind = .NoMeaning; s.why = "a name with several widths: ${s.why}" }
+}
+fn try_text(mut p: Port, mut junk: prove.Junk, mut m: prove.Machine, mut t: prove.Text, mut a: prove.Aim, mut c: prove.Case, base: prove.Ground, at: u64, text: [u8], mut s: Seen, o: Options) {
+    t.load(text, p.p.d.d.fd.now, p.w.env)
+    if t.bad.len() > 0 { s.kind = .NotC; s.why = t.bad.clone(); return }
+    t.count_arguments(base)
+    a.begin(at, o.seed)
+    let steps: u64 = 0
+    let told = false
+    for turn in 0..prove.STARTS {
+    if turn > 0 { if s.events > 0 { break }; m.begin(base, at); a.begin(at, o.seed + 100 * turn) }
+    while a.step(mut m, base, p.w.env, mut c, at) {
+        steps += c.log.steps
+        if o.steps > 0 && steps > o.steps { break }
+        if !a.fresh { continue }
+        t.run(c, base)
+        while !(t.f.kind is .Same) && t.move_text(base) { t.run(c, base) }
+        junk.settle(c, mut t.f, base, p.w.env, at)
+        s.take(c, t)
+        if o.trace > 0 && !told && !t.loose && t.f.kind.standing() is .Wrong { told = true; p.r.traces.push(trace(mut m, mut t, mut c, p.w.env, base, at, p.list[p.r.asked - 1], o.trace)) }
+    }
+    }
+    s.end(t)
+}
+fn note(mut r: Verdict, rva: u64, s: Seen) {
+    let l = s.line()
+    let w = l.split(" ")
+    let kind = "${w[0]}:${w[1]}"
+    r.kinds.insert(kind.clone(), (r.kinds.lookup(kind) ?? 0) + 1)
+    r.findings.push((rva, move l))
+}
+fn Verdict.add(mut s: Verdict, p: Verdict) {
+    s.unrepeated.append_copy(p.unrepeated); s.with_throws += p.with_throws; s.thrown += p.thrown; s.avoided += p.avoided; s.planted += p.planted; s.functions += p.functions; s.done += p.done; s.compared += p.compared; s.events += p.events; s.lines += p.lines; s.all_lines += p.all_lines; s.ways += p.ways; s.all_ways += p.all_ways; s.cut += p.cut
+    for x in p.port { s.port.push((x.0, x.1.clone())) }
+    s.big += p.big; s.asked += p.asked; for i in 0..2u64 { s.missing[i] += p.missing[i]; s.unchecked[i] += p.unchecked[i] }
+    for i in 0..5u64 { s.open[i] += p.open[i] }
+    for i in 0..6u64 { s.hides[i] += p.hides[i] }
+    s.passed += p.passed; s.deep += p.deep; s.halved += p.halved; s.shallow += p.shallow; for x in p.found { s.found.push(x) }
+    for i in 0..p.kinds.len() { let n = p.kinds.keys_view()[i].clone(); s.kinds.insert(n.clone(), (s.kinds.lookup(n) ?? 0) + p.kinds.values_view()[i]) }
+    for x in p.traces { s.traces.push(x.clone()) }
+    for x in p.lacks { s.lacks.push(x) }
+    for x in p.unsaid { s.unsaid.push(x) }
+    for f in p.findings { s.findings.push((f.0, f.1.clone())) }
+    for x in p.asks { s.asks.push(x) }
+    for x in p.texts { s.texts.push(x) }
+    for i in 0..2u64 { s.stubs[i] += p.stubs[i] }
+}
+fn judge_all(w: batch.World, g: anew.Ground, exe: [u8], env: view ir.Env, base: prove.Ground, image: u64, list: Vec<u64>, o: Options, db: program.Db, mut telling: Vec<Telling>, mut ports: Vec<Port>) -> Verdict needs { std.tasks.Tasks } {
+    if telling.len() > 0 {
+        let s = judge_some(w, g, exe, env, base, image, list, o, db, mut telling)
+        if o.both > 0 && ports.len() > 0 { beside(mut ports, base, image, s.asks, o, db); for p in ports { s.add(p.r) } }
+        return move s
+    }
+    let parts = std.tasks.par_map_dynamic(pieces(list.len()), 1) { r => let none: Vec<Telling> = []; judge_some(w, g, exe, env, base, image, list[r.0..r.1], o, db, mut none) }
+    let s = Verdict {}
+    for p in move parts { s.add(p) }
+    if o.both > 0 && ports.len() > 0 {
+        beside(mut ports, base, image, s.asks, o, db)
+        for p in ports { s.add(p.r) }
+    }
+    move s
+}
+/// Every call without an argument that the machine sets and that the called function has by the index: function, call, and which argument is the first, from 1.
+fn show_unsaid(list: Vec<(u64, u64, u64, u32)>) needs { std.sys.Stdio } { for x in list { say("${if x.0 == 0 { "" } else { "old " }}${prove.hex(x.1)} lacks-by-index at ${prove.hex(x.2)}: argument ${x.3}\n") } }
+fn judge(w: batch.World, g: anew.Ground, exe: [u8], env: view ir.Env, base: prove.Ground, image: u64, list: Vec<u64>, o: Options, db: program.Db, mut telling: Vec<Telling>, mut ports: Vec<Port>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let s = judge_all(w, g, exe, env, base, image, list, o, db, mut telling, mut ports)
+    for i in 0..std.num.min(o.show, s.findings.len()) { say("${prove.hex(s.findings[i].0)} ${s.findings[i].1}\n") }
+    for x in s.traces { say(x) }
+    if o.show > 0 { show_unsaid(s.unsaid) }
+    for i in 0..std.num.min(o.show, s.port.len()) { say("old ${prove.hex(s.port[i].0)} ${s.port[i].1}\n") }
+    if o.throws > 0 { say("calls throw in ${s.with_throws} functions: ${s.thrown} times to a handler, ${s.avoided} times there was none that can be followed\n") }
+    say("functions ${s.functions}, done ${s.done}, with an argument that the C lacks ${s.missing[0]}, with a check of the cookie that it lacks ${s.unchecked[0]}\n")
+    let own: std.Set<u64> = std.Set.new()
+    for x in s.unsaid { if x.0 == 0 { let _ = own.insert(x.1) } }
+    say("with an argument that the machine sets for a call, that the called function has by the index, and that the C lacks: ${own.len()}\n")
+    if s.passed > 0 { say("reads behind an operand that sets the variable and that C went past: ${s.passed}\n") }
+    say("runs compared ${s.compared}, events ${s.events}; covered: ways of branches ${percent(s.ways, s.all_ways)}, statements ${percent(s.lines, s.all_lines)} of ${s.all_lines}\n")
+    for i in 0..5u64 { if s.open[i] > 0 { say("C leaves open, functions: ${prove.OPEN[i]} ${s.open[i]}\n") } }
+    let wrong: u64 = 0
+    for f in s.findings { if f.1.starts_with("wrong ") { wrong += 1 } }
+    if o.mutate > 0 { say("planted ${prove.PLANTS[o.mutate]}: in ${s.planted}, noticed in ${wrong}, only of a counted kind ${s.findings.len() - wrong}\n"); return 0 }
+    // Never right, and always said: behind such a read nobody has looked.
+    say("not judged to the end, for they read what a call may have changed: ${s.kinds.lookup("undecided:leant") ?? 0}
+")
+    if s.unrepeated.len() > 0 { say("loop not repeated, a way through it that no run followed by another round: ${s.unrepeated.len()}:"); for i in 0..std.num.min(std.num.max(o.show, 5), s.unrepeated.len()) { say(" ${prove.hex(s.unrepeated[i])}") }; say("\n") }
+    say("not right ${s.findings.len()} of ${s.done}:")
+    for i in 0..s.kinds.len() { say(" ${s.kinds.keys_view()[i]} ${s.kinds.values_view()[i]}") }
+    say("\n")
+    if s.findings.is_empty() { 0 } else { 1 }
+}
+
+/// `told`: what the engine is told of each function, and its C.
+fn show_told(g: anew.Ground, exe: [u8], list: Vec<u64>, mut telling: Vec<Telling>, db: program.Db) -> u8 needs { std.sys.Stdio } {
+    if telling.is_empty() { say("told wants known= or pdb=\n"); return 2 }
+    let front = way.Front.new(g)
+    for rva in list {
+        let not = telling[0].t.tell(db, mut telling[0].w, rva.to_u32(), mut front.e)
+        say("// ---- ${prove.hex(rva)}${if not != 0 { ": ${way.why_name(way.KNOWN_FIRST + not)}" } else { "" }}\n")
+        for i in 0..front.e.told.locals.len() { let x = front.e.told.locals[i]; say("local $i ${std.text.from_utf8_lossy(front.e.told.text(x.name))} of type ${std.text.from_utf8_lossy(front.e.types.name(g, x.kind))}\n") }
+        for x in front.e.told.marks { say("register ${x.reg} from behind ${prove.hex(x.at.to_u64())} to ${prove.hex(x.to.to_u64())}: ${x.local}\n") }
+        for x in front.e.told.spots { say("frame ${x.off} with ${x.size}: ${x.local}\n") }
+        let why = telling[0].run(mut front, db, rva.to_u32())
+        let r = if why == way.DONE { "" } else { "refused: ${way.why_name(why)}\n" }
+        if r.is_empty() { say(front.e.out) } else { say(r) }
+        say("names ${front.e.naming.named}, variables with two ${front.e.naming.joined}, values with two ${front.e.naming.alike}\n")
+        front.e.naming = anew.Naming {}
+    }
+    0
+}
+// ---- What goes with the text
+
+/// Marks do not change the text, and nothing of a function stays for the next one.
+fn same(g: anew.Ground, exe: [u8], list: Vec<u64>) -> u8 needs { std.sys.Stdio } {
+    let e = anew.Engine.new()
+    let texts: Vec<u64> = []
+    let bad: u64 = 0
+    let lines: u64 = 0
+    let done: u64 = 0
+    for turn in 0..3u64 {
+        // The second time with marks and backwards, the third in a new engine.
+        if turn == 2 { e = anew.Engine.new() }
+        e.want = if turn == 1 { anew.LINES } else { 0 }
+        for j in 0..list.len() {
+            let i = if turn == 1 { list.len() - 1 - j } else { j }
+            let h = try { e.run(g, exe, list[i].to_u32())?; std.hash.xxh64(e.out, 0) } catch { anew.Refused { why, .. } => why.to_u64() }
+            if turn == 0 { texts.push(h); continue }
+            if h != texts[i] { bad += 1; if bad < 10 { say("${prove.hex(list[i])} is not the same the ${turn + 1}. time\n") } }
+            if turn != 1 || h < way.WHYS { continue }
+            done += 1
+            lines += e.lines.len()
+            // Every line of the text but the first and the empty ones has its mark, at its first letter.
+            let at: u64 = 0
+            let k: u64 = 0
+            while at < e.out.len() {
+                let end = std.bytes.find_byte(e.out, at, e.out.len(), '\n')
+                let from = at
+                while from < end && e.out[from] == ' ' { from += 1 }
+                let some = false
+                while k < e.lines.len() && e.lines[k].at.to_u64() <= end { if e.lines[k].at.to_u64() == from { some = true }; if e.lines[k].at.to_u64() < from { some = false; break }; k += 1 }
+                if at > 0 && from < end && !some { bad += 1; if bad < 10 { say("${prove.hex(list[i])}: no mark at `${std.text.from_utf8_lossy(e.out[from..end])}`\n") } }
+                at = end + 1
+            }
+        }
+    }
+    say("functions ${list.len()}, done $done, marks $lines, wrong $bad\n")
+    if done == 0 || bad > 0 { 1 } else { 0 }
+}
+fn show_lines(g: anew.Ground, exe: [u8], base: u64, list: Vec<u64>) needs { std.sys.Stdio } {
+    let f = way.Front.new(g)
+    for rva in list {
+        for l in f.lines(g, exe, rva.to_u32()) { say("${if l.0 == 0 { "" } else { prove.hex(base + l.0.to_u64()) }}\t${l.1}\n") }
+    }
+}
