@@ -4,7 +4,7 @@
 # What each does stands at the top of its script in tools/oracle/anew. Prints the last line of each round, and of a bad one all, with what makes it again. Exit status 1 if one was bad.
 set -uo pipefail
 main() {
-  local kind=$1 seed=$2 minutes=$3 here bad=0 rounds=0 r from=$SECONDS out; here=$(cd "$(dirname "$0")/../oracle/anew" && pwd); out=$(mktemp)
+  unset KIND; local kind=$1 seed=$2 minutes=$3 here bad=0 rounds=0 r from=$SECONDS out; here=$(cd "$(dirname "$0")/../oracle/anew" && pwd); out=$(mktemp)
   [[ $seed =~ ^[0-9]{1,12}$ && $minutes =~ ^[0-9]{1,3}$ ]] || { echo "seed and minutes are numbers" >&2; exit 2; }
   while [ $((SECONDS - from)) -lt $((minutes * 60)) ] && [ $bad -lt 5 ]; do
     r=0
