@@ -19,6 +19,8 @@ if [ ${#older[@]} != 0 ]; then
   for j in $(jobs -p); do wait "$j" || bad=1; done; [ $bad = 0 ] || { tail -3 "$m"/.*.log >&2; exit 1; }; rm -f "$m"/.*.log
   if [ -n "$known" ]; then "$build/gbd" carry "$known" "$d" "${words[@]}"; fi
 fi
+# A few very large functions take nearly the 60 s of processor time that gb gives one if nobody says more, and on a slower machine they would be cut short.
+[[ " $* " == *" --time "* ]] || set -- --time 200 "$@"
 # 4 is: done, and some functions were cut short.
 c=0; "$build/gb" all -p "$d/program.exe" "${pdb[@]}" "${k[@]}" "$@" > "$d/.log" 2>&1 || c=$?; [ $c = 0 ] || [ $c = 4 ] || { tail -5 "$d/.log" >&2; exit 1; }
 # These are made one after the other, whatever --jobs says for the rest.
