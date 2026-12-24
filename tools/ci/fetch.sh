@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# fetch.sh program NAME DIR: a program of programs.txt as DIR/NAME.exe, checked by its hash.
+# fetch.sh ghidra DIR: the processor descriptions of Ghidra 12.2 for x86, as DIR/Ghidra/Processors, from its release.
+set -euo pipefail
+main() {
+  local here; here=$(cd "$(dirname "$0")" && pwd)
+  case ${1:-} in
+    program)
+      local name=$2 dir=$3 sum url; mkdir -p "$dir"
+      read -r _ sum url < <(awk -v n="$name" '$1 == n' "$here/programs.txt") || { echo "no program $name in programs.txt" >&2; exit 2; }
+      if ! echo "$sum  $dir/$name.exe" | sha256sum -c - > /dev/null 2>&1; then
+        curl -fsSL --retry 3 "$url" -o "$dir/$name.exe"; echo "$sum  $dir/$name.exe" | sha256sum -c - > /dev/null
+      fi ;;
+    ghidra)
+      local dir=$2 sum=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67 zip
+      [ ! -s "$dir/Ghidra/Processors/x86/data/languages/x86-64.sla" ] || exit 0
+      zip=$(mktemp); trap 'rm -f "$zip"' EXIT
+      curl -fsSL --retry 3 https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip -o "$zip"
+      echo "$sum  $zip" | sha256sum -c - > /dev/null
+      mkdir -p "$dir"; (cd "$dir"; unzip -q "$zip" 'ghidra_12.2_PUBLIC/Ghidra/Processors/x86/*'; mv ghidra_12.2_PUBLIC/Ghidra .; rmdir ghidra_12.2_PUBLIC)
+      [ -s "$dir/Ghidra/Processors/x86/data/languages/x86-64.sla" ] || { echo "the release has no x86-64.sla" >&2; exit 1; } ;;
+    *) sed -n '2,3s/^# //p' "$0"; exit 2 ;;
+  esac
+}
+main "$@"; exit
