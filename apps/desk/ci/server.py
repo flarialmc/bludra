@@ -62,6 +62,8 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/v1/types': self.say(rows([{'type': 'Oven', 'kind': 'struct', 'source': 'person'}]))
         elif u.path == '/v1/type': self.say(rows([{'type': 'Oven', 'text': 'struct Oven {\n    @0x0 int heat;\n    @0x8 Oven *next;\n};'}]))
         elif u.path == '/v1/class': self.say(rows([{'table': '0x140005100', 'offset': 0, 'slots': 2, 'class': 'Oven'}]))
+        elif u.path == '/v1/changed': self.say(f'# program={P} from=older state=1 rows=2 kind address from-address size from-size lines score library name\nchanged\t0x140001000\t0x140000100\t64\t70\t2\t0.999\t0\t-\nnew\t0x140001200\t-\t64\t-\t-\t-\t0\t-\n')
+        elif u.path == '/v1/vtable' and at not in (0x140005000, 0x140005100): self.say('gb: no table of functions is there\n', 404)
         elif u.path == '/v1/vtable': self.say(rows([{'slots': 2}, {'slot': 0, 'function': '0x140001100', 'size': 64, 'callers': 1}, {'slot': 1, 'function': '0x140001200', 'size': 64, 'callers': 0}]))
         elif u.path == '/v1/asm': self.say(f'== {P}\n' + ASM.get(at, ''))
         elif u.path == '/v1/refs': self.say(f'== {P}\n# from kind function\n' + ''.join(f'0x{b + 8:x} call 0x{b:x}\n' for b in callers(at)))
