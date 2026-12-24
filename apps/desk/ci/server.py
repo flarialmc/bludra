@@ -9,6 +9,7 @@ P = 'made-up'
 C = {
     0x140001000: 'int FUN_140001000(int a1) {\n  int v1 = 0;\n  if (a1 > 3) v1 = FUN_140001100(a1, "too many cakes");\n  g_140005000 += v1;\n  return v1;\n}\n',
     0x140001100: 'int FUN_140001100(int a1, char *a2) {\n  puts(a2);\n  return a1 * 2;\n}\n',
+    0x140001180: 'void FUN_140001180(S_140001180_0 *a1, raw64 a2) {\n  if (static_uninitialized(&g_140005000)) FUN_140001000(1);\n  // on unwind: FUN_140001100(a1)\n  a1->f_24 = (byte)3;\n  a1->f_28 = (int)0x621bc597;\n  FUN_140001100(a2, undefined, a1 /* maybe */);\n}\n',
     0x140001200: 'void FUN_140001200(void) {\n' + ''.join(f'  FUN_140001000({i});\n' for i in range(400)) + '}\n',
 }
 # The version before: at other addresses, with other numbers of variables, and with two changes.
