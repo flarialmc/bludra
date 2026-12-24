@@ -61,6 +61,8 @@ priv fn Engine.finishes(e: Engine, b: u32) -> u32 {
 priv fn Engine.owner_of(e: Engine, h: u32) -> u32 { for k in 0..e.handlers.tries.len() { let t = e.handlers.tries[k].hands; if h >= t.first && h < t.first + t.count { return k.to_u32() } }; NONE }
 /// The frame of a handler lies so far below that of its function.
 const LOWER: i32 = 0x4000
+/// `c` of the `V_BAD` for a register that a handler finds when it begins. It keeps it for the runtime, as a function does for its caller. Behind a block there is none.
+const AT_HANDLER: u32 = 1
 
 /// The state of a call by where it returns to, or -1. `from`: where its function or handler begins; what the table says of code in front of that is not about it.
 priv fn Handlers.state_at(h: Handlers, next: u32, from: u32) -> i32 {
@@ -112,9 +114,10 @@ fn Engine.read_tries(mut e: Engine, g: Ground, exe: [u8]) fails { Refused } {
         e.parts.push(p)
         let from = e.ins.len()
         e.follow(g, exe, exe[p.from - p.off.to_u64()..p.from + p.size.to_u64() + 16], p, p.off)?
+        if h.on == NONE && !e.find_ways_on(p, from) { e.odd = 3; fail Refused { why: W_CATCH, at: h.rva } }
         for k in from..e.ins.len() {
             if e.ins[k].op != I_RET { continue }
-            let on = if h.on != NONE { h.on } else { e.goes_on_at(k) }
+            let on = if h.on != NONE { h.on } else { e.ins[k].to }
             if on.wrapping_sub(e.at) >= e.size || on == e.at { e.odd = 3; fail Refused { why: W_CATCH, at: e.ins[k].at } }
             e.ins[k].to = on
             e.ons.push(on - e.at)
@@ -130,16 +133,48 @@ fn Engine.read_tries(mut e: Engine, g: Ground, exe: [u8]) fails { Refused } {
         e.follow_far(g, exe)?
     }
 }
-/// The address that is in RAX at the end of a handler, or `NONE`: `lea rax, [on]` in the instructions right before.
-priv fn Engine.goes_on_at(e: Engine, ret: u64) -> u32 {
-    let k = ret
-    while k > 0 && e.ins[k - 1].at + e.ins[k - 1].len.to_u32() == e.ins[k].at {
-        k -= 1
-        let x = e.ins[k]
-        if x.op == I_LEA && x.reg == 0 && x.how & H_CELL != 0 && x.size == 8 { return x.disp.to_u32() }
-        if writes(x) & 1 != 0 || x.op >= I_CALL && x.op <= I_TRAP { return NONE }
+/// The instructions from `from` on are a handler. Where the function goes on is in RAX at its end: `lea rax, [on]` in the instructions right before the `ret`, whose `to` it becomes here.
+/// If the function can go on at several places, all but one of them end with a jump to what stands in front of the `ret`: each such jump becomes a `ret` of its own.
+/// False if that is not certain.
+priv fn Engine.find_ways_on(mut e: Engine, p: Part, from: u64) -> bool {
+    let todo: Vec<u64> = []
+    for k in from..e.ins.len() { if e.ins[k].op == I_RET { todo.push(k) } }
+    // Ends that only jumps lead to: nobody comes there any more.
+    let left: Vec<u64> = []
+    let some = NONE
+    while todo.try_pop() is .Some(k) {
+        let on = NONE
+        let jumps = false
+        let plain = true
+        let i = k
+        loop {
+            // Who jumps into the middle of this has another place in RAX.
+            if e.heads[e.ins[i].at - p.rva + p.off] & HEAD != 0 {
+                for m in from..e.ins.len() {
+                    let x = e.ins[m]
+                    if x.op != I_JMP && x.op != I_JCC || x.to != e.ins[i].at { continue }
+                    // What it would have passed on its way to the `ret` may only give registers back.
+                    if x.op == I_JCC || !plain { return false }
+                    jumps = true
+                    todo.push(m)
+                }
+            }
+            let q = NONE.to_u64()
+            for m in from..e.ins.len() { if e.ins[m].at + e.ins[m].len.to_u32() == e.ins[i].at { q = m } }
+            if q == NONE.to_u64() { break }
+            let x = e.ins[q]
+            if x.op == I_JMP || x.op == I_RET || x.op == I_JMPI || x.op == I_TRAP { break }
+            if x.op == I_LEA && x.reg == 0 && x.how & H_CELL != 0 && x.size == 8 { on = x.disp.to_u32(); break }
+            if writes(x) & 1 != 0 || x.op >= I_CALL && x.op <= I_TRAP { return false }
+            if stores(x) != 0 || x.op == I_PUSH { plain = false }
+            i = q
+        }
+        if on == NONE { if !jumps { return false }; left.push(k); continue }
+        some = on
+        e.ins[k] = Ins { op: I_RET, at: e.ins[k].at, len: e.ins[k].len, to: on }
     }
-    NONE
+    for k in left { if some == NONE { return false }; e.ins[k] = Ins { op: I_RET, at: e.ins[k].at, len: e.ins[k].len, to: some } }
+    true
 }
 /// After `cut`: the end of each handler leads to where the function goes on, and in front of each body stands its branch.
 @cold
@@ -185,31 +220,32 @@ priv fn Engine.part_of(e: Engine, l: Block) -> u32 { e.number_of(l.first) }
 /// A compiler that knows that a function never throws leaves the state as it is, so the tables can have calls in a block that stand behind it, or on another branch that only lies next to
 /// it. What runs after a handler has done its work is behind the block; and what does not come after the first call of the block, by address, is no part of it. If there are such calls,
 /// they are none of the block's: `late`. The same rule as in pkg/tries/fold.blood.
+/// It asks `raw` and not `blocks`: what only a handler leads to is not among those before the block has its branch.
 priv fn Engine.let_go(mut e: Engine, k: u32) -> bool {
-    let n = e.blocks.len()
+    let n = e.raw.len()
     let mine: Vec<(u32, u32)> = []
-    for b in 0..n.to_u32() { let l = e.blocks[b]; for i in l.first..l.first + l.count { if e.is_tried(e.ins[i], k) { mine.push((e.ins[i].at, b)) } } }
+    for b in 0..n.to_u32() { let l = e.raw[b]; for i in l.first..l.first + l.count { if e.is_tried(e.ins[i], k) { mine.push((e.ins[i].at, b)) } } }
     if mine.len() < 2 { return false }
     mine.sort()
     let begin = mine[0].1
     let hands = e.handlers.tries[k].hands
+    let from: Vec<u32> = []
+    if e.handlers.labels { for h in hands.first..hands.first + hands.count { from.push(e.doors[h]) } } else {
+        for i in 0..e.ins.len().to_u32() {
+            if e.ins[i].op != I_NOP || e.ins[i].to == 0 { continue }
+            let q = e.number_of(i)
+            if q > hands.first && q <= hands.first + hands.count { from.push(e.heads[e.ins[i].to.wrapping_sub(e.at)]) }
+        }
+    }
     for turn in 0..3u32 {
         let seen: Vec<u8> = Vec.filled(n, 0)
         e.todo.clear()
         if turn == 1 { seen[begin] = 2 }
-        if turn == 2 { seen[begin] = 1; e.todo.push(begin) } else {
-            for i in 0..e.ins.len().to_u32() {
-                if e.ins[i].op != I_NOP || e.ins[i].to == 0 { continue }
-                let q = e.number_of(i)
-                if q <= hands.first || q > hands.first + hands.count { continue }
-                let o = e.state[e.heads[e.ins[i].to.wrapping_sub(e.at)]]
-                if o.to_u64() < n && seen[o] == 0 { seen[o] = 1; e.todo.push(o) }
-            }
-        }
+        if turn == 2 { seen[begin] = 1; e.todo.push(begin) } else { for o in from { if seen[o] == 0 { seen[o] = 1; e.todo.push(o) } } }
         while e.todo.try_pop() is .Some(b) {
-            let l = e.blocks[b]
+            let l = e.raw[b]
             for t in [l.on, l.to] { if t != NONE && seen[t] == 0 { seen[t] = 1; e.todo.push(t) } }
-            for w in l.more..l.more + l.mores { let t = e.state[e.ways[w]]; if seen[t] == 0 { seen[t] = 1; e.todo.push(t) } }
+            for w in l.more..l.more + l.mores { let t = e.ways[w]; if seen[t] == 0 { seen[t] = 1; e.todo.push(t) } }
         }
         let some = 0u64
         for x in mine { if (seen[x.1] == 1) != (turn == 2) { some += 1 } }
@@ -238,7 +274,8 @@ priv fn Engine.place_try(mut e: Engine, k: u32) fails { Refused } {
     for r in mut e.raw { r.head = false }
     let raw_of: Vec<u32> = Vec.filled(e.blocks.len(), NONE)
     for i in 0..e.order.len() { raw_of[e.order.len() - 1 - i] = e.order[i] }
-    if k.to_u64() < e.blamed.len() && e.blamed[k] == 1 { let _ = e.let_go(k); e.blamed[k] = 2 }
+    // As long as that finds something, it can be blamed again.
+    if k.to_u64() < e.blamed.len() && e.blamed[k] == 1 { e.blamed[k] = if e.let_go(k) { 0 } else { 2 } }
     // The block that everybody passes who comes to one of its calls.
     let d = NONE
     let has: Vec<bool> = Vec.filled(e.blocks.len(), false)
@@ -259,8 +296,10 @@ priv fn Engine.place_try(mut e: Engine, k: u32) fails { Refused } {
         if e.ins[i].op != I_NOP || e.ins[i].to == 0 { continue }
         let q = e.number_of(i.to_u32())
         if q <= hands.first || q > hands.first + hands.count { continue }
-        let o = e.state[e.heads[e.ins[i].to.wrapping_sub(at)]]
-        if o >= e.blocks.len().to_u32() || !e.over(d, o) { continue }
+        let r = e.heads[e.ins[i].to.wrapping_sub(at)]
+        let o = e.state[r]
+        // One that only the handler leads to has no number yet.
+        if o >= e.blocks.len().to_u32() || raw_of[o] != r || !e.over(d, o) { continue }
         let all = true
         for b in 0..e.blocks.len().to_u32() { if has[b] && !e.over(o, b) { all = false } }
         if all { d = o }
@@ -339,7 +378,7 @@ fn Engine.mark_tries(mut e: Engine) fails { Refused } {
         while e.todo.try_pop() is .Some(b) {
             let l = e.blocks[b]
             if b == 0 { e.blame(k); e.odd = 7; fail Refused { why: W_CATCH, at: e.at } }
-            for j in 0..l.preds { let p = e.preds[l.pred + j]; if p == e.try_at[k].at || set[p] == 1 { continue }; if set[p] != 0 { e.blame(k); e.odd = 5; fail Refused { why: W_CATCH, at: e.at } }; set[p] = 1; e.todo.push(p) }
+            for j in 0..l.preds { let p = e.preds[l.pred + j]; if p == e.try_at[k].at || set[p] == 1 { continue }; if set[p] != 0 { e.blame(k); e.odd = 5; fail Refused { why: W_CATCH, at: e.ins[l.first].at } }; set[p] = 1; e.todo.push(p) }
         }
         if set[e.blocks[e.try_at[k].at].on] != 1 { e.blame(k); e.odd = 8; fail Refused { why: W_CATCH, at: e.at } }
         for i in 0..e.handlers.tries[k].hands.count { let h = e.hand_at(k, i); if set[h] != 2 || e.blocks[h].preds != 1 { e.blame(k); e.odd = 31; fail Refused { why: W_CATCH, at: e.at } } }
@@ -424,8 +463,16 @@ priv fn Engine.handler_frame(e: Engine, b: u32) -> i32 {
     while s != 0 { if !is_body(s) { n += 1 }; s = e.up[s] }
     -(e.handlers.depth & ~15) - LOWER * n - 8
 }
-/// Whether some block of a region writes register `r`.
-priv fn Engine.is_written_in(e: Engine, r: u32, s: u32) -> bool { for b in 0..e.blocks.len().to_u32() { if e.blocks[b].writes >> r & 1 != 0 && e.is_in(b, s) { return true } }; false }
+/// Whether some block of a region writes register `r`, as the function sees it: a handler inside of it is a function of its own, and gives back every register that it has to keep.
+priv fn Engine.is_written_in(e: Engine, r: u32, s: u32) -> bool {
+    for b in 0..e.blocks.len().to_u32() {
+        if e.blocks[b].writes >> r & 1 == 0 { continue }
+        let x = e.side[b]
+        while x != s && x != 0 && (e.handlers.labels || is_body(x)) { x = e.up[x] }
+        if x == s { return true }
+    }
+    false
+}
 /// The registers of block `b` before its first instruction, if a handler begins with it.
 @cold
 fn Engine.start_handler(mut e: Engine, b: u32) {
@@ -443,7 +490,7 @@ fn Engine.start_handler(mut e: Engine, b: u32) {
     }
     e.blocks[b].killed = LOST
     // The registers of the function's caller are no longer there, and nobody says what is.
-    for r in 0..32u32 { if LOST >> r & 1 == 0 { let v = e.bad(w, W_CATCH, r); e.set_entry(b, r, Entry { value: v, above: ZEROS }) } }
+    for r in 0..32u32 { if LOST >> r & 1 == 0 { let v = e.make(Where { block: 0, at: 0 }, V_BAD, 8, W_CATCH.to_u32(), r, AT_HANDLER); e.set_entry(b, r, Entry { value: v, above: ZEROS }) } }
     let sp = e.make(w, V_STACK, 8, e.handler_frame(b).to_u32(), 0, 0)
     e.set_entry(b, RSP, Entry { value: sp, above: ZEROS })
     let f = e.make(w, V_STACK, 8, (-e.handlers.depth).to_u32(), 0, 0)
