@@ -1,0 +1,326 @@
+namespace dwarf
+
+// The DWARF of a program as a PDB. docs/status/elf.md, *DWARF*.
+//
+// pkg/pdb and everything behind it, names, types, prototypes and variables, then works for ELF files as it does for Windows. There is one section, the whole program,
+// so an offset in it is an address from where the image begins; and one module for each unit.
+
+/// The machines as a PDB numbers them.
+const PDB_X64: u32 = 0x8664
+const PDB_ARM64: u32 = 0xaa64
+
+/// Modules at most: a file has fewer than 65,536 streams.
+const MODULES: u64 = 30_000
+
+/// One function: address, size, and the module.
+@derive(Copy)
+priv struct Code { rva: u32, size: u32, module: u32 }
+
+/// How much of a program is in memory.
+pub fn size_of(f: elf.File) -> u32 {
+    let end: u64 = 0
+    for g in f.segments { if g.kind == elf.LOAD { end = std.num.max(end, g.address.saturating_add(g.size)) } }
+    std.num.min(end.saturating_sub(f.lowest()), 0x7fff_ffff).to_u32()
+}
+
+pub struct Made { pub file: std.bytes.Bytes, pub lost: Lost, pub inlined: u64, pub functions: u64, pub types: u64, pub units: u64, pub lost_units: u32, pub lost_depth: u32 }
+
+/// `f` is the file with the DWARF, whose bytes are `d`. `size` is how much of the program is in memory, and `guid` says which build it is. `stamp` is noted as the signature: another
+/// number when something else would come out. `until`: when to give up, by the clock of `std.perf`.
+pub fn make(f: elf.File, d: [u8], size: u32, guid: pdb.Guid, stamp: u32, until: u64 = std.u64.MAX) -> Made fails { Bad } {
+    let t = Tree.read(f, d, until)?
+    let m = Maker { arm: f.machine == elf.AARCH64 }
+    m.collect(t, d)
+    let low = f.lowest()
+    let per = t.units.len() / MODULES + 1
+    let count = (t.units.len() + per - 1) / per
+    let modules: Vec<std.bytes.Bytes> = []
+    for _ in 0..count { let b = std.bytes.Bytes.new(); put32(mut b, 4); modules.push(move b) }
+    let code: Vec<Code> = []
+    let seen: Set<u32> = Set.new()
+    let names = Names {}
+    let written: Vec<ModuleLines> = []
+    for _ in 0..count { written.push(ModuleLines {}) }
+    let sites: Vec<Site> = []
+    for n in 0..t.units.len() {
+        t.in_time()?
+        let u = t.units[n]
+        let k = n / per
+        let a = t.attributes(d, u.from)
+        names.prologs.clear()
+        names.files.clear()
+        names.rows_here.clear()
+        sites.clear()
+        for i in u.from..u.to { if t.dies[i].tag == T_FUNCTION { t.sites(d, i, mut sites) } }
+        sites.sort_by { a, b => a.from.cmp(b.from) }
+        if a.lines != NOWHERE && !read_lines(t, d, u, a.lines, a.folder.of(d), low, size, sites, mut names, mut written[k]) { m.lost.lines += 1 }
+        names.rows_here.sort_by { a, b => a.address.cmp(b.address) }
+        names.prologs.sort_unstable()
+        for i in u.from..u.to {
+            let g = t.dies[i].tag
+            if g == T_FUNCTION { m.procedure(t, d, i, low, size, k.to_u32(), mut names, mut written[k], mut modules[k], mut code, mut seen) }
+            else if g == T_VARIABLE { m.global(t, d, i, low, size, mut modules[k]) }
+        }
+        if modules[k].len() > 0xf000_0000 { return bad("its DWARF is too big")? }
+    }
+    m.finish(t, d)?
+    if m.r.b.len() > 0xf000_0000 { return bad("its DWARF makes more than 4 GB of types")? }
+    code.sort_by_key({ c => c.rva })
+
+    let streams: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    // 1: which build it is,  that there is a table of items.
+    let info = std.bytes.Bytes.new()
+    for v in [20000404u32, stamp, 1] { put32(mut info, v) }
+    put64(mut info, guid.a)
+    put64(mut info, guid.b)
+    // One named stream, behind the modules: the names of the files.
+    put32(mut info, 7)
+    info.push_bytes(b"/names\x00")
+    for v in [1u32, 1, 1, 1, 0, 0, 7 + count.to_u32(), 0, 20140508] { put32(mut info, v) }
+    streams.push(move info)
+    let first_module = 7u32
+    let tables = [x.finish() for x in written]
+    streams.push(m.r.stream(5))
+    // 3: the modules and what each has.
+    let list = std.bytes.Bytes.new()
+    for k in 0..count {
+        let at = list.len()
+        for _ in 0..16 { put32(mut list, 0) }
+        set16(mut list, at + 34, first_module + k.to_u32())
+        set32(mut list, at + 36, modules[k].len().to_u32())
+        set32(mut list, at + 44, tables[k].len().to_u32())
+        let u = t.units[k * per]
+        let name = t.attributes(d, u.from).name.of(d)
+        put_name(mut list, pdb.tame(name))
+        put_name(mut list, pdb.tame(name))
+        while list.len() % 4 != 0 { list.push_byte(0) }
+    }
+    let parts = std.bytes.Bytes.new()
+    put32(mut parts, 0xf12e_ba2d)
+    for c in code { put32(mut parts, 1); put32(mut parts, c.rva); put32(mut parts, c.size); put32(mut parts, 0x6000_0020); put32(mut parts, c.module); put32(mut parts, 0); put32(mut parts, 0) }
+    let dbi = std.bytes.Bytes.new()
+    for v in [0xffff_ffffu32, 19990903, 1] { put32(mut dbi, v) }
+    for v in [0xffffu32, 0, 0xffff, 0, 0xffff, 0] { put16(mut dbi, v) }
+    for v in [list.len().to_u32(), parts.len().to_u32(), 0, 0, 0, 0, 22, 0] { put32(mut dbi, v) }
+    put16(mut dbi, pdb.OF_DWARF)
+    put16(mut dbi, if f.machine == elf.AARCH64 { PDB_ARM64 } else if f.machine == elf.X86_64 { PDB_X64 } else { 0 })
+    put32(mut dbi, 0)
+    dbi.push_bytes(list.view_of())
+    dbi.push_bytes(parts.view_of())
+    for k in 0..11 { put16(mut dbi, if k == 5 { 6 } else { 0xffff }) }
+    streams.push(move dbi)
+    streams.push(m.items.stream(0xffff))
+    streams.push(m.r.marks.clone())
+    // 6: the section.
+    let section = std.bytes.Bytes.new()
+    section.push_bytes(b".image\x00\x00")
+    for v in [size, 0, size, 0, 0, 0, 0, 0x6000_0020] { put32(mut section, v) }
+    streams.push(move section)
+    for k in 0..count { let b = std.mem.take(mut modules[k]); b.push_bytes(tables[k].view_of()); streams.push(move b) }
+    streams.push(names.stream())
+    let functions = code.len()
+    let types = (m.r.next - 0x1000).to_u64()
+    Made { file: container(streams)?, lost: std.mem.take(mut m.lost), inlined: m.inlined, functions, types, units: t.units.len(), lost_units: t.lost_units, lost_depth: t.lost_depth }
+}
+
+/// The class in which a function was declared, or `NONE`.
+priv fn class_of(t: Tree, d: [u8], i: u32, s: Said) -> u32 {
+    let k = i
+    let v = s
+    for _ in 0..4 { if v.of == NOWHERE { break }; let n = t.at(v.of); if n == NONE { break }; k = n; v = t.attributes(d, k) }
+    let p = t.dies[k].parent
+    if p != NONE && is_composite(t.dies[p].tag) { p } else { NONE }
+}
+
+/// Whether GCC has given an internal function other parameters than the source has: taken one away, or put a number in its place (`f.isra.0`, `f.constprop.0`). The rest
+/// then stand in other registers. DWARF does not say so, but one of them is nowhere, is a number, or stands in another order than where it was declared.
+priv fn Maker.is_changed(mut m: Maker, t: Tree, d: [u8], i: u32, s: Said) -> bool {
+    if s.of == NOWHERE { return false }
+    let o = t.at(s.of)
+    if o == NONE || t.dies[o].tag != T_FUNCTION { return false }
+    let last: u32 = 0
+    let k = i + 1
+    while k < t.dies[i].end {
+        if t.dies[k].tag == T_PARAMETER {
+            let a = t.attributes(d, k)
+            let from = if a.of == NOWHERE { NONE } else { t.at(a.of) }
+            // Only of the declaration that lies in the same function: that of a class has no order to compare with.
+            if from != NONE && t.dies[from].parent == o {
+                if from < last { return true }
+                last = from
+                let ty = t.attributes(d, from).ty
+                if (a.has_value || a.place.len() == 0 && !a.moves_about) && !m.empty(t, d, ty, 0) { return true }
+            }
+        }
+        k = t.dies[k].end
+    }
+    false
+}
+
+/// A function with code: its name, type, parameters, and variables.
+priv fn Maker.procedure(mut m: Maker, t: Tree, d: [u8], i: u32, low: u64, size: u32, module: u32, mut names: Names, mut lines: ModuleLines, mut out: std.bytes.Bytes, mut code: Vec<Code>, mut seen: Set<u32>) {
+    let s = t.attributes(d, i)
+    if !s.has_low && s.ranges == NOWHERE || s.declaration { return }
+    let c = t.code_of(d, i, s)
+    if c.is_empty() { return }
+    // What the linker has thrown away begins at 0, or behind the end.
+    if c[0].0 == 0 || c[0].0 < low || c[0].0 - low >= size.to_u64() || c[0].1 > size.to_u64() - (c[0].0 - low) { m.lost.outside += 1; return }
+    if c.len() > 1 { m.lost.split_functions += 1 }
+    let rva = (c[0].0 - low).to_u32()
+    let length = c[0].1.to_u32()
+    let class = class_of(t, d, i, s)
+    m.unsure = false
+    let ty = m.function(t, d, i, s, class, 0)
+    if t.units[t.unit_of(i)].gnu && m.is_changed(t, d, i, s) { m.lost.changed += 1; ty = VOID }
+    if m.unsure { m.lost.unknown_classes += 1; ty = VOID }
+    // On ARM64 the address for a result goes in x8. The conventions know that of big ones; there is no way to say it of a small one, so such a function has only its name.
+    if m.returns_small(t, d, s) { m.lost.small_results += 1; ty = VOID }
+    let no_return = s.no_return
+    let external = s.external
+    let v = s
+    for _ in 0..4 { if v.of == NOWHERE { break }; let n = t.at(v.of); if n == NONE { break }; v = t.attributes(d, n); no_return = no_return || v.no_return; external = external || v.external }
+    let at = out.len()
+    let b = std.bytes.Bytes.new()
+    put16(mut b, if external { pdb.S_GPROC32 } else { pdb.S_LPROC32 })
+    // Where the function has its frame, clang says.
+    let prolog: u32 = 0
+    let next = after(names.prologs, c[0].0)
+    let at_once = next > 0 && names.prologs[next - 1] == c[0].0
+    if !at_once && next < names.prologs.len() && names.prologs[next] - c[0].0 < std.num.min(c[0].1, 0x1000) { prolog = (names.prologs[next] - c[0].0).to_u32() }
+    for x in [0u32, 0, 0, length, prolog, length, ty, rva] { put32(mut b, x) }
+    put16(mut b, 1)
+    b.push_byte(if no_return { 8 } else { 0 })
+    put_name(mut b, full_name(t, d, i, s))
+    put_symbol(mut out, b.view_of())
+    if seen.insert(rva) { code.push(Code { rva, size: length, module }) }
+    let u = t.units[t.unit_of(i)]
+    let homes: Vec<Home> = []
+    // Where the functions end that were compiled in here.
+    let open: Vec<u32> = []
+    let k = i + 1
+    while k < t.dies[i].end {
+        let g = t.dies[k].tag
+        while open.len() > 0 && k >= open[open.len() - 1] { let _ = open.try_pop(); end_site(mut out) }
+        // A block has its variables, and is no function.
+        if g == T_BLOCK { k += 1; continue }
+        if g == T_INLINED {
+            let a = t.attributes(d, k)
+            let own = t.code_of(d, k, a)
+            let o = if a.of == NOWHERE { NONE } else { t.at(a.of) }
+            // Without code nothing is left of it.
+            if own.is_empty() || o == NONE { k = t.dies[k].end; continue }
+            let x = std.bytes.Bytes.new()
+            put16(mut x, pdb.S_INLINESITE)
+            put32(mut x, 0)
+            put32(mut x, 0)
+            put32(mut x, m.item(t, d, o))
+            notes(t, d, k, own, c[0].0, c[0].1, mut names, mut lines, mut x)
+            put_symbol(mut out, x.view_of())
+            open.push(t.dies[k].end)
+            m.inlined += 1
+            k += 1
+            continue
+        }
+        // Parameters of the function itself, and of those in it.
+        let handed = g == T_PARAMETER && (t.dies[k].parent == i || open.len() > 0 && t.dies[t.dies[k].parent].tag == T_INLINED)
+        if handed || g == T_VARIABLE {
+            let a = t.attributes(d, k)
+            let w = a
+            if a.of != NOWHERE { let o = t.at(a.of); if o != NONE { w = t.attributes(d, o) } }
+            let name = if a.name.len() > 0 { a.name } else { w.name }
+            let place = if a.ty != NOWHERE { a.ty } else { w.ty }
+            let it = if g == T_PARAMETER { m.handed(t, d, place, 1) } else { m.ty(t, d, place, 1) }
+            let x = std.bytes.Bytes.new()
+            put16(mut x, pdb.S_LOCAL)
+            put32(mut x, it)
+            put16(mut x, if g == T_PARAMETER { 1 } else { 0 })
+            put_name(mut x, pdb.word_of(name.of(d)))
+            // `this` stands apart in the type and has its name from there.
+            if name.len() == 0 || g == T_PARAMETER && (class != NONE && (a.artificial || w.artificial) || m.empty(t, d, place, 0)) { k = t.dies[k].end; continue }
+            if g == T_PARAMETER && open.is_empty() { put_symbol(mut out, x.view_of()) } else {
+                m.lost.places += t.homes(d, u, a, c[0], mut homes)
+                if !homes.is_empty() { put_symbol(mut out, x.view_of()); for h in homes { put_home(d, s.frame, h, c[0].0, prolog, low, m.arm, mut out) } }
+            }
+        }
+        k = t.dies[k].end
+    }
+    for _ in 0..open.len() { end_site(mut out) }
+    set32(mut out, at + 8, out.len().to_u32())
+    put16(mut out, 2)
+    put16(mut out, pdb.S_END)
+}
+
+priv fn end_site(mut out: std.bytes.Bytes) { put16(mut out, 2); put16(mut out, pdb.S_INLINESITE_END) }
+/// The number of a function among the items: what a place where it was compiled in calls it by.
+priv fn Maker.item(mut m: Maker, t: Tree, d: [u8], o: u32) -> u32 {
+    if m.item_of.lookup(o) is .Some(k) { return k }
+    let b = std.bytes.Bytes.new()
+    put16(mut b, pdb.LF_FUNC_ID)
+    put32(mut b, 0)
+    put32(mut b, 0)
+    put_name(mut b, full_name(t, d, o, t.attributes(d, o)))
+    let k = m.items.add(b.view_of())
+    m.item_of.insert(o, k)
+    k
+}
+
+/// Data at a place that does not move.
+priv fn Maker.global(mut m: Maker, t: Tree, d: [u8], i: u32, low: u64, size: u32, mut out: std.bytes.Bytes) {
+    let s = t.attributes(d, i)
+    // In a register or on the stack: where, a table of its own says, or an expression.
+    if s.place.len() == 0 { return }
+    let u = t.units[t.unit_of(i)]
+    let c = Cur { at: s.place.from, end: s.place.to }
+    let op = c.take(d, 1)
+    let at: u64 = 0
+    if op == 0x03 { at = c.take(d, u.address) } else if op == 0xa1 || op == 0xfb { let k = c.uleb(d); if indexed(d, t.parts.addr, u.addresses, k, u.address) is .Some(v) { at = v } } else { return }
+    // Behind the address nothing: otherwise it is of a thread, or calculated.
+    if c.bad || c.at != c.end || at == 0 || at < low || at - low >= size.to_u64() { return }
+    let v = s
+    for _ in 0..4 { if v.of == NOWHERE || s.ty != NOWHERE { break }; let n = t.at(v.of); if n == NONE { break }; v = t.attributes(d, n); s.ty = v.ty; if v.external { s.external = true } }
+    // A text that the program uses, or what the compiler has made up.
+    if s.name.len() == 0 && v.name.len() == 0 { return }
+    // A static variable of a function has the function's name in front, as `f::count`.
+    let b = std.bytes.Bytes.new()
+    put16(mut b, if s.external { pdb.S_GDATA32 } else { pdb.S_LDATA32 })
+    put32(mut b, m.ty(t, d, s.ty, 0))
+    put32(mut b, (at - low).to_u32())
+    put16(mut b, 1)
+    put_name(mut b, full_name(t, d, i, s))
+    put_symbol(mut out, b.view_of())
+}
+
+/// The position of the first number above `v` in a sorted list.
+priv fn after(list: Vec<u64>, v: u64) -> u64 { let lo: u64 = 0; let hi = list.len(); while lo < hi { let mid = (lo + hi) / 2; if list[mid] <= v { lo = mid + 1 } else { hi = mid } }; lo }
+
+/// One place of a variable. `frame` is what the function says of its frame: a register, or where the stack pointer was before the call.
+priv fn put_home(d: [u8], frame: Part, h: Home, start: u64, prolog: u32, low: u64, arm: bool, mut out: std.bytes.Bytes) {
+    let h = h
+    let from = h.from
+    if h.frame {
+        if frame.len() == 1 && d[frame.from] == 0x9c {
+            // DW_OP_call_frame_cfa. The return address of x86-64 lies below it. The prolog has no length then, so the stack pointer is as it was.
+            if prolog != 0 { return }
+            h.register = if arm { 31 } else { 7 }
+            if !arm { h.offset += 8 }
+        } else if place_of(d, frame) is .Some(f) { if f.frame { return }; h.register = f.register; if f.memory { h.offset += f.offset } } else { return }
+    }
+    // While the prolog runs, the registers are not yet what the place goes by, and readers of a PDB take none from there.
+    if h.memory { from = std.num.max(from, start + prolog.to_u64()) }
+    // A range has 16 bits for its length.
+    while from < h.to {
+        let n = std.num.min(h.to - from, 0xf000)
+        let b = std.bytes.Bytes.new()
+        put16(mut b, if h.memory { pdb.S_DEFRANGE_REGISTER_REL } else { pdb.S_DEFRANGE_REGISTER })
+        put16(mut b, pdb.DWARF_REGISTER + h.register)
+        put16(mut b, 0)
+        if h.memory { put32(mut b, h.offset.to_i32().to_u32()) }
+        put32(mut b, (from - low).to_u32())
+        put16(mut b, 1)
+        put16(mut b, n.to_u32())
+        put_symbol(mut out, b.view_of())
+        from += n
+        // One place in memory is one, however long it holds.
+        if h.memory { break }
+    }
+}
