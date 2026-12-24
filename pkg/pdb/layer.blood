@@ -32,6 +32,8 @@ pub struct LayerOptions {
     pub full_names: bool = false
     /// Make every structure that hangs together with what is asked for, at once. Slow; to compare with.
     pub eager: bool = false
+    /// Functions and data by their addresses, for pkg/prove: several functions of C++ have one name.
+    pub bare: bool = false
 }
 
 /// What stands at an address.
@@ -58,7 +60,7 @@ pub const DATA: u8 = 2
 priv struct Ready { func: proto.Func, pieces: proto.Pieces, joined: bool }
 
 /// A variable in a register: from behind the instruction at `from`, that is from `behind`, up to `to`. `whole` is its number among the function's variables, from 1 on.
-struct Kept { at: proto.Addr, from: u64, behind: u64, to: u64, gaps: Vec<(u64, u64)>, size: i32, name: str, whole: u32, ty: u32 }
+struct Kept { at: proto.Addr, from: u64, behind: u64, to: u64, gaps: Vec<(u64, u64)>, size: i32, name: str, whole: u32, inner: bool, ty: u32 }
 
 /// The function being worked on.
 struct Own {
@@ -109,6 +111,8 @@ pub struct Layer {
     places: Vec<symbols.AskedPlace> = []
     asked: Vec<symbols.AskedName> = []
     work: Vec<proto.Work> = []
+    /// Values in several registers that the program itself knows, as they were before the first function: `Layer.lay`.
+    joins: proto.Joins = proto.Joins.new()
     spare: Vec<ir.KnownFunction> = []
     /// Places that mean something else to whoever uses this, such as slots of imports, in order. Nothing is said of them.
     pub apart: Vec<u32> = []
@@ -118,7 +122,13 @@ pub struct Layer {
 }
 
 pub fn Layer.new(p: Pdb, env: ir.Env, base: u64, options: LayerOptions) -> Layer {
-    Layer { options, base, finder: if options.better { Finder.for_c(base) } else { Finder.new(false) }, code: Code.new(p, env, base), types: Types.new(Options { bases: options.better, varargs: options.better }), maker: Maker { exact: !options.better, full_names: options.full_names, eager: options.eager }, work: [proto.Work.new(env.arch)] }
+    let joins = proto.Joins.new()
+    joins.copy_from(env.arch.joins)
+    if p.is_of_dwarf() { let _ = try add_pairs(env.arch, mut joins) }
+    let work = proto.Work.new(env.arch)
+    work.joins.copy_from(joins)
+    let fixed = joins.next
+    Layer { joins: move joins, options, base, finder: if options.better { Finder.for_c(base) } else { Finder.new(false) }, code: Code.new(p, env, base), types: Types.new(Options { bases: options.better, varargs: options.better }), maker: Maker { fixed, exact: !options.better, full_names: options.full_names, eager: options.eager }, work: [move work] }
 }
 /// Where the things begin that will be laid around the function, after `prepare`.
 pub fn Layer.around(l: Layer) -> Vec<u32> { [l.items[i].rva for i in l.here if i != l.own.item] }
@@ -132,6 +142,8 @@ pub fn Layer.asked_more(l: Layer) -> bool { !l.extra.is_empty() }
 pub fn Layer.held(l: Layer) -> u64 { l.types.len().to_u64() }
 /// The item at an address that was among the places of `prepare`.
 pub fn Layer.item(l: Layer, rva: u32) -> Option<view Item> from { l } { if l.at.lookup(rva) is .Some(i) { .Some(l.items[i]) } else { .None } }
+/// The pieces of a place that is made of several registers, the most significant first. For tests.
+pub fn Layer.pieces_of(l: Layer, whole: proto.Loc) -> Vec<proto.Loc> { for w in l.work { for x in w.joins.list { if x.whole.space == whole.space && x.whole.offset == whole.offset { return w.joins.of(x).to_vec() } } }; [] }
 
 /// Every place that the code of the function at `rva` refers to, for `prepare`, if nobody else has read the code.
 pub fn Layer.read(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, rva: u32, mut places: Vec<u32>) fails { Bad } {
@@ -205,7 +217,7 @@ priv fn Layer.find(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Fa
 }
 priv fn Layer.make_item(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.Factory, mut c: proto.Conventions, rva: u32, move a: About) -> Item fails { Bad, types.Bad, proto.Bad } {
     let y = l.finder.said(p, d, rva, mut a)?
-    let x = Item { rva, kind: y.kind, no_return: y.no_return, name: y.name.clone() }
+    let x = Item { rva, kind: y.kind, no_return: y.no_return, name: if l.options.bare { let h = std.bytes.Bytes.new(); h.push_hex(l.base + rva.to_u64(), 5, .Lower); "${if y.kind == FUNCTION { "FUN" } else { "DAT" }}_${std.text.from_utf8_lossy(h.view_of())}" } else { y.name.clone() } }
     if y.kind == NOTHING { return move x }
     if y.kind == FUNCTION {
         x.record = y.record
@@ -218,7 +230,8 @@ priv fn Layer.make_item(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: typ
                 number_names(mut y)
                 let q = proto.Func.new(env.arch, mut fac, env.arch.default_model)
                 q.set_pieces(env.arch, mut fac, mut c.work, y)?
-                let joined = false
+                // The result counts too: 16 bytes in X0 and X1. Windows has neither.
+                let joined = q.out.at.space != NONE && env.arch.machine.kind(q.out.at.space) is .Join
                 for z in mut q.ins {
                     if z.has(proto.HIDDEN_RETURN) { z.name = RETURNED.clone() }
                     if !z.name.starts_with("param_") { z.flags |= proto.NAME_LOCK }
@@ -290,8 +303,9 @@ priv fn Layer.itself(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: types.
     o.item = l.at.lookup(rva) ?? NONE
     if o.item != NONE && l.items[o.item].kind == FUNCTION {
         let k = l.items[o.item].ready
-        if k != NONE { o.pieces = l.ready[k].pieces.clone(); o.typed = true }
-        if l.options.variables {
+        // Whoever calls a stub calls the function behind it. The stub itself takes nothing apart and puts nothing together.
+        if k != NONE && (try p.stubs.binary_search(rva)).is_err() { o.pieces = l.ready[k].pieces.clone(); o.typed = true }
+        if l.options.variables && (try p.stubs.binary_search(rva)).is_err() {
             let a = l.finder.about(p, d, rva)?
             if a.thunk_of == 0 && a.symbol.module != 0 {
                 if o.typed { for i in 0..o.pieces.names.len() { if o.pieces.names[i].starts_with("param_") { o.pieces.names[i] = "" } } }
@@ -377,7 +391,7 @@ priv fn Layer.variables(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: typ
                 // How long an enumeration is, its members say.
                 if l.types.length(k) <= 0 { l.types.complete(p, d, k)? }
                 let size = std.num.min(l.types.length(k), r.size.to_i32())
-                if size > 0 { o.registers.push(Kept { at: proto.Addr { space: r.space, offset: r.offset }, from: l.base + from.to_u64(), behind: l.base + set.to_u64(), to: l.base + set.to_u64() + h.range.size.to_u64(), gaps: [(l.base + set.to_u64() + g.1.to_u64(), l.base + set.to_u64() + g.1.to_u64() + g.2.to_u64()) for g in v.gaps if g.0.to_u64() == home], size, name: name.clone(), whole: i.to_u32() + 1, ty: l.maker.whole(mut l.types, p, d, mut fac, mut c, k)? }) }
+                if size > 0 { o.registers.push(Kept { at: proto.Addr { space: r.space, offset: r.offset }, from: l.base + from.to_u64(), behind: l.base + set.to_u64(), to: l.base + set.to_u64() + h.range.size.to_u64(), gaps: [(l.base + set.to_u64() + g.1.to_u64(), l.base + set.to_u64() + g.1.to_u64() + g.2.to_u64()) for g in v.gaps if g.0.to_u64() == home], size, name: name.clone(), whole: i.to_u32() + 1, inner: v.inlined != 0, ty: l.maker.whole(mut l.types, p, d, mut fac, mut c, k)? }) }
                 continue
             }
             // Before the prolog is through, the stack pointer is somewhere else.
@@ -386,6 +400,7 @@ priv fn Layer.variables(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: typ
                 if !x.stack || x.space != r.space || x.offset != r.offset { continue }
                 let at = x.value + h.offset.to_i64()
                 // The caller keeps 8 bytes for each parameter behind the return address.
+                if p.is_of_dwarf() && at >= 0 { continue }
                 if at >= 8 && v.inlined == 0 { let n = ((at - 8) / 8).to_u64(); if at % 8 == 0 && n < o.pieces.names.len() && o.pieces.names[n].len() == 0 { o.pieces.names[n] = name.clone() }; continue }
                 let k = l.types.of(p, d, v.ty)?
                 l.types.complete(p, d, k)?
@@ -418,15 +433,22 @@ priv fn Layer.variables(mut l: Layer, p: Pdb, d: [u8], env: ir.Env, mut fac: typ
         let end = at + size
         let v = b.variables[n]
         let shared = false
+        // One of the function's own that has all of the place goes before those of functions compiled into it.
+        let own = if v.inlined == 0 { i } else { NONE.to_u64() }
+        let owns: u32 = if v.inlined == 0 { 1 } else { 0 }
         i += 1
         while i < homes.len() && homes[i].0 < end {
             let w = b.variables[homes[i].2]
             // One function compiled in several times has its variables several times.
             if homes[i].0 != at || w.name != v.name || p.full(w.ty) != p.full(v.ty) { shared = true }
+            if w.inlined == 0 && (owns == 0 || homes[i] != homes[own]) { own = i; owns += 1 }
             end = std.num.max(end, homes[i].0 + homes[i].1)
             i += 1
         }
-        if shared { continue }
+        if shared {
+            if !l.options.better || owns != 1 || homes[own].0 != at || homes[own].0 + homes[own].1 != end { continue }
+            v = b.variables[homes[own].2]
+        }
         let k = l.types.of(p, d, v.ty)?
         let ty = l.maker.whole(mut l.types, p, d, mut fac, mut c, k)?
         let name = l.word_for(v.name)
@@ -459,6 +481,8 @@ pub fn Layer.lay_own(mut l: Layer, env: ir.Env, mut fd: ir.Fd) fails { symbols.B
     // Large functions go from type to type; a few short runs find most of them.
     l.runs += 1
     fd.types.hurry = l.runs <= SHORT_RUNS && !l.options.eager
+    // Those that the function before this one had are not of this one.
+    fd.storage.joins.copy_from(l.joins)
     l.lay_itself(env, mut fd)?
 }
 /// The second half: what is around it, added to `env.functions`.
@@ -467,6 +491,8 @@ pub fn Layer.lay_around(mut l: Layer, mut env: ir.Env, mut fd: ir.Fd) fails { sy
     for k in 0..l.here.len() { let i = l.here[k]; if i != l.own.item && !l.silent.contains(l.items[i].rva) { l.lay_item(mut env, mut fd, l.items[i], mut spare)? } }
     l.spare = move spare
     env.functions.sort_by { x, y => x.entry.offset.cmp(y.entry.offset) }
+    // The passes can begin again, and then take what `env` has.
+    env.arch.joins.copy_from(fd.storage.joins)
 }
 
 const SHORT_RUNS: u32 = 8
@@ -579,7 +605,7 @@ fn Layer.lay_itself(l: Layer, env: ir.Env, mut fd: ir.Fd) fails { symbols.Bad, p
         fd.syms.set_isolated(fd.base, fd.types, y, true)
     }
     let id = NAME_ID
-    for v in o.registers { fd.syms.local.names.push(symbols.NameHint { at: v.at, using: proto.Addr { space: env.arch.machine.code, offset: v.from }, size: v.size, id, name: v.name.clone(), behind: v.behind, to: v.to, gaps: v.gaps.clone(), whole: v.whole, ty: v.ty }); id += 1 }
+    for v in o.registers { fd.syms.local.names.push(symbols.NameHint { at: v.at, using: proto.Addr { space: env.arch.machine.code, offset: v.from }, size: v.size, id, name: v.name.clone(), behind: v.behind, to: v.to, gaps: v.gaps.clone(), whole: v.whole, inner: v.inner, ty: v.ty }); id += 1 }
 }
 /// Symbols that come from outside have a number; these are nobody else's.
 priv const NAME_ID: u64 = 0x5044_4200_0000_0001

@@ -9,26 +9,34 @@ fn put_type(f: types.Factory, i: u32, mut out: str) {
     if t.meta == types.TYPE_ARRAY && t.typedef_of == ir.NONE { put_type(f, t.elem, mut out); out.push("[${t.count}]"); return () }
     if t.name.len() > 0 { out.push(t.name) } else if t.meta == types.TYPE_CODE { out.push("code") } else { out.push("unknown${t.size}") }
 }
-fn put_place(m: proto.Machine, stack: u32, x: proto.Param, mut out: str) {
+fn put_place(l: pdb.Layer, m: proto.Machine, stack: u32, x: proto.Param, mut out: str) {
     if x.meta == types.TYPE_VOID || x.at.space == ir.NONE { out.push("<VOID>"); return () }
     if x.at.space == stack { let b = std.bytes.Bytes.new(); b.push_hex(x.at.offset, 1, .Lower); out.push("Stack[0x${std.text.from_utf8_lossy(b.view_of())}]:${x.size}"); return () }
     // A structure of 3 bytes goes in a register of 4, and Ghidra calls it by that.
     let size = x.size.to_u32()
     while size < 8 && size & (size - 1) != 0 { size += 1 }
+    if m.kind(x.at.space) is .Join {
+        let parts: Vec<str> = []
+        for y in l.pieces_of(proto.Loc { space: x.at.space, offset: x.at.offset, size: x.size.to_u32() }) { let r = m.register_at(y); parts.push(if r == ir.NONE { "?" } else { m.registers[r].1.clone() }) }
+        out.push("${std.text.join(parts, "+")}:${x.size}")
+        return ()
+    }
     let r = m.register_at(proto.Loc { space: x.at.space, offset: x.at.offset, size })
+    // Of ARM64 the lowest bytes of a register have no name.
+    while r == ir.NONE && size < 8 { size *= 2; r = m.register_at(proto.Loc { space: x.at.space, offset: x.at.offset, size }) }
     out.push(if r == ir.NONE { "?" } else { m.registers[r].1 })
     out.push(":${x.size}")
 }
 
-fn put_param(env: ir.Env, f: types.Factory, x: proto.Param, by: bool, name: str, mut out: str) {
+fn put_param(l: pdb.Layer, env: ir.Env, f: types.Factory, x: proto.Param, by: bool, name: str, mut out: str) {
     put_type(f, if by && f.at(x.ty).meta == types.TYPE_PTR { f.at(x.ty).elem } else { x.ty }, mut out)
     out.push(name)
     out.push(" ")
-    put_place(env.arch.machine, env.arch.machine.stack, x, mut out)
+    put_place(l, env.arch.machine, env.arch.machine.stack, x, mut out)
     if by { out.push(" (ptr)") }
     out.push("\n")
 }
-fn put_prototype(env: ir.Env, f: types.Factory, at: u64, x: pdb.Item, known: Option<view proto.Func>, mut out: str) {
+fn put_prototype(l: pdb.Layer, env: ir.Env, f: types.Factory, at: u64, x: pdb.Item, known: Option<view proto.Func>, mut out: str) {
     out.push(hex_address(at))
     let .Some(q) = known else { out.push(" -${if x.no_return { " noreturn" } else { "" }} ${escape(x.name)}\n"); return () }
     out.push(if q.model != ir.NONE { " ${env.arch.models[q.model].name}" } else { " -" })
@@ -39,26 +47,52 @@ fn put_prototype(env: ir.Env, f: types.Factory, at: u64, x: pdb.Item, known: Opt
     let hidden = false
     for x in q.ins { if x.has(proto.HIDDEN_RETURN) { hidden = true } }
     out.push("  return ")
-    put_param(env, f, q.out, hidden, "", mut out)
+    put_param(l, env, f, q.out, hidden, "", mut out)
     for x in q.ins {
         out.push("  ")
-        put_param(env, f, x, x.has(proto.INDIRECT), " ${if x.name.len() == 0 { "-" } else { x.name }}", mut out)
+        put_param(l, env, f, x, x.has(proto.INDIRECT), " ${if x.name.len() == 0 { "-" } else { x.name }}", mut out)
     }
+}
+
+/// Give an Env an ELF file: its bytes are changed as a loader would change them. The base.
+fn load_elf(mut env: ir.Env, mut exe: Vec<u8>) -> u64 fails { pe.Bad, symbols.Bad } {
+    let m = program.Image.parse(exe)?
+    let _ = m.relocate(mut exe)
+    let code = env.arch.machine.code
+    let none = symbols.Table.new(false)
+    let t = decomp.empty_program(env)?
+    env.memory.clear()
+    env.memory.padded = true
+    let end: u32 = 0
+    for s in m.sections {
+        if s.rva < end || s.size == 0 { continue }
+        end = s.rva + s.size
+        let first = m.base + s.rva.to_u64()
+        let at = env.memory.data.len()
+        env.memory.zones.push(ir.Zone { space: code, first, len: s.size.to_u64(), at })
+        env.memory.data.push_bytes(exe[s.at..s.at + s.stored.to_u64()])
+        env.memory.data.resize_u8(at + s.size.to_u64() + 64, 0)
+        if s.flags & program.WRITE == 0 { t.set_property(none, env.arch.machine, ir.vf.READONLY, proto.Range { space: code, first, last: first + s.size.to_u64() - 1 }, true) }
+    }
+    t.seal()
+    env.symbols = move t
+    m.base
 }
 
 /// `pdb variables GHIDRA EXE FILE.pdb`: for each function its frame and every variable with its places, in the order of the records.
 fn variables(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, pdb.Bad, types.Bad, symbols.Bad, ir.BadEnv, pe.Bad } {
     let shelf = langs.Shelf.open("${a[1]}/Ghidra/Processors")
-    let i = shelf.fetch("x86:LE:64:default:windows")?
     let exe = std.sys.Fs.read(a[2])?
-    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    let other = elf.is_elf(exe)
+    let i = shelf.fetch(if other { program.Image.parse(exe)?.language } else { "x86:LE:64:default:windows" })?
+    let base = if other { load_elf(mut shelf.envs[i], mut exe)? } else { decomp.load_pe(mut shelf.envs[i], exe)?.base }
     let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[3]))?
     defer { let _ = try std.ReadMap.close(move f); () }
     let d = std.ReadMap.view_of(f)
     let p = pdb.Pdb.open(d)?
     p.index(d)?
     p.index_places(d)?
-    let code = pdb.Code.new(p, shelf.envs[i], image.base)
+    let code = pdb.Code.new(p, shelf.envs[i], base)
     let q = pdb.Reader.new()
     let out = std.bytes.Bytes.new()
     for rva in p.addresses(d)? {
@@ -66,7 +100,7 @@ fn variables(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { 
         if !x.is_function || x.symbol.module == 0 { continue }
         let b = p.body(d, x.symbol)?
         let depth = code.stack_after(p, shelf.envs[i], b)
-        out.push_str("F ${x.symbol.module}:${x.symbol.at} frame=${b.frame} saved=${b.saved} flags=${b.flags} depth=${if depth is .Some(n) { "$n" } else { "?" }} at=${hex_address(image.base + rva.to_u64())}\n")
+        out.push_str("F ${x.symbol.module}:${x.symbol.at} frame=${b.frame} saved=${b.saved} flags=${b.flags} depth=${if depth is .Some(n) { "$n" } else { "?" }} at=${hex_address(base + rva.to_u64())}\n")
         for v in b.variables {
             out.push_str("V ${v.inlined} ${if v.parameter { "p" } else { "-" }}${if v.hidden { "h" } else { "-" }} ${v.ty} ${v.name}")
             for h in v.homes { out.push_str(" | ${pdb.register_name(h.register)} ${h.offset.to_i64()} ${if h.is_part { "${h.part}" } else { "-" }} ${h.range.section}:${h.range.offset}+${h.range.size}") }
@@ -82,9 +116,10 @@ fn variables(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { 
 fn feed(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, pdb.Bad, types.Bad, symbols.Bad, proto.Bad, ir.BadEnv, pe.Bad } {
     let a = args.clone()
     let shelf = langs.Shelf.open("${a[1]}/Ghidra/Processors")
-    let i = shelf.fetch("x86:LE:64:default:windows")?
     let exe = std.sys.Fs.read(a[2])?
-    let image = decomp.load_pe(mut shelf.envs[i], exe)?
+    let other = elf.is_elf(exe)
+    let i = shelf.fetch(if other { program.Image.parse(exe)?.language } else { "x86:LE:64:default:windows" })?
+    let base = if other { load_elf(mut shelf.envs[i], mut exe)? } else { decomp.load_pe(mut shelf.envs[i], exe)?.base }
     let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[3]))?
     defer { let _ = try std.ReadMap.close(move f); () }
     let d = std.ReadMap.view_of(f)
@@ -102,10 +137,10 @@ fn feed(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { st
     if a.len() > 5 && a[5] != "every" { for k in 5..a.len() { chosen.push(parse_hex(a[k])) } } else {
         let every: u32 = if a.len() > 6 { parse(a[6]) } else { 1 }
         let q = pdb.Reader.new()
-        for rva in p.addresses(d)? { let x = q.about(p, d, rva, [])?; if x.is_function { functions.push(image.base + rva.to_u64()) } }
+        for rva in p.addresses(d)? { let x = q.about(p, d, rva, [])?; if x.is_function { functions.push(base + rva.to_u64()) } }
         for k in 0..functions.len() { if k.to_u32() % every == 0 { chosen.push(functions[k]) } }
     }
-    some(p, d, mut shelf.envs[i], image.base, a, options, chosen)?
+    some(p, d, mut shelf.envs[i], base, a, options, chosen)?
     0
 }
 fn parse(s: str) -> u32 { let v: u32 = 0; let d: [u8] = s; for c in d { if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u32() } }; std.num.max(v, 1) }
@@ -129,7 +164,7 @@ fn some(p: pdb.Pdb, d: [u8], mut env: ir.Env, base: u64, a: Vec<str>, options: p
                 l.prepare(p, d, env, mut dc.fd.now.types, rva, places)?
                 if !c {
                     let text = ""
-                    if l.item(rva) is .Some(x) { if x.kind == pdb.FUNCTION { put_prototype(env, dc.fd.now.types, at, x, l.prototype(rva), mut text) } }
+                    if l.item(rva) is .Some(x) { if x.kind == pdb.FUNCTION { put_prototype(l, env, dc.fd.now.types, at, x, l.prototype(rva), mut text) } }
                     out.push_str(text)
                     break
                 }

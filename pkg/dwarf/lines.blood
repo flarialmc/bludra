@@ -1,0 +1,255 @@
+namespace dwarf
+
+// Line numbers: the program of .debug_line for each unit, run once, into the tables of lines that a PDB has for each module.
+
+/// Files by name: each name once, for the whole program.
+struct Names {
+    b: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: Map<u64, u32> = Map.new()
+    programs: Set<u64> = Set.new()
+    rows: u64 = 0
+    notes: u64 = 0
+    /// Of the unit that was read last: where prologs end, its files, and its lines in order of address.
+    prologs: Vec<u64> = []
+    files: Vec<u32> = []
+    rows_here: Vec<Row> = []
+}
+/// The name of a file by its number in the unit.
+fn Names.file(n: Names, k: u32) -> u32 { if k.to_u64() < n.files.len() { n.files[k] } else { 0 } }
+fn Names.add(mut n: Names, given: [u8]) -> u32 {
+    let own = pdb.tame_file(given)
+    let s: [u8] = own
+    let h = std.hash.xxh64(s, 3)
+    if n.b.len() > 0x3000_0000 { return 0 }
+    if n.at.lookup(h) is .Some(k) { return k }
+    // The first place is that of no name.
+    if n.b.is_empty() { n.b.push_byte(0) }
+    let k = n.b.len().to_u32()
+    n.b.push_bytes(s)
+    n.b.push_byte(0)
+    n.at.insert(h, k)
+    k
+}
+/// The stream `/names`.
+fn Names.stream(n: Names) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [0xeffe_effeu32, 1, n.b.len().to_u32()] { put32(mut b, v) }
+    b.push_bytes(n.b.view_of())
+    move b
+}
+
+/// The files that a module has named, and its tables of lines.
+@derive(Default)
+struct ModuleLines { files: std.bytes.Bytes = std.bytes.Bytes.new(), at: Map<u32, u32> = Map.new(), tables: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// Where the record of a file is in the table of files of the module.
+fn ModuleLines.file(mut m: ModuleLines, name: u32) -> u32 {
+    if m.at.lookup(name) is .Some(k) { return k }
+    let k = m.files.len().to_u32()
+    put32(mut m.files, name)
+    put32(mut m.files, 0)
+    m.at.insert(name, k)
+    k
+}
+/// The tables as they stand behind the symbols of the module.
+fn ModuleLines.finish(m: ModuleLines) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if m.files.is_empty() { return move b }
+    put32(mut b, 0xf4)
+    put32(mut b, m.files.len().to_u32())
+    b.push_bytes(m.files.view_of())
+    b.push_bytes(m.tables.view_of())
+    move b
+}
+
+/// Rows and files of all units together: each has a byte at least, and no byte is read for two units.
+fn most_rows(t: Tree) -> u64 { 2 * t.parts.line.len() + 1_000_000 }
+
+/// Run the program at `at` in .debug_line. `folder` is the unit's DW_AT_comp_dir. What is damaged ends there; what was read before stays.
+/// `sites` is the code of functions that were compiled in: it has the line of the call.
+fn read_lines(t: Tree, d: [u8], u: Unit, at: u64, folder: [u8], low: u64, size: u32, sites: Vec<Site>, mut names: Names, mut out: ModuleLines) -> bool {
+    let p = t.parts.line
+    if at >= p.len() { return false }
+    let most = most_rows(t)
+    // Units that name the same program are pieces of one, and the first has it.
+    if !names.programs.insert(at) { return true }
+    let c = Cur { at: p.from + at, end: p.to }
+    let len = c.take(d, 4)
+    let offset: u64 = 4
+    if len == 0xffff_ffff { len = c.take(d, 8); offset = 8 }
+    if c.bad || len > c.end - c.at { return false }
+    c.end = c.at + len
+    let version = c.take(d, 2)
+    if version < 2 || version > 5 { return false }
+    if version == 5 { c.skip(2) }
+    let header = c.take(d, offset)
+    if c.bad || header > c.end - c.at { return false }
+    let program = c.at + header
+    let least = c.take(d, 1)
+    if version >= 4 { c.skip(1) }
+    let statement = c.take(d, 1) != 0
+    let base = c.take(d, 1).to_u8().to_i8().to_i64()
+    let range = c.take(d, 1)
+    let first = c.take(d, 1)
+    if range == 0 || first == 0 || c.bad { return false }
+    let counts: Vec<u64> = [0]
+    for _ in 1..first { counts.push(c.take(d, 1)) }
+    // Folders and files: numbers of names in `names`.
+    let folders: Vec<Part> = []
+    let files: Vec<u32> = []
+    if version == 5 {
+        for round in 0..2 {
+            let kinds: Vec<(u64, u32)> = []
+            for _ in 0..c.take(d, 1) { let k = c.uleb(d); kinds.push((k, c.uleb(d).to_u32())) }
+            let n = c.uleb(d)
+            // Each entry has a byte at least.
+            names.rows += n
+            if c.bad || n > c.end - c.at || kinds.is_empty() && n > 0 || names.rows > most { return false }
+            for _ in 0..n {
+                let name = Part {}
+                let k: u64 = 0
+                for (what, form) in kinds {
+                    let from = c.at
+                    if what == 1 {
+                        name = match form {
+                            0x08 => { c.pass(d, u, form); if c.bad { Part {} } else { Part { from, to: c.at - 1 } } }
+                            0x0e => t.text(d, t.parts.str_, c.take(d, offset)),
+                            0x1f => t.text(d, t.parts.line_str, c.take(d, offset)),
+                            0x25 | 0x26 | 0x27 | 0x28 | 0x1a => {
+                                let i = match form { 0x25 => c.take(d, 1), 0x26 => c.take(d, 2), 0x27 => c.take(d, 3), 0x28 => c.take(d, 4), _ => c.uleb(d) }
+                                if indexed(d, t.parts.offsets, u.strings, i, u.offset) is .Some(o) { t.text(d, t.parts.str_, o) } else { Part {} }
+                            }
+                            _ => { c.pass(d, u, form); Part {} }
+                        }
+                    } else if what == 2 { k = match form { 0x0b => c.take(d, 1), 0x05 => c.take(d, 2), 0x0f => c.uleb(d), _ => { c.pass(d, u, form); 0 } } } else { c.pass(d, u, form) }
+                    if c.bad { return false }
+                }
+                if round == 0 { folders.push(name) } else { files.push(names.add(path_of(d, folder, folders, k, name))) }
+            }
+        }
+    } else {
+        // Number 0 is the unit's own folder, and the first file is number 1.
+        folders.push(Part {})
+        files.push(0)
+        while c.at < c.end && d[c.at] != 0 { let from = c.at; c.pass(d, u, 0x08); if c.bad { return false }; folders.push(Part { from, to: c.at - 1 }) }
+        c.skip(1)
+        while c.at < c.end && d[c.at] != 0 {
+            let from = c.at
+            c.pass(d, u, 0x08)
+            if c.bad { return false }
+            let name = Part { from, to: c.at - 1 }
+            let k = c.uleb(d)
+            let _ = c.uleb(d)
+            let _ = c.uleb(d)
+            files.push(names.add(path_of(d, folder, folders, k, name)))
+            names.rows += 1
+            if names.rows > most { return false }
+        }
+    }
+    if program < p.from || program > c.end { return false }
+    names.files = move files
+    let calls = sites.clone()
+    for x in mut calls { x.file = names.file(x.file) }
+    c.at = program
+    let rows: Vec<Row> = []
+    let r = Row { address: 0, file: 1, line: 1, statement }
+    let line: i64 = 1
+    let behind = false
+    while c.at < c.end && !c.bad {
+        let op = c.take(d, 1)
+        let row = false
+        let ends = false
+        if op >= first {
+            let k = op - first
+            r.address = r.address.wrapping_add(k / range * least)
+            line = line.wrapping_add(base + (k % range).to_i64())
+            row = true
+        } else {
+            match op {
+                0 => {
+                    let n = c.uleb(d)
+                    if n == 0 || n > c.end - c.at { return true }
+                    let next = c.at + n
+                    match c.take(d, 1) {
+                        1 => { ends = true; row = true }
+                        2 => r.address = c.take(d, n - 1),
+                        _ => {}
+                    }
+                    c.at = next
+                }
+                1 => row = true,
+                2 => r.address = r.address.wrapping_add(c.uleb(d).wrapping_mul(least)),
+                3 => line = line.wrapping_add(c.sleb(d)),
+                4 => r.file = c.uleb(d).to_u32(),
+                5 => { let _ = c.uleb(d) }
+                6 => r.statement = !r.statement,
+                8 => r.address = r.address.wrapping_add((255 - first) / range * least),
+                9 => r.address = r.address.wrapping_add(c.take(d, 2)),
+                // Of the next row, whose address may be another.
+                10 => behind = true,
+                _ => if op == 12 { let _ = c.uleb(d) } else if op > 12 { for _ in 0..counts[op] { let _ = c.uleb(d) } },
+            }
+        }
+        if !row { continue }
+        if behind { names.prologs.push(r.address); behind = false }
+        names.rows += 1
+        if names.rows > most { return false }
+        r.line = if line < 0 || line > 0xef_ffff { 0 } else { line.to_u32() }
+        let x = r
+        x.file = names.file(r.file)
+        rows.push(x)
+        if ends {
+            sequence(rows, calls, low, size, mut names, mut out)
+            rows.clear()
+            r = Row { address: 0, file: 1, line: 1, statement }
+            line = 1
+        }
+    }
+    true
+}
+/// No system has longer paths. One that is longer would be copied for each of its files.
+priv fn short(s: [u8]) -> [u8] from { s } { s[0..std.num.min(s.len(), 4096)] }
+/// The whole name of a file.
+priv fn path_of(d: [u8], own: [u8], folders: Vec<Part>, k: u64, name: Part) -> Vec<u8> {
+    let n = short(name.of(d))
+    if n.len() > 0 && n[0] == '/' || n.len() > 2 && n[1] == ':' { return n.to_vec() }
+    let out: Vec<u8> = []
+    let f = if k < folders.len() { short(folders[k].of(d)) } else { d[0..0] }
+    if f.len() == 0 || f[0] != '/' && !(f.len() > 2 && f[1] == ':') { for x in own { out.push(x) }; if f.len() > 0 && own.len() > 0 { out.push('/') } }
+    for x in f { out.push(x) }
+    if out.len() > 0 { out.push('/') }
+    for x in n { out.push(x) }
+    move out
+}
+
+/// Code without a gap: one table of lines, with a block for each stretch of one file.
+priv fn sequence(given: Vec<Row>, calls: Vec<Site>, low: u64, size: u32, mut names: Names, mut out: ModuleLines) {
+    if given.len() < 2 { return }
+    let from = given[0].address
+    let to = given[given.len() - 1].address
+    // What the linker has thrown away begins at 0.
+    if from == 0 || from < low || to <= from || to - low > size.to_u64() { return }
+    for i in 1..given.len() { if given[i].address < given[i - 1].address { return } }
+    for i in 0..given.len() - 1 { names.rows_here.push(given[i]) }
+    names.rows_here.push(Row { address: to, file: 0, line: NONE, statement: false })
+    let rows: Vec<Row> = []
+    overlay(given, from, to, calls, mut rows)
+    let b = std.bytes.Bytes.new()
+    put32(mut b, (from - low).to_u32())
+    put16(mut b, 1)
+    put16(mut b, 0)
+    put32(mut b, (to - from).to_u32())
+    let i: u64 = 0
+    while i < rows.len() {
+        let k = rows[i].file
+        let j = i
+        while j < rows.len() && rows[j].file == k { j += 1 }
+        put32(mut b, out.file(k))
+        put32(mut b, (j - i).to_u32())
+        put32(mut b, (12 + 8 * (j - i)).to_u32())
+        for q in i..j { put32(mut b, (rows[q].address - from).to_u32()); put32(mut b, (if rows[q].line == 0 { 0xf0_0000 } else { rows[q].line }) | (if rows[q].statement { 0x8000_0000u32 } else { 0 })) }
+        i = j
+    }
+    put32(mut out.tables, 0xf2)
+    put32(mut out.tables, b.len().to_u32())
+    out.tables.push_bytes(b.view_of())
+}

@@ -24,7 +24,7 @@ fn check_pdb(path: str, key: pdb.Key) -> str needs { std.sys.Fs } {
 }
 
 /// The arguments with the PDB that is to be used, as `pdb-file` and `pdb-key`, if there is one.
-fn with_pdb(a: query.Args, exe: [u8], name: str, folder: str) -> query.Args needs { std.sys.Fs } fails { query.Stop } {
+fn with_pdb(a: query.Args, exe: [u8], name: str, folder: str) -> query.Args needs { std.sys.Fs, std.sys.Stdio } fails { query.Stop } {
     let note = "$folder/pdb"
     let given = a.get("pdb") ?? ""
     if !given.is_empty() {
@@ -34,6 +34,12 @@ fn with_pdb(a: query.Args, exe: [u8], name: str, folder: str) -> query.Args need
     let named = given.clone()
     if named.is_empty() { if (try std.sys.Fs.read(note)) is .Ok(d) { named = std.text.from_utf8_lossy(d) } }
     if named == "-" { if !given.is_empty() { lay_text(note, "-")? }; return a.clone() }
+    if elf.is_elf(exe) {
+        let key = pdb.pdb_key(exe) catch { pdb.Bad { .. } => return a.clone() }
+        let from = with_dwarf(a, exe, name, named, folder, key)?
+        if !given.is_empty() { lay_text(note, given)? }
+        return if from.is_empty() { a.clone() } else { a.with("pdb-file", from).with("pdb-key", "${batch.identity_of(key)}") }
+    }
     let key = pdb.pdb_key(exe) catch { pdb.Bad { .. } => {
         if named.is_empty() { return a.clone() }
         fail no_pdb(named, "the program does not say which PDB it has")
@@ -55,6 +61,51 @@ fn with_pdb(a: query.Args, exe: [u8], name: str, folder: str) -> query.Args need
     }
     a.with("pdb-file", found).with("pdb-key", "${batch.identity_of(key)}")
 }
+/// How long DWARF may take, in nanoseconds. Inkscape, 578 MB, takes 5 s.
+const DWARF_TIME: u64 = 60_000_000_000
+/// The PDB that is made of the DWARF of an ELF file, `dwarf.pdb` in the folder of the program: made when it is not there. The DWARF is in the program itself, in the file that
+/// somebody has named, or in one beside it with `.debug` behind its name, which `objcopy --only-keep-debug` makes. "" if there is none.
+fn with_dwarf(a: query.Args, exe: [u8], name: str, named: str, folder: str, key: pdb.Key) -> str needs { std.sys.Fs, std.sys.Stdio } fails { query.Stop } {
+    let path = "$folder/dwarf.pdb"
+    let left = "$folder/dwarf.left"
+    let stamp: u32 = 0
+    let other = named.clone()
+    if other.is_empty() {
+        let f = elf.File.parse(exe) catch { elf.Bad { .. } => return "" }
+        if !dwarf.has_dwarf(f, exe) { let full = std.sys.Fs.resolve(name) ?? name.clone(); if std.sys.Fs.exists("$full.debug") ?? false { other = "$full.debug" } else { return "" } }
+    }
+    let m = if other.is_empty() { map(name)? } else { map(other)? }
+    let d = m.view_of()
+    let r = try {
+        if pdb.is_pdb(d) { fail dwarf.Bad { why: "a PDB belongs to a program for Windows" } }
+        let f = elf.File.parse(d) catch { elf.Bad { why } => { fail dwarf.Bad { why: why.clone() } } }
+        let own = pdb.pdb_key(d) catch { pdb.Bad { why } => { fail dwarf.Bad { why: why.clone() } } }
+        if own.guid != key.guid { fail dwarf.Bad { why: "it belongs to another build of the program" } }
+        stamp = std.hash.mix64(d.len()).to_u32()
+        let there = false
+        if std.sys.Fs.exists(path) ?? false {
+            let old = map(path) catch { query.Stop { .. } => { fail dwarf.Bad { why: "$path cannot be read" } } }
+            there = (try { let p = pdb.Pdb.open(old.view_of())?; p.signature == stamp && p.guid == key.guid }).ok() ?? false
+            let _ = try old.close()
+        }
+        let out: Option<dwarf.Made> = .None
+        if !there {
+            // What was given up once is not tried again by each command, but by `gb index`, and by whoever names the file.
+            let before = (try std.sys.Fs.read(left)).ok() ?? []
+            if named.is_empty() && a.command != "index" && std.text.from_utf8_lossy(before) == "$stamp" { fail dwarf.Bad { why: "" } }
+            out = .Some(dwarf.make(f, d, dwarf.size_of(f), key.guid, stamp, std.perf.now_ns() + DWARF_TIME)?)
+        }
+        move out
+    }
+    let _ = try m.close()
+    match r {
+        // Without DWARF that can be read, the program is what it was. Only who has named the file wants to be stopped.
+        .Err(e) => { if named.is_empty() { if e.why.is_empty() { return "" }; lay_text(left, "$stamp")?; std.sys.Stdio.eprintln("gb: the debug information of ${if other.is_empty() { name } else { other }} is not used, and gb goes on without: ${e.why}"); return "" }; fail no_pdb(named, e.why) }
+        .Ok(.None) => {}
+        .Ok(.Some(x)) => lay_down(path, x.file)?,
+    }
+    path
+}
 fn lay_text(path: str, s: str) needs { std.sys.Fs } fails { query.Stop } { let b = std.bytes.Bytes.new(); b.push_str(s); lay_down(path, b)? }
 
 /// The number of the PDB that C is made with, or 0.
@@ -65,17 +116,18 @@ fn ensure_pdb_names(a: query.Args, folder: str, exe: [u8], ix: [u8]) needs { std
     let path = "$folder/pdb.know"
     let there = std.sys.Fs.exists(path) ?? false
     let .Some(file) = a.get("pdb-file") else { if there { let _ = try std.sys.Fs.remove(path) }; return }
-    let version = std.hash.mix64(a.number("pdb-key", 0)? ^ PDB_NAMES)
+    let version = std.hash.mix64(a.number("pdb-key", 0)? ^ PDB_NAMES ^ (if a.has("loaded-from") { 0x100 } else { 0 }))
     if there && a.command != "index" {
         let old = map(path)?
         let h = try know.read_derived_head(old.view_of())
         let _ = try old.close()
         if h is .Ok(x) { if x.2 == version { return } }
     }
+    let id = know_id(a, exe)?
     let m = map(file)?
     // Said once, when the names are made: these commands have nothing else to say of it.
     let said: Vec<str> = []
-    let r = try names_from(m.view_of(), exe, ix, version, mut said)
+    let r = try names_from(m.view_of(), exe, ix, id, version, mut said)
     if !said.is_empty() { std.sys.Stdio.eprintln("gb: the PDB has records that nobody has described: ${std.text.join(said, ", ")}. They say something about variables and are passed over") }
     let _ = try m.close()
     match r { .Ok(b) => lay_down(path, b)?, .Err(e) => { fail e.clone() } }
@@ -108,7 +160,7 @@ fn ensure_lines(a: query.Args, folder: str, ix: [u8]) needs { std.sys.Fs, std.sy
 
 @derive(Copy)
 struct Stretch { from: u64, to: u64 }
-fn names_from(d: [u8], exe: [u8], ix: [u8], version: u64, mut said: Vec<str>) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { query.Stop } {
+fn names_from(d: [u8], exe: [u8], ix: [u8], id: u64, version: u64, mut said: Vec<str>) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { query.Stop } {
     let db = open_db(exe, ix)?
     let out = std.bytes.Bytes.new()
     try {
@@ -126,7 +178,7 @@ fn names_from(d: [u8], exe: [u8], ix: [u8], version: u64, mut said: Vec<str>) ->
             for k in s.from..s.to { if (try f.exactly(p, d, all[k])) is .Ok(x) { if x.kind != pdb.NOTHING { v.push((all[k], x.name.clone())) } } }
             move v
         }
-        let x = know.Derived.new(know_id(exe), "pdb", version)
+        let x = know.Derived.new(id, "pdb", version)
         for v in found { for n in v {
             // The slot of an import has a better name already.
             let i = db.own_name_at(n.0)
