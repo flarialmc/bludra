@@ -42,8 +42,17 @@ class H(BaseHTTPRequestHandler):
                 a = int(t, 16)
                 if a not in C: out.append({'asked': t, 'error': 'nothing is known there'}); continue
                 around = lambda l: {'total': len(l), 'rows': [{'address': f'0x{x:x}', 'sites': 1, 'first': f'0x{x + 8:x}'} for x in l]}
-                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'state': {'c': 'ok'}, 'stamp': '1'})
+                out.append({'program': P, 'address': f'0x{a:x}', 'asked': t, 'size': 64, 'name': names.get(a), 'c': C[a], 'engine': 'new', 'callers': around(callers(a)), 'callees': around([]), 'comments': [], 'suggested': [{'name': 'Oven::heat', 'program': 'older', 'address': '0x140000900', 'reasons': 'caller,place', 'score': 0.978}] if a == 0x140001200 and a not in names else [], 'state': {'c': 'ok'}, 'stamp': '1'})
             self.say(''.join(json.dumps(x) + '\n' for x in out))
+        elif u.path == '/v1/search':
+            t = q['text'].lower(); hits = [(a, n, l) for a in C for n, l in enumerate(C[a].splitlines(), 1) if t in l.lower()]; skip = int(q.get('skip', 0)); most = int(q.get('limit', 50)); some = hits[skip:skip + most]
+            out = rows({'where': 'c', 'address': f'0x{a:x}', 'line': n, 'text': l.strip()} for a, n, l in some)
+            if skip + most < len(hits): out += json.dumps({'more': True, 'shown': len(some), 'total': len(hits), 'next': f'--skip {skip + most}'}) + '\n'
+            self.say(out)
+        elif u.path == '/v1/types': self.say(rows([{'type': 'Oven', 'kind': 'struct', 'source': 'person'}]))
+        elif u.path == '/v1/type': self.say(rows([{'type': 'Oven', 'text': 'struct Oven {\n    @0x0 int heat;\n    @0x8 Oven *next;\n};'}]))
+        elif u.path == '/v1/class': self.say(rows([{'table': '0x140005100', 'offset': 0, 'slots': 2, 'class': 'Oven'}]))
+        elif u.path == '/v1/vtable': self.say(rows([{'slots': 2}, {'slot': 0, 'function': '0x140001100', 'size': 64, 'callers': 1}, {'slot': 1, 'function': '0x140001200', 'size': 64, 'callers': 0}]))
         elif u.path == '/v1/asm': self.say(f'== {P}\n' + ASM.get(at, ''))
         elif u.path == '/v1/refs': self.say(f'== {P}\n# from kind function\n' + ''.join(f'0x{b + 8:x} call 0x{b:x}\n' for b in callers(at)))
         elif u.path == '/v1/names': self.say(rows({'address': f'0x{a:x}', 'name': n} for a, n in names.items()))
@@ -74,6 +83,6 @@ class H(BaseHTTPRequestHandler):
         with lock:
             if a == 0x140001100 and a not in seen: seen.add(a); record(b['at'], 'bob@example.com/desk', 'Oven::theirs', 'faster by a moment')
             now = names.get(a, '-')
-            if was == now: record(b['at'], 'ann@example.com/desk', b['name'], b['reason']); self.say(rows([log[-1]])); return
+            if was == now: record(b['at'], 'ann@example.com/desk', b['name'], b.get('reason', f'taken over from {b.get("take")}')); self.say(rows([log[-1]])); return
         self.say(f'gb: it is "{now}" by now, not "{was}". history {b["at"]} says who changed it\n', 409)
 if __name__ == '__main__': ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
