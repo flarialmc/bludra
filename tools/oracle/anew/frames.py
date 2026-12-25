@@ -3,9 +3,9 @@ A file for each program. right: one variable of the PDB holds both, wholly. wron
 import os, sys
 from collections import Counter, defaultdict
 
-def read(path, what='silent '):
+def read(path):
     for line in open(path, encoding='utf-8', errors='replace'):
-        if not line.startswith(what): continue
+        if not line.startswith('silent '): continue
         c = [x.strip() for x in line.rstrip('\n').split(' | ')]
         if len(c) not in (10, 11, 12): continue
         off, size, ty, zero, puts = c[1].split()
@@ -78,15 +78,6 @@ def report(path):
     for x in bad[:: max(1, len(bad) // 25)][:25]:
         u = next(u for u in x['uses'] if u['off'] != x['off'] and mistake(x, u)); print(f"{x['rva']}: {x['off']} with {x['size']}, `{x['name']}`: {judge(x)}: {u['off']} with {u['size']}; PDB {x['var']} and {u['var']}  ")
 
-def held(path):
-    rows = list(read(path, 'held '))
-    if not rows: return
-    print('\n### Read again behind a call that gets the address of something below it, with no write between')
-    table('what is written', rows, lambda x: 'always the same number' if x['zero'] else 'something else')
-    same = [x for x in rows if x['zero']]
-    table('the same number: what lies between', same, lambda x: 'nothing' if x['between'] == 0 else 'others')
-    table('the same number: distance', same, lambda x: steps(x['off'] - x['below'], (8, 16, 32, 64, 128, 256)))
-    for x in [x for x in same if verdict(x) == 'wrong'][:15]: print(f"{x['rva']}: {x['off']} with {x['size']}, below {x['below']}; PDB {x['mine']} and {x['theirs']}  ")
 def ends(x):
     at, size, reach = x['shown'][:3]
     if not size and not reach: return 'nothing is shown'
@@ -113,7 +104,6 @@ def main():
         for line in open(f, encoding='utf-8', errors='replace'):
             if line.startswith('all functions'): print(line.strip() + '  ')
         report(f)
-        held(f)
         table('all', rows, lambda x: 'all')
         table('address given', rows, lambda x: 'behind the first write' if x['after'] else 'only before')
         late = [x for x in rows if x['after']]
