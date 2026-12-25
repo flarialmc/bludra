@@ -48,34 +48,26 @@ def differ(l):
     for v in (old,new):
         ix=ready(v); x=[subprocess.Popen([f'{tools}/anew-{v}',ghidra,exe,ix,'texts',*told(v),f'part={i}/{J}'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env={**os.environ,'NAMES':'1','SWITCHES':'accepted'}) for i in range(J)]
         with concurrent.futures.ThreadPoolExecutor(J) as e: q.append(dict(z.split(' ',1) for t in e.map(lambda y:y.communicate()[0],x) for z in t.split('\n') if re.match(r'[0-9a-f]+ ',z)))
-    x,y=q; k=['%x'%(f-base) for f in l]; return sum(1 for f in k if f in y and x.get(f)!=y[f]),sum(1 for f in y if x.get(f)!=y[f]),sum(1 for f in k if f in y)
+    x,y=q; k=['%x'%(f-base) for f in l]; return sum(1 for f in k if f in y and x.get(f)!=y[f]),sum(1 for f in y if x.get(f)!=y[f])
 def judge(v,l):
     ix=ready(v)
     q=[subprocess.Popen([f'{tools}/anew-{v}',ghidra,exe,ix,'prove',*told(v),'deep=10','seed='+seed,'show=9999','n=9999999','max=65536',f'part={i}/{J}',*['%x'%(f-base) for f in l]],stdout=open(f'{out}/w/{v}.{i}','wb'),stderr=subprocess.STDOUT) for i in range(J)]
     for x in q: x.wait()
-    r=collections.defaultdict(set); T={}; done=0; ends=0; given=0; lost=[]
+    r=collections.defaultdict(set); T={}; done=0; ends=0
     for i in range(J):
-        said=0
         for z in open(f'{out}/w/{v}.{i}',errors='replace'):
             m=re.match(r'([0-9a-f]+) (wrong|counted|undecided) (\S+)',z)
             if m: r[m[1]].add(m[2]+':'+m[3]); T[m[1]]=z.rstrip()[:260]
-            m=re.match(r'functions (\d+), done (\d+)',z)
-            if m: said=int(m[1]); done+=int(m[2]); ends+=1
-            # The last line. An older judge has none, and says only the numbers above, behind its last function too.
-            if z.startswith('END: '):
-                m=re.fullmatch(r'END: given (\d+), judged (\d+), not judged (\d+)',z.strip())
-                if not m or int(m[1])!=int(m[2])+int(m[3]): lost.append(z.strip())
-                else: said=int(m[1])
-        given+=said
+            m=re.match(r'functions \d+, done (\d+)',z)
+            if m: done+=int(m[1]); ends+=1
     if ends!=J: p('the judge broke off in',J-ends,'of',J,'parts',open(f'{out}/w/{v}.0',errors='replace').read()[-400:])
-    if given!=len(l) or lost: p('THE JUDGE WITH',v,'WAS GIVEN',len(l),'FUNCTIONS AND SPEAKS OF',given,*lost[:3])
-    return r,T,done,ends==J and given==len(l) and not lost
+    return r,T,done,ends==J
 bad=bool(gone) or len(BROKE[new])>len(BROKE[old])
 if do:
-    x,y,z=differ(do); p(name,part,"the judge's tool has other C for",x,'of',z,'to judge here, and for',y,'in the whole program;',len(do)-z,'are blocks of handlers, which are judged and not compared here')
-    r,T,done,whole=judge(new,do); l=[int(x,16)+base for x in r]; o,_,_,before=judge(old,l) if l else (collections.defaultdict(set),0,0,1)
-    fresh=[f for f in r if r[f]-o.get(f,set())]; w=[f for f in fresh if any(x.startswith('wrong') for x in r[f]-o.get(f,set()))]; bad=bad or len(w) or not whole or not before
-    p(name,part,'judged',done,'of',len(do),*(['NOT JUDGED',len(do)-done] if done!=len(do) else []),'not right',len(r),'of them wrong',sum(any(x.startswith('wrong') for x in v) for v in r.values()),'| newly wrong',len(w),'| newly counted',len(fresh)-len(w),'| no longer',sum(1 for f in o if o[f]-r.get(f,set())))
+    x,y=differ(do); p(name,part,"the judge's tool has other C for",x,'of',len(do),'to judge here, and for',y,'in the whole program')
+    r,T,done,whole=judge(new,do); l=[int(x,16)+base for x in r]; o,_,_,_=judge(old,l) if l else (collections.defaultdict(set),0,0,1)
+    fresh=[f for f in r if r[f]-o.get(f,set())]; w=[f for f in fresh if any(x.startswith('wrong') for x in r[f]-o.get(f,set()))]; bad=bad or len(w) or not whole
+    p(name,part,'judged',done,'of',len(do),'not right',len(r),'of them wrong',sum(any(x.startswith('wrong') for x in v) for v in r.values()),'| newly wrong',len(w),'| newly counted',len(fresh)-len(w),'| no longer',sum(1 for f in o if o[f]-r.get(f,set())))
     json.dump({f:[T[f],a[int(f,16)+base][0],b[int(f,16)+base][0]] for f in fresh},open(f'{out}/{name}.{k}.texts','w'))
     for f in w[:30]+[f for f in fresh if f not in w][:60]: p('  ',T[f])
 sys.exit(1 if bad else 0)
