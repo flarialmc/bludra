@@ -8,6 +8,8 @@
  * frame that no variable covers; i j k m n count; other names say where the value goes or comes from. L53 is a label, counted like v53.
  * p->f_38 is the member at offset 0x38, one that nobody has named. A number that is stored there says how wide the store is: (byte)0, (i16)5,
  * (int)1; without that it has 8 bytes.
+ * `// on unwind: f(&s40);`: if the next call throws and nobody here catches it, this runs on the way out. `// on unwind, handler FUN_140001000`: the same, but what it does has no
+ * words here; read that function. Not shown: between two such calls an object may get the table of virtual functions of its base class back, as every destructor does.
  * `// what an exception destroys on its way out is not shown`: ARM64 only. Some call here has such code behind it. On x86-64 it is in the C, as `// on unwind: ...`.
  * `f(x); // noexcept`: an exception from this call ends the program. Without the mark it may leave the function. A line at the top can say it for all or most calls.
  * `f(x)` where f is a variable or a number calls through it. An address in front of nothing else, `&g_141234000`, is the place itself. */
