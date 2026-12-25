@@ -151,6 +151,10 @@ extern uint _tls_index;
 /* Stores n if *p is `was`; the result is what was there before. */
 #define atomic_compare_exchange(p, was, n) ({ __typeof__(*(p)) before_ = (was); __atomic_compare_exchange_n(p, &before_, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); before_; })
 
+/* An assertion that stays in the finished program: if `ok` is 0, the program stops here, with a store to address 0. The machine code stores a fixed word through a pointer that is
+ * zero and that nobody ever sets. */
+#define crash_unless(ok) do { if (!(ok)) *(volatile uint *)0 = 0xdeadc0de; } while (0)
+
 /* Writes a text with instructions for numbers: no more than the n bytes of it, and nothing behind them. */
 #define builtin_strncpy(to, text, n) memcpy(to, text, n)
 #endif
