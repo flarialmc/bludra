@@ -17,8 +17,17 @@ OLD = {0x140000100: 'int FUN_140000100(int a1) {\n  int v4 = 0;\n  if (a1 > 2) v
 TWIN = {0x140001000: 0x140000100}
 ASM = {a: ''.join(f'0x{a + 4 * i:x} {t}\n' for i, t in enumerate(['SUB RSP,0x28', 'MOV RBX,RCX', 'CALL 0x140001100', 'ADD RSP,0x28', 'RET'])) for a in C}
 TEXTS = {0x140004000: 'too many cakes', 0x140004020: 'the oven is off'}
+# Started with ANEW=1 it is the same server after an update: it has other C, and knows what was written before.
+MADE = '2' if os.environ.get('ANEW') else '1'
+if MADE == '2': C = {a: t.replace('{\n', '{\n  // an exception from here on ends the program\n  int made_anew = 2;\n', 1) for a, t in C.items()}
 lock = threading.Condition(); people = {'cyd@example.com/desk': (P, '0x140001100')}
 log, names, seen = [], {}, set()
+if MADE == '2':
+    for l in open(sys.argv[2] + '.log'):
+        r = json.loads(l); seen.add(int(r['address'], 16)); names[int(r['address'], 16)] = r['value']
+        for o in log:
+            if o['address'] == r['address']: o['counts'] = 'no'
+        log.append(r)
 def callers(a): return [b for b in C if b != a and f'FUN_{a:x}(' in C[b]]
 def rows(d): return ''.join(json.dumps(x) + '\n' for x in [{'program': P}, *d])
 def record(at, who, name, reason):
@@ -26,6 +35,7 @@ def record(at, who, name, reason):
         if r['address'] == at: r['counts'] = 'no'
     names[int(at, 16)] = name
     log.append({'id': f'{len(log) + 1:016x}', 'time': time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()), 'address': at, 'kind': 'name', 'source': 'person', 'author': who, 'counts': 'yes', 'value': name, 'reason': reason})
+    with open(sys.argv[2] + '.log', 'a') as f: f.write(json.dumps(log[-1]) + '\n')
     lock.notify_all()
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -37,9 +47,10 @@ class H(BaseHTTPRequestHandler):
         C_ = OLD if q.get('program') == 'older' else C
         at = int(q['at'].split(',')[0], 16) if 'at' in q else 0
         if u.path == '/health': self.say('ok\n')
+        elif u.path == '/v1/app': self.say(json.dumps({'app': 999 if MADE == '2' else 1, 'where': 'https://server.example.com/app'}) + '\n')
         elif u.path == '/v1/programs':
             with lock: open(sys.argv[2] + '.starts', 'a').write('one more has come\n')
-            self.say(''.join(json.dumps({'program': p, 'base': '0x140000000', 'functions': len(c), 'c': len(c), 'made_by': '1', 'state': 'ready', 'sha256': p}) + '\n' for p, c in ((P, C), ('older', OLD))))
+            self.say(''.join(json.dumps({'program': p, 'base': '0x140000000', 'functions': len(c), 'c': len(c), 'made_by': MADE, 'state': 'ready', 'sha256': p}) + '\n' for p, c in ((P, C), ('older', OLD))))
         elif u.path == '/v1/here': self.say(rows({'who': w, 'program': p, 'at': a} for w, (p, a) in people.items()))
         elif u.path == '/v1/same': self.say(rows([{'program': 'older', 'fate': 'same', 'address': f'0x{TWIN[at]:x}', 'score': '0.999', 'reasons': 'code,caller', 'size': 64} if at in TWIN else {'program': 'older', 'fate': 'gone'}]))
         elif u.path == '/v1/list' and q.get('what') == 'strings': self.say(f'# program={P} state={len(log) + 1} rows={len(TEXTS)} address refs text\n' + ''.join(f'0x{a:x}\t1\t{t}\n' for a, t in TEXTS.items()))
@@ -49,6 +60,7 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/v1/function' and 'marks' in q.get('parts', ''): self.say('gb: there is no part "marks"\n', 400)
         elif u.path == '/v1/function':
             out = []
+            with lock: open(sys.argv[2] + '.asked', 'a').write(f'{MADE} {q["at"]}\n')
             for t in q['at'].split(','):
                 a = int(t, 16)
                 if a not in C_: out.append({'asked': t, 'error': 'nothing is known there'}); continue
