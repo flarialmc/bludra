@@ -31,8 +31,6 @@ Environment=GB_GHIDRA=/srv/gbd/ghidra
 Environment=BLOOD_THREADS=1
 # What is new goes in like this and not as an option: a build from before, which has to go on until the next one is there and to be able to come back, does not know it and would not start.
 Environment=GBD_COPIES=/var/lib/gbd-drive/last
-# The app for people, which only root puts there: whoever takes over the server must not be able to change what others install.
-Environment=GBD_APP=/srv/gbd/app
 ExecStart=/usr/local/lib/gbd/now/gbd serve /usr/local/lib/gbd/now/data --people /srv/gbd/people --cores 2 --ram --first --run /run/gbd --front /run/gbd/front.sock --local /run/gbd/local.sock --cage /run/gbd-cage.sock --listen 127.0.0.1:7788 --name $name
 ExecReload=/bin/kill -HUP \$MAINPID
 # Also after the kernel has ended it, however often.
@@ -211,7 +209,7 @@ mb=$(($(awk '/^MemTotal/ {print $2}' /proc/meminfo) / 1024)); most=$((mb * 6 / 1
 may() { systemd-run -q --pipe --wait --collect -p User=${as:-nobody} "$@" 2>/dev/null; }
 [ "$(may -p LimitMEMLOCK=infinity sh -c 'ulimit -l')" = unlimited ] || no "this machine lets no service lock memory (LimitMEMLOCK). In a container its host has to allow it"
 id gbd > /dev/null 2>&1 || useradd --system --home-dir /srv/gbd --shell /usr/sbin/nologin gbd
-install -d -o root -g gbd -m 750 /srv/gbd; install -d -o root -g gbd -m 750 /srv/gbd/app; install -d -o gbd -g gbd -m 750 /srv/gbd/people; install -d -m 755 /usr/local/lib/gbd /srv/gbd/ghidra; install -d -m 750 -g gbd /srv/gbd/builds; install -d -m 700 /srv/gbd/new "$backup"
+install -d -o root -g gbd -m 750 /srv/gbd; install -d -o gbd -g gbd -m 750 /srv/gbd/people; install -d -m 755 /usr/local/lib/gbd /srv/gbd/ghidra; install -d -m 750 -g gbd /srv/gbd/builds; install -d -m 700 /srv/gbd/new "$backup"
 install -m 644 "$from"/ghidra/* /srv/gbd/ghidra/; for f in update backup program made drive; do install -m 755 "$from/$f.sh" "/usr/local/sbin/gbd-$f"; done
 # The word for everything that is done with it by hand.
 printf '#!/bin/sh\n# gbd as its own user, of the build that answers.\nexport GB_GHIDRA=/srv/gbd/ghidra\nexec setpriv --reuid gbd --regid gbd --clear-groups /usr/local/lib/gbd/now/gbd "$@"\n' > /usr/local/sbin/gbd; chmod 755 /usr/local/sbin/gbd
