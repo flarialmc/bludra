@@ -28,6 +28,10 @@ main() {
     fi
     r=0; python3 -I "$py" tell "$name${tag:+ with types}" "$out/${tag}worse" "$@" || r=$?; [ $r -le 1 ] || exit 3; [ $r = 0 ] || bad=1
   done
+  # "0 worse" of nothing is no good news.
+  if [ ! -s "$out/list" ] && [ ! -s "$out/typed.list" ] && ! cmp -s "$old" "$new"; then
+    echo "$name: NOTHING WAS JUDGED: the engines are two programs, but no function has other C. Right for a change that is not to show; else this test does not see it."
+  fi
   exit $bad
 }
 main "$@"; exit
