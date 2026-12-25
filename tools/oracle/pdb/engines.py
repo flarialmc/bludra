@@ -3,6 +3,9 @@
 --engine port and --engine new, VARIABLES `pdb variables`, MEMBERS `pdb members`, JUDGED the parts of `anew ... whole both=2 pdb=`. Only functions that the new engine does are compared: for
 the others both ways give the C of the port. Prints one JSON object with all numbers, for engines_table.py; out= gets the texts of the functions where the two differ most."""
 import collections, json, os, re, sys
+# Behind the others: types.py in this folder is none of Python's.
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import gotos as jumps
 WORD = re.compile(r'[A-Za-z_~]\w*')
 def functions(p):
     return {int(x['address'], 16): x for x in map(json.loads, open(p, encoding='utf-8', errors='replace')) if 'c' in x}
@@ -35,8 +38,12 @@ def main():
     for f in done:
         if f not in port: r['only the new engine has C'] += 1; continue
         p, q = port[f]['c'], new[f]['c']; same += p == q; r['compared'] += 1; mp, mq = measure(p), measure(q)
+        # Jumps into a block apart from the others: they are much harder to read, and how many gotos there are in all says little.
+        for who, c, m in ('port', p, mp), ('new', q, mq):
+            by = collections.Counter(jumps.gotos(c)); m['jumps into a block'] = sum(by[k] for k in jumps.INTO)
+            for k, v in by.items(): r[f'{who} goto: {k}'] += v
         for k in mp: r['port ' + k] += mp[k]; r['new ' + k] += mq[k]
-        for k in ('lines', 'casts', 'gotos'): r[f'{k} fewer in new'] += mq[k] < mp[k]; r[f'{k} more in new'] += mq[k] > mp[k]
+        for k in ('lines', 'casts', 'gotos', 'jumps into a block'): r[f'{k} fewer in new'] += mq[k] < mp[k]; r[f'{k} more in new'] += mq[k] > mp[k]
         (wp, bp), (wq, bq) = names(p), names(q); own, params = known.get(f, (set(), set()))
         for what, all, x, y in (('variables', own, own & wp, own & wq), ('parameters', params, params & wp, params & wq), ('members', None, bp & members, bq & members)):
             r[f'{what} in the PDB'] += len(all) if all is not None else len(x | y); r[f'port {what}'] += len(x); r[f'new {what}'] += len(y); r[f'{what} only port'] += len(x - y); r[f'{what} only new'] += len(y - x)
