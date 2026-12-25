@@ -1035,7 +1035,14 @@ priv fn drop_nan(mut fd: ir.Traced, vn: u32, op: u32, slot: u64, code: u8, mut c
     if o.code == code {
         let other = fd.arg(op, 1 - slot)
         if compares(fd, vn, other) {
-            if fd.plain().improved && takes_nan(mut fd, op, slot, other, code, mut count)? { return ir.NONE }
+            if fd.plain().improved {
+                if !all_answered(fd, fd.arg(op, slot), other, code, 4) {
+                    let before = count
+                    let stays = takes_nan(mut fd, op, slot, other, code, mut count)?
+                    if count != before { return ir.NONE }
+                    if (stays || !all_answered(fd, fd.arg(op, slot), fd.arg(op, 1 - slot), code, 4)) && !none_hears(fd, fd.arg(op, slot), fd.o(op).out, 4) { return ir.NONE }
+                }
+            }
             fd.op_set_opcode(op, ir.opc.COPY)
             fd.op_remove_input(op, 1)
             fd.op_set_input(op, other, 0)?
@@ -1047,6 +1054,8 @@ priv fn drop_nan(mut fd: ir.Traced, vn: u32, op: u32, slot: u64, code: u8, mut c
     if o.code == ir.opc.INT_EQUAL || o.code == ir.opc.INT_NOTEQUAL {
         if compares(fd, vn, fd.arg(op, 1 - slot)) {
             if fd.plain().improved && code == ir.opc.BOOL_OR && ir.is_float_order(fd.def_code(fd.arg(op, 1 - slot))) { either_or(mut fd, op)?; count += 1; return ir.NONE }
+            // `nan == E` without the test has the other answer, whatever E is.
+            if fd.plain().improved { return ir.NONE }
             fd.op_set_input(op, fd.new_constant(1, never), slot)?
             count += 1
         }
@@ -1061,10 +1070,120 @@ priv fn drop_nan(mut fd: ir.Traced, vn: u32, op: u32, slot: u64, code: u8, mut c
     let away = fd.b(o.block).get_out(1 - exit)
     if fd.b(next).get_out(0) != away && fd.b(next).get_out(1) != away { return ir.NONE }
     if compares(fd, vn, fd.arg(last, 1)) {
+        if fd.plain().improved && !goes_there_too(fd, op, last, next, away) { return ir.NONE }
         fd.op_set_input(op, fd.new_constant(1, never), 1)?
         count += 1
     }
     ir.NONE
+}
+/// Not in the original: whether `code` joins the tests for NaN in `asked` with a condition that has the answer by itself, for each of the numbers that they test: `nan || a != b`
+/// and `!nan && a < b`, but not `nan || a == b`, and not `nan(a) || nan(b) || a != 0`. Only then can the tests go.
+priv fn all_answered(fd: ir.Traced, asked: u32, root: u32, code: u8, depth: u32) -> bool {
+    let by = fd.v(asked).def
+    if by == ir.NONE || depth == 0 { return false }
+    let c = fd.o(by).code
+    if c == ir.opc.FLOAT_NAN { return with_nan(fd, root, fd.arg(by, 0), 6) == (if code == ir.opc.BOOL_OR { 1u8 } else { 0 }) }
+    if c == ir.opc.BOOL_NEGATE || c == ir.opc.COPY { return all_answered(fd, fd.arg(by, 0), root, code, depth - 1) }
+    if c != ir.opc.BOOL_AND && c != ir.opc.BOOL_OR { return false }
+    all_answered(fd, fd.arg(by, 0), root, code, depth - 1) && all_answered(fd, fd.arg(by, 1), root, code, depth - 1)
+}
+/// Whether it makes no difference what `out` is where one of the numbers that `asked` tests is none: `jp L; jne L` asks for `!nan && a != b` only behind `nan`, and
+/// `(!nan && a != b) || nan` does not hear it either.
+priv fn none_hears(fd: ir.Traced, asked: u32, out: u32, depth: u32) -> bool {
+    let by = fd.v(asked).def
+    if by == ir.NONE || depth == 0 { return false }
+    let c = fd.o(by).code
+    if c == ir.opc.FLOAT_NAN { return unheard(fd, out, fd.arg(by, 0), 4) }
+    if c == ir.opc.BOOL_NEGATE || c == ir.opc.COPY { return none_hears(fd, fd.arg(by, 0), out, depth - 1) }
+    if c != ir.opc.BOOL_AND && c != ir.opc.BOOL_OR { return false }
+    none_hears(fd, fd.arg(by, 0), out, depth - 1) && none_hears(fd, fd.arg(by, 1), out, depth - 1)
+}
+/// The same for one number `vn`: every reader of `out` has its answer from something else, or is only reached with a number.
+priv fn unheard(fd: ir.Traced, out: u32, vn: u32, depth: u32) -> bool {
+    if depth == 0 || fd.v(out).is_addr_tied() || fd.v(out).is_addr_force() { return false }
+    let i = fd.begin_descend(out)
+    if i == ir.NONE { return false }
+    while i != ir.NONE {
+        let r = fd.reader(i)
+        i = fd.next_descend(i)
+        let code = fd.o(r).code
+        if code == ir.opc.BOOL_AND || code == ir.opc.BOOL_OR {
+            let other = fd.arg(r, 1 - fd.get_slot(r, out))
+            if other != out && with_nan(fd, other, vn, 6) == (if code == ir.opc.BOOL_OR { 1u8 } else { 0 }) { continue }
+        } else if code == ir.opc.CBRANCH { if behind_number(fd, fd.o(r).block, vn) || same_way(fd, fd.o(r).block, vn, 0) || same_way(fd, fd.o(r).block, vn, 1) { continue }; return false }
+        else if code != ir.opc.BOOL_NEGATE && code != ir.opc.COPY { return false }
+        if !unheard(fd, fd.o(r).out, vn, depth - 1) { return false }
+    }
+    true
+}
+/// Whether both ways out of block `bl` lead to the same place for NaN, the one over way `side` by another branch: `jne L; jp L`.
+priv fn same_way(fd: ir.Traced, bl: u32, vn: u32, side: u64) -> bool {
+    let next = fd.b(bl).get_out(side)
+    let away = fd.b(bl).get_out(1 - side)
+    let last = fd.last_op(next)
+    if next == away || next == bl || last == ir.NONE || fd.o(last).code != ir.opc.CBRANCH || fd.b(next).get_out(0) == fd.b(next).get_out(1) { return false }
+    let answer = with_nan(fd, fd.arg(last, 1), vn, 6)
+    if answer == 2 { return false }
+    let taken = (answer == 1) != fd.o(last).is_boolean_flip()
+    fd.b(next).get_out(if taken { 1 } else { 0 }) == away && only_decides(fd, bl, next, last, away)
+}
+/// Whether block `bl` is only entered by a branch that has found out that `vn` is a number.
+priv fn behind_number(fd: ir.Traced, bl: u32, vn: u32) -> bool {
+    if fd.b(bl).size_in() != 1 { return false }
+    let from = fd.b(bl).get_in(0)
+    let last = fd.last_op(from)
+    if last == ir.NONE || fd.o(last).code != ir.opc.CBRANCH || fd.b(from).get_out(0) == fd.b(from).get_out(1) { return false }
+    let answer = with_nan(fd, fd.arg(last, 1), vn, 6)
+    if answer == 2 { return false }
+    // Where it goes for NaN.
+    let taken = (answer == 1) != fd.o(last).is_boolean_flip()
+    fd.b(from).get_out(if taken { 1 } else { 0 }) != bl
+}
+/// A condition where `vn` is no number: 0, 1, or 2 if that alone does not say.
+priv fn with_nan(fd: ir.Traced, root: u32, vn: u32, depth: u32) -> u8 {
+    let by = fd.v(root).def
+    if by == ir.NONE || depth == 0 { return 2 }
+    let code = fd.o(by).code
+    if code == ir.opc.FLOAT_NAN { return if expr.functional_equality(fd, vn, fd.arg(by, 0)) { 1 } else { 2 } }
+    if code == ir.opc.FLOAT_NOTEQUAL { return if reads_number(fd, vn, by) { 1 } else { 2 } }
+    if code == ir.opc.FLOAT_EQUAL || ir.is_float_order(code) { return if reads_number(fd, vn, by) { 0 } else { 2 } }
+    if code == ir.opc.COPY { return with_nan(fd, fd.arg(by, 0), vn, depth - 1) }
+    if code == ir.opc.BOOL_NEGATE { let x = with_nan(fd, fd.arg(by, 0), vn, depth - 1); return if x == 2 { 2 } else { 1 - x } }
+    if code != ir.opc.BOOL_AND && code != ir.opc.BOOL_OR { return 2 }
+    let x = with_nan(fd, fd.arg(by, 0), vn, depth - 1)
+    let y = with_nan(fd, fd.arg(by, 1), vn, depth - 1)
+    let sure: u8 = if code == ir.opc.BOOL_OR { 1 } else { 0 }
+    if x == sure || y == sure { return sure }
+    if x == 2 || y == 2 { 2 } else { 1 - sure }
+}
+/// Not in the original: whether the branch `last` of block `next` goes to `away` for NaN, as `op` does by its test, and nothing but that decision is made on the way.
+priv fn goes_there_too(fd: ir.Traced, op: u32, last: u32, next: u32, away: u32) -> bool {
+    if fd.b(next).get_out(0) == fd.b(next).get_out(1) { return false }
+    let when = (fd.b(next).get_out(1) == away) != fd.o(last).is_boolean_flip()
+    if !all_answered(fd, fd.arg(op, 1), fd.arg(last, 1), if when { ir.opc.BOOL_OR } else { ir.opc.BOOL_AND }, 4) { return false }
+    only_decides(fd, fd.o(op).block, next, last, away)
+}
+/// Whether it is the same to come to `away` from block `before` or through `next`, which `last` ends: nothing else happens in `next`, and `away` gets the same values.
+priv fn only_decides(fd: ir.Traced, before: u32, next: u32, last: u32, away: u32) -> bool {
+    let x = fd.prev_in_block(last)
+    while x != ir.NONE {
+        let o = fd.o(x)
+        if o.code == ir.opc.STORE || o.is_call() || o.code == ir.opc.CALLOTHER { return false }
+        if o.out != ir.NONE {
+            if fd.v(o.out).is_addr_tied() || fd.v(o.out).is_addr_force() { return false }
+            let i = fd.begin_descend(o.out)
+            while i != ir.NONE { let r = fd.reader(i); i = fd.next_descend(i); if fd.o(r).block != next { return false } }
+        }
+        x = fd.prev_in_block(x)
+    }
+    let a = fd.b(away).get_in_index(before).to_u64()
+    let b = fd.b(away).get_in_index(next).to_u64()
+    let phi = fd.begin_op(away)
+    while phi != ir.NONE && fd.o(phi).code == ir.opc.MULTIEQUAL {
+        if fd.arg(phi, a) != fd.arg(phi, b) { return false }
+        phi = fd.next_in_block(phi)
+    }
+    true
 }
 /// Not in the original: the flags N and V of ARM64 behind FCMP are `a < b` and `nan`, of which only one can be true. So N != V is `nan || a < b`, and N == V is the
 /// opposite. `takes_nan` knows what to do with that.
