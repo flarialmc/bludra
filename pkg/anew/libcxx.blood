@@ -1,0 +1,359 @@
+namespace anew
+
+// libc++, the C++ library of Android, as clang puts it in line. The operations are those of library.blood with the same names; what lies where is in pkg/ir/patterns.blood, and pkg/idioms finds the
+// same for the port (libcxx.blood, shared.blood, guard.blood there).
+//
+//   if (s[0] & 1) operator_delete(*(s + 16));                                            std::string::~string(s)
+//   s[0] & 1 ? *(s + 16) : s + 1                                                          std::string::data(s)
+//   s[0] & 1 ? *(s + 8) : s[0] >> 1                                                       std::string::size(s)
+//   if (c && atomic_fetch_add(c + 8, -1) == 0) { c->table[2](c); __release_weak(c); }     shared_ptr::release(c)
+//   if (!(g & 1) && __cxa_guard_acquire(&g)) ...                                          if (static_uninitialized(&g)) ...
+//
+// A string is known by three things at once: the lowest bit of its first byte, which is what is asked, the place of the pointer, and that of the size. The other layout of libc++, with the bit in the
+// last byte, has the pointer in front: nothing here fits it, and it keeps its lines.
+
+/// `V_DATA` of libc++: `Value.which`. 0 and 1 are the strings of Microsoft's library.
+const LOW_DATA: u16 = 2
+const LOW_SIZE: u16 = 3
+
+/// What condition `c` asks if it asks for the lowest bit of a byte in memory: the value that was read there, and whether it holds if the bit is set.
+fn Engine.low_bit(e: Engine, c: u32) -> Option<(u32, bool)> {
+    let at = c
+    let set = true
+    // Several turns: `!((x & 1) == 0)`.
+    for _ in 0..4u32 {
+        let v = e.vals[at]
+        if v.op == V_LNOT { set = !set; at = v.a; continue }
+        if v.op != V_EQ && v.op != V_NE || !e.is_const(v.b) { break }
+        let k = e.vals[v.b].number()
+        if k > 1 { return .None }
+        if (v.op == V_EQ) == (k == 0) { set = !set }
+        at = v.a
+    }
+    at = e.unwidened(at)
+    let m = e.vals[at]
+    if m.op != V_AND || !e.is_const(m.b) || e.vals[m.b].number() != 1 { return .None }
+    let x = e.unwidened(m.a)
+    if e.vals[x].op != V_LOAD { return .None }
+    .Some((x, set))
+}
+/// The value that `x` is with more or fewer upper bytes.
+fn Engine.unwidened(e: Engine, x: u32) -> u32 { let at = x; while e.vals[at].op == V_ZEXT || e.vals[at].op == V_TRUNC { at = e.vals[at].a }; at }
+/// Block `b` ends with that question: what was read, where it goes if the bit is set, and where if not.
+priv fn Engine.bit_test(e: Engine, b: u32) -> Option<(u32, u32, u32)> {
+    let l = e.blocks[b]
+    let x = e.fx[l.end - 1]
+    if x.kind != E_BRANCH || l.to == NONE || l.on == NONE || l.to == l.on { return .None }
+    let .Some(q) = e.low_bit(x.a) else { return .None }
+    .Some(if q.1 { (q.0, l.to, l.on) } else { (q.0, l.on, l.to) })
+}
+/// Whether `x` is half of what was read in `bit`: how many characters a short string has.
+priv fn Engine.is_half(e: Engine, x: u32, bit: u32) -> bool {
+    let m = e.vals[e.unwidened(x)]
+    // Nothing of a byte stands above its eight bits, so a mask of these is no other number.
+    if m.op == V_AND && e.is_const(m.b) && e.vals[m.b].number() == 0x7f { m = e.vals[e.unwidened(m.a)] }
+    m.op == V_SHR && e.is_const(m.b) && e.vals[m.b].number() == 1 && e.unwidened(m.a) == bit && e.vals[bit].size == 1
+}
+/// Whether `y` is the byte behind `s`. A string begins at a multiple of eight, so for the compiler `s | 1` is the same.
+priv fn Engine.is_next_byte(mut e: Engine, w: Where, s: u32, y: u32) -> bool {
+    let one = e.number(w, 8, 1)
+    if e.is_sum(w, s, one, y) { return true }
+    let v = e.vals[y]
+    v.op == V_OR && e.is_const(v.b) && e.vals[v.b].number() == 1 && e.same_value(v.a, s, 3)
+}
+/// Which part of the string at `s` is `x`, if its characters lie outside, and `y`, if they lie inside: `LOW_DATA`, `LOW_SIZE`, or 0. `bit`: its first byte.
+priv fn Engine.part_of_string(mut e: Engine, w: Where, bit: u32, x: u32, y: u32) -> u16 {
+    let p = e.vals[x]
+    let s = e.vals[bit].a
+    if p.op != V_LOAD || p.size != 8 || e.vals[y].size != 8 { return 0 }
+    let far = e.number(w, 8, ir.idiom.LOW_TEXT)
+    if e.is_sum(w, s, far, p.a) { return if e.is_next_byte(w, s, y) { LOW_DATA } else { 0 } }
+    let size = e.number(w, 8, ir.idiom.LOW_SIZE)
+    if e.is_sum(w, s, size, p.a) && e.is_half(y, bit) { LOW_SIZE } else { 0 }
+}
+/// `cond ? a : b`, if that is where the characters of a string are, or how many; else 0. Asked by `Engine.pick`, while nothing has happened since all was read.
+fn Engine.low_part_by(mut e: Engine, w: Where, cond: u32, a: u32, b: u32) -> u32 {
+    let .Some((bit, set)) = e.low_bit(cond) else { return 0 }
+    let (x, y) = if set { (a, b) } else { (b, a) }
+    if e.vals[bit].b != e.age || e.vals[x].b != e.age { return 0 }
+    let which = e.part_of_string(w, bit, x, y)
+    if which == 0 { return 0 }
+    let v = e.new_value(Value { op: V_DATA, size: 8, which, a: e.vals[bit].a, b: e.age, at: w.at, block: w.block })
+    e.text_data.push(v)
+    v
+}
+/// Block `b` ends with the test of the bit, and both ways only bring the characters, the size, or both to where they meet.
+fn Engine.low_parts(mut e: Engine, b: u32) -> bool {
+    let .Some((bit, yes, no)) = e.bit_test(b) else { return false }
+    if !e.is_there(bit, b) { return false }
+    let (far, near) = e.common(b, yes, b, no)
+    if far.way == NONE || far.over != NONE && !e.only_from(far.over, b) || near.over != NONE && !e.only_from(near.over, b) { return false }
+    let found: [(u32, u16); 2] = [(0, 0), (0, 0)]
+    let n: u64 = 0
+    let w = e.end_of(b)
+    let j = e.first_meet(far.block)
+    while j != 0 {
+        let m = e.meets[j].0
+        j = e.meets[j].1
+        if e.vals[m].op != V_PHI { continue }
+        let x = e.brought(m, far)
+        let y = e.brought(m, near)
+        if x == y || e.is_void(x) || e.is_void(y) || !e.is_read(m) { continue }
+        // Read on the way there, where nothing happens, or before the test and still the same.
+        let p = e.vals[x]
+        if n == 2 || e.vals[m].c != 2 || p.op != V_LOAD || !(e.is_there(x, b) || p.b == e.blocks[b].age && p.block == far.over) { return false }
+        let which = e.part_of_string(w, bit, x, y)
+        if which == 0 { return false }
+        found[n] = (m, which)
+        n += 1
+    }
+    if n == 0 { return false }
+    let l = e.blocks[far.block]
+    for i in 0..n {
+        e.text_data.push(found[i].0)
+        e.vals[found[i].0] = Value { op: V_DATA, size: 8, which: found[i].1, a: e.vals[bit].a, b: e.fx[l.fx].age, at: l.fx, block: far.block }
+    }
+    e.goes_only(b, no)
+    true
+}
+
+// ---- The end of a string
+
+/// Whether function `f`, by its number as a value, gives memory back: `free`, `operator delete`, or a jump to one of them.
+fn Ground.frees_at(g: Ground, base: u64, v: Value) -> bool { if v.op != V_CONST { return false }; let r = v.number().wrapping_sub(base); r < 0x8000_0000 && has_place(g.frees, r.to_u32()) }
+/// The same of the function that takes a weak reference from a control block: `__shared_weak_count::__release_weak`.
+priv fn Ground.lets_go_at(g: Ground, base: u64, v: Value) -> bool { if v.op != V_CONST { return false }; let r = v.number().wrapping_sub(base); r < 0x8000_0000 && has_place(g.weaks, r.to_u32()) }
+fn has_place(v: [u32], x: u32) -> bool { let i = lower(v, x); i < v.len() && v[i] == x }
+
+/// The one block that still comes to `b`: every other way was closed just now, or begins in a block that nobody reaches any more. `NONE` if there are several.
+priv fn Engine.last_way_to(e: Engine, b: u32) -> u32 {
+    let l = e.blocks[b]
+    let one = NONE
+    for k in 0..l.preds {
+        let p = e.preds[l.pred + k]
+        if e.blocks[p].dropped || e.is_closed(p, b) { continue }
+        if one != NONE && one != p { return NONE }
+        one = p
+    }
+    one
+}
+/// Whether nobody comes to block `b` any more.
+priv fn Engine.is_cut_off(e: Engine, b: u32) -> bool {
+    let l = e.blocks[b]
+    if b == 0 || l.preds == 0 { return false }
+    for k in 0..l.preds { let p = e.preds[l.pred + k]; if !e.blocks[p].dropped && !e.is_closed(p, b) { return false } }
+    true
+}
+/// From block `b` one goes to `t` only from now on. What nobody reaches then is `dropped` at once, or of three strings the third one would still seem to have two ways to it.
+fn Engine.goes_only(mut e: Engine, b: u32, t: u32) {
+    let l = e.blocks[b]
+    e.go_to(b, t)
+    e.todo.clear()
+    e.todo.push(if l.to == t { l.on } else { l.to })
+    while e.todo.try_pop() is .Some(d) {
+        if d == NONE || e.blocks[d].dropped || !e.is_cut_off(d) { continue }
+        e.blocks[d].dropped = true
+        let m = e.blocks[d]
+        e.todo.push(m.on)
+        e.todo.push(m.to)
+        for k in m.more..m.more + m.mores { e.todo.push(e.ways[k]) }
+    }
+}
+/// Whether effect `k` is the first thing that block `b` does.
+fn Engine.is_first_deed(e: Engine, b: u32, k: u32) -> bool { for i in e.blocks[b].fx..k { if e.fx[i].kind != 0 { return false } }; true }
+
+/// Whether `b` is `a + far`, where both are counted from values that change in a loop in the same way: the strings of a vector are destroyed from the last one on, and the compiler keeps the place twice.
+priv fn Engine.is_beside(e: Engine, a: u32, far: u32, b: u32) -> bool {
+    let x = e.split(a)
+    let y = e.split(b)
+    let p = e.vals[x.0]
+    let q = e.vals[y.0]
+    if p.op != V_PHI || q.op != V_PHI || p.b != q.b || p.c != q.c || p.size != q.size || y.1.wrapping_sub(x.1).to_u64() != e.vals[far].number() { return false }
+    for k in 0..p.c { if e.args[p.a + k] != e.args[q.a + k] { return false } }
+    true
+}
+/// `operator delete` in effect `k` of block `d` frees what a string holds, behind the test of its bit.
+fn Engine.low_string_end(mut e: Engine, g: Ground, d: u32, k: u32) -> bool {
+    let x = e.fx[k]
+    if x.count != 1 || x.value != 0 && e.is_read(x.value) || !g.frees_at(e.base, e.vals[x.a]) || !e.is_first_deed(d, k) { return false }
+    let s = e.last_way_to(d)
+    if s == NONE { return false }
+    let .Some((bit, yes, no)) = e.bit_test(s) else { return false }
+    let own = e.args[x.first]
+    let p = e.vals[own]
+    // The pointer is what stands there when it is freed.
+    if yes != d || p.op != V_LOAD || p.size != 8 || p.b != x.age && !e.is_there(own, s) || !e.is_there(bit, s) { return false }
+    let w = e.end_of(s)
+    let far = e.number(w, 8, ir.idiom.LOW_TEXT)
+    let at = e.vals[bit].a
+    if !e.is_sum(w, at, far, p.a) && !e.is_beside(at, far, p.a) { return false }
+    if !e.goes_on(s, no, d, k, 0) && !e.goes_on_twice(no, d, k) { return false }
+    e.goes_only(s, d)
+    e.becomes(k, ir.idiom.STRING_END, [at])
+    true
+}
+
+// ---- What the compiler has written twice
+
+/// Two blocks that do the same: `a`, and `b` from behind effect `k` on. Loads that were made while nothing had happened in either are the same if what `k` does in `b` does not happen on the way to `a`.
+@derive(Copy)
+struct Twin { a: u32, b: u32, was: u32, now: u32, one: u32 = 0, other: u32 = 0 }
+/// Whether block `other` does what block `body` does behind effect `k`, and both go on to the same: clang puts the end of a function behind each `if` once more, with its test, its call and its return.
+/// Then `body` can always run, if effect `k` does nothing where one came to `other`.
+fn Engine.goes_on_twice(mut e: Engine, other: u32, body: u32, k: u32) -> bool {
+    if other == body || e.blocks[other].head || k + 1 >= e.blocks[body].end { return false }
+    e.is_twin(Twin { a: other, b: body, was: e.fx[e.blocks[other].fx].age, now: e.fx[k + 1].age }, k + 1, 2)
+}
+priv fn Engine.is_twin(mut e: Engine, t0: Twin, from: u32, deep: u32) -> bool {
+    let t = t0
+    let l = e.blocks[t.a]
+    let m = e.blocks[t.b]
+    let i = l.fx
+    let j = from
+    // Calls that both make, one after the other.
+    loop {
+        while i < l.end - 1 && e.fx[i].kind == 0 { i += 1 }
+        while j < m.end - 1 && e.fx[j].kind == 0 { j += 1 }
+        if (i == l.end - 1) != (j == m.end - 1) { return false }
+        if i == l.end - 1 { break }
+        let x = e.fx[i]
+        let y = e.fx[j]
+        // One is enough: what it gives may only go into the return.
+        if t.one != 0 || x.kind != E_CALL || y.kind != E_CALL || x.count != y.count || x.floats != y.floats || x.size != y.size || (x.value == 0) != (y.value == 0) || !e.is_alike(t, x.a, y.a, 3) { return false }
+        for q in 0..x.count { if !e.is_alike(t, e.args[x.first + q], e.args[y.first + q], 4) { return false } }
+        if x.value != 0 { t.one = x.value; t.other = y.value; if e.is_read(x.value) != e.is_read(y.value) || e.is_read(x.value) && !(e.fx[l.end - 1].kind == E_RETURN && e.readers(x.value) == 1 && e.readers(y.value) == 1) { return false } } else { t.one = NONE; t.other = NONE }
+        i += 1
+        j += 1
+    }
+    let x = e.fx[i]
+    let y = e.fx[j]
+    if x.kind != y.kind { return false }
+    match x.kind {
+        E_RETURN => x.size == y.size && (x.b == y.b || x.b != 0 && y.b != 0 && (x.b == t.one && y.b == t.other || e.is_alike(t, x.b, y.b, 4))),
+        E_JUMP => l.on != NONE && m.on != NONE && e.both_go(t, l.on, m.on, deep),
+        E_BRANCH => {
+            if l.on == NONE || m.on == NONE || l.to == NONE || m.to == NONE { return false }
+            if e.is_alike(t, x.a, y.a, 5) { return e.both_go(t, l.on, m.on, deep) && e.both_go(t, l.to, m.to, deep) }
+            // The same question turned round.
+            let p = e.vals[x.a]
+            let q = e.vals[y.a]
+            (p.op == V_EQ && q.op == V_NE || p.op == V_NE && q.op == V_EQ) && e.is_alike(t, p.a, q.a, 4) && e.is_alike(t, p.b, q.b, 1) && e.both_go(t, l.on, m.to, deep) && e.both_go(t, l.to, m.on, deep)
+        }
+        _ => false,
+    }
+}
+/// One comes from `t.a` to block `p` and from `t.b` to block `q`: whether that is the same.
+priv fn Engine.both_go(mut e: Engine, t: Twin, p: u32, q: u32, deep: u32) -> bool {
+    let (gone, kept) = e.common(t.a, p, t.b, q)
+    if gone.way != NONE {
+        let j = e.first_meet(gone.block)
+        while j != 0 {
+            let m = e.meets[j].0
+            j = e.meets[j].1
+            if e.vals[m].op != V_PHI { continue }
+            let x = e.brought(m, gone)
+            let y = e.brought(m, kept)
+            if x != y && !e.is_void(x) && e.is_read(m) && !e.is_alike(t, x, y, 4) { return false }
+        }
+        return true
+    }
+    // Each has its own block for what comes next as well.
+    if deep == 0 || p == q || e.blocks[p].head || e.blocks[q].head || !e.only_from(p, t.a) || !e.only_from(q, t.b) || t.one != 0 { return false }
+    e.is_twin(Twin { a: p, b: q, ..t }, e.blocks[q].fx, deep - 1)
+}
+/// Whether `x`, as `t.a` has it, and `y`, as `t.b` does, are the same if nothing but what `t` allows lies between them.
+priv fn Engine.is_alike(e: Engine, t: Twin, x: u32, y: u32, deep: u32) -> bool {
+    if x == y { return true }
+    let p = e.vals[x]
+    let q = e.vals[y]
+    if deep == 0 || p.op != q.op || p.size != q.size { return false }
+    if p.op == V_LOAD { return p.b == t.was && q.b == t.now && p.which == q.which && e.is_alike(t, p.a, q.a, deep - 1) }
+    if p.op == V_CONST { return p.number() == q.number() }
+    if p.op == V_STACK { return p.a == q.a }
+    if p.op < V_ADD || p.op >= V_OTHER || p.which != q.which || !e.is_alike(t, p.a, q.a, deep - 1) { return false }
+    if p.op == V_PICK { if !e.is_alike(t, p.c, q.c, deep - 1) { return false } } else if p.c != q.c { return false }
+    p.b == q.b || p.b != 0 && q.b != 0 && e.is_alike(t, p.b, q.b, deep - 1)
+}
+
+// ---- shared_ptr
+
+/// Whether argument `i` of call `x` is only what stood in that register when this function began: nobody has put it there.
+fn Engine.nobody_put(e: Engine, x: Effect, i: u32) -> bool { let v = e.vals[e.unwidened(e.args[x.first + i])]; x.doubt >> i & 1 != 0 || v.op == V_PARAM && v.a == i && v.b == 0 }
+/// Effect `k` calls `__on_zero_shared` of the control block `c`, which takes nothing else.
+priv fn Engine.ends_object(e: Engine, k: u32, c: u32) -> bool {
+    let x = e.fx[k]
+    if x.kind != E_CALL || x.count == 0 || e.args[x.first] != c { return false }
+    for i in 1..x.count { if !e.nobody_put(x, i) { return false } }
+    e.at_slot(x, c, ir.idiom.LOW_END.to_i64())
+}
+/// Effect `k` of block `b` takes one from the uses of the control block `c`: the last one calls entry 2 of its table, and then `__release_weak`. The counts begin at 0, so what was there is 0 then.
+fn Engine.low_release(mut e: Engine, g: Ground, b: u32, k: u32, c: u32) -> bool {
+    if k + 2 != e.blocks[b].end || e.fx[k].value == 0 { return false }
+    // Where the count changes in a loop of `ldaxr` and `stlxr`, the question stands in the next block.
+    let q = if e.fx[k + 1].kind == E_JUMP && e.only_goes(e.blocks[b].on) && e.only_from(e.blocks[b].on, b) { e.blocks[b].on } else { b }
+    let .Some((d, t)) = e.equals(q, e.fx[k].value, 0) else { return false }
+    let m = e.blocks[d]
+    if d == t || e.last_way_to(d) != q { return false }
+    // Whoever reads what was there reads it here only.
+    if e.readers(e.fx[k].value) != 1 { return false }
+    let i = m.fx
+    while i < m.end && e.fx[i].kind == 0 { i += 1 }
+    let j = i + 1
+    while j < m.end && e.fx[j].kind == 0 { j += 1 }
+    if j >= m.end || !e.ends_object(i, c) || e.fx[i].value != 0 && e.is_read(e.fx[i].value) { return false }
+    let y = e.fx[j]
+    if y.kind != E_CALL || y.count != 1 || e.args[y.first] != c || y.value != 0 && e.is_read(y.value) || !g.lets_go_at(e.base, e.vals[y.a]) { return false }
+    if !e.goes_on(q, t, d, j, 0) && !e.goes_on_twice(t, d, j) { return false }
+    // All of it happens where the last part did: the count before it is not there any more, and nobody asks.
+    e.leave_out(i)
+    e.leave_out(k)
+    e.goes_only(q, d)
+    e.becomes(j, ir.idiom.SHARED_RELEASE_SET, [c])
+    let at = b
+    let s = e.last_way_to(b)
+    // Where a loop begins, a new block does.
+    if s != NONE && e.only_goes(s) && e.blocks[s].to == NONE { at = s; s = e.last_way_to(s) }
+    // The test for 0 in front, which the operation makes by itself.
+    if s != NONE && e.is_first_deed(b, k) {
+        if e.equals(s, c, 0) is .Some((zero, some)) {
+            if some == at && zero != at && (e.goes_on(s, zero, d, j, c) || e.goes_on_twice(zero, d, j)) { e.goes_only(s, at); e.fx[j].a = library(ir.idiom.SHARED_RELEASE) }
+        }
+    }
+    true
+}
+
+// ---- Static objects
+
+/// Effect `k`, all that block `h` does, asks `__cxa_guard_acquire` who makes the object behind a guard, if the lowest bit of the guard does not say that it is there: both are one question.
+fn Engine.low_guard(mut e: Engine, h: u32, k: u32) -> bool {
+    let l = e.blocks[h]
+    let x = e.fx[k]
+    if !e.is_first_deed(h, k) || l.end != k + 2 || x.count != 1 || x.value == 0 { return false }
+    let guard = e.args[x.first]
+    if !e.is_const(guard) { return false }
+    let last = e.fx[k + 1]
+    if last.kind != E_BRANCH || l.to == NONE || l.on == NONE || l.to == l.on || e.readers(x.value) != 1 { return false }
+    let a = e.last_way_to(h)
+    if a == NONE { return false }
+    let .Some((bit, made, not)) = e.bit_test(a) else { return false }
+    let v = e.vals[bit]
+    if not != h || made == h || v.size != 1 || v.a != guard || !e.is_there(bit, a) { return false }
+    // `if (acquire(&guard))`: 0 says that somebody else has made it.
+    let q = e.vals[last.a]
+    if q.op != V_EQ && q.op != V_NE || !e.is_const(q.b) || e.vals[q.b].number() != 0 { return false }
+    let r = q.a
+    if e.vals[r].op == V_TRUNC { if e.vals[r].size != 4 { return false }; r = e.vals[r].a }
+    if r != x.value { return false }
+    let past = if q.op == V_EQ { l.to } else { l.on }
+    let (gone, kept) = e.common(a, made, h, past)
+    if !e.finds_same(gone, kept, Pass {}, kept.over == NONE) { return false }
+    e.goes_only(a, h)
+    e.becomes(k, ir.idiom.ONCE, [guard])
+    let w = Where { block: h, at: k + 1 }
+    let one = e.new_value(Value { op: V_CALL, size: 1, a: k, at: k, block: h })
+    e.fx[k].size = 1
+    e.fx[k].value = one
+    let yes = if q.op == V_EQ { e.lnot(w, one) } else { one }
+    e.fx[k + 1].a = yes
+    true
+}
