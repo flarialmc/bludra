@@ -33,7 +33,6 @@ main() {
   if [ -n "$own" ] && [ -f "$own" ]; then
     address=$(head -1 "$own")
     [[ $address =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "$own has no address of a server" >&2; exit 1; }
-    sed "s/^pub const HOST: str = \"\"/pub const HOST: str = \"$address\"/" "$here/src/host.blood" > "$work/src/apps/desk/host.blood"
     echo "with the address of the server out of $own" >&2
   fi
   cd "$work/src"
@@ -42,5 +41,6 @@ main() {
   local out=${1:?where to put the program}; shift
   case $out in /*) ;; *) out=$OLDPWD/$out;; esac
   HOME=$work/home "$work/blood/blood" build desk.main "$@" -o "$out"
+  if [ -n "${address:-}" ]; then python3 -I "$here/address.py" "$out" "$address"; [ "$(uname -s)" != Darwin ] || codesign --force --sign - "$out"; fi
 }
 main "$@"; exit

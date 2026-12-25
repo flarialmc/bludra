@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # build.sh OUT.exe: builds the app for Windows on Linux x86-64, with MinGW's free headers and libraries and none of Microsoft's.
+# It asks for a server at the first start; ../address.py writes one into it.
 # Needs clang-19, lld-19, llvm-19 and mingw-w64 (Debian 13: clang-19 lld-19 llvm-19 mingw-w64-x86-64-dev gcc-mingw-w64-x86-64-win32), and what ../build.sh needs.
 set -euo pipefail
 main() {
   local here out work ir target=x86_64-w64-windows-gnu native flags line f n=0
   here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${1:?where to put the program}")
   work=${DESK_BUILD:-$HOME/.cache/ghidra-blood-desk-build}; ir=$work/windows
-  rm -rf "$ir"; "$here/../build.sh" "$ir" --emit ir --target x86_64-pc-windows-msvc
+  rm -rf "$ir"; DESK_SERVER='' "$here/../build.sh" "$ir" --emit ir --target x86_64-pc-windows-msvc
   cd "$ir"; mkdir o
   flags=$(sed -n 's/^cflags: //p' MANIFEST.txt | sed -E 's/--target=[^ ]*//; s/-fms-runtime-lib=[a-z]*//')
   native=$(sed -n 's/^native-cflags: //p' MANIFEST.txt | sed -E 's/--target=[^ ]*//; s/-fms-runtime-lib=[a-z]*//')

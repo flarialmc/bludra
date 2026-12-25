@@ -42,6 +42,11 @@ try {
   if (-not (Test-Path "$Work\written")) { throw 'nothing has arrived at the server' }
   python "$PSScriptRoot\written.py" "$Work\written"; if ($LASTEXITCODE) { throw 'see above' }
   if (-not $desk.CloseMainWindow() -or -not $desk.WaitForExit(10000)) { throw 'the window does not close' }
+  # The same program with the address in it asks nobody.
+  Copy-Item $Program "$Work\own.exe"; python "$PSScriptRoot\..\address.py" "$Work\own.exe" localhost:8446; if ($LASTEXITCODE) { throw 'see above' }
+  Remove-Item "$Work\written.starts"; $desk = Start-Process "$Work\own.exe" -ArgumentList '--cache', "`"$Work\cache2`"" -PassThru; Start-Sleep 6; Pic 'own-address'
+  if (-not (Test-Path "$Work\written.starts")) { throw 'the program with an address in it did not go there' }
+  'ok: with an address in it, it goes there by itself'
 } catch { Pic 'failed'; throw } finally {
   foreach ($p in $desk, $caddy, $server) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
 }

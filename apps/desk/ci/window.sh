@@ -27,6 +27,11 @@ main() {
   k ctrl+p; sleep 0.4; typed '>what has changed'; sleep 0.3; k Return; sleep 0.8; pic changes
   kill -0 $id || { echo "the program has ended"; cat "$work/desk.log"; exit 1; }
   python3 "$here/written.py" "$work/written"
+  # The same program with the address in it asks nobody.
+  kill $id; cp "$program" "$work/own"; python3 "$here/../address.py" "$work/own" localhost:8446; rm "$work/written.starts"
+  "$work/own" --cache "$work/cache2" > "$work/own.log" 2>&1 & sleep 4; pic own-address
+  [ -s "$work/written.starts" ] || { echo "the program with an address in it did not go there"; exit 1; }
+  echo "ok: with an address in it, it goes there by itself"
 }
 k() { xdotool key "$1"; }
 typed() { xdotool type --delay 30 "$1"; }
