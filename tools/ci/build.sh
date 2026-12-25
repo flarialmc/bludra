@@ -3,6 +3,8 @@
 # works; what the compiler keeps lies there too, and makes the next build much shorter. LTO=1 or 0 says whether to optimise across files, else it is as in the script. FRESH=1 begins with nothing.
 set -euo pipefail
 main() {
+  # Until it is known why a build with what was kept has missed new constants (25 December 2026): every build begins with nothing.
+  export FRESH=1; rm -rf "${TMP:?}"/anew-ws "$TMP"/prove-ws "$TMP"/store
   local name=$1 out lto flag=; mkdir -p "$2" "${TMP:?}"; out=$(cd "$2" && pwd); lto=${LTO:-}; unset LTO; root=$(cd "$(dirname "$0")/../.." && pwd); cd "$root"
   case $name in
     anew) ${lto:+env LTO=$lto} tools/oracle/anew/build.sh; mv "$TMP/anew" "$TMP/anew.made" "$out/" ;;
