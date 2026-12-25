@@ -8,6 +8,8 @@
  * frame that no variable covers; i j k m n count; other names say where the value goes or comes from. L53 is a label, counted like v53.
  * p->f_38 is the member at offset 0x38, one that nobody has named. A number that is stored there says how wide the store is: (byte)0, (i16)5,
  * (int)1; without that it has 8 bytes.
+ * `// what an exception destroys on its way out is not shown`: ARM64 only. Some call here has such code behind it. On x86-64 it is in the C, as `// on unwind: ...`.
+ * `f(x); // noexcept`: an exception from this call ends the program. Without the mark it may leave the function. A line at the top can say it for all or most calls.
  * `f(x)` where f is a variable or a number calls through it. An address in front of nothing else, `&g_141234000`, is the place itself. */
 #ifndef BETTER_C_H
 #define BETTER_C_H
