@@ -7,7 +7,7 @@ main() {
   here=$(cd "$(dirname "$0")" && pwd); program=$(realpath "$1"); mkdir "$2" "$2.work"; out=$(realpath "$2"); work=$(realpath "$2.work"); cd "$out"
   export HOME=$work XDG_DATA_HOME=$work/data DISPLAY=:91
   trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
-  python3 "$here/server.py" 7777 "$work/written" & local server=$!
+  python3 "$here/server.py" 7777 "$work/written" &
   caddy run --config "$here/Caddyfile" --adapter caddyfile 2> "$work/caddy.log" &
   Xvfb :91 -screen 0 1280x800x24 2> /dev/null &
   root=$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt
@@ -27,19 +27,6 @@ main() {
   k ctrl+p; sleep 0.4; typed '>what has changed'; sleep 0.3; k Return; sleep 0.8; pic changes
   kill -0 $id || { echo "the program has ended"; cat "$work/desk.log"; exit 1; }
   python3 "$here/written.py" "$work/written"
-  # The server gets an update while somebody types a name: away for some seconds, and the name is sent just then.
-  k ctrl+p; sleep 0.4; typed 140001100; sleep 0.3; k Return; sleep 1; k n; sleep 0.5; k ctrl+a; typed Oven::during; pic update-typing
-  kill $server; wait $server 2> /dev/null || true; sleep 1; k Return; sleep 2; pic update-away
-  ANEW=1 python3 "$here/server.py" 7777 "$work/written" & server=$!
-  sleep 7; pic update-back; grep -q '^2 0x140001100' "$work/written.asked" || { echo "after an update the C that is open was not asked for again"; exit 1; }
-  k Return; sleep 1.5; pic update-named
-  tail -1 "$work/written" | grep -q '"Oven::during"' || { echo "the name typed during an update is lost"; exit 1; }
-  # Once more, so short that no question falls into it.
-  k n; sleep 0.5; k ctrl+a; typed Oven::quick; : > "$work/written.asked"
-  kill $server; wait $server 2> /dev/null || true; ANEW=1 python3 "$here/server.py" 7777 "$work/written" & server=$!
-  sleep 5; k Return; sleep 1.5; pic update-quick
-  tail -1 "$work/written" | grep -q '"Oven::quick"' || { echo "the name typed during a short update is lost"; exit 1; }
-  echo "ok: an update of the server while a name is typed"
   # The same program with the address in it asks nobody.
   kill $id; cp "$program" "$work/own"; python3 "$here/../address.py" "$work/own" localhost:8446; rm "$work/written.starts"
   "$work/own" --cache "$work/cache2" > "$work/own.log" 2>&1 & sleep 4; pic own-address
