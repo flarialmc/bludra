@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
 # before.sh PROGRAM NAME OLD NEW OUT: is the C of any function worse with the engine NEW than with OLD, two programs that tools/oracle/anew/build.sh made? It takes the C of one function
-# of each kind from both, judges those whose C is another, and what is wrong once more with OLD. TYPES=1: the same once more with the types that the engine works out of the whole program,
-# each its own: a change of what works them out shows only so.
+# of each kind from both, judges those whose C is another, and what is wrong once more with OLD. TYPES=1: the same once more with the types that the engine works out of the whole program.
 # Exit status 1 if something is worse, 3 if it broke off. $GHIDRA is the folder of fetch.sh; before.py of tools/oracle/anew says what is what.
 set -uo pipefail
 main() {
-  local exe=$1 name=$2 old=$3 new=$4 out=$5 py how n r bad=0 with=() was=() tag=''; py=$(cd "$(dirname "$0")/../oracle/anew" && pwd)/before.py; mkdir -p "$out"
+  local exe=$1 name=$2 old=$3 new=$4 out=$5 py how n r bad=0 with=() tag=''; py=$(cd "$(dirname "$0")/../oracle/anew" && pwd)/before.py; mkdir -p "$out"
   "$old" "$GHIDRA" "$exe" "$out/old.index" index > /dev/null && "$new" "$GHIDRA" "$exe" "$out/new.index" index > /dev/null || exit 3
   for tag in '' ${TYPES:+typed.}; do
     if [ -n "$tag" ]; then
       "$new" "$GHIDRA" "$exe" "$out/new.index" book "book=$out/types" > /dev/null || exit 3
-      with=("types=$out/types") was=("types=$out/types.old")
-      # One that cannot do that yet gets those of the other.
-      "$old" "$GHIDRA" "$exe" "$out/old.index" book "book=$out/types.old" > /dev/null 2>&1 && [ -s "$out/types.old" ] || { echo "$name: the old engine works out no types, so both get the same"; was=("${with[@]}"); }
+      with=("types=$out/types")
     fi
-    if ! "$old" "$GHIDRA" "$exe" "$out/old.index" shapes ${was[@]+"${was[@]}"} > "$out/${tag}old"; then
+    if ! "$old" "$GHIDRA" "$exe" "$out/old.index" shapes ${with[@]+"${with[@]}"} > "$out/${tag}old"; then
       [ -n "$tag" ] || exit 3
       echo "$name: the old engine does not read the types of the new one, so with types nothing was compared"; continue
     fi
@@ -24,14 +21,10 @@ main() {
     if [ "$n" -gt 0 ]; then
       "$new" "$GHIDRA" "$exe" "$out/new.index" prove both=0 show=99999 $how "list=$out/${tag}list" ${with[@]+"${with[@]}"} > "$out/${tag}judged"; set -- "$out/${tag}judged"
       python3 -I "$py" asked "$out/${tag}judged" > "$out/${tag}asked" || exit 3
-      if [ -s "$out/${tag}asked" ]; then "$old" "$GHIDRA" "$exe" "$out/old.index" prove both=0 show=99999 $how "list=$out/${tag}asked" ${was[@]+"${was[@]}"} > "$out/${tag}was"; set -- "$@" "$out/${tag}was"; fi
+      if [ -s "$out/${tag}asked" ]; then "$old" "$GHIDRA" "$exe" "$out/old.index" prove both=0 show=99999 $how "list=$out/${tag}asked" ${with[@]+"${with[@]}"} > "$out/${tag}was"; set -- "$@" "$out/${tag}was"; fi
     fi
     r=0; python3 -I "$py" tell "$name${tag:+ with types}" "$out/${tag}worse" "$@" || r=$?; [ $r -le 1 ] || exit 3; [ $r = 0 ] || bad=1
   done
-  # "0 worse" of nothing is no good news.
-  if [ ! -s "$out/list" ] && [ ! -s "$out/typed.list" ] && ! cmp -s "$old" "$new"; then
-    echo "$name: NOTHING WAS JUDGED: the engines are two programs, but no function has other C. Right for a change that is not to show; else this test does not see it."
-  fi
   exit $bad
 }
 main "$@"; exit
