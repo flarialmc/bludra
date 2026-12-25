@@ -282,13 +282,18 @@ class Reader:
             p.take(')'); return ('call', x, a)
         if not isinstance(x, str) or not re.match(r'[A-Za-z_]', x): raise Bad(f'{x} is no value')
         if p.peek() in ('++', '--'): return ('after', x, 1 if p.take() == '++' else -1)
+        if x.startswith('g_14'): return p.global_(x)
         if p.peek() == '[': p.take(); y = p.expr(); p.take(']'); return ('mem', ('op', '+', ('v', x), y))
         return ('v', x)
+    def global_(p, x):
+        """`g_140020800`, or `g_140020800[v]`: cell number v from there."""
+        if p.peek() != '[': return ('v', x)
+        p.take(); y = p.expr(); p.take(']'); return ('row', x, y)
     def unary(p):
         x = p.peek()
         if x in ('!', '-', '~'): p.take(); return (x, p.unary())
         # `*(uint *)&g_140020800`: a cell, read as another type.
-        if x == '*' and p.peek(1) == '(' and p.peek(4) == ')' and p.peek(5) == '&': y = p.peek(2); p.i += 6; z = ('v', p.take()); return ('call', 'asfloat', [z]) if y == 'float' else ('cast', y, z)
+        if x == '*' and p.peek(1) == '(' and p.peek(4) == ')' and p.peek(5) == '&': y = p.peek(2); p.i += 6; z = p.global_(p.take()); return ('call', 'asfloat', [z]) if y == 'float' else ('cast', y, z)
         # `*(uint *)((i64)&g + (u64)v * 4)`: some cell. Only the low half of an address counts.
         if x == '*': p.take(); return ('mem', p.unary())
         if x == '&': p.take(); return ('addr', p.take())
@@ -366,6 +371,7 @@ class C:
         k = x[0]
         if k in ('v', '=', 'after'): return c.types.get(x[1]) == 'float'
         if k == 'cast': return x[1] == 'float'
+        if k == 'row': return c.types['row'] == 'float'
         if k == 'mem': return x[1][0] == 'cast' and x[1][1] == 'float*' or x[1][0] in ('v', '=') and c.types.get(x[1][1]) == 'float*'
         if k == ',': return c.real(x[2])
         return k == 'pick' and (c.real(x[2]) or c.real(x[3])) or k == 'call' and x[1] == 'asfloat'
@@ -375,6 +381,7 @@ class C:
         if k == ',': return c.signed(x[2])
         if k == 'call' and x[1] == 'asint': return True
         if k == 'v': return c.types.get('g' if x[1].startswith('g_14') else x[1]) in SIGNS
+        if k == 'row': return c.types['row'] in SIGNS
         # What is read through a pointer has the type that this points to.
         if k == 'mem': y = x[1]; return y[0] == 'cast' and y[1].endswith('*') and y[1][:-1] in SIGNS or y[0] == 'v' and c.types.get(y[1], '').rstrip('*') in SIGNS or y[0] == 'op' and any(c.signed(('mem', z)) for z in y[2:])
         if k == 'cast': return x[1] in SIGNS or x[1] in SHORT
@@ -388,6 +395,7 @@ class C:
         if k == 'cast' and x[1] == 'float' and not c.real(x[2]): raise Bad('a number is converted')
         if k == 'cast': y = c.val(x[2]); n = SHORT.get(x[1], 32); y &= (1 << n) - 1; return y if x[1] not in SIGNS or y >> (n - 1) == 0 else y - (1 << n) & 0xffffffff
         if k == 'addr': return int(x[1][2:], 16) & 0xffffffff
+        if k == 'row': return c.w.load(((int(x[1][2:], 16) - 0x140000000 - CELLS) // 4 + c.val(x[2])) & 0x3fffffff)
         if k == 'mem': return c.w.load(((c.val(x[1]) - 0x40000000 - CELLS) & 0xffffffff) // 4)
         if k == 'v':
             if x[1].startswith('g_14'): return c.w.load((int(x[1][2:], 16) - 0x140000000 - CELLS) // 4)
@@ -396,6 +404,7 @@ class C:
             if y is None: raise Bad(f'{x[1]} is read before it is set')
             return y
         if k == 'call':
+            if x[1].startswith('FUN_') and any(y[0] == 'row' and c.real(y) for y in x[2]): raise Bad('a floating number is converted')
             a = [c.val(y) for y in x[2]]
             if x[1] == 'FUN_140020000': return c.w.call(*a)
             if x[1] == 'FUN_140020010': return c.w.ask(*a)
@@ -420,6 +429,7 @@ class C:
         if k == ',': c.val(x[1]); return c.val(x[2])
         if k == 'pick': return c.val(x[2]) if c.val(x[1]) else c.val(x[3])
         if k == '=':
+            if x[2][0] == 'row' and c.real(x[2]) != (c.types.get(x[1]) == 'float'): raise Bad('a floating number is converted')
             y = c.val(x[2])
             if x[1] not in c.v: raise Bad(f'{x[1]} is set and not declared')
             if c.types.get(x[1]) != 'float': y = c.val(('cast', c.types.get(x[1], 'raw64'), ('n', y)))
@@ -465,6 +475,7 @@ class C:
             for y in s[1]: c.run(y, None)
             return None
         if k == 'e': c.val(s[1]); return None
+        if k == 'new' and s[2] is not None and s[2][0] == 'row' and c.real(s[2]) != (s[3] == 'float'): raise Bad('a floating number is converted')
         if k == 'new': c.types[s[1]] = s[3]; c.v[s[1]] = None if s[2] is None else c.val(s[2] if s[3] == 'float' else ('cast', s[3], s[2])); return None
         if k == 'label': return None
         if k == 'if':
@@ -494,10 +505,16 @@ def flat(s, seen):
         if isinstance(x, tuple): flat(x, seen)
         elif isinstance(x, list): [flat(y, seen) for y in x if isinstance(y, tuple)]
 def check(blocks, text, runs):
-    """What is wrong, or None. The text does not say whether a cell of the program is declared with a sign: one of the two has to be right in all runs."""
-    e = check_as(blocks, text, runs, 'uint')
-    return e and check_as(blocks, text, runs, 'int') and e
-def check_as(blocks, text, runs, cell):
+    """What is wrong, or None. The text does not say whether a cell of the program is declared with a sign: one of the two has to be right in all runs. Nor
+    what a row of cells has, `g_140020800[v]`, which can be floating numbers as well."""
+    first = None
+    for row in ('uint', 'int', 'float') if re.search(r'\bg_14\w+\[', text) else ('uint',):
+        for cell in 'uint', 'int':
+            e = check_as(blocks, text, runs, cell, row)
+            if not e: return None
+            first = first or e
+    return first
+def check_as(blocks, text, runs, cell, row):
     m = re.match(r'\w+ \*?FUN_140001000\((\w+) \*?a1, (\w+) \*?a2\) ', text)
     if not m: return 'no head: ' + text[:60]
     try:
@@ -505,7 +522,7 @@ def check_as(blocks, text, runs, cell):
         if len(labels) != len(set(labels)): return 'a label stands twice'
         for seed in range(runs):
             a = World(seed, 150); walk(blocks, a, seed % 3, seed % 2); b = World(seed, 150)
-            c = C(tree, b, {'a1': seed % 3, 'a2': seed % 2}, {'a1': m[1], 'a2': m[2], 'g': cell})
+            c = C(tree, b, {'a1': seed % 3, 'a2': seed % 2}, {'a1': m[1], 'a2': m[2], 'g': cell, 'row': row})
             try:
                 r = c.run(tree, None)
                 if r != 'return': return f'ends with {r} (answers {seed})'
