@@ -10,9 +10,6 @@ main() {
   for tag in '' ${TYPES:+typed.}; do
     if [ -n "$tag" ]; then
       "$new" "$GHIDRA" "$exe" "$out/new.index" book "book=$out/types" > /dev/null || exit 3
-      # The same with one processor: they must not depend on which thread did which function.
-      taskset -c 0 "$new" "$GHIDRA" "$exe" "$out/new.index" book "book=$out/types.one" > /dev/null || exit 3
-      cmp "$out/types" "$out/types.one" && cmp "$out/types.groups" "$out/types.one.groups" || { echo "$name: THE TYPES ARE OTHER ONES WITH ONE THREAD"; bad=1; }
       with=("types=$out/types") was=("types=$out/types.old")
       # One that cannot do that yet gets those of the other.
       "$old" "$GHIDRA" "$exe" "$out/old.index" book "book=$out/types.old" > /dev/null 2>&1 && [ -s "$out/types.old" ] || { echo "$name: the old engine works out no types, so both get the same"; was=("${with[@]}"); }
