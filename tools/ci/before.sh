@@ -26,7 +26,7 @@ main() {
     n=$(grep -c . "$out/${tag}list"); how="runs=8 aim=300"; [ "$n" -le 1200 ] || how="runs=2 aim=20"; set --
     if [ "$n" -gt 0 ]; then
       "$new" "$GHIDRA" "$exe" "$out/new.index" prove both=0 show=99999 $how "list=$out/${tag}list" ${with[@]+"${with[@]}"} > "$out/${tag}judged"; set -- "$out/${tag}judged"
-      python3 -I "$py" asked "$out/${tag}judged" > "$out/${tag}asked" || exit 3
+      python3 -I "$py" asked "$out/${tag}judged" "$out/${tag}list" > "$out/${tag}asked" || exit 3
       if [ -s "$out/${tag}asked" ]; then "$old" "$GHIDRA" "$exe" "$out/old.index" prove both=0 show=99999 $how "list=$out/${tag}asked" ${was[@]+"${was[@]}"} > "$out/${tag}was"; set -- "$@" "$out/${tag}was"; fi
     fi
     r=0; python3 -I "$py" tell "$name${tag:+ with types}" "$out/${tag}worse" "$@" || r=$?; [ $r -le 1 ] || exit 3; [ $r = 0 ] || bad=1
@@ -38,6 +38,8 @@ main() {
   grep -E '^[0-9a-f]+ wrong not-caught ' "$out/notes" | cut -c1-260 | head -n 20 | sed "s/^/$name, a comment is wrong: /"
   n=$(grep -cE '^[0-9a-f]+ wrong not-caught ' "$out/notes") || true; [ "$n" = 0 ] || { echo "$name: $n functions with a wrong comment about exceptions"; bad=1; }
   grep -qE '^an exception ends the program from [0-9]+ calls and not from [0-9]*[1-9][0-9]*;' "$out/notes" || grep -qE '^an exception ends the program from [1-9]' "$out/notes" || { echo "$name: no call was read for the comments about exceptions"; tail -n 3 "$out/notes"; bad=1; }
+  grep -qE '^functions [0-9]+, done' "$out/notes" || { echo "$name: the judge broke off over the comments: $(tail -n 1 "$out/notes" | cut -c1-200)"; bad=1; }
+  ! grep '^END: .*DO NOT' "$out/notes" || bad=1
   # "0 worse" of nothing is no good news.
   if [ ! -s "$out/list" ] && [ ! -s "$out/typed.list" ] && ! cmp -s "$old" "$new"; then
     echo "$name: NOTHING WAS JUDGED: the engines are two programs, but no function has other C. Right for a change that is not to show; else this test does not see it."
