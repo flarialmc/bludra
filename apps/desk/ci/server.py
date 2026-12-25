@@ -9,7 +9,7 @@ P = 'made-up'
 C = {
     0x140001000: 'int FUN_140001000(int a1) {\n  int v1 = 0;\n  if (a1 > 3) v1 = FUN_140001100(a1, "too many cakes");\n  g_140005000 += v1;\n  return v1;\n}\n',
     0x140001100: 'int FUN_140001100(int a1, char *a2) {\n  puts(a2);\n  return a1 * 2;\n}\n',
-    0x140001180: 'void FUN_140001180(S_140001180_0 *a1, raw64 a2) {\n  if (static_uninitialized(&g_140005000)) FUN_140001000(1);\n  // on unwind: FUN_140001100(a1)\n  a1->f_24 = (byte)3;\n  a1->f_28 = (int)0x621bc597;\n  FUN_140001100(a2, undefined, a1 /* maybe */);\n}\n',
+    0x140001180: 'void FUN_140001180(S_140001180_0 *a1, raw64 a2) {\n  if (static_uninitialized(&g_140005000)) FUN_140001000(1);\n  // on unwind: FUN_140001100(a1)\n  a1->f_24 = (byte)3;\n  a1->f_28 = (int)0x621bc597;\n  FUN_140001100(a2, undefined, a1 /* maybe */);\n  std::string s58;\n  std::string::string_copied(&s58, a2);\n  // on unwind, handler FUN_140001200\n  i64 v9 = write_decimal(s58.text, popcount64(a2));\n}\n',
     0x140001200: 'void FUN_140001200(void) {\n' + ''.join(f'  FUN_140001000({i});\n' for i in range(400)) + '}\n',
 }
 # The version before: at other addresses, with other numbers of variables, and with two changes.
@@ -37,7 +37,9 @@ class H(BaseHTTPRequestHandler):
         C_ = OLD if q.get('program') == 'older' else C
         at = int(q['at'].split(',')[0], 16) if 'at' in q else 0
         if u.path == '/health': self.say('ok\n')
-        elif u.path == '/v1/programs': self.say(''.join(json.dumps({'program': p, 'base': '0x140000000', 'functions': len(c), 'c': len(c), 'made_by': '1', 'state': 'ready', 'sha256': p}) + '\n' for p, c in ((P, C), ('older', OLD))))
+        elif u.path == '/v1/programs':
+            with lock: open(sys.argv[2] + '.starts', 'a').write('one more has come\n')
+            self.say(''.join(json.dumps({'program': p, 'base': '0x140000000', 'functions': len(c), 'c': len(c), 'made_by': '1', 'state': 'ready', 'sha256': p}) + '\n' for p, c in ((P, C), ('older', OLD))))
         elif u.path == '/v1/here': self.say(rows({'who': w, 'program': p, 'at': a} for w, (p, a) in people.items()))
         elif u.path == '/v1/same': self.say(rows([{'program': 'older', 'fate': 'same', 'address': f'0x{TWIN[at]:x}', 'score': '0.999', 'reasons': 'code,caller', 'size': 64} if at in TWIN else {'program': 'older', 'fate': 'gone'}]))
         elif u.path == '/v1/list' and q.get('what') == 'strings': self.say(f'# program={P} state={len(log) + 1} rows={len(TEXTS)} address refs text\n' + ''.join(f'0x{a:x}\t1\t{t}\n' for a, t in TEXTS.items()))
