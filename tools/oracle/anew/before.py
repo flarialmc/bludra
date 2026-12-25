@@ -60,7 +60,7 @@ def judged(path, given=None):
     r = {}; done = None; asked = None; end = None
     for l in open(path, errors='replace'):
         m = re.match(r'functions (\d+), done (\d+)', l)
-        if m: asked, done = int(m[1]), int(m[2])
+        if m: asked, done = (asked or 0) + int(m[1]), (done or 0) + int(m[2])          # several parts, one after the other
         if l.startswith('END: '): end = l.strip()
         m = re.match(r'([0-9a-f]+) (wrong|undecided) (\S+?):? (.*)', l)
         if m and m[3] != 'nothing-compared': r[m[1]] = f'{m[2]} {m[3]} {m[4][:200]}'
