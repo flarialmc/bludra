@@ -37,5 +37,11 @@ def main():
     o = lambda w: lambda g: f"{g(w + ' only port'):,} / {g(w + ' only new'):,}"
     table(['Variables', 'only in one', 'Parameters', 'only in one', 'Members, of those that either has', 'only in one'], f('variables'), o('variables'), f('parameters'), o('parameters'), f('members'), o('members'))
     print('## The text\n'); more = lambda k: lambda g: f"{g(k + ' fewer in new'):,} / {g(k + ' more in new'):,}"
-    table(['Compared', 'Lines', 'fewer / more in new', 'Casts', 'fewer / more in new', 'Gotos', 'fewer / more in new'], lambda g: f"{g('compared'):,}", pair('lines'), more('lines'), pair('casts'), more('casts'), pair('gotos'), more('gotos'))
+    table(['Compared', 'Lines', 'fewer / more in new', 'Casts', 'fewer / more in new', 'Jumps into a block', 'fewer / more in new', 'Gotos in all', 'fewer / more in new'], lambda g: f"{g('compared'):,}", pair('lines'), more('lines'), pair('casts'), more('casts'), pair('jumps into a block'), more('jumps into a block'), pair('gotos'), more('gotos'))
+    # A goto into a block from outside is what is hard to read; one that leaves a block, or skips code, is not.
+    what = sorted({k.split(': ', 1)[1] for k in total if ' goto: ' in k}, key=lambda k: total.get('port goto: ' + k, 0) - total.get('new goto: ' + k, 0))
+    if what:
+        print('| What the goto does | Port | New | Difference |\n|---|---|---|---|')
+        for k in what: a, b = total.get('port goto: ' + k, 0), total.get('new goto: ' + k, 0); print(f'| {k} | {a:,} | {b:,} | {b - a:+,} |')
+        print()
 if __name__ == '__main__': main()
