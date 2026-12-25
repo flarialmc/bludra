@@ -11,11 +11,9 @@
  * `// on unwind: f(&s40);`: if the next call throws and nobody here catches it, this runs on the way out. `// on unwind, handler FUN_140001000`: the same, but what it does has no
  * words here; read that function. Not shown: between two such calls an object may get the table of virtual functions of its base class back, as every destructor does.
  * `// what an exception destroys on its way out is not shown`: ARM64 only. Some call here has such code behind it. On x86-64 it is in the C, as `// on unwind: ...`.
- * `if (s50)` with the comment "f may have set it" behind s50: s50 is most likely a part of what lies in front of it on the stack, whose address f got, and need not have the number any more that was written here.
+ * `if (s50 /* f may have set it */)`: s50 is most likely a part of what lies in front of it on the stack, whose address f got, and need not have the number any more that was written here.
  * `f(x); // noexcept`: an exception from this call ends the program. Without the mark it may leave the function. A line at the top can say it for all or most calls.
  * That line does not cover `shared_ptr::release` and `ref_count::release_weak` below it: those may throw.
- * On ARM64 a missing mark says nothing in two cases: the function has neither a mark nor such a line, because some are decompiled without looking for them; or the call is
- * in no range of the exception table of the function. An exception from such a call would end the program; the compiler leaves calls out of the table that it knows to throw nothing.
  * `f(x)` where f is a variable or a number calls through it. An address in front of nothing else, `&g_141234000`, is the place itself. */
 #ifndef BETTER_C_H
 #define BETTER_C_H
@@ -150,6 +148,10 @@ extern uint _tls_index;
 #define atomic_exchange(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
 /* Stores n if *p is `was`; the result is what was there before. */
 #define atomic_compare_exchange(p, was, n) ({ __typeof__(*(p)) before_ = (was); __atomic_compare_exchange_n(p, &before_, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); before_; })
+
+/* An assertion that stays in the finished program: if `ok` is 0, the program stops here, with a store to address 0. The machine code stores a fixed word through a pointer that is
+ * zero and that nobody ever sets. */
+#define crash_unless(ok) do { if (!(ok)) *(volatile uint *)0 = 0xdeadc0de; } while (0)
 
 /* Writes a text with instructions for numbers: no more than the n bytes of it, and nothing behind them. */
 #define builtin_strncpy(to, text, n) memcpy(to, text, n)
