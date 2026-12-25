@@ -69,7 +69,9 @@ def report(path):
     print('\n### What a reader sees: variables of the frame with a structure of the book')
     show('all', lambda x: 'all')
     show('size', lambda x: 'known' if x['known'] else 'guessed, with what the function itself writes' if x['own'] else 'guessed, as the called function shows it')
-    show('handlers', lambda x: 'one asks for a place in it' if any(u['asks'] & 3 for u in x['uses']) else 'none asks')
+    behind = lambda x: any(u['asks'] & 3 for u in x['uses'] if u['off'] > x['off'])
+    start = lambda x: any(u['asks'] & 1 for u in x['uses'] if u['off'] == x['off'])
+    show('handlers', lambda x: ('one asks for a place behind the start, and reads the start too' if start(x) else 'one asks for a place behind the start, and none reads the start') if behind(x) else 'none asks behind the start')
     show('the wrong place is', lambda x: next(('only written' if u['how'] == 2 else 'read' for u in x['uses'] if u['off'] != x['off'] and mistake(x, u)), 'there is none'))
     bad = [x for x in rows if judge(x) not in ('right', 'not said')]
     print('\nWrong in', len({x['rva'] for x in bad}), 'functions  ')
