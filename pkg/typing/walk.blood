@@ -111,6 +111,8 @@ const ARM_V: u64 = 0x5000
 const ARM_FLAGS: u64 = 0x100
 const ARM_SP: u64 = 31
 const ARM_VECTORS: u64 = 32
+/// Where Ghidra has the program counter among the registers of ARM64.
+const ARM_PC: u64 = 0
 /// Give up on functions with more instructions.
 const MOST: u64 = 200_000
 const MOST_ROUNDS: u32 = 8
@@ -185,6 +187,8 @@ pub struct Walk {
     pub registers: u64 = 4
     sp: u64 = RSP
     vector: u64 = 16
+    /// ARM64: what this instruction has put into `pc`. Ghidra writes `blr x3` as `pc = x3; call [pc]`.
+    pc: Val = Val {}
     /// ARM64: stubs, and the functions of the program that they lead to.
     stubs: Vec<(u32, u32)> = []
     ready: bool = false
@@ -441,13 +445,14 @@ fn Walk.shift(w: Walk, v: Val, by: i64) -> Val {
 fn Walk.get(w: Walk, v: sleigh.Var, part: u64) -> Val {
     if v.space == 0 { return if part == 0 { if v.size == 8 { w.number(v.offset) } else { Val { node: NUMBER, off: (v.offset & 0x3fff_ffff).to_i32() } } } else { Val { node: NUMBER } } }
     let offset = v.offset + 8 * part
-    if v.space == w.space_register { let i = w.place(offset); return if i == PLACES { Val {} } else { w.now[i] } }
+    if v.space == w.space_register { if w.arm && offset == ARM_PC { return w.pc }; let i = w.place(offset); return if i == PLACES { Val {} } else { w.now[i] } }
     if v.space == w.space_unique { for i in 0..w.temps.len() { if w.temps[i].offset == offset { return w.temps[i].val } } }
     Val {}
 }
 fn Walk.put(mut w: Walk, v: sleigh.Var, part: u64, x: Val) {
     let offset = v.offset + 8 * part
     if v.space == w.space_register {
+        if w.arm && offset == ARM_PC { w.pc = if v.size == 8 && !w.maybe { x } else { Val {} }; return }
         let i = w.place(offset & ~7)
         if i == PLACES { return }
         // A load of 4 bytes into a vector register clears what is above them: the value stays what it is.
@@ -553,6 +558,19 @@ priv fn Walk.times(mut w: Walk, x: Val, by: i64) -> Val {
     w.shift(r, x.off.to_i64() * by)
 }
 
+/// Whether a value is a pointer that somebody has given this function, or that it has read or got back: no address of the program with an index.
+priv fn Walk.is_from_object(w: Walk, node: u32) -> bool { node >= FIRST && match w.nodes[node].kind { .Loaded | .Parameter | .Result | .Meeting => true, _ => false } }
+/// What a cell holds that nobody writes once the loader is done, if that is a place in this program: from its start, or 0. `Image.relocate` has put it into the bytes.
+/// Of something in another library only a made-up address is known, and that lies in no section.
+fn held(db: program.Db, rva: u32) -> u32 {
+    let i = db.image.section(rva)
+    if i == program.NONE || db.image.sections[i].flags & program.WRITE != 0 { return 0 }
+    let b = db.image.bytes(db.exe, rva)
+    if b.len() < 8 { return 0 }
+    let to = std.bytes.load_u64_le(b, 0).wrapping_sub(db.image.base)
+    if to < 0x1000 || to >= db.image.end.to_u64() || db.image.section(to.to_u32()) == program.NONE { 0 } else { to.to_u32() }
+}
+
 // ---- One instruction
 
 /// What the called function may change is not known any more.
@@ -591,7 +609,9 @@ priv fn Walk.changed(mut w: Walk, i: u64) {
     w.joins.push((r.node, had))
     w.now[48 + i] = r
 }
-priv fn Walk.run(mut w: Walk, s: Step) {
+priv fn Walk.run(mut w: Walk, db: program.Db, s: Step) {
+    // Left over from the instruction before it would be the target of a call that says its own.
+    w.pc = Val {}
     w.temps.clear()
     w.maybe = false
     w.from_stack = (0, false)
@@ -633,7 +653,7 @@ priv fn Walk.run(mut w: Walk, s: Step) {
                 if op.code == 17 && out.size <= 8 && v.size < 4 { let x = w.get(out, 0); w.mark(x, UNSIGNED) }
             }
             // LOAD
-            2 => { let from = w.val(s.rva, w.code.vars[ins + 1], 0); for k in 0..parts { let x = w.load(s.rva, w.shift(from, 8 * k.to_i64()), std.num.min(out.size, 8)); w.set(s.rva, out, k, x) } }
+            2 => { let from = w.val(s.rva, w.code.vars[ins + 1], 0); for k in 0..parts { let p = w.shift(from, 8 * k.to_i64()); let x = w.load(s.rva, p, std.num.min(out.size, 8)); if w.arm && p.node == ADDRESS && out.size >= 8 { let to = held(db, p.off.to_u32()); if to != 0 { x = Val { node: ADDRESS, off: to.to_i32() } } }; w.set(s.rva, out, k, x) } }
             // STORE
             3 => {
                 let to = w.val(s.rva, w.code.vars[ins + 1], 0)
@@ -666,6 +686,8 @@ priv fn Walk.run(mut w: Walk, s: Step) {
                 if guard { through = w.now[RAX]; target = NONE; cell = 0; if through.node == ADDRESS { target = through.off.to_u32() } }
                 // A jump through a table goes on in this function.
                 if op.code == 6 && !guard && target == NONE && !(x.node >= FIRST && w.nodes[x.node].kind is .Loaded && w.nodes[x.node].size == 8) { continue }
+                // On ARM64 `br` is also the jump of a `switch`: only what was read through a pointer that this function has from somewhere is a function.
+                if op.code == 6 && w.arm && target == NONE && !w.is_from_object(w.nodes[x.node].a) { continue }
                 w.call(s.rva, target, target != NONE && cell != 0, op.code == 6, through)
             }
             7 => { let t = w.code.vars[ins].offset.wrapping_sub(w.base).to_u32(); if t != s.next { w.call_direct(s, t) } }
@@ -904,7 +926,7 @@ pub fn Walk.function(mut w: Walk, sla: sleigh.Sla, db: program.Db, i: u64, piece
         for k in 0..w.order.len() {
             let b = w.order[k]
             w.enter(b)
-            for s in w.blocks[b].from..w.blocks[b].to { w.run(w.steps[s]) }
+            for s in w.blocks[b].from..w.blocks[b].to { w.run(db, w.steps[s]) }
             w.out[b] = w.now
             w.last = b
         }

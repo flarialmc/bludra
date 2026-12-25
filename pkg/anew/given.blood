@@ -1,0 +1,504 @@
+namespace anew
+
+// A structure in the frame that a call fills, and of which only the first member is given away: docs/PLACES.md, section 5.
+//
+//   f(&s138);  v3 = s130 + 0x18;        f(&s138);  v3 = s138.f_8 + 0x18;
+//
+// `join_filled` (frame.blood) puts together what belongs together; here is the proof where the function writes such a place too, and the type: `struct { i64 f_0; u64 f_8; } s138;`.
+// Nobody has told that type, so it has no name, and it says nothing of the values that are read from it.
+
+/// The most bytes that such a structure has, and that lie between two members.
+const LARGEST: u32 = 128
+priv const GAP: i32 = 7
+/// Whether `p` can be the next member of something that begins at `from` and goes up to `end` so far.
+fn fits_behind(from: i32, end: i32, p: Object) -> bool {
+    let gap = p.off - end
+    if gap < 0 || gap > GAP || (p.off + p.size.to_i32() - from).to_u32() > LARGEST { return false }
+    // A gap is there because the next member could not lie right without it.
+    gap == 0 || p.size & (p.size - 1) == 0 && gap < p.size.to_i32() && (p.off - from).to_u32() & (p.size - 1) == 0
+}
+/// A place `at`..`end` that may be a member of what begins at `from`. `put`: this function writes there, too.
+@derive(Copy)
+struct Maybe { from: i32, at: i32, end: i32, read: bool = false, put: bool = false }
+/// Whether `o`, which `join_filled` has put together, is a structure that a call has filled. It is if every member that this function reads has been filled: every way to the read goes
+/// through a call that gets the address of what lies in front, and nothing that is written here reaches it. Or if a call goes through a pointer that lies there and gets that address: an
+/// object that is given to its own function.
+///
+/// Whoever filled it had an address. No address between the two is given away, so he went from the one to the other, over all that lies between.
+fn Engine.is_structure(mut e: Engine, g: Ground, o: Object) -> bool {
+    if !o.taken || o.roams || o.size < 9 || o.size > LARGEST { return false }
+    let k = e.first_place(o.off)
+    let by: u32 = 0
+    let end = o.off
+    // Of the first one often only the address is used; then nobody says how large it is.
+    let known = false
+    while k < e.places.len() && e.places[k].off == o.off { let p = e.places[k]; if p.value != 0 { by = p.value }; if p.size > 0 { known = true }; end = std.num.max(end, o.off + p.size.to_i32()); k += 1 }
+    if by == 0 || k == e.places.len() { return false }
+    if !known { end = std.num.min(o.off + 16, e.places[k].off) }
+    // How they lie is asked first, for that is cheap, and it refuses many.
+    if !e.are_members(by, o, k, end, false) { return false }
+    e.find_givers(by)
+    // A circle that several ways lead into is no loop with a head.
+    if o.put && e.has_loops && !e.loops_seen {
+        e.loops_seen = true
+        for h in 0..e.blocks.len() { if e.blocks[h].head && e.blocks[h].ring != h.to_u32() { e.odd_loops = true; break } }
+    }
+    e.are_members(by, o, k, end, true) && e.lives_once(by, o) == ONE_LIFE && !e.goes_on_behind(by, o) && e.has_room(g, by, o)
+}
+/// Whether the places in `o`, from number `k` on, can be members, one behind the other, of which the first ends at `end`: by how they lie, or, if `proven`, by who has set what is read there.
+priv fn Engine.are_members(mut e: Engine, by: u32, o: Object, k: u64, end: i32, proven: bool) -> bool {
+    let front = Maybe { from: o.off, at: o.off, end }
+    let last = o.off + o.size.to_i32()
+    let q = k
+    // The first place of the member in front.
+    let start = k
+    while q < e.places.len() && e.places[q].off < last {
+        let p = e.places[q]
+        q += 1
+        let to = p.off + std.num.max(p.size, 1).to_i32()
+        if p.off < front.end {
+            // Parts of a member, and what begins in the first one.
+            if front.at == o.off { if to > front.end { return false } } else { front.end = std.num.max(front.end, to); front.read = front.read || p.read; front.put = front.put || p.put }
+            continue
+        }
+        let next = Maybe { from: o.off, at: p.off, end: to, read: p.read, put: p.put }
+        if proven { if !e.is_member(by, front, k, start) || front.put && p.read && e.is_gap(as_object(next)) { return false } }
+        else if !fits_behind(o.off, front.end, as_object(next)) || e.is_pointed(p.off) { return false }
+        front = next
+        start = q - 1
+    }
+    front.at != o.off && (!proven || e.is_member(by, front, k, start))
+}
+
+// ---- Two objects in one place
+//
+//   f(&s28);  if (s28.f_4 == 1) x = s28.f_0;  g(&s28);  release(s28.f_8);
+//
+// A compiler puts two variables that never live at the same time into the same bytes. What `f` has filled and what `g` has filled can be two types then, and a structure with the members
+// of both is neither. Nothing in the code says that a call begins a new object, so a structure is only made where nothing speaks for two. Effects stand in an order in which only loops
+// lead back, and that order is taken for all of it: two ways that never meet can look like one after the other, and then nothing is made.
+
+/// Why something is no structure although its bytes belong together.
+const ONE_LIFE: u32 = 0
+const LIFE_MANY: u32 = 1
+const LIFE_READ_FIRST: u32 = 2
+const LIFE_OTHER_CALL: u32 = 3
+const LIFE_LATER_CALLS: u32 = 4
+const LIFE_WRITTEN_ANEW: u32 = 5
+priv const MOST_TOUCHES: u64 = 32
+
+/// What use `z` of address `v` does with what lies there: it reads it, writes it, or gives the address to a call. What a store writes can be read there itself: `*p = s28;`.
+const DOES_READ: u32 = 0
+const DOES_PUT: u32 = 1
+const DOES_GIVE: u32 = 2
+priv fn Engine.does(e: Engine, z: Use, v: u32) -> u32 {
+    if z.time & 3 != 3 { return DOES_READ }
+    let x = e.fx[z.time >> 2]
+    if x.kind == E_STORE { return if x.a == v { DOES_PUT } else { DOES_READ } }
+    if x.kind == E_LOCKED { return if x.a == v { DOES_PUT } else { DOES_READ } }
+    if x.kind != E_CALL && x.kind != E_NAMED { return DOES_READ }
+    for j in x.first..x.first + x.count { if e.args[j] == v { return if x.kind == E_CALL { DOES_GIVE } else { DOES_PUT } } }
+    DOES_READ
+}
+/// Whether two calls go to the same function: then what they fill has the same type.
+priv fn Engine.is_same_callee(e: Engine, f: u32, k: u32) -> bool {
+    let (a, b) = (e.fx[f].a, e.fx[k].a)
+    a == b || e.vals[a].op == V_CONST && e.vals[b].op == V_CONST && e.vals[a].number() == e.vals[b].number()
+}
+/// Whether nothing speaks for a second object in the place of `o`: `ONE_LIFE`, or what does. `given_to` has the calls that get the address `by` of its first byte.
+fn Engine.lives_once(mut e: Engine, by: u32, o: Object) -> u32 {
+    let n = e.given_to.len()
+    if n == 0 { return ONE_LIFE }
+    if n >= MOST_CALLS.to_u64() { return LIFE_MANY }
+    let calls: [u32; 8] = [0; 8]
+    for i in 0..n { let f = e.given_to[i].0; let k = i; while k > 0 && calls[k - 1] > f { calls[k] = calls[k - 1]; k -= 1 }; calls[k] = f }
+    let reads: [u32; 32] = [0; 32]
+    let puts: [u32; 32] = [0; 32]
+    let (r, w) = (0u64, 0u64)
+    let end = o.off + o.size.to_i32()
+    for q in e.first_place(o.off)..e.places.len() {
+        let p = e.places[q]
+        if p.off >= end { break }
+        if p.value == 0 { continue }
+        let u = e.fates[p.value].first_use
+        while u != 0 {
+            let z = e.uses[u]
+            u = z.next
+            let f = z.time >> 2
+            let does = e.does(z, p.value)
+            // The address itself, given to a call: those are in `given_to`.
+            if does == DOES_GIVE && p.value == by { continue }
+            if r >= MOST_TOUCHES || w >= MOST_TOUCHES { return LIFE_MANY }
+            if does == DOES_PUT { puts[w] = f; w += 1 } else { reads[r] = f; r += 1 }
+        }
+    }
+    let last: u32 = 0
+    let any = false
+    for i in 0..r { if reads[i] < calls[0] { return LIFE_READ_FIRST }; last = std.num.max(last, reads[i]); any = true }
+    if !any { return ONE_LIFE }
+    // What this function has written and then given away is something of its own; what another call fills behind that need not be.
+    let one = true
+    for i in 1..n { one = one && e.is_same_callee(calls[0], calls[i]) }
+    if !one { for i in 0..w { if puts[i] < calls[0] { return LIFE_WRITTEN_ANEW } } }
+    let later: u32 = 0
+    for i in 1..n {
+        // Who destroys it, or does the last thing with it, gets it as his object. As another argument it can be the place for a result.
+        if calls[i] >= last { later += 1; if e.args[e.fx[calls[i]].first] != by && !e.is_same_callee(calls[0], calls[i]) { return LIFE_LATER_CALLS }; continue }
+        // Calls with nothing read between them are about one object: somebody fills it, and the next one uses it. What an argument reads is read in front of its call.
+        let between = false
+        for k in 0..r { if reads[k] > calls[i - 1] && reads[k] <= calls[i] { between = true; break } }
+        if between && !e.is_same_callee(calls[0], calls[i]) { return LIFE_OTHER_CALL }
+    }
+    // One is who destroys it. Of two the first may have filled it anew.
+    if later > 1 { return LIFE_LATER_CALLS }
+    for i in 0..w {
+        let after = false
+        for k in 0..r { if reads[k] < puts[i] { after = true; break } }
+        if !after { continue }
+        for c in 0..n { if calls[c] > puts[i] { if !e.is_same_callee(calls[0], calls[c]) { return LIFE_WRITTEN_ANEW }; break } }
+    }
+    ONE_LIFE
+}
+/// Whether what lies next behind `o` is a part of it: this function reads it before it writes it or gives its address to anybody, and somebody had the address of `o` by then.
+fn Engine.goes_on_behind(e: Engine, by: u32, o: Object) -> bool {
+    let end = o.off + o.size.to_i32()
+    let k = e.object_at(o.off)
+    if k == NONE || k.to_u64() + 1 >= e.objects.len() || e.given_to.is_empty() { return false }
+    let next = e.objects[k + 1]
+    if (next.off < 0) != (o.off < 0) || next.off < end { return false }
+    let (read, other) = (NONE, NONE)
+    let to = next.off + std.num.max(next.size, 1).to_i32()
+    for q in e.first_place(next.off)..e.places.len() {
+        let p = e.places[q]
+        if p.off >= to { break }
+        if p.value == 0 { continue }
+        let u = e.fates[p.value].first_use
+        while u != 0 {
+            let z = e.uses[u]
+            u = z.next
+            let f = z.time >> 2
+            if e.does(z, p.value) != DOES_READ { other = std.num.min(other, f) } else { read = std.num.min(read, f) }
+        }
+    }
+    if read == NONE || other < read { return false }
+    for c in e.given_to { if c.0 < read { return true } }
+    false
+}
+/// Whether whoever gets the address of `o` stays in what is free there. The called functions say how far they go at least, and nobody says where it ends: with less, or if nothing is
+/// known, everything stays as it is. If they go farther than `o` and nothing else is in the way, it is as long as that: `touched`.
+fn Engine.has_room(mut e: Engine, g: Ground, by: u32, o: Object) -> bool {
+    if g.reach.is_empty() { return true }
+    let to: u32 = 0
+    for c in e.given_to {
+        let x = e.fx[c.0]
+        let v = e.vals[x.a]
+        if v.op != V_CONST || v.number() < e.base || v.number() - e.base > 0xffff_ffff { continue }
+        for j in 0..std.num.min(x.count, 4) { if e.args[x.first + j] == by { to = std.num.max(to, g.reach_of((v.number() - e.base).to_u32(), j)) } }
+    }
+    if to == 0 { return true }
+    let room = o.size
+    let k = e.object_at(o.off)
+    if o.off < 0 && k != NONE {
+        let end = e.kept_from(o.off)
+        if k.to_u64() + 1 < e.objects.len() { end = std.num.min(end, e.objects[k + 1].off) }
+        room = std.num.max(room, (end - o.off).to_u32())
+    }
+    if to > room || to > LARGEST { return false }
+    e.touched.push((o.off, std.num.min((to + 7) & ~7, room)))
+    true
+}
+priv fn as_object(y: Maybe) -> Object { Object { off: y.at, size: (y.end - y.at).to_u32(), ty: 0, taken: false, read: y.read, put: y.put } }
+priv fn Engine.is_member(mut e: Engine, by: u32, y: Maybe, k: u64, at: u64) -> bool { y.at == y.from || !y.read || e.stands_behind(by, y, k, at) || y.end - y.at == 8 && e.is_own_function(y, k) }
+/// The most calls and reads that are held against each other for one place.
+priv const MOST_CALLS: u32 = 8
+priv const MOST_READ_THERE: u32 = 24
+/// The calls that get the address `by`, each with its block: `Engine.given_to`.
+priv fn Engine.find_givers(mut e: Engine, by: u32) {
+    e.given_to.clear()
+    let u = if by == 0 { 0 } else { e.fates[by].first_use }
+    let before = NONE
+    while u != 0 && e.given_to.len() < MOST_CALLS.to_u64() {
+        let z = e.uses[u]
+        u = z.next
+        let f = z.time >> 2
+        if z.time & 3 != 3 || e.fx[f].kind != E_CALL || f == before { continue }
+        let (first, count) = (e.fx[f].first, e.fx[f].count)
+        for j in first..first + count { if e.args[j] == by { e.given_to.push((f, e.fx_block[f])); before = f; break } }
+    }
+}
+/// Whether a call that gets the address `by` stands in front of a read of `y` on every way there, and nothing that this function writes there can reach the read. `k`: the first of the
+/// places behind that address; `at`: the first in `y`.
+priv fn Engine.stands_behind(e: Engine, by: u32, y: Maybe, k: u64, at: u64) -> bool {
+    let n = e.given_to.len()
+    if n == 0 { return false }
+    let reads: u32 = 0
+    let q = at
+    while q < e.places.len() && e.places[q].off < y.end {
+        let p = e.places[q]
+        q += 1
+        if p.value == 0 || p.off + p.size.to_i32() <= y.at { continue }
+        let u = e.fates[p.value].first_use
+        while u != 0 && reads < MOST_READ_THERE {
+            let z = e.uses[u]
+            u = z.next
+            let f = z.time >> 2
+            if z.time & 3 == 3 && e.fx[f].kind == E_STORE && e.fx[f].a == p.value { continue }
+            reads += 1
+            let b = e.fx_block[f]
+            // The nearest one in front first: from there it is the shortest way back, and mostly it is the one.
+            let best = n
+            for c in 0..n { if e.given_to[c].0 < f && (best == n || e.given_to[c].0 > e.given_to[best].0) { best = c } }
+            if best == n { continue }
+            if e.over(e.given_to[best].1, b) { if !y.put || !e.is_put_before(by, y, k, f, b) { return true }; continue }
+            for c in 0..n { if c != best && e.given_to[c].0 < f && e.over(e.given_to[c].1, b) && (!y.put || !e.is_put_before(by, y, k, f, b)) { return true } }
+        }
+    }
+    false
+}
+/// Whether something that is written to `y` may still be there at effect `f` in block `b`. Blocks stand in an order in which only loops lead back, so what comes later has to be in a loop with
+/// it; and what comes earlier counts, whether a way leads from there or not.
+priv fn Engine.is_put_before(e: Engine, by: u32, y: Maybe, k: u64, f: u32, b: u32) -> bool {
+    if e.odd_loops { return true }
+    let q = k
+    let i = by
+    loop {
+        let u = e.fates[i].first_use
+        while u != 0 {
+            let z = e.uses[u]
+            u = z.next
+            let w = z.time >> 2
+            if z.time & 3 != 3 { continue }
+            let kind = e.fx[w].kind
+            // Repeated stores, locked ones, and what else has a name: how far they write is not looked up.
+            if !(kind == E_STORE && i != by && e.fx[w].a == i || kind == E_NAMED || kind == E_LOCKED) { continue }
+            if w < f || w == f && kind != E_STORE { return true }
+            let ring = e.blocks[b].ring
+            if ring == NONE { continue }
+            let c = e.fx_block[w]
+            while ring != NONE { if e.is_in_ring(c, ring) { return true }; ring = e.blocks[ring].outer }
+        }
+        i = 0
+        while i == 0 { if q >= e.places.len() || e.places[q].off >= y.end { return false }; if e.places[q].off + e.places[q].size.to_i32() > y.at { i = e.places[q].value }; q += 1 }
+    }
+}
+/// Whether a call goes through the pointer that lies in `y` and gets the address in front of it.
+priv fn Engine.is_own_function(e: Engine, y: Maybe, first: u64) -> bool {
+    let q = first
+    while q < e.places.len() {
+        let p = e.places[q]
+        q += 1
+        if p.off < y.at || p.value == 0 { continue }
+        if p.off > y.at { return false }
+        let u = e.fates[p.value].first_use
+        while u != 0 {
+            let z = e.uses[u]
+            u = z.next
+            let x = e.fx[z.time >> 2]
+            if x.kind != E_CALL || e.vals[x.a].op != V_LOAD || e.vals[x.a].a != p.value { continue }
+            for j in 0..x.count { let a = e.vals[e.args[x.first + j]]; if a.op == V_STACK && a.a.to_i32() == y.from { return true } }
+        }
+    }
+    false
+}
+/// Whether what is read from address `i` at `y` is only stored somewhere, by itself or through a variable.
+priv fn Engine.is_only_moved(e: Engine, i: u32, y: Use) -> bool {
+    if y.time & 3 == 3 { let x = e.fx[y.time >> 2]; return x.kind == E_STORE && e.vals[x.b].op == V_LOAD && e.vals[x.b].a == i }
+    if y.by == 0 || e.vals[y.by].op != V_LOAD || e.vals[y.by].a != i { return false }
+    let u = e.fates[y.by].first_use
+    while u != 0 { let z = e.uses[u]; let x = e.fx[z.time >> 2]; if z.time & 3 != 3 || x.kind != E_STORE || x.b != y.by { return false }; u = z.next }
+    true
+}
+/// Whether `p` may be something that nobody has set, in a structure that this function has filled itself: it is only copied, along with the rest.
+fn Engine.is_gap(e: Engine, p: Object) -> bool {
+    if p.put { return false }
+    for k in e.first_place(p.off)..e.places.len() {
+        let q = e.places[k]
+        if q.off >= p.off + p.size.to_i32() { break }
+        if q.value == 0 { continue }
+        let u = e.fates[q.value].first_use
+        while u != 0 { let y = e.uses[u]; if !e.is_only_moved(q.value, y) { return false }; u = y.next }
+    }
+    true
+}
+
+/// Which of those that `join_filled` has put together are structures: only now, for most functions have none, and types that somebody has told come first.
+fn Engine.prove_structures(mut e: Engine, g: Ground) {
+    if !e.any_filled { return }
+    e.touched.clear()
+    e.any_filled = false
+    e.odd_loops = false
+    e.loops_seen = false
+    for i in 0..e.objects.len() {
+        if !e.objects[i].filled { continue }
+        // A string has a name of its own.
+        let is = e.objects[i].kind == 0 && e.objects[i].text == 0 && e.is_structure(g, e.objects[i])
+        e.objects[i].filled = is
+        e.any_filled = e.any_filled || is
+    }
+}
+/// Give a type to those that `join_filled` has put together, from what this function reads and writes there. Whether there is one.
+fn Engine.make_structures(mut e: Engine, g: Ground) -> bool {
+    let any = false
+    let made: Vec<u32> = []
+    for i in 0..e.objects.len() {
+        let o = e.objects[i]
+        if !o.filled || o.roams || o.kind != 0 || o.size < 9 || o.size > LARGEST || e.is_param(o) { continue }
+        let list = e.members_of(o)
+        if list.is_empty() || list.len() == 1 && list[0].0 == 0 { continue }
+        // Up to the last member, as C rounds it up. An object of the frame reaches to the next place that is known, and nobody has proven that this one does.
+        let last = list[list.len() - 1]
+        let most: u32 = 1
+        for m in list { most = std.num.max(most, m.1) }
+        let size = std.num.min(o.size, (last.0 + last.1 + most - 1) / most * most)
+        for x in e.touched { if x.0 == o.off { size = std.num.max(size, x.1) } }
+        if size < 9 { continue }
+        let kind: u32 = 0
+        // Of two with the same members one can be copied to the other.
+        for k in made { if e.is_made_of(g, k, size, list) { kind = k } }
+        if kind == 0 {
+            // One behind the other: the type of member k is `at + k`.
+            let at = e.types.next()
+            for m in list { let _ = e.types.add(Kind { what: K_PLAIN, ty: m.2, size: m.1 }) }
+            let first = e.types.members.len().to_u32()
+            for k in 0..list.len() {
+                let from = e.types.letters.len()
+                e.types.letters.push_bytes(std.bytes.of_str("f_"))
+                push_hex(mut e.types.letters, list[k].0)
+                let name = Word { at: from.to_u32(), len: (e.types.letters.len() - from).to_u32() }
+                e.types.members.push(Member { at: list[k].0, kind: at + k.to_u32(), name })
+            }
+            kind = e.types.add(Kind { what: K_STRUCT, size, first, count: list.len().to_u32() })
+            made.push(kind)
+        }
+        e.objects[i] = Object { ty: T_THING, many: false, kind, size, ..o }
+        e.members = move list
+        any = true
+    }
+    any
+}
+/// Where each member lies in `o`, its bytes and its type. Empty if this function uses parts that lie across each other.
+priv fn Engine.members_of(mut e: Engine, o: Object) -> Vec<(u32, u32, u8)> {
+    let list = std.mem.take(mut e.members)
+    list.clear()
+    let end = o.off + o.size.to_i32()
+    // Sixteen bytes that are moved at once are two members if somebody uses a part of them.
+    let from = e.first_place(o.off)
+    for k in from..e.places.len() {
+        let p = e.places[k]
+        if p.off >= end { break }
+        if p.size == 0 { continue }
+        let at = (p.off - o.off).to_u32()
+        if p.size & (p.size - 1) != 0 || p.size > 16 || at & (std.num.min(p.size, 8) - 1) != 0 || at + p.size > o.size { return [] }
+        if p.size == 16 {
+            let parts: [bool; 2] = [false, false]
+            for h in from..e.places.len() { let q = e.places[h]; if q.off >= p.off + 16 { break }; if q.size > 0 && q.size < 16 && q.off + q.size.to_i32() > p.off { let d = q.off - p.off; if d < 0 { return [] }; parts[(d / 8).to_u64()] = true } }
+            // Nor does C let them begin at another place than a multiple of sixteen.
+            if parts[0] || parts[1] || at & 15 != 0 { for k in 0..2u32 { if !parts[k.to_u64()] { list.push((at + 8 * k, 8, T_RAW | 3)) } }; continue }
+        }
+        list.push((at, p.size, if p.ty == 0 || p.ty == MIXED || size_of(p.ty).to_u32() != p.size || p.ty & T_LANES != 0 { T_RAW | log2(p.size.to_u8()) } else { p.ty }))
+    }
+    list.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let to: u64 = 0
+    for i in 0..list.len() {
+        let x = list[i]
+        if to > 0 && x.0 < list[to - 1].0 + list[to - 1].1 {
+            let y = list[to - 1]
+            if x.0 + x.1 > y.0 + y.1 { return [] }
+            if x != y { list[to - 1].2 = T_RAW | log2(y.1.to_u8()) }
+            continue
+        }
+        list[to] = x
+        to += 1
+    }
+    list.truncate(to)
+    list
+}
+priv fn Engine.is_made_of(e: Engine, g: Ground, k: u32, size: u32, list: [(u32, u32, u8)]) -> bool {
+    let x = e.types.at(g, k)
+    if x.size != size || x.count.to_u64() != list.len() { return false }
+    for i in 0..list.len() { let m = e.member(g, k, x.first + i.to_u32()); if m.at != list[i].0 || e.types.at(g, m.kind).size != list[i].1 || e.types.at(g, m.kind).ty != list[i].2 { return false } }
+    true
+}
+/// Whether nobody has told that type: it says how something is laid out, and nothing of what is in it.
+fn Engine.is_made(e: Engine, g: Ground, k: u32) -> bool { let x = e.types.at(g, k & ~ADDRESS); k != 0 && x.what == K_STRUCT && x.name.len == 0 }
+/// `struct { i64 f_0; raw8 gap_8[4]; int f_c; } `. Each hole is written, so the text alone says where everything lies.
+fn Engine.put_made(mut e: Engine, g: Ground, k: u32) {
+    let x = e.types.at(g, k)
+    let at: u32 = 0
+    e.put("struct { ")
+    for i in x.first..x.first + x.count + 1 {
+        let last = i == x.first + x.count
+        let m = if last { Member { at: x.size } } else { e.member(g, k, i) }
+        if m.at > at { e.put("raw8 gap_"); push_hex(mut e.out, at); e.put_byte('['); e.put_number((m.at - at).to_u64()); e.put("]; ") }
+        if last { break }
+        let y = e.types.at(g, m.kind)
+        e.put_type(y.ty)
+        e.put_byte(' ')
+        e.put_word(g, k, m.name)
+        e.put("; ")
+        at = m.at + y.size
+    }
+    e.put("} ")
+}
+priv fn push_hex(mut out: Vec<u8>, v: u32) { let k: u32 = 32; while k > 4 && v >> (k - 4) == 0 { k -= 4 }; while k > 0 { k -= 4; let d = ((v >> k) & 15).to_u8(); out.push(if d < 10 { '0' + d } else { 'a' + d - 10 }) } }
+/// Their types as they stand in front of a name.
+fn Engine.name_made(mut e: Engine, g: Ground) {
+    e.words.clear()
+    e.made_from = FAR
+    e.made_one = NONE
+    for i in 0..e.objects.len() {
+        let o = e.objects[i]
+        if o.kind == 0 { continue }
+        let w = e.kind_word(g, o.kind)
+        e.objects[i].called = w
+        e.made_one = if e.made_from == FAR { i.to_u32() } else { NONE }
+        e.made_from = std.num.min(e.made_from, o.off)
+        e.made_to = o.off + o.size.to_i32()
+    }
+}
+/// The member that begins at `off` in the frame: which object, where in `Types.members`; or `NONE`.
+priv fn Engine.made_at(e: Engine, off: i32) -> (u32, u32) {
+    if off < e.made_from || off >= e.made_to { return (NONE, NONE) }
+    // Mostly there is one, and then it is that.
+    let k = if e.made_one != NONE { e.made_one } else { e.object_at(off) }
+    if k == NONE { return (NONE, NONE) }
+    // Field by field: whole records would be copied for each place in the text.
+    let kind = e.objects[k].kind
+    let at = off - e.objects[k].off
+    if kind == 0 || at >= e.objects[k].size.to_i32() { return (NONE, NONE) }
+    let first = e.types.kinds[kind - e.types.first].first
+    for m in first..first + e.types.kinds[kind - e.types.first].count { if e.types.members[m].at == at.to_u32() { return (k, m) } }
+    (NONE, NONE)
+}
+/// The type of the member at place `off` that has `size` bytes, or 0. Only if no other types are told.
+fn Engine.made_type(e: Engine, off: i32, size: u32) -> u8 {
+    let (_, m) = e.made_at(off)
+    if m == NONE { return 0 }
+    let k = e.types.members[m].kind - e.types.first
+    if e.types.kinds[k].size == size { e.types.kinds[k].ty } else { 0 }
+}
+/// The type of what load `i` reads, or 0; and whether it has one.
+@inline(never)
+fn Engine.made_leaf(e: Engine, i: u32) -> u8 {
+    let a = e.vals[i].a
+    if e.vals[a].op != V_STACK { return 0 }
+    let t = e.made_type(e.vals[a].a.to_i32(), e.fates[i].need.to_u32())
+    if (kind_of(t) == T_REAL) == e.fates[i].real { t } else { 0 }
+}
+@cold
+fn Engine.is_made_load(e: Engine, i: u32) -> bool { e.made_leaf(i) != 0 }
+/// `told_place` for those: `s90.f_8`, or `*(float *)&s90.f_8`.
+fn Engine.made_place(mut e: Engine, off: i32, t: u8, least: u32) -> bool {
+    let (k, m) = e.made_at(off)
+    if m == NONE { return false }
+    let x = e.types.members[m]
+    let ty = e.types.kinds[x.kind - e.types.first].ty
+    // Where a member begins that is wider or shorter, too.
+    if ty != t { e.open(least > P_UNARY); e.put("*("); e.put_type(if kind_of(t) == T_POINTER { T_RAW | 3 } else { t }); e.put(" *)&") }
+    // No parameter has such a type.
+    e.put_known(k)
+    e.put_byte('.')
+    e.out.push_bytes(e.types.letters[x.name.at.to_u64()..(x.name.at + x.name.len).to_u64()])
+    if ty != t { e.close(least > P_UNARY) }
+    true
+}
