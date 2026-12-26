@@ -22,11 +22,19 @@ for l in sys.stdin.buffer: print(l[12:23].decode(), "cut" if b"\"c\":\"// incomp
   echo "lap $k, $j workers: $(awk '/^(functions|new_engine|decompiled|repeats|incomplete|failed|milliseconds) / { printf "%s %s ", $1, $2 }' "$d/out.$k")"
   grep "^refused\|^broke" "$d/out.$k" | sort > "$d/why.$k"
   # Every function has to be there: a lap that broke off would only have fewer to differ in.
-  [ -s "$d/c.$k" ] && [ "$(wc -l < "$d/c.$k")" = "$(awk '$1 == "functions" { print $2 }' "$d/out.$k")" ] || { echo "lap $k: not all C is there, so nothing is compared FAILED"; exit 3; }
+  [ -s "$d/c.$k" ] && [ "$(wc -l < "$d/c.$k")" -eq "$(awk '$1 == "functions" { print $2 }' "$d/out.$k")" ] || { echo "lap $k: not all C is there, so nothing is compared FAILED"; exit 3; }
   if [ "$k" = 1 ] && [ "${FRESH:-1}" != 0 ]; then
-    "$gb" check --every --fresh $O $P --jobs "$j" --memory 1500 --time 60 > "$d/fresh" 2> "$d/x"; grep "variable" "$d/x" | head -3
-    if awk '$1 == "checked" { c = $2 } $1 == "different" { m = $2 } $1 == "failed" { f = $2 } END { exit !(c > 0 && m == "0" && f == "0") }' "$d/fresh"; then echo "a new worker for each of $(awk '$1 == "checked" { print $2 }' "$d/fresh") functions: the same C: ok"
-    else echo "a new worker for each function: FAILED: $(head -14 "$d/fresh" | tr '\n' ' ')$(tail -1 "$d/x" | cut -c1-200)"; bad=1; fi
+    "$gb" check --every --fresh $O $P --jobs "$j" --memory 1500 --time 60 > "$d/fresh" 2> "$d/x"; fresh_status=$?; grep "variable" "$d/x" | head -3
+    if [ "$fresh_status" = 0 ] && awk '$1 == "checked" { c = $2 } $1 == "different" { m = $2 } $1 == "failed" { f = $2 } END { exit !(c > 0 && m == "0" && f == "0") }' "$d/fresh"; then echo "a new worker for each of $(awk '$1 == "checked" { print $2 }' "$d/fresh") functions: the same C: ok"
+    else
+      # Keep a complete list for the control. The summary shows only the first eight addresses.
+      if [ -n "${KEEP:-}" ] && [ "$bad" = 0 ] && [ "$fresh_status" = 4 ] &&
+          awk '$1 == "checked" { c = $2 } $1 == "different" { m = $2 } $1 == "failed" { f = $2 }
+               /^0x[0-9a-f]+$/ { n++ } END { exit !(c >= n && n > 0 && m == n && f == "0") }' "$d/fresh"; then
+        cp "$d/fresh" "$KEEP/fresh.failed"
+      fi
+      echo "a new worker for each function: FAILED: $(head -14 "$d/fresh" | tr '\n' ' ')$(tail -1 "$d/x" | cut -c1-200)"; bad=1;
+    fi
   fi
   if [ "$k" != 1 ]; then
     join -a1 -a2 -e none -o 0,1.2,2.2 "$d/c.1" "$d/c.$k" | awk '$2 != $3' > "$d/x"; m=$(awk '$2 != "cut" && $3 != "cut"' "$d/x" | wc -l); cut=$(($(wc -l < "$d/x") - m))
