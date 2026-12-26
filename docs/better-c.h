@@ -13,7 +13,6 @@
  * `// what an exception destroys on its way out is not shown`: ARM64 only. Some call here has such code behind it. On x86-64 it is in the C, as `// on unwind: ...`.
  * `if (s50)` with the comment "f may have set it" behind s50: s50 is most likely a part of what lies in front of it on the stack, whose address f got, and need not have the number any more that was written here.
  * `f(x); // noexcept`: an exception from this call ends the program. Without the mark it may leave the function. A line at the top can say it for all or most calls.
- * That line does not cover `shared_ptr::release` and `ref_count::release_weak` below it: those may throw.
  * On ARM64 a missing mark says nothing in two cases: the function has neither a mark nor such a line, because some are decompiled without looking for them; or the call is
  * in no range of the exception table of the function. An exception from such a call would end the program; the compiler leaves calls out of the table that it knows to throw nothing.
  * `f(x)` where f is a variable or a number calls through it. An address in front of nothing else, `&g_141234000`, is the place itself. */
