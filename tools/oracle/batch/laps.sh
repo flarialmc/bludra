@@ -10,14 +10,33 @@
 # JOBS="8 5 3": how many workers, one number for each lap and then from the beginning. GB=FILE: another gb. KEEP=FOLDER: the C of a function that differs, and the lists.
 # FRESH_JOBS overrides the first lap worker count for the fresh comparisons only.
 # C as a last resort may differ, because memory decides about it: it is counted by itself. Exit status 0 the same, 1 not, 3 it could not be asked.
+# CONTROL_RANGE is only for the pinned Node test in laps.yml. Its first 324 functions run together.
 set -uo pipefail
+one_worker() {
+  grep -Fxq "functions $2" "$1" && grep -Fxq 'workers 1' "$1" &&
+    grep -Fxq 'failed 0' "$1" && grep -Fxq 'incomplete 0' "$1"
+}
 main() {
 n=${1:-3}; o=${2:-better,anew}; case $o in exact) O=--exact;; default) O=;; new | port) O="--engine $o";; *) O="--options $o";; esac
 gb=${GB:-$TMP/gb}; P=${PDB:+--pdb $PDB}; read -r -a J <<< "${JOBS:-7}"; export GB_GHIDRA=${GB_GHIDRA:-/work/ghidra/ghidra_12.2_PUBLIC} GB_PROGRAM=${PROGRAM:-$(cat "$(dirname "$0")/laps.txt")}; d=$TMP/laps; bad=0; rm -rf "$d"; mkdir -p "$d"
 for f in "$gb" "$GB_PROGRAM" ${PDB:+"$PDB"}; do [ -s "$f" ] || { echo "there is no $f FAILED"; exit 3; }; done
 for k in $(seq "$n"); do mkdir "$d/$k"; export GB_DIR=$d/$k; j=${J[$(((k - 1) % ${#J[@]}))]}
-  "$gb" all $O $P ${IN:+--in $IN} --jobs "$j" --memory 1500 --time 60 > "$d/out.$k" 2> "$d/err.$k"; r=$?
+  memory=1500
+  if [ -n "${CONTROL_RANGE:-}" ]; then
+    # Type names depend on the functions that shared the worker. Give the second
+    # example the same predecessors each time, then finish the same store.
+    [ "$n:$j:$o" = 1:1:new ] && [ -n "$P" ] && [ -z "${IN:-}" ] || { echo "bad control arguments FAILED"; exit 3; }
+    memory=4096
+    "$gb" all $O $P --in "$CONTROL_RANGE" --jobs 1 --memory "$memory" --time 60 > "$d/start" 2> "$d/start.err" &&
+      one_worker "$d/start" 324 ||
+      { echo "could not prepare the control in one worker FAILED"; exit 3; }
+  fi
+  "$gb" all $O $P ${IN:+--in $IN} --jobs "$j" --memory "$memory" --time 60 > "$d/out.$k" 2> "$d/err.$k"; r=$?
   [ $r = 0 ] || [ $r = 4 ] || { echo "lap $k: gb all ended with $r FAILED: $(tail -1 "$d/err.$k" | cut -c1-200)"; bad=1; }
+  if [ -n "${CONTROL_RANGE:-}" ]; then
+    [ "$r" = 0 ] && one_worker "$d/out.$k" 76693 ||
+      { echo "incomplete or recycled control worker FAILED"; exit 3; }
+  fi
   "$gb" c --all --lines 0 --json $O $P 2> /dev/null | python3 -I -c 'import hashlib, sys
 for l in sys.stdin.buffer: print(l[12:23].decode(), "cut" if b"\"c\":\"// incomplete, " in l[:200] else hashlib.md5(l).hexdigest())' | sort > "$d/c.$k"
   echo "lap $k, $j workers: $(awk '/^(functions|new_engine|decompiled|repeats|incomplete|failed|milliseconds) / { printf "%s %s ", $1, $2 }' "$d/out.$k")"
@@ -30,8 +49,8 @@ for l in sys.stdin.buffer: print(l[12:23].decode(), "cut" if b"\"c\":\"// incomp
     else
       # Keep a complete list for the control. The summary shows only the first eight addresses.
       if [ -n "${KEEP:-}" ] && [ "$bad" = 0 ] && [ "$fresh_status" = 4 ] &&
-          awk '$1 == "checked" { c = $2 } $1 == "different" { m = $2 } $1 == "failed" { f = $2 }
-               /^0x[0-9a-f]+$/ { n++ } END { exit !(c >= n && n > 0 && m == n && f == "0") }' "$d/fresh"; then
+          awk -v range="${CONTROL_RANGE:-}" '$1 == "checked" { c = $2 } $1 == "different" { m = $2 } $1 == "failed" { f = $2 }
+               /^0x[0-9a-f]+$/ { n++ } END { exit !((range == "" || c == 76693) && c >= n && n > 0 && m == n && f == "0") }' "$d/fresh"; then
         cp "$d/fresh" "$KEEP/fresh.failed"
       fi
       echo "a new worker for each function: FAILED: $(head -14 "$d/fresh" | tr '\n' ' ')$(tail -1 "$d/x" | cut -c1-200)"; bad=1;
