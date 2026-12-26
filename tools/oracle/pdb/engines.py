@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""engines.py NAME PORT NEW VARIABLES MEMBERS JUDGED... [show=N] [out=DIR]: both engines on a program with its PDB, the same functions, for engines.sh. PORT and NEW are `gb c --all --json` with
+"""engines.py NAME PORT NEW VARIABLES MEMBERS JUDGED... mode=whole|prove statuses=CODE,... [show=N] [out=DIR]: both engines on a program with its PDB, the same functions, for engines.sh. PORT and NEW are `gb c --all --json` with
 --engine port and --engine new, VARIABLES `pdb variables`, MEMBERS `pdb members`, JUDGED the parts of `anew ... whole both=2 pdb=`. Only functions that the new engine does are compared: for
 the others both ways give the C of the port. Prints one JSON object with all numbers, for engines_table.py; out= gets the texts of the functions where the two differ most."""
 import collections, json, os, re, sys
@@ -25,6 +25,34 @@ def measure(c):
 def names(c):
     q = quiet(c); behind = set(re.findall(r'(?:->|\.)\s*([A-Za-z_]\w*)', q)); w = set(WORD.findall(re.sub(r'(?:->|\.)\s*[A-Za-z_]\w*', '', q)))
     return w | {re.sub(r'_\d+$', '', x) for x in w} | {x.rstrip('_') for x in w}, behind
+def completed(lines, mode, status):
+    """Both modes report what was actually judged. Only whole writes timings after it."""
+    if not lines or not lines[-1].endswith('\n') or any(l.startswith(('ATTENTION:', 'blood trap')) for l in lines):
+        raise ValueError('interrupted or suspect part')
+    ends = [i for i, l in enumerate(lines) if l.startswith('END:')]
+    whole = mode == 'whole'
+    if ends != [len(lines) - (2 if whole else 1)]:
+        raise ValueError('missing or misplaced final count')
+    match = re.fullmatch(r'END: given (\d+), judged (\d+), not judged (\d+)\n', lines[ends[0]])
+    if not match:
+        raise ValueError('invalid final count')
+    given, judged, skipped = map(int, match.groups())
+    if given != judged + skipped:
+        raise ValueError('judged and skipped do not add up')
+    if whole:
+        if status or not re.fullmatch(r'took \d+ ms to load and group, \d+ to decompile, \d+ to judge\n', lines[-1]):
+            raise ValueError('unfinished whole report')
+    else:
+        totals = [m.groups() for l in lines if (m := re.match(r'functions (\d+), done (\d+), ', l))]
+        summary = re.match(r'not right (\d+) of (\d+):', lines[-2]) if len(lines) >= 2 else None
+        if mode != 'prove' or len(totals) != 1 or not summary:
+            raise ValueError('missing prove summary')
+        functions, done = map(int, totals[0])
+        findings, total = map(int, summary.groups())
+        if functions != given or total != done or not judged <= done <= given or status != int(findings != 0):
+            raise ValueError('inconsistent prove summary or exit status')
+    return judged
+
 def main():
     a = [x for x in sys.argv[1:] if '=' not in x or os.path.exists(x)]; o = dict(x.split('=', 1) for x in sys.argv[1:] if '=' in x and not os.path.exists(x))
     name, port, new = a[0], functions(a[1]), functions(a[2]); r = collections.Counter(); known = {}; now = None
@@ -53,11 +81,19 @@ def main():
         if 15 <= n <= 80: far.append((abs(mq['casts'] - mp['casts']) + 2 * abs(mq['gotos'] - mp['gotos']) + abs(mq['statements'] - mp['statements']) + 2 * len(((own | params) & wp) ^ ((own | params) & wq)) + len((bp ^ bq) & members), f, n))
     wrong = {'new': {}, 'old': {}}; judged = 0; base = min(done) & ~0xffff if done else 0; base = next((b for b in (0x140000000, 0x180000000, 0x100000000) if b <= base < b + 0x40000000), base)
     text = {'new': new, 'old': port}; own = collections.Counter(); never = collections.Counter(); rest = {'new': collections.Counter(), 'old': collections.Counter()}
-    for p in a[5:]:
-        for l in open(p, errors='replace'):
+    statuses = [int(code) for code in o['statuses'].split(',')]
+    if not a[5:] or len(statuses) != len(a[5:]):
+        sys.exit('missing judge parts or exit codes')
+    for p, status in zip(a[5:], statuses):
+        with open(p, errors='replace') as source:
+            lines = source.readlines()
+        try:
+            judged += completed(lines, o['mode'], status)
+        except ValueError as error:
+            sys.exit(f'{name}: {os.path.basename(p)}: {error}')
+        for l in lines:
             w = l.split()
             if len(w) > 2 and w[1] in ('wrong', 'counted', 'undecided') and re.fullmatch('[0-9a-f]+', w[0]): w = ['new', *w]          # as `prove` says it
-            m = re.match(r'functions \d+, done (\d+), ', l); judged += int(m[1]) if m else 0
             if len(w) > 3 and w[0] in wrong and re.fullmatch('[0-9a-f]+', w[1]) and w[2] == 'wrong':
                 # An import that the C calls by its name: the judge looks for a function far above the place of its pointer (2 to the 40), and the machine calls what the pointer holds.
                 m = re.match(r'(?:target|read-again|order) event \d+ at \w+: call (\w+), ', ' '.join(w[3:]))
@@ -70,7 +106,6 @@ def main():
                 if re.search(r'\+ -8\) = 0x1\w{8};', c): kind = 'goes-on-behind-the-cookie'
                 wrong[w[0]][w[1]] = kind + ' ' + ' '.join(w[4:])[:240]
             elif len(w) > 3 and w[0] in rest and re.fullmatch('[0-9a-f]+', w[1]) and w[2] in ('counted', 'undecided'): rest[w[0]][w[2] + ' ' + w[3]] += 1
-            if w[:2] == ['sum', 'prove.judged']: judged += int(w[2])
     r['imports by name old'] = own['old']; r['imports by name new'] = own['new']; r['never returns old'] = never['old']; r['never returns new'] = never['new']; r['judged'] = judged; r['same text'] = same
     json.dump(dict(name=name, sums=r, wrong=wrong, rest=rest, lack=[(f'{f:x}', n, m) for n, f, m in sorted(lack, reverse=True)[:30]], far=[(f'{f:x}', d, n) for d, f, n in sorted(far, reverse=True)[:40]]), sys.stdout); print()
     if o.get('out'):
