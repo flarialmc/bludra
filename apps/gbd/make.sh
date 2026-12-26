@@ -8,7 +8,7 @@ main() { set -euo pipefail
 [ $# -ge 4 ] || { sed -n 2,4p "$0" >&2; exit 2; }; name=$1 exe=$2 build=$(cd "$3" && pwd) out=$4; shift 4; known= pdb=() older=()
 while [ $# -gt 0 ]; do case $1 in --known) known=$2; shift 2;; --pdb) pdb=(--pdb "$(readlink -f "$2")"); shift 2;; --older) [[ $2 == ?*=?* ]] || { echo "--older NAME=FOLDER, not $2" >&2; exit 2; }; older+=("${2%%=*}=$(cd "${2#*=}" && pwd)"); shift 2;; --) shift; break;; *) echo "there is no $1" >&2; exit 2;; esac; done
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,39}$ ]] && [ "$name" != all ] || { echo "$name is no name for a program" >&2; exit 2; }
-export GB_GHIDRA=${GB_GHIDRA:-$build/ghidra}; mkdir -p "$out/$name"; d=$(cd "$out/$name" && pwd); rm -f "$d/made"; cmp -s "$exe" "$d/program.exe" || install -m 644 "$exe" "$d/program.exe"
+export GB_GHIDRA=${GB_GHIDRA:-$build/ghidra}; mkdir -p "$out/$name"; d=$(cd "$out/$name" && pwd); rm -f "$d/made" "$d/judged"; cmp -s "$exe" "$d/program.exe" || install -m 644 "$exe" "$d/program.exe"
 g=$(sha256sum < "$build/gb" | head -c 64); [ "$(cat "$d/.by" 2>/dev/null)" = "$g" ] || { rm -f "$d"/{index,text,marks,lines} "$d"/code* "$d"/*.know "$d"/*.image; echo "$g" > "$d/.by"; }
 export GB_DIR=$d; # Without a log C of the new engine has no list of its variables, and nobody could name one on the server. `-` is an empty log.
 k=(--known -); [ -z "$known" ] || k=(--known "$(readlink -f "$known")")
