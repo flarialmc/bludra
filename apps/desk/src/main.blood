@@ -72,7 +72,7 @@ fn ask_by_hand(a: Args) -> u8 needs { std.sys.Host, http.HostLookup } {
 }
 
 /// What a question was about, until its answer comes.
-enum About { Newest, Asm { program: u32, at: u64 }, Functions { program: u32, all: Vec<u64>, plain: bool }, Uses { program: u32, at: u64 }, Programs, Health, Marks, Suggested, Offered, Pieces, Piece { program: u32, at: u64, stamp: str, from: u64, long: u64, line: Vec<u8>, marks: Vec<u8> }, Vars { program: u32, at: u64 }, History { program: u32, at: u64 }, Holds { at: u64 }, Try, Write, Undo { program: u32, at: u64 }, OldC { program: u32, at: u64, line: Vec<u8> }, Far { serial: u64, skip: u64 }, Twins { program: u32, at: u64 }, Who, Told, Table { program: u32, at: u64, name: str }, Member { owner: str, offset: u64 }, Extra { program: u32, at: u64 } }
+enum About { Newest, Asm { program: u32, at: u64 }, Functions { program: u32, all: Vec<u64>, plain: bool }, Uses { program: u32, at: u64 }, Programs, Health, Marks, Suggested, Offered, Pieces, Piece { program: u32, at: u64, stamp: str, from: u64, long: u64, line: Vec<u8>, marks: Vec<u8> }, Vars { program: u32, at: u64 }, History { program: u32, at: u64 }, Holds { at: u64 }, Try, Write, Undo { program: u32, history_at: u64, at: u64 }, OldC { program: u32, at: u64, line: Vec<u8> }, Far { serial: u64, skip: u64 }, Twins { program: u32, at: u64 }, Who, Told, Table { program: u32, at: u64, name: str }, Member { owner: str, offset: u64 }, Extra { program: u32, at: u64 } }
 struct Pending { id: u64, about: About }
 
 struct Hands { folder: str, settings: str, offline: bool, marks: bool = false, suggested: bool = false, offered: bool = false, pieces: bool = false, pending: Vec<Pending> = [], next: u64 = 1, asked_at: u64 = 0, soon: bool = false }
@@ -255,9 +255,36 @@ fn Hands.write(mut h: Hands, path: str, body: str, move about: About, asks: std.
 }
 
 fn Hands.question(mut h: Hands, path: str, move about: About, asks: std.sync.Channel<Ask>) {
+    // HTTP/2 replies can arrive in any order. Only the latest request for this history is still needed.
+    if about is .History { program: wanted_program, at: wanted_at } {
+        h.pending.retain { p => match p.about {
+            .History { program, at } => program != wanted_program || at != wanted_at
+            _ => true
+        } }
+    }
     h.pending.push(Pending { id: h.next, about: move about })
     let _ = asks.send(Ask { id: h.next, path: path.clone() })
     h.next += 1
+}
+
+fn App.history_queued(s: App, program: u32, at: u64) -> bool {
+    for w in s.wants {
+        if w is .History { program: wanted_program, at: wanted_at } {
+            if wanted_program == program && wanted_at == at { return true }
+        }
+    }
+    false
+}
+
+fn Hands.take_pending(mut h: Hands, s: App, id: u64) -> Option<Pending> {
+    for i in 0..h.pending.len() {
+        if h.pending[i].id != id { continue }
+        let p = h.pending.remove(i) ?? continue
+        // A reopen or an undo reply can queue a replacement before it is sent.
+        if p.about is .History { program, at } { if s.history_queued(program, at) { return .None } }
+        return .Some(move p)
+    }
+    .None
 }
 
 /// Asks for everything about some functions at once. For those that are here from the disk it says which state
@@ -320,14 +347,18 @@ fn serve(mut s: App, mut hands: Hands, sh: ui.Window, asks: std.sync.Channel<Ask
                     hands.question("/v1/vars?json&at=0x${hex(at)}&program=${path_text(s.program_id(program))}", .Vars { program, at }, asks)
                 }
                 .History { program, at } => {
-                    if hands.offline { s.said_stage = .Failed; s.said_problem = "There is no connection"; continue }
+                    if hands.offline { s.history_failed(program, at, "There is no connection"); continue }
                     hands.question(if at == 0 { "/v1/history?json&limit=60&program=${path_text(s.program_id(program))}" } else { "/v1/history?json&limit=200&at=0x${hex(at)}&program=${path_text(s.program_id(program))}" }, .History { program, at }, asks)
                 }
                 .Holds { what, program, at } => if hands.offline { s.draft.waits = false } else { hands.question("/v1/${what}?json&at=0x${hex(at)}&program=${path_text(s.program_id(program))}", .Holds { at }, asks) }
                 .Write { what, body, check } => {
                     if hands.offline { if !check { s.draft.stage = .Failed; s.draft.said = "There is no connection, so nothing can be written now" }; continue }
-                    let program = if s.program_of_place() is .Some(p) { p } else { s.program }
-                    hands.write("/v1/${what}", body, if check { .Try } else if what == "undo" { .Undo { program, at: s.said_at } } else { .Write }, asks)
+                    hands.write("/v1/${what}", body, if check { .Try } else { .Write }, asks)
+                }
+                .Undo { program, history_at, at, id } => {
+                    if hands.offline { s.say("There is no connection, so nothing can be taken back now"); continue }
+                    let body = "{\"program\":${quoted(s.program_id(program))},\"id\":${quoted(id)},\"json\":true,\"reason\":\"taken back in the window\"}"
+                    hands.write("/v1/undo", body, .Undo { program, history_at, at }, asks)
                 }
                 .Far { path, serial, skip } => {
                     if hands.offline { let none: Vec<u8> = []; s.far_came(serial, skip, 0, none.view_of(), "There is no connection"); continue }
@@ -381,10 +412,7 @@ fn take_mail(mut s: App, mut hands: Hands, mail: Shared<Mutex<Mail>>, asks: std.
     for x in move lists { s.list_came(move x) }
     s.all_news(news)
     for r in move replies {
-        let at: Option<u64> = .None
-        for i in 0..hands.pending.len() { if hands.pending[i].id == r.id { at = .Some(i) } }
-        let .Some(i) = at else { continue }
-        let p = hands.pending.remove(i) ?? continue
+        let p = hands.take_pending(s, r.id) ?? continue
         if not_there(r) { r.status = 0; r.problem = "The server is not there at the moment, and is asked again" }
         if r.status == 0 {
             // One question may fail by itself; the connection is gone if the next one fails too, which `beat` asks.
@@ -431,7 +459,12 @@ fn take_mail(mut s: App, mut hands: Hands, mail: Shared<Mutex<Mail>>, asks: std.
                 else { s.uses_failed(program, at, if r.status == 0 { r.problem.clone() } else { refusal(r.status, r.body.view_of()) }) }
             }
             .Vars { program, at } => if r.status == 200 { s.vars_came(program, at, r.body.view_of()) } else if s.doc_of(program, at) is .Some(k) { s.docs[k].vars_stage = .Failed }
-            .History { program, at } => if r.status == 200 || r.status == 404 { s.history_came(program, at, if r.status == 200 { r.body.view_of() } else { r.body.view_of()[0..0] }) } else { s.draft.looked = false; s.said_stage = .Failed; s.said_problem = said_about(r) }
+            .History { program, at } => {
+                // A reply can establish a connection and queue a new lookup for an uncertain edit.
+                if s.history_queued(program, at) { continue }
+                if r.status == 200 || r.status == 404 { s.history_came(program, at, if r.status == 200 { r.body.view_of() } else { r.body.view_of()[0..0] }) }
+                else { s.history_failed(program, at, said_about(r)) }
+            }
             .Holds { at } => if r.status != 0 { s.holds_came(at, r.body.view_of()) } else { s.draft.waits = false; s.draft.stage = .Failed; s.draft.said = r.problem.clone() }
             .Far { serial, skip } => s.far_came(serial, skip, r.status.to_u64(), r.body.view_of(), r.problem)
             .Extra { program, at } => if r.status == 200 { let raw = s.extra_text(at, r.body.view_of()); s.text_came(program, at, .C, move raw, true) } else { s.text_failed(program, at, .C, said_about(r)) }
@@ -443,7 +476,7 @@ fn take_mail(mut s: App, mut hands: Hands, mail: Shared<Mutex<Mail>>, asks: std.
             .Told => if r.status == 200 && s.myself == "" { s.wants.push(.Who) }
             .Try => s.tried(r.status.to_u64(), r.body.view_of())
             .Write => { s.written(r.status.to_u64(), r.body.view_of()); if s.panel == .None { s.refocus = true } }
-            .Undo { program, at } => s.undone(program, at, r.status.to_u64(), r.body.view_of())
+            .Undo { program, history_at, at } => s.undone(program, history_at, at, r.status.to_u64(), r.body.view_of())
             .OldC { program, at, line } => {
                 if r.status != 200 { s.text_failed(program, at, .C, said_about(r)); continue }
                 let whole = answer_with(line.view_of(), r.body.view_of())
