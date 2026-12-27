@@ -18,7 +18,7 @@ pub struct News { pub number: u64, pub event: str, pub data: str }
 /// What the threads have for the window.
 pub struct Mail {
     pub replies: Vec<Reply> = []
-    pub lists: Vec<Index> = []
+    pub lists: Vec<ListDelivery> = []
     /// What the thread for the lists is doing, for the last line of the window; empty when done.
     pub busy: str = ""
     /// What the server told by itself: the number, the kind of event and its line of JSON.
@@ -326,6 +326,11 @@ fn Wire.whole(mut w: Wire, path: str, mail: Shared<Mutex<Mail>>, win: u64, what:
 /// `anew`: the names too, although the program is the same.
 pub struct Wanted { pub program: str, pub state: str, pub base: u64, pub anew: bool = false }
 
+pub enum ListDelivery {
+    Preview(Index)
+    Finished { program: str, state: str, anew: bool, ok: bool, index: Option<Index> }
+}
+
 /// The thread for the lists: from the disk at once, then from the server what is new.
 pub fn collect(host: str, folder: str, wants: std.sync.Channel<Wanted>, move mail: Shared<Mutex<Mail>>, win: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, Bell } {
@@ -334,35 +339,69 @@ pub fn collect(host: str, folder: str, wants: std.sync.Channel<Wanted>, move mai
         if stopped(mail) { break }
         let next: Option<Wanted> = wants.recv_timeout(500_000_000).ok()
         let .Some(x) = move next else { continue }
-        w.collect_one(folder, x, mail, win)
+        let (ok, index) = w.collect_one(folder, x, mail, win)
+        hand_over(.Finished { program: x.program.clone(), state: x.state.clone(), anew: x.anew, ok, index: move index }, mail, win)
         tell(mail, win, "")
     }
     w.close()
     Shared.release_mutex(move mail)
 }
 
-fn of_program(state: str) -> str { let i = state.find("-") ?? state.len(); state[0..i].clone() }
+/// The executable hash, with the string revision when the server supplies one.
+fn string_list_key(state: str) -> str { let i = state.find("-") ?? state.len(); state[0..i].clone() }
 
-fn Wire.collect_one(mut w: Wire, folder: str, want: Wanted, mail: Shared<Mutex<Mail>>, win: u64)
+fn list_executable(state: str) -> str {
+    let key = string_list_key(state)
+    if key.len() > 16 && key.byte(16) == ':' { key[17..key.len()].clone() } else { key }
+}
+
+/// A cached list can be shown offline when no current executable is known.
+fn list_matches_executable(have: str, want: str) -> bool {
+    want.is_empty() || list_executable(have) == list_executable(want)
+}
+
+/// Whether the whole list can be reused, and whether its strings alone can be reused.
+fn list_cache_match(have: str, want: str) -> (bool, bool) {
+    let same_list = want.is_empty() || have == want
+    (same_list, same_list || string_list_key(have) == string_list_key(want))
+}
+
+/// Check the revision on the header before using any of the string rows.
+fn strings_revision_matches(state: str, src: [u8]) -> bool {
+    let revision = if state.len() > 16 && state.byte(16) == ':' { state[..16].clone() } else { "" }
+    let end = src.find_byte(0, src.len(), '\n')
+    let head = std.text.from_utf8_slice(src[..end]) ?? ""
+    if end == src.len() || !head.starts_with("# program=") { return false }
+    let seen = false
+    for part in head.split(" ") {
+        if !part.starts_with("strings_revision=") { continue }
+        if seen || revision.is_empty() || part != "strings_revision=$revision" { return false }
+        seen = true
+    }
+    seen == !revision.is_empty()
+}
+
+fn Wire.collect_one(mut w: Wire, folder: str, want: Wanted, mail: Shared<Mutex<Mail>>, win: u64) -> (bool, Option<Index>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, Bell } {
     let p = want.program
     let file = "${folder}/${file_name(p)}.list"
     let kept: Option<Index> = try { load(std.sys.Fs.read(file)?.view_of()) } catch { _ => .None }
     let q = path_text(p)
-    let same = false
     let old: Option<Index> = .None
+    let had_cache = false
     if move kept is .Some(x) {
-        same = want.state == "" || x.state == want.state
-        if same && !want.anew { hand_over(move x, mail, win); return }
-        // Only the names are fetched again; the strings of the same program are the same.
-        // And so they are if only the C was made again: the first part of the state is the program's own hash.
-        if (same || of_program(x.state) == of_program(want.state)) && x.whole { old = .Some(twin(x)) }
-        hand_over(move x, mail, win)
+        let (same_list, same_strings) = list_cache_match(x.state, want.state)
+        if same_list && !want.anew { return (true, .Some(move x)) }
+        if same_strings && x.whole { old = .Some(x.clone()) }
+        if list_matches_executable(x.state, want.state) {
+            had_cache = true
+            hand_over(.Preview(move x), mail, win)
+        }
     }
-    if want.state == "" { return }
+    if want.state == "" { return (true, .None) }
     let x = Index { program: p.clone(), state: want.state.clone(), base: want.base }
     tell(mail, win, "functions")
-    let .Some(functions) = w.all(["/v1/list?program=${q}"], mail) else { return }
+    let .Some(functions) = w.all(["/v1/list?program=${q}"], mail) else { return (false, .None) }
     let _ = x.add_list(functions[0].view_of())
     let all_functions = said_in_head(functions[0].view_of(), "rows=")
     x.finish()
@@ -370,31 +409,30 @@ fn Wire.collect_one(mut w: Wire, folder: str, want: Wanted, mail: Shared<Mutex<M
     if w.whole("/v1/names?given&program=${q}", mail, win, "names") is .Some((parts, _)) { for b in parts { x.add_data(b.view_of()) }; x.finish() }
     if move old is .Some(o) {
         x.s_at = o.s_at.clone(); x.s_uses = o.s_uses.clone(); x.s_from = o.s_from.clone(); x.texts = o.texts.clone()
-        x.whole = x.functions() == all_functions
-        x.finish()
-        if x.whole { keep(file, x.store()) }
-        hand_over(move x, mail, win)
-        return
+    } else {
+        // Keep the available strings until a complete replacement arrives.
+        if !had_cache { hand_over(.Preview(x.clone()), mail, win) }
+        tell(mail, win, "strings")
+        let .Some(strings) = w.all(["/v1/list?program=${q}&what=strings"], mail) else { return (false, .None) }
+        let rows = strings[0].view_of()
+        if !strings_revision_matches(want.state, rows) { return (false, .None) }
+        let _ = x.add_strings(rows)
+        if x.strings() != said_in_head(rows, "rows=") {
+            if had_cache { return (false, .None) }
+            x.finish()
+            return (false, .Some(move x))
+        }
     }
-    // The functions are worth something before the strings are here.
-    hand_over(twin(x), mail, win)
-    tell(mail, win, "strings")
-    let .Some(strings) = w.all(["/v1/list?program=${q}&what=strings"], mail) else { return }
-    let _ = x.add_strings(strings[0].view_of())
-    let all_strings = said_in_head(strings[0].view_of(), "rows=")
-    x.whole = x.functions() == all_functions && x.strings() == all_strings
+    x.whole = x.functions() == all_functions
     x.finish()
-    // A list with holes is shown, but not kept: the next start asks again.
-    if all_functions > 0 && x.functions() == all_functions && x.strings() == all_strings { keep(file, x.store()) }
-    hand_over(move x, mail, win)
+    if x.whole && all_functions > 0 { keep(file, x.store()) }
+    if !x.whole && had_cache { return (false, .None) }
+    (x.whole, .Some(move x))
 }
 
-/// The window keeps one, this thread goes on with the other.
-fn twin(x: Index) -> Index { x.clone() }
-
-fn hand_over(move x: Index, mail: Shared<Mutex<Mail>>, win: u64) needs { Bell } {
-    let slot: Vec<Index> = []
-    slot.push(move x)
+fn hand_over(move delivery: ListDelivery, mail: Shared<Mutex<Mail>>, win: u64) needs { Bell } {
+    let slot: Vec<ListDelivery> = []
+    slot.push(move delivery)
     std.sync.Shared.with_mutex(mail, { mut m => m.lists.append_move(std.mem.take(mut slot)) })
     ring(win)
 }

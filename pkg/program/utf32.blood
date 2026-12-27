@@ -1,0 +1,154 @@
+namespace program
+
+priv const UTF32_READ: u32 = 0x4000_0000
+priv const UTF32_MAX_UNITS: u64 = 512
+/// Cap the work needed to validate an optional table when opening an index.
+const UTF32_MAX_ROWS: u64 = 4096
+
+/// Candidate UTF-32LE strings in a little-endian x64 PE. Results have increasing RVAs and disjoint
+/// extents, with `size` in payload bytes and `wide` unset. Decode these entries with `utf32_of`.
+pub fn utf32_texts(db: Db) -> Vec<Text> {
+    let out: Vec<Text> = []
+    if !utf32_image(db) { return move out }
+
+    let end: u32 = 0
+    let legacy: u64 = 0
+    let legacy_end: u64 = 0
+    for k in 0..db.targets() {
+        let (rva, from, stop) = db.target(k)
+        if rva < end || rva & 3 != 0 { continue }
+        if !utf32_data(db, rva) { continue }
+        if !has_utf32_address(db, rva, from, stop) { continue }
+
+        let bytes = db.image.bytes(db.exe, rva)
+        let size = utf32_payload_size(bytes)
+        if size == 0 || utf32_sequence(bytes[..size.to_u64()]) { continue }
+        let next = rva + size + 4
+        if utf32_numeric_use(db, rva, next) { continue }
+
+        // A legacy string may start before this candidate, and a suffix need not be the longest one.
+        while legacy < db.texts() {
+            let t = db.text(legacy)
+            if t.rva > rva { break }
+            legacy_end = std.num.max(legacy_end, legacy_text_end(t))
+            legacy += 1
+        }
+        if legacy_end > rva.to_u64() || (legacy < db.texts() && db.text(legacy).rva < next) { continue }
+
+        out.push(Text { rva, size, wide: false })
+        if out.len() == UTF32_MAX_ROWS { break }
+        end = next
+    }
+    move out
+}
+
+/// Check the two sorted text tables together while preparing or loading a program.
+/// Existing legacy strings may be nested; UTF-32 extents must be disjoint from them, including terminators.
+pub fn Db.valid_listed_extents(db: Db) -> bool {
+    let n = db.utf32_count()
+    if n == 0 { return true }
+    let i: u64 = 0
+    let next = db.utf32_text(i)
+    let previous: u32 = 0
+    for k in 0..db.texts() {
+        let t = db.text(k)
+        if t.rva < previous { return false }
+        previous = t.rva
+        while i < n && next.rva.to_u64() + next.size.to_u64() + 4 <= t.rva.to_u64() {
+            i += 1
+            next = db.utf32_text(i)
+        }
+        if i < n && next.rva.to_u64() < legacy_text_end(t) { return false }
+    }
+    true
+}
+
+priv fn legacy_text_end(t: Text) -> u64 { t.rva.to_u64() + t.size.to_u64() + (if t.wide { 2 } else { 1 }) }
+
+fn utf32_image(db: Db) -> bool { db.image.format is .Pe && u16_at(db.exe, u32_at(db.exe, 60).to_u64() + 4) == 0x8664 }
+
+fn utf32_data(db: Db, rva: u32) -> bool {
+    let section = db.image.section(rva)
+    section != NONE && db.image.sections[section].flags & (UTF32_READ | WRITE | EXECUTE) == UTF32_READ
+}
+
+/// A direct reference to the start must be an actual RIP-relative address load in code.
+priv fn has_utf32_address(db: Db, rva: u32, from: u64, stop: u64) -> bool {
+    for k in from..stop {
+        let (at, kind) = db.reference(k)
+        if kind != ADDRESS || !db.image.is_code(at) { continue }
+        let b = db.image.bytes(db.exe, at)
+        if b.len() < 7 || b[0] & 0xf8 != 0x48 || b[1] != 0x8d || b[2] & 0xc7 != 5 { continue }
+        if at.wrapping_add(7).wrapping_add(std.bytes.load_u32_le(b, 3)) == rva { return true }
+    }
+    false
+}
+
+/// In the absence of type information, a scalar access or an unresolved indexed use is reason to abstain.
+priv fn utf32_numeric_use(db: Db, rva: u32, end: u32) -> bool {
+    let (from, stop) = db.refs_to(rva, end)
+    for k in from..stop { if numeric_utf32_ref(db.reference(k).1) { return true } }
+    let (far_from, far_stop) = db.far_refs_to(rva, end)
+    for k in far_from..far_stop { if numeric_utf32_ref(db.far_reference(k).1) { return true } }
+    false
+}
+
+priv fn numeric_utf32_ref(kind: u8) -> bool { kind == READ || kind == WRITE_TO || kind == UPDATE || kind == INDEXED }
+
+fn utf32_payload_size(b: [u8]) -> u32 {
+    let letters: u32 = 0
+    let units = std.num.min(b.len() / 4, UTF32_MAX_UNITS + 1)
+    for i in 0..units {
+        let c = std.bytes.load_u32_le(b, 4 * i)
+        if c == 0 { return if i >= SHORTEST.to_u64() && letters >= 2 { (4 * i).to_u32() } else { 0 } }
+        if !utf32_text_scalar(c) { return 0 }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { letters += 1 }
+    }
+    0
+}
+
+/// Even a pointer with no visible numeric uses can refer to a character set or a range table.
+/// Apply this heuristic only during discovery. Older tables with valid string data still open.
+priv fn utf32_sequence(bytes: [u8]) -> bool {
+    let units = bytes.len() / 4
+    let previous = std.bytes.load_u32_le(bytes, 0)
+    let increasing = true
+    let steps: u64 = 0
+    for i in 1..units {
+        let c = std.bytes.load_u32_le(bytes, 4 * i)
+        if c <= previous { increasing = false }
+        if c == previous + 1 { steps += 1 }
+        previous = c
+    }
+    increasing || 2 * steps >= units - 1
+}
+
+priv fn utf32_scalar(c: u32) -> bool { c <= 0x10ffff && (c < 0xd800 || c > 0xdfff) }
+
+priv fn utf32_text_scalar(c: u32) -> bool {
+    if c < 0x80 { return readable(c.to_u8()) }
+    utf32_scalar(c) && c >= 0xa0 && (c < 0xfdd0 || c > 0xfdef) && (c & 0xffff) < 0xfffe
+}
+
+/// Append a UTF-32LE payload as UTF-8. An incomplete or malformed payload appends nothing.
+pub fn utf32_of(b: [u8], size: u32, mut out: std.bytes.Bytes) {
+    let n = size.to_u64()
+    if n > b.len() || n & 3 != 0 { return }
+    let start = out.len()
+    for i in 0..n / 4 {
+        let c = std.bytes.load_u32_le(b, 4 * i)
+        if c == 0 || !utf32_scalar(c) { out.truncate(start); return }
+        append_utf32_scalar(mut out, c)
+    }
+}
+
+priv fn append_utf32_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    let extra: u32 = if c < 0x800 { 1 } else if c < 0x1_0000 { 2 } else { 3 }
+    let lead: u8 = if extra == 1 { 0xc0 } else if extra == 2 { 0xe0 } else { 0xf0 }
+    out.push_byte(lead | (c >> (6 * extra)).to_u8())
+    while extra > 0 {
+        extra -= 1
+        out.push_byte(0x80 | ((c >> (6 * extra)) & 0x3f).to_u8())
+    }
+}
