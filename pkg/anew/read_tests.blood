@@ -1,0 +1,199 @@
+namespace anew
+
+test "x86 decodes a complete short tail and rejects a truncated displacement" {
+    let code: [u8; 6] = [0x90, 0xe8, 0xfb, 0x0f, 0, 0]
+    let x = Ins {}
+    decode_bounded(code, 1, 0x1000, mut x)?
+    assert x.op == I_CALL && x.len == 5 && x.to == 0x2000
+    let refused = try { decode_bounded(code[..5], 1, 0x1000, mut x)?; false } catch { Refused { why, at } => why == W_BYTES && at == 0x1000 }
+    assert refused
+}
+
+test "x86 reads complete instructions at or just before the section end" {
+    // mov eax,0x12345678; ret
+    let code: [u8; 6] = [0xb8, 0x78, 0x56, 0x34, 0x12, 0xc3]
+    let exe: Vec<u8> = Vec.filled(64, 0xcc)
+    for i in 0..code.len() { exe[16 + i] = code[i] }
+    for extra in [0u32, 1, 15, 16, 31, 32] {
+        let stored = 22u32 + extra
+        let g = Ground { starts: [0x1010], sizes: [6], signs: [sign.KNOWN], facts: [0] }
+        g.zones.push(Zone { from: 0x1000, to: 0x1000 + stored, at: 0, stored, write: false })
+        let e = Engine.new()
+        e.read(g, exe, 0x1010)?
+        assert e.ins.len() == 2 && e.ins[0].op == I_MOV && e.ins[0].imm == 0x12345678
+        assert e.ins[1].op == I_RET && e.ins[1].at == 0x1015
+    }
+}
+
+test "x86 cannot complete an instruction with bytes from an adjacent section" {
+    // Only the first one or two bytes of ret 0 are in the first section.
+    let exe: [u8; 4] = [0xc2, 0, 0, 0xc3]
+    for stored in [1u32, 2] {
+        let next = 0x1000 + stored
+        let g = Ground { starts: [0x1000], sizes: [stored], signs: [sign.KNOWN], facts: [0] }
+        g.zones.push(Zone { from: 0x1000, to: next, at: 0, stored, write: false })
+        g.zones.push(Zone { from: next, to: 0x1004, at: stored.to_u64(), stored: 4 - stored, write: false })
+        let e = Engine.new()
+        let refused = try { e.read(g, exe, 0x1000)?; false } catch { Refused { why, at } => why == W_BYTES && at == 0x1000 }
+        assert refused && e.ins.is_empty()
+    }
+}
+
+test "x86 discards pending decoded instructions when a short tail is truncated" {
+    // NOP followed by ret 0 without its operand. The operand is in another section.
+    let exe: [u8; 4] = [0x90, 0xc2, 0, 0]
+    let g = Ground { starts: [0x1000], sizes: [2], signs: [sign.KNOWN], facts: [0] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1002, at: 0, stored: 2, write: false })
+    g.zones.push(Zone { from: 0x1002, to: 0x1004, at: 2, stored: 2, write: false })
+    let e = Engine.new()
+    let refused = try { e.read(g, exe, 0x1000)?; false } catch { Refused { why, at } => why == W_BYTES && at == 0x1001 }
+    assert refused && e.ins.is_empty()
+}
+
+test "x86 follows a separated code range to the section's last byte" {
+    let exe: Vec<u8> = Vec.filled(0x21, 0xcc)
+    let jump: [u8; 5] = [0xe9, 0x1b, 0, 0, 0]
+    for i in 0..jump.len() { exe[i] = jump[i] }
+    exe[0x20] = 0xc3
+    let g = Ground { starts: [0x1000], sizes: [5], signs: [sign.KNOWN], facts: [0], far: [(0, 0x1020, 1)] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1021, at: 0, stored: 0x21, write: false })
+    let e = Engine.new()
+    e.read(g, exe, 0x1000)?
+    assert e.ins.len() == 2 && e.ins[1].op == I_RET && e.ins[1].at == 0x1020
+}
+
+test "x86 follows a short split range in another section back to the main range" {
+    let exe: Vec<u8> = Vec.filled(64, 0xcc)
+    // Jump from 0x1000 to 0x3002, then back to the ret at 0x1005.
+    let main: [u8; 6] = [0xe9, 0xfd, 0x1f, 0, 0, 0xc3]
+    let back: [u8; 5] = [0xe9, 0xfe, 0xdf, 0xff, 0xff]
+    for i in 0..main.len() { exe[8 + i] = main[i] }
+    for i in 0..back.len() { exe[0x32 + i] = back[i] }
+    let g = Ground { starts: [0x1000], sizes: [6], signs: [sign.KNOWN], facts: [0], far: [(0, 0x3002, 5)] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1016, at: 8, stored: 22, write: false })
+    g.zones.push(Zone { from: 0x3000, to: 0x3007, at: 0x30, stored: 7, write: false })
+    let e = Engine.new()
+    e.read(g, exe, 0x1000)?
+    assert e.ins.len() == 3 && e.ins[0].to == 0x3002
+    assert e.ins[1].at == 0x3002 && e.ins[1].to == 0x1005 && e.ins[1].len == 5
+    assert e.ins[2].at == 0x1005 && e.ins[2].op == I_RET
+    assert e.raw.len() == 3 && e.raw[0].on == 1 && e.raw[1].on == 2 && e.raw[2].on == NONE
+}
+
+priv fn read_short_handler(labels: bool, truncated: bool) {
+    let exe: Vec<u8> = Vec.filled(64, 0)
+    // A protected call, its return, then a separate return only reached through the handler.
+    let code: [u8; 7] = [0xe8, 0xfb, 0x0f, 0, 0, 0xc3, 0xc3]
+    for i in 0..code.len() { exe[0x10 + i] = code[i] }
+    let site: u32 = if labels { 0x1006 } else { 0x3000 }
+    let file_offset: u64 = if labels { 0x16 } else { 0x30 }
+    exe[file_offset] = if truncated { 0xc2 } else { 0xc3 }
+    exe[0x20] = 0xc3
+    let g = Ground { starts: [0x1000, 0x2000, 0x3000], sizes: [7, 1, 1],
+        signs: [sign.KNOWN, sign.KNOWN, sign.KNOWN], facts: [0, 0, 0] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1007, at: 0x10, stored: 7, write: false })
+    g.zones.push(Zone { from: 0x2000, to: 0x2001, at: 0x20, stored: 1, write: false })
+    g.zones.push(Zone { from: 0x3000, to: 0x3001, at: 0x30, stored: 1, write: false })
+    let e = Engine.new()
+    e.trying = true
+    e.handlers = Handlers { labels, places: [(0x1000u32, -1i32), (0x1005, 0), (0x1006, -1)],
+        tries: [TryTold { hands: Stretch { first: 0, count: 1 } }], hands: [HandTold { rva: site, on: 0x1006 }] }
+    let ok = try { e.read(g, exe, 0x1000)?; true } catch { Refused { why, at } => {
+        assert why == W_BYTES && at == site
+        false
+    } }
+    assert ok == !truncated
+    if ok {
+        assert e.tried.len() == 1
+        assert e.ins.any { x => x.at == 0x1006 && x.op == I_RET && x.len == 1 }
+        if !labels { assert e.ins.any { x => x.at == site && x.op == I_NOP && x.to == 0x1006 && x.len == 1 } }
+    } else { assert e.ins.len() == 2 && e.ins[1].at == 0x1005 }
+}
+
+test "x86 reads a separate handler at the section end without borrowing bytes" {
+    read_short_handler(false, false)
+    read_short_handler(false, true)
+}
+
+test "x86 visits a handler label at the end of the main section without borrowing bytes" {
+    read_short_handler(true, false)
+    read_short_handler(true, true)
+}
+
+test "ARM64 retains the 16-byte lookahead requirement" {
+    let exe: [u8; 20] = [0; 20]
+    exe[0] = 0xc0
+    exe[1] = 3
+    exe[2] = 0x5f
+    exe[3] = 0xd6
+    let g = Ground { arm: true, starts: [0x1000], sizes: [4], signs: [sign.ARM_KNOWN], facts: [0] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1014, at: 0, stored: 20, write: false })
+    let e = Engine.new()
+    e.arm = true
+    let refused = try { e.read(g, exe[..19], 0x1000)?; false } catch { Refused { why, at } => why == W_BYTES && at == 0x1000 }
+    assert refused && e.ins.is_empty()
+    e.read(g, exe, 0x1000)?
+    assert e.ins.len() == 1 && e.ins[0].op == I_RET
+}
+
+test "a call at the section end keeps the evidence for a nonreturn retry" {
+    // call 0x2000 with or without a final nop
+    let exe: [u8; 6] = [0xe8, 0xfb, 0x0f, 0, 0, 0x90]
+    for size in [5u32, 6] {
+        for facts in [0u8, ENDS] {
+            let g = Ground { starts: [0x1000, 0x2000], sizes: [size, 1],
+                signs: [sign.KNOWN, sign.KNOWN], facts: [facts, 0] }
+            g.zones.push(Zone { from: 0x1000, to: 0x1000 + size, at: 0, stored: size, write: false })
+            let e = Engine.new()
+            let ok = try { e.read(g, exe, 0x1000)?; true } catch { Refused { why, at } => { assert why == W_FAR && at == 0x1000 + size; false } }
+            assert ok == (facts == ENDS)
+            if ok { assert e.ins.len() == 1 && e.ins[0].op == I_CALL && e.ins[0].more & DEAD != 0 }
+        }
+    }
+}
+
+test "a short range cannot finish a ret with the next function in its section" {
+    let exe: [u8; 4] = [0xc2, 0, 0, 0xc3]
+    let g = Ground { starts: [0x1000, 0x1001], sizes: [1, 3],
+        signs: [sign.KNOWN, sign.KNOWN], facts: [0, 0] }
+    g.zones.push(Zone { from: 0x1000, to: 0x1004, at: 0, stored: 4, write: false })
+    let e = Engine.new()
+    let refused = try { e.read(g, exe, 0x1000)?; false } catch { Refused { why, at } => why == W_BYTES && at == 0x1000 }
+    assert refused && e.ins.is_empty()
+}
+
+test "a final indirect call in a short section retries only with end evidence" {
+    // call rax with or without a final nop.
+    let exe: [u8; 3] = [0xff, 0xd0, 0x90]
+    for size in [2u32, 3] {
+        for facts in [0u8, ENDS] {
+            let g = Ground { starts: [0x1000], sizes: [size], signs: [sign.KNOWN], facts: [facts] }
+            g.zones.push(Zone { from: 0x1000, to: 0x1000 + size, at: 0, stored: size, write: false })
+            let e = Engine.new()
+            let ok = try { e.read(g, exe, 0x1000)?; true } catch { Refused { why, at } => {
+                assert why == W_FAR && at == 0x1000 + size
+                false
+            } }
+            assert ok == (facts == ENDS)
+            if ok { assert e.ins.len() == 1 && e.ins[0].op == I_CALLI && e.ins[0].len == 2 && e.ins[0].more & DEAD != 0 }
+        }
+    }
+}
+
+test "the bounded x86 reader checks instruction length with either lookahead" {
+    // Ten prefixes and a near jump fit the limit. One more prefix does not.
+    for length in [15u64, 16] {
+        let code: [u8; 33] = [0; 33]
+        for i in 0..(length - 5) { code[i] = 0x2e }
+        code[length - 5] = 0xe9
+        for size in [31u64, 32, 33] {
+            let x = Ins {}
+            let ok = try { decode_bounded(code[..size], 0, 0x1000, mut x)?; true } catch { Refused { why, at } => {
+                assert why == W_INSTRUCTION && at == 0x1000
+                false
+            } }
+            assert ok == (length == 15)
+            if ok { assert x.op == I_JMP && x.len == 15 }
+        }
+    }
+}
