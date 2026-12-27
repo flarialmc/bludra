@@ -10,7 +10,6 @@ def reader(bits):
     s = src
     def put(a, b):
         nonlocal s; assert a in s, a; s = s.replace(a, b)
-    put("p.take(); k = p.take(); p.take(':')", "p.take(); neg = p.peek() == '-' and p.take(); k = p.take(); k = -k if neg else k; p.take(':')")
     put("n = SHORT.get(x[1], 32)", "n = SHORT.get(x[1], BITS if '64' in x[1] or x[1].endswith('*') else 32)")
     if bits == 64: s = s.replace('0xffffffff', '0xffffffffffffffff').replace('0x80000000', '0x8000000000000000').replace("x[1] <= 0x7fffffff", "x[1] <= 0x7fffffffffffffff")
     d = {'__name__': 'graphs', 'BITS': bits}; exec(compile(s, 'graphs.py', 'exec'), d); d['SIGNS'].add('char'); return d

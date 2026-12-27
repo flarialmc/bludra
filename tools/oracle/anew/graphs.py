@@ -248,6 +248,18 @@ TOKEN = re.compile(r'\s*(?:(\d+\.\d*(?:e[-+]?\d+)?f?|\d+e[-+]?\d+f?|0x[0-9a-f]+|
 TYPES = {'int', 'uint', 'raw8', 'raw16', 'raw32', 'raw64', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'b32', 'b64', 'b8', 'bool', 'byte', 'char', 'short', 'ushort', 'void', 'undefined', 'float'}
 LEVEL = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5, '==': 6, '!=': 6, '<': 7, '>': 7, '<=': 7, '>=': 7, '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
 class Bad(Exception): pass
+def case_number(p):
+    """A case literal or the parenthesized subtraction for the signed minimum."""
+    grouped = p.peek() == '('
+    if grouped: p.take()
+    negative = p.peek() == '-' and p.take()
+    n = p.take()
+    if not isinstance(n, int): raise Bad('integer case expected')
+    if p.peek() == 'LL': p.take()
+    if negative: n = -n
+    if grouped:
+        p.take('-'); p.take(1); n -= 1; p.take(')')
+    return n
 class Reader:
     def __init__(p, text):
         p.t = []; i = 0; text = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', text).rstrip()
@@ -328,7 +340,7 @@ class Reader:
         if x == 'switch':
             p.take(); p.take('('); c = p.expr(); p.take(')'); p.take('{'); l = []; cases = {}
             while p.peek() != '}':
-                if p.peek() == 'case': p.take(); k = p.take(); p.take(':')
+                if p.peek() == 'case': p.take(); k = case_number(p); p.take(':')
                 elif p.peek() == 'default': p.take(); p.take(':'); k = 'default'
                 else: l.append(p.statement()); continue
                 if k in cases: raise Bad(f'case {k} twice')
