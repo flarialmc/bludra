@@ -141,6 +141,108 @@ test "a store, the address of a member, a global, and what a call gives" {
     // mov eax,[rip+0x17fa+0x10]: 0x2800 + 0x10; ret
     assert told_c([0x8b, 5, 0x0a, 0x18, 0, 0, 0xc3], takes()).contains("return first_item.counts[0];")
 }
+
+struct FrameCopy { object: Object, c: str, writes: u32, copies: u32 }
+
+priv fn frame_copy_head(escape: u8) -> Vec<u8> {
+    // sub rsp,0x48; lea rcx,[rsp+escape]; call 0x2000. Giving away a lower frame address keeps the copy in memory.
+    [0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x4c, 0x24, escape, 0xe8, 0xf2, 0x0f, 0, 0]
+}
+priv fn frame_copy_code(after: [u8], escape: u8 = 0x20) -> Vec<u8> {
+    let code = frame_copy_head(escape)
+    // mov eax,[rip+0x17ec]; mov [rsp+0x38],eax.
+    code.push_bytes([0x8b, 5, 0xec, 0x17, 0, 0, 0x89, 0x44, 0x24, 0x38])
+    for i in 0..after.len() { code.push(after[i]) }
+    move code
+}
+priv fn declared_frame_copy(body: [u8], source: Kind, declared: bool = true, shared: bool = false) -> FrameCopy fails { Refused } {
+    let code: Vec<u8> = []
+    for i in 0..body.len() { code.push(body[i]) }
+    code.push_bytes([0x48, 0x83, 0xc4, 0x48, 0xc3])
+    let exe: Vec<u8> = Vec.filled(0x3000, 0xcc)
+    for i in 0..code.len() { exe[0x1000 + i] = code[i] }
+    let own = sign.Sign { word: sign.KNOWN | sign.WHOLE }
+    sign.put_result(mut own, 0, 0, 5)
+    let other = own
+    sign.put_argument(mut other, 0, 1, 3, 3)
+    sign.put_result(mut other, 1, 2, 1)
+    let g = Ground { base: 0x1_4000_0000, starts: [0x1000, 0x2000], sizes: [code.len().to_u32(), 16], signs: [own.word, other.word], facts: [0, 0] }
+    g.zones.push(Zone { from: 0, to: 0x2800, at: 0, stored: 0x2800, write: false })
+    g.zones.push(Zone { from: 0x2800, to: 0x3000, at: 0x2800, stored: 0x800, write: true })
+    let e = Engine.new()
+    let kind = if shared {
+        g.types = Types.new()
+        g.types.add(source)
+    } else {
+        e.types = Types { first: 1 }
+        e.types.add(source)
+    }
+    e.told.name(g.base, 0x2800, b"source_word")
+    e.told.data(0x2800, kind, source.size, declared)
+    e.told.any = true
+    e.told.typed = true
+    e.run(g, exe, 0x1000)?
+    assert (kind < e.types.first) == shared
+    let k = e.object_at(-0x10)
+    assert k != NONE && e.objects[k].off == -0x10 && e.objects[k].size == 4 && !e.objects[k].read
+    let (writes, copies) = (0u32, 0u32)
+    for x in e.fx {
+        if x.kind != E_STORE || x.size != 4 || e.vals[x.a].op != V_STACK || e.vals[x.a].a.to_i32() != -0x10 { continue }
+        writes += 1
+        let v = e.vals[x.b]
+        if v.op == V_LOAD && v.size == 4 && e.is_const(v.a) && e.vals[v.a].number() == g.base + 0x2800 { copies += 1 }
+    }
+    FrameCopy { object: e.objects[k], c: std.text.from_utf8_lossy(e.out), writes, copies }
+}
+
+test "a write-only stack scalar keeps the type of an exact declared copy" {
+    let code = frame_copy_code([])
+    for (ty, decl) in [(T_INT | 2, "int s10"), (T_UINT | 2, "uint s10")] {
+        let row = declared_frame_copy(code, Kind { what: K_PLAIN, ty, size: 4 })?
+        assert row.object.ty == ty && row.c.contains(decl) && row.c.contains("s10 = source_word;")
+    }
+}
+
+test "a declared copy can use the type shared in Ground" {
+    let row = declared_frame_copy(frame_copy_code([]), Kind { what: K_PLAIN, ty: T_UINT | 2, size: 4 }, true, true)?
+    assert row.writes == 1 && row.copies == 1 && row.object.ty == T_UINT | 2
+    assert row.c.contains("uint s10") && row.c.contains("s10 = source_word;")
+}
+
+test "an undeclared global or an overlapping write does not type a write-only stack scalar" {
+    let source = Kind { what: K_PLAIN, ty: T_UINT | 2, size: 4 }
+    let raw = declared_frame_copy(frame_copy_code([]), source, false)?
+    assert raw.object.ty == T_RAW | 2 && raw.c.contains("raw32 s10") && raw.c.contains("s10 = source_word;")
+    // mov byte [rsp+0x39],0: a store that overlaps the copy.
+    let part = declared_frame_copy(frame_copy_code([0xc6, 0x44, 0x24, 0x39, 0]), source)?
+    assert part.object.ty != T_UINT | 2 && part.c.contains("source_word;")
+}
+
+test "a declared enum or a wider integer does not type a write-only stack scalar" {
+    let code = frame_copy_code([])
+    for source in [Kind { what: K_ENUM, ty: T_UINT | 2, size: 4 }, Kind { what: K_PLAIN, ty: T_UINT | 3, size: 8 }] {
+        let row = declared_frame_copy(code, source)?
+        assert row.writes == 1 && row.copies == 1 && row.object.ty == T_RAW | 2
+        assert row.c.contains("raw32 s10") && row.c.contains("source_word")
+    }
+}
+
+test "a single branch's declared copy does not type a stack scalar written on either branch" {
+    let code = frame_copy_head(0x20)
+    // test eax,eax; jz other; mov eax,[rip+0x17e8]; mov [rsp+0x38],eax; jmp end; other: mov dword [rsp+0x38],0.
+    code.push_bytes([0x85, 0xc0, 0x74, 0x0c, 0x8b, 5, 0xe8, 0x17, 0, 0, 0x89, 0x44, 0x24, 0x38, 0xeb, 8,
+        0xc7, 0x44, 0x24, 0x38, 0, 0, 0, 0])
+    let row = declared_frame_copy(code, Kind { what: K_PLAIN, ty: T_UINT | 2, size: 4 })?
+    assert row.writes == 2 && row.copies == 1
+    assert row.object.ty == T_RAW | 2
+}
+
+test "a declared copy does not type the stack scalar whose address escaped" {
+    let row = declared_frame_copy(frame_copy_code([], 0x38), Kind { what: K_PLAIN, ty: T_UINT | 2, size: 4 })?
+    assert row.writes == 1 && row.copies == 1 && row.object.taken && row.object.ty == T_RAW | 2
+    assert row.c.contains("raw32 s10") && row.c.contains("source_word;")
+}
+
 test "sixteen bytes through a pointer to a structure are no structure" {
     // movups xmm0,[rcx]; movups [rdx],xmm0; ret
     let c = told_c([0x0f, 0x10, 1, 0x0f, 0x11, 2, 0xc3], takes())
