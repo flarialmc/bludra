@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""exact.py part ORIGINAL OURS GHIDRA PROGRAM PART PARTS: the C of every function of a Windows program for x86-64, from Ghidra's own decompiler and from ours (exact.sh), held
-against each other by length and hash. For the original each function has a process of its own, for its C can depend on what it did before. One part of all functions; a
-line for each that is not equal, then the sums.
-exact.py tell PROGRAM PARTS LIST FILE...: adds up what the parts printed, in Markdown; the addresses go into LIST. Exit status 1 if anything is not equal, 3 if a part or a reference answer is missing."""
+"""exact.py part ORIGINAL OURS GHIDRA PROGRAM PART PARTS
+
+Compare C from native Ghidra and the standalone port by byte length and hash
+for one partition of the x86-64 Windows exception table. The port loads the
+program directly. The indexed `gb c --exact` also supplies application types
+and program symbols. Native Ghidra runs each function in a fresh process
+because its C can depend on previous functions. Print findings and totals.
+
+exact.py tell PROGRAM PARTS LIST FILE...
+
+Summarize the partitions in Markdown and write findings to LIST. Exit 1 for
+differences or port failures, or 3 for missing parts or reference results.
+"""
 from pathlib import Path
 import collections, concurrent.futures, os, resource, struct, subprocess, sys, tempfile, threading
 CHUNK = 100; LIMIT = 300           # functions for one process; seconds for one function
@@ -127,8 +136,10 @@ def part(original, ours, ghidra, program, k, n):
             else: print('not', f, kind, *b[f][:20])
     print('part', k, 'of', n)
     print('sums', len(todo), *(f'{k}={v}' for k, v in sorted(count.items())))
-NAMES = [('equal', 'The same C'), ('either', 'One of the two that the original makes, as malloc wants it'), ('neither', 'Neither makes C of it'), ('none', 'No reference result available'), ('differ', 'Another C'), ('failed', 'Only ours makes no C'),
-         ('died', 'Ours broke off'), ('late', 'Ours took too long')]
+NAMES = [('equal', 'Matching C'), ('either', 'Matches Ghidra with alternate allocator settings'),
+         ('neither', 'Neither decompiler produced C'), ('none', 'No Ghidra reference result'),
+         ('differ', 'Different C'), ('failed', 'Only Ghidra produced C'),
+         ('died', 'Port exited without a result'), ('late', 'Port timed out')]
 def tell(program, parts, out, names):
     total = collections.Counter(); functions = whole = 0; bad = []
     seen = set()
@@ -157,7 +168,7 @@ def tell(program, parts, out, names):
         functions += int(w[1])
         total.update(counts)
         bad.extend(rows)
-    print(f'| {program} | Functions |\n|---|---|\n| All | {functions:,} |')
+    print(f'| {program} (standalone port and native Ghidra) | Functions |\n|---|---|\n| All | {functions:,} |')
     for k, t in NAMES:
         if total[k]: print(f'| {t} | {total[k]:,} |')
     bad.sort(key=lambda l: int(l.split()[0], 16))
