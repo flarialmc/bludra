@@ -1,6 +1,52 @@
 """changed.py EXE TOOLS OLD NEW GHIDRA OUT PART/N [SEED [TOLD]]: every function whose C is another with TOOLS/gb-NEW than with TOOLS/gb-OLD is judged with TOOLS/anew-NEW, and what is not right also with TOOLS/anew-OLD.
 TOLD: `pdb`, with the PDB beside EXE; `alone`, without. In both the engines have the types that are worked out for the whole program, as everybody gets them."""
 import collections,concurrent.futures,json,os,re,subprocess,sys
+
+MEMBER = re.compile(r'(?:->|\.)\s*([A-Za-z_]\w*)')
+NON_CODE_MEMBER = re.compile(r"""
+    (?P<comment>
+        /\* [\s\S]*? (?: \*/ | \Z )
+      | // (?: \\(?:\r\n?|\n) | \\(?![\r\n]) | [^\\\r\n] )*
+    )
+  | (?<!\w)(?:u8|[uUL])?R"(?P<delimiter>[^()\\\s]{0,16})\(
+        [\s\S]*? (?: \)(?P=delimiter)" | \Z )
+  | (?:(?<!\w)(?:u8|[uUL]))?
+    (?:
+        "(?: \\(?:\r\n|[\s\S]) | [^"\\\r\n] )*(?:"|\\)?
+      | '(?: \\(?:\r\n|[\s\S]) | [^'\\\r\n] )*(?:'|\\)?
+    )
+  | (?<!\w)(?:[0-9]|\.[0-9])(?:[eEpP][+-]|[\w.]|'(?=\w))*
+  | \.\.\.
+""", re.X)
+
+
+def member_tokens(code):
+    # A comment can separate an access operator from its field. Literals
+    # are tokens in their own right, so a match must not cross one.
+    def mask(match):
+        return ' ' if match.group('comment') is not None else ';'
+
+    return MEMBER.findall(NON_CODE_MEMBER.sub(mask, code))
+
+
+def test_member_tokens():
+    assert member_tokens(
+        'p->first; /* WARNING: Could not recover jumptable at 0x000180000000. Too many branches */\n'
+        '// p->hidden \\\n still.hidden\n value./* between */second; p->third;'
+    ) == ['first', 'second', 'third']
+    assert member_tokens(r'''
+        "fake->field and an escaped \" followed by .ignored"; '\'', '.x';
+        u8"more.hidden"; LR"stop(fake " and ->hidden )wrong")stop";
+        item.visible; ptr->visible;
+    ''') == ['visible', 'visible']
+    assert member_tokens("1.e+2; .25f; 0x1.fp-3; 1'000.0; 1. skipped; ... skipped; (item1).kept;") == ['kept']
+    assert member_tokens('a.kept; /* unterminated\nb.hidden;') == ['kept']
+
+
+if sys.argv[1:] == ['--test-members']:
+    test_member_tokens()
+    sys.exit(0)
+
 exe,tools,old,new,ghidra,out,part=sys.argv[1:8]; seed=sys.argv[8] if len(sys.argv)>8 else '1'; alone=sys.argv[9:]==['alone']; name=os.path.basename(exe)[:-4]; pdb=exe[:-4]+'.pdb'; k,n=map(int,part.split('/')); J=os.cpu_count() or 4
 os.makedirs(out,exist_ok=True); say=open(f'{out}/{name}.{k}.txt','w')
 def p(*a): s=' '.join(map(str,a)); print(s,flush=True); say.write(s+'\n'); say.flush()
@@ -18,11 +64,11 @@ def text(v):
         if 'c' in z: q[int(z['address'],16)]=(z['c'],z.get('engine'))
     return q
 a,b=text(old),text(new)
-REM=re.compile(r' /\* (?:one of|or with other types:) \d+[^*]*\*/|^// the same code is also[^\n]*\n',re.M); M=re.compile(r'(?:->|\.)\s*([A-Za-z_]\w*)'); t=collections.Counter()
+REM=re.compile(r' /\* (?:one of|or with other types:) \d+[^*]*\*/|^// the same code is also[^\n]*\n',re.M); t=collections.Counter()
 CAST=re.compile(r'(?<![\w)\]])\((?:(?:const|struct|enum|union|unsigned|signed) )*[A-Za-z_][\w:]*(?:<[^()]*?>[\w:]*)*(?: ?\*+)?(?: ?\*)*\)(?=[\w(&*~!"-])')
 ch=sorted(f for f in b if f in a and a[f][0]!=b[f][0])
 for f in ch:
-    x,y=(collections.Counter(M.findall(q[f][0])) for q in (a,b)); t['names gained']+=sum((y-x).values()); t['names lost']+=sum((x-y).values()); t['other engine']+=a[f][1]!=b[f][1]
+    x,y=(collections.Counter(member_tokens(q[f][0])) for q in (a,b)); t['names gained']+=sum((y-x).values()); t['names lost']+=sum((x-y).values()); t['other engine']+=a[f][1]!=b[f][1]
     u,v=(len(CAST.findall(q[f][0])) for q in (a,b)); t['casts before']+=u; t['casts now']+=v
     u,v=(len(re.findall(r'[(,] ?undefined(?=[,)])',q[f][0])) for q in (a,b)); t['arguments undefined, more']+=max(v-u,0); t['arguments undefined, fewer']+=max(u-v,0)
     u,v=(q[f][0].count('not always set in the program either') for q in (a,b)); t['variables not always set, more']+=max(v-u,0); t['variables not always set, fewer']+=max(u-v,0)
