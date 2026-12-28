@@ -13,14 +13,19 @@ priv fn begin(mut fd: ir.Fd, blocks: u64) fails { ir.Lowlevel } {
     fd.structure_reset()?
 }
 /// A function with this many blocks, one after another.
-priv fn small(blocks: u64) -> ir.Fd fails { ir.Lowlevel } {
+priv fn small(blocks: u64, with_stack: bool = false) -> ir.Fd fails { ir.Lowlevel } {
     let fd = ir.Fd.new()
-    fd.set_spaces([
+    let spaces: Vec<ir.Space> = [
         ir.Space { name: "const", highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
         ir.Space { name: "ram", kind: ir.sk.PROCESSOR, flags: ir.sf.HERITAGED, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
         ir.Space { name: "unique", kind: ir.sk.INTERNAL, flags: ir.sf.HERITAGED, highest: 0xffff_ffff, addr_size: 4 },
         ir.Space { name: "iop", kind: ir.sk.IOP, highest: 0xffff_ffff_ffff_ffff, addr_size: 8 },
-    ])
+    ]
+    if with_stack {
+        spaces.push(ir.Space { name: "stack", kind: ir.sk.SPACEBASE, flags: ir.sf.HERITAGED, highest: ~0u64, addr_size: 8 })
+        spaces.push(ir.Space { name: "fspec", kind: ir.sk.FSPEC, highest: ~0u64, addr_size: 8 })
+    }
+    fd.set_spaces(move spaces)
     begin(mut fd, blocks)?
     move fd
 }
@@ -155,6 +160,98 @@ priv fn after_first(mut fd: ir.Fd, env: ir.Env, mut w: Work) fails { ir.Lowlevel
     let _ = hide_shadow(mut fd, mut w)?
     let _ = copy_marker(mut fd, mut w)?
 }
+priv struct StackCopyCase {
+    exact: bool = false
+    spares_seen: bool = true
+    explicit: bool = false
+    used_at_call: bool = false
+    successor: bool = false
+}
+priv fn check_stack_copy(settings: StackCopyCase) fails { ir.Lowlevel } {
+    let env = ir.Env.blank()
+    let fd = small(if settings.successor { 2 } else { 1 }, true)?
+    let bl = fd.blocks[fd.flow].parts[0]
+    let stack_at = ir.Addr { space: 4, offset: 0xffff_ffff_ffff_ffe0 }
+    let sp = fd.set_input_varnode(fd.new_varnode(8, ram(0x20))?)?
+    fd.set_flags(sp, ir.vf.SPACEBASE)
+
+    // Save the stack slot before a call that can write it through its address.
+    let init = fd.new_op(1, ram(0x100))
+    fd.op_set_opcode(init, ir.opc.COPY)
+    let source = fd.new_varnode_out(8, stack_at, init)?
+    fd.set_flags(source, ir.vf.ADDRTIED)
+    fd.op_set_input(init, fd.new_constant(8, 7), 0)?
+    fd.op_insert_end(init, bl)
+    let saved = add(mut fd, 0, ir.opc.COPY, 0, 8, source, ir.NONE)?
+    let address = add(mut fd, 0, ir.opc.PTRSUB, 0, 8, sp, fd.new_constant(8, stack_at.offset))?
+    assert stack_address(fd, address) == .Some(stack_at.offset)
+
+    let call = fd.new_op(if settings.used_at_call { 3 } else { 2 }, ram(0x108))
+    fd.op_set_opcode(call, ir.opc.CALL)
+    let callee = ir.Call.new()
+    callee.op = call
+    callee.entry = ram(0x300)
+    fd.calls.push(move callee)
+    fd.op_set_input(call, fd.new_varnode_call_specs(0), 0)?
+    fd.op_set_input(call, address, 1)?
+    if settings.used_at_call { fd.op_set_input(call, saved, 2)? }
+    fd.op_insert_end(call, bl)
+
+    let ret_block = if settings.successor { fd.blocks[fd.flow].parts[1] } else { bl }
+    let ret = fd.new_op(if settings.used_at_call { 1 } else { 2 }, ram(if settings.successor { 0x200 } else { 0x110 }))
+    fd.op_set_opcode(ret, ir.opc.RETURN)
+    fd.op_set_input(ret, fd.new_constant(8, 0), 0)?
+    if !settings.used_at_call { fd.op_set_input(ret, saved, 1)? }
+    fd.op_insert_end(ret, ret_block)
+
+    // The original slot has no later SSA read. The saved value may outlive the call.
+    let cover: Vec<ir.CoverBlock> = []
+    fd.cover_of(source, mut cover)
+    assert !fd.cover_contain(cover, call, 1)
+    cover.clear()
+    fd.cover_of(saved, mut cover)
+    assert fd.cover_contain(cover, call, 1)
+    assert fd.cover_contain(cover, call, 0) == !settings.used_at_call
+
+    if settings.explicit { fd.set_explicit(saved) }
+    let w = Work { exact: settings.exact, keeps_places: settings.spares_seen, spares_seen: settings.spares_seen, ..Work.default() }
+    let _ = assign(mut fd, env, mut w, false)?
+    after_first(mut fd, env, mut w)?
+
+    let used = if settings.used_at_call { fd.input(call, 2) } else { fd.input(ret, 1) }
+    if !settings.spares_seen || settings.used_at_call {
+        assert used == saved && fd.vars[used].is_implied()
+        assert !fd.is_shown(fd.vars[used].def)
+        return
+    }
+    while used != source && fd.vars[used].is_implied() {
+        let op = fd.vars[used].def
+        assert op != ir.NONE && fd.ops[op].code == ir.opc.COPY
+        used = fd.input(op, 0)
+    }
+    assert used != source && fd.high(used) != fd.high(source)
+    let capture = fd.vars[used].def
+    assert capture != ir.NONE && fd.ops[capture].code == ir.opc.COPY && fd.is_shown(capture)
+    assert fd.ops[capture].block == bl && fd.ops[capture].order < fd.ops[call].order
+    assert fd.input(capture, 0) == source
+}
+
+test "a copy retains a reachable stack value across a call" {
+    for exact in [false, true] {
+        check_stack_copy(StackCopyCase { exact, spares_seen: false })?
+        check_stack_copy(StackCopyCase { exact })?
+        check_stack_copy(StackCopyCase { exact, successor: true })?
+    }
+}
+
+test "a reachable stack value stays separate from its explicit copy" {
+    for exact in [false, true] { check_stack_copy(StackCopyCase { exact, explicit: true })? }
+}
+
+test "a copy can be implied if its last use is an argument of the clobbering call" {
+    for exact in [false, true] { check_stack_copy(StackCopyCase { exact, used_at_call: true })? }
+}
+
 test "a range merged at once is as if merged one by one, and nothing is allocated the second time" {
     let env = ir.Env.blank()
     let first = ""
