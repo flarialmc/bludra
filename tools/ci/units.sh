@@ -8,6 +8,10 @@ main() {
       if out=$(timeout 900 blood test "$p" 2>&1); then echo "ok   $p: $(echo "$out" | tail -1)"; else bad=1; echo "FAIL $p"; echo "$out" | grep -v '^ok' | tail -60; fi
     fi
   done
+  # The checker also has tests for the command-line replay options.
+  if [ "$part" = 0 ]; then
+    timeout 900 blood test apps/prove || bad=1
+  fi
   exit $bad
 }
 main "$@"; exit
