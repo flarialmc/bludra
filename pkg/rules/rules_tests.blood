@@ -22,10 +22,10 @@ priv fn small() -> ir.Traced {
     move fd
 }
 /// An op at the end of the block, with a new temporary as output.
-priv fn add(mut fd: ir.Traced, at: u64, code: u8, a: u32, b: u32) -> u32 fails { ir.Lowlevel } {
+priv fn add(mut fd: ir.Traced, at: u64, code: u8, a: u32, b: u32, size: u32 = 4) -> u32 fails { ir.Lowlevel } {
     let op = fd.new_op(if b == ir.NONE { 1 } else { 2 }, ram(at))
     fd.op_set_opcode(op, code)
-    let _ = fd.new_unique_out(4, op)?
+    let _ = fd.new_unique_out(size, op)?
     fd.op_set_input(op, a, 0)?
     if b != ir.NONE { fd.op_set_input(op, b, 1)? }
     fd.op_insert_end(op, fd.now.blocks[fd.now.flow].parts[0])
@@ -358,5 +358,155 @@ test "a shift by all bits and more is 0 and not what was there" {
         let low = add(mut fd, 0x110, ir.opc.SUBPIECE, moved, fd.new_constant(4, 0))?
         assert rule_subcommute(mut fd, env, mut w, low)? == 1
         if better { assert fd.now.ops[low].code == ir.opc.COPY && fd.now.vars[fd.now.input(low, 0)].off(fd.now) == 0 }
+    }
+}
+
+test "a positive divisor must fit the signed division before the final cut" {
+    for better in [false, true] {
+        // The division takes the wider of the input and the result.
+        for (given, size, d, fits) in [(1u32, 1u32, 127u64, true), (1, 1, 128, false),
+                                       (2, 1, 512, true), (2, 1, 32768, false), (1, 2, 128, true)] {
+            let env = ir.Env.blank()
+            env.options.better.corrections = better
+            let fd = small()
+            let w = Work.default()
+            let x = fd.set_input_varnode(fd.new_varnode(given, ram(8))?)?
+            let cut = 8 - size
+            let y = (1u64 << (8 * cut)) / d + 1
+            let wide = add(mut fd, 0x100, ir.opc.INT_SEXT, x, ir.NONE, 8)?
+            let mult = add(mut fd, 0x104, ir.opc.INT_MULT, fd.now.ops[wide].out, fd.new_constant(8, y), 8)?
+            let sub = add(mut fd, 0x108, ir.opc.SUBPIECE, fd.now.ops[mult].out, fd.new_constant(4, cut.to_u64()), size)?
+
+            let before = fd.dump(env).to_str()?
+            let changed = rule_divopt(mut fd, env, mut w, sub)?
+            if better && !fits {
+                assert changed == 0 && fd.dump(env).to_str()? == before
+                continue
+            }
+            assert changed == 1
+            let sum = if given > size { fd.now.vars[fd.input(sub, 0)].def } else { sub }
+            assert fd.now.ops[sum].code == ir.opc.INT_ADD
+            let div = fd.now.vars[fd.input(sum, 0)].def
+            assert fd.now.ops[div].code == ir.opc.INT_SDIV
+            let c = fd.now.vars[fd.input(div, 1)]
+            assert c.size == (if given > size { given } else { size }) && c.is_value(fd.now, d)
+            if !fits {
+                // For x = -d the high byte is -2. Dividing by -d gives 1, then adding the sign gives 0.
+                let bits = num.eval2(ir.opc.INT_MULT, 8, 8, num.sext(d, given, 8), y)?
+                assert num.eval2(ir.opc.SUBPIECE, size, 8, bits, cut.to_u64())? == 0xfe
+                let q = num.eval2(ir.opc.INT_SDIV, given, given, d, c.off(fd.now))?
+                let sign = num.eval2(ir.opc.INT_SRIGHT, given, given, d, (8 * given - 1).to_u64())?
+                assert num.eval2(ir.opc.INT_ADD, given, given, q, sign)? == 0
+            }
+        }
+    }
+}
+
+test "a sign bit of a wide product cannot become division by a negative constant" {
+    for better in [false, true] {
+        let env = ir.Env.blank()
+        env.options.better.corrections = better
+        let fd = small()
+        let w = Work.default()
+        let x = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+        let c = fd.new_constant(8, 0xc000_0000_0000_0000)
+        let a = add(mut fd, 0x100, ir.opc.INT_SEXT, x, ir.NONE, 16)?
+        let b = add(mut fd, 0x104, ir.opc.INT_ZEXT, c, ir.NONE, 16)?
+        let m = add(mut fd, 0x108, ir.opc.INT_MULT, fd.now.ops[a].out, fd.now.ops[b].out, 16)?
+        let high = add(mut fd, 0x10c, ir.opc.SUBPIECE, fd.now.ops[m].out, fd.new_constant(4, 8), 8)?
+        let sign = add(mut fd, 0x110, ir.opc.INT_SRIGHT, fd.now.ops[high].out, fd.new_constant(4, 63), 8)?
+        let changed = rule_divopt(mut fd, env, mut w, sign)?
+        if better {
+            assert changed == 0 && fd.now.ops[sign].code == ir.opc.INT_SRIGHT
+        } else {
+            assert changed == 1
+            let div = fd.now.vars[fd.input(sign, 0)].def
+            assert fd.now.ops[div].code == ir.opc.INT_SDIV
+            let d = fd.now.vars[fd.input(div, 1)].off(fd.now)
+            // At x = 3 * 2^61 the product is positive, but the quotient is -1.
+            assert d == 0xaaaa_aaaa_aaaa_aaab
+            assert num.eval2(ir.opc.INT_SDIV, 8, 8, 3u64 << 61, d)? == std.u64.MAX
+        }
+    }
+}
+
+priv fn pass_value(mut fd: ir.Traced, value: u32) fails { ir.Lowlevel } {
+    let call = fd.new_op(2, ram(0x110))
+    fd.op_set_opcode(call, ir.opc.CALL)
+    let callee = ir.Call.new()
+    callee.op = call
+    fd.now.calls.push(move callee)
+    fd.op_set_input(call, fd.new_constant(8, 0x300), 0)?
+    fd.op_set_input(call, value, 1)?
+    fd.op_insert_end(call, fd.now.blocks[fd.now.flow].parts[0])
+}
+
+priv fn return_value(mut fd: ir.Traced, at: u64, value: u32) fails { ir.Lowlevel } {
+    let ret = fd.new_op(2, ram(at))
+    fd.op_set_opcode(ret, ir.opc.RETURN)
+    fd.op_set_input(ret, fd.new_constant(8, 0), 0)?
+    fd.op_set_input(ret, value, 1)?
+    fd.op_insert_end(ret, fd.now.blocks[fd.now.flow].parts[0])
+}
+
+test "a defined high part on either path keeps the full return without widening the call argument" {
+    for better in [false, true] {
+        for (left, right) in [(false, false), (false, true), (true, false), (true, true)] {
+            let env = ir.Env.blank()
+            env.options.better.corrections = better
+            let fd = small()
+            let w = Work.default()
+            // A path either leaves the register untouched or writes a value with nonzero upper bytes.
+            let a = if left { fd.new_constant(8, 0x12345678) } else { fd.set_input_varnode(fd.new_varnode(8, ram(8))?)? }
+            let b = if right { fd.new_constant(8, 0x87654321) } else { fd.set_input_varnode(fd.new_varnode(8, ram(16))?)? }
+            let phi = add(mut fd, 0x100, ir.opc.MULTIEQUAL, a, b, 8)?
+            let copy = add(mut fd, 0x104, ir.opc.COPY, fd.now.ops[phi].out, ir.NONE, 8)?
+            let hi = add(mut fd, 0x108, ir.opc.SUBPIECE, fd.now.ops[copy].out, fd.new_constant(4, 1), 7)?
+            let piece = add(mut fd, 0x10c, ir.opc.PIECE, fd.now.ops[hi].out, fd.new_constant(1, 42), 8)?
+            let value = fd.now.ops[piece].out
+            pass_value(mut fd, value)?
+            return_value(mut fd, 0x114, value)?
+
+            let arg: i32 = if left && right { 0 } else { 1 }
+            let result: i32 = if better && (left || right) { 0 } else { arg }
+            assert rule_piecepathology(mut fd, env, mut w, piece)? == arg + result
+            assert fd.now.proto.consumed == result
+            assert fd.now.call_input_consumed(0, 1) == arg
+            assert !fd.now.ops[phi].is_mark() && !fd.now.ops[piece].is_mark()
+            assert rule_piecepathology(mut fd, env, mut w, piece)? == 0
+        }
+    }
+}
+
+test "a declared call result can supply the upper bytes of a return" {
+    for better in [false, true] {
+        for (merged, locked, size) in [(false, true, 8i32), (true, true, 8i32), (true, false, 8i32), (false, true, 1i32), (false, true, 2i32)] {
+            let env = ir.Env.blank()
+            env.options.better.corrections = better
+            let fd = small()
+            let w = Work.default()
+            let call = add(mut fd, 0x100, ir.opc.CALL, fd.new_constant(8, 0x200), ir.NONE, 8)?
+            let callee = ir.Call.new()
+            callee.op = call
+            callee.proto.out.live = true
+            if locked { callee.proto.out.flags = proto.TYPE_LOCK }
+            callee.proto.out.size = size
+            fd.now.calls.push(move callee)
+            let source = fd.now.ops[call].out
+            if merged {
+                let x = fd.set_input_varnode(fd.new_varnode(8, ram(8))?)?
+                let phi = add(mut fd, 0x104, ir.opc.MULTIEQUAL, x, source, 8)?
+                source = fd.now.ops[phi].out
+            }
+            let hi = add(mut fd, 0x108, ir.opc.SUBPIECE, source, fd.new_constant(4, 1), 7)?
+            let piece = add(mut fd, 0x10c, ir.opc.PIECE, fd.now.ops[hi].out, fd.new_constant(1, 42), 8)?
+            pass_value(mut fd, fd.now.ops[piece].out)?
+            return_value(mut fd, 0x114, fd.now.ops[piece].out)?
+
+            let result: i32 = if better && locked && size > 1 { 0 } else { 1 }
+            assert rule_piecepathology(mut fd, env, mut w, piece)? == 1 + result
+            assert fd.now.call_input_consumed(1, 1) == 1 && fd.now.proto.consumed == result
+            assert rule_piecepathology(mut fd, env, mut w, piece)? == 0
+        }
     }
 }

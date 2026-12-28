@@ -825,31 +825,45 @@ pub fn rule_selectcse(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32) -> i
 
 // ---- A small value put into a register whose other bytes mean nothing
 
-/// `RulePiecePathology::isPathology`: whether the value comes from an input or from a call that does not return it.
-priv fn is_pathology(mut fd: ir.Traced, start: u32, mut list: Vec<u32>) -> bool {
+/// A single unused source suffices for the call argument heuristic. For a return, one defined
+/// arm of a MULTIEQUAL can make the upper bytes live. Check every source before discarding them.
+priv fn is_pathology(mut fd: ir.Traced, start: u32, check_all: bool, offset: u64, mut list: Vec<u32>) -> (bool, bool) {
     list.clear()
     let vn = start
     let pos: u64 = 0
     let slot: u64 = 0
     let found = false
+    let defined = false
     loop {
-        if fd.v(vn).is_input() && !fd.v(vn).is_persist() { found = true; break }
-        let op = fd.v(vn).def
-        while !found && op != ir.NONE {
-            let at = op
-            op = ir.NONE
-            let code = fd.o(at).code
-            // An input behind a COPY does not count, because only the start of a path is tested.
-            if code == ir.opc.COPY { vn = fd.arg(at, 0); op = fd.v(vn).def }
-            if code == ir.opc.MULTIEQUAL && !fd.o(at).is_mark() { fd.op_set_mark(at); list.push(at) }
-            if code == ir.opc.INDIRECT {
-                let by = fd.v(fd.arg(at, 1))
-                if fd.space_kind(by.space) == ir.sk.IOP && fd.o(by.off(fd.plain()).to_u32()).is_call() { found = returns_nothing(fd, by.off(fd.plain()).to_u32()) }
-            }
-            // The original loops forever on a call whose return value is still being looked for.
-            if code == ir.opc.CALL || code == ir.opc.CALLIND { found = returns_nothing(fd, at) }
+        let unused = fd.v(vn).is_input() && !fd.v(vn).is_persist()
+        let op = if unused { ir.NONE } else { fd.v(vn).def }
+        let code = if op == ir.NONE { 0u8 } else { fd.o(op).code }
+        // An input behind a COPY does not count, because only the start of a path is tested.
+        while code == ir.opc.COPY {
+            vn = fd.arg(op, 0)
+            op = fd.v(vn).def
+            code = if op == ir.NONE { 0 } else { fd.o(op).code }
         }
-        if found || pos >= list.len() { break }
+        if code == ir.opc.MULTIEQUAL {
+            if !fd.o(op).is_mark() { fd.op_set_mark(op); list.push(op) }
+        } else {
+            if code == ir.opc.INDIRECT {
+                let by = fd.v(fd.arg(op, 1))
+                if fd.space_kind(by.space) == ir.sk.IOP && fd.o(by.off(fd.plain()).to_u32()).is_call() { unused = output_settled(fd, by.off(fd.plain()).to_u32()) }
+            }
+            if code == ir.opc.CALL || code == ir.opc.CALLIND {
+                let c = call_of(fd, op)
+                if c != ir.NONE {
+                    let spec = fd.now.calls[c]
+                    unused = !spec.output_active
+                    // A declared result can define bytes that the split keeps. A settled
+                    // output alone can also be an inferred value with no upper bytes.
+                    if check_all && spec.proto.output_locked() && spec.proto.out.live && spec.proto.out.size > 0 && spec.proto.out.size.to_u64() > offset { defined = true }
+                }
+            }
+            if unused { found = true } else { defined = true }
+        }
+        if (found && (!check_all || defined)) || pos >= list.len() { break }
         if slot < fd.o(list[pos]).num_input() {
             vn = fd.arg(list[pos], slot)
             slot += 1
@@ -861,10 +875,10 @@ priv fn is_pathology(mut fd: ir.Traced, start: u32, mut list: Vec<u32>) -> bool 
         }
     }
     for x in list { fd.op_clear_mark(x) }
-    found
+    (found, !check_all || !defined)
 }
 /// Whether it is settled what a call returns.
-priv fn returns_nothing(fd: ir.Traced, call_op: u32) -> bool {
+priv fn output_settled(fd: ir.Traced, call_op: u32) -> bool {
     let c = call_of(fd, call_op)
     c != ir.NONE && !fd.now.calls[c].output_active
 }
@@ -882,10 +896,14 @@ pub fn rule_piecepathology(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32)
     if code != ir.opc.SUBPIECE && code != ir.opc.INDIRECT { return 0 }
     let from = fd.v(hi).def
     let lo = fd.arg(op, 1)
+    let narrow_return = true
     if code == ir.opc.SUBPIECE {
-        if fd.v(fd.arg(from, 1)).equals(fd.plain(), 0) { return 0 }
+        let skip = fd.v(fd.arg(from, 1))
+        if skip.equals(fd.plain(), 0) { return 0 }
+        let offset = if env.options.better.corrections { skip.off(fd.plain()) } else { 0u64 }
         let list = std.mem.take(mut w.a)
-        let found = is_pathology(mut fd, fd.arg(from, 0), mut list)
+        let (found, narrow) = is_pathology(mut fd, fd.arg(from, 0), env.options.better.corrections, offset, mut list)
+        narrow_return = narrow
         w.a = move list
         if !found { return 0 }
     } else {
@@ -903,12 +921,12 @@ pub fn rule_piecepathology(mut fd: ir.Traced, env: ir.Env, mut w: Work, op: u32)
         if beside != fd.v(hi).at(fd.plain()) { return 0 }
     }
     let list = std.mem.take(mut w.a)
-    let count = note_small_use(mut fd, op, fd.v(lo).size.to_i32(), mut list)
+    let count = note_small_use(mut fd, op, fd.v(lo).size.to_i32(), narrow_return, mut list)
     w.a = move list
     count
 }
-/// `RulePiecePathology::tracePathologyForward`: follow the output of `op` to calls and returns, which use only `size` bytes of it.
-priv fn note_small_use(mut fd: ir.Traced, op: u32, size: i32, mut list: Vec<u32>) -> i32 {
+/// `RulePiecePathology::tracePathologyForward`: follow the output of `op` to calls and eligible returns.
+priv fn note_small_use(mut fd: ir.Traced, op: u32, size: i32, narrow_return: bool, mut list: Vec<u32>) -> i32 {
     let count: i32 = 0
     list.clear()
     list.push(op)
@@ -928,7 +946,7 @@ priv fn note_small_use(mut fd: ir.Traced, op: u32, size: i32, mut list: Vec<u32>
                 if c == ir.NONE || fd.now.calls[c].input_active || fd.now.calls[c].proto.input_locked() { continue }
                 for i in 1..o.num_input() { if fd.arg(r, i) == vn && fd.set_call_input_consumed(c, i.to_u32(), size) { count += 1 } }
             }
-            if o.code == ir.opc.RETURN {
+            if narrow_return && o.code == ir.opc.RETURN {
                 fd.see_symbols()
                 if !fd.now.proto.output_locked() && fd.now.proto.consume(size) { fd.note_symbols(); count += 1 }
             }
