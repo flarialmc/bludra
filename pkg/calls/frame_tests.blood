@@ -1,0 +1,155 @@
+namespace calls
+
+/// The integer slots of Win64, with a stack based on RSP.
+priv fn frame_env(help: u32) -> ir.Env fails { ir.BadEnv } {
+    let none = proto.Loc {}
+    let m = proto.Machine { code: 3, data: 3, unique: 2, symbols: std.Map.new(), registers: [], userops: [], context: [], no_pointers: proto.Ranges { list: [] }, spaces: [
+        proto.Space { name: "const", kind: .Constant, addr_size: 8, highest: std.u64.MAX, base: none, base_full: none },
+        proto.Space { name: "OTHER", kind: .Processor, flags: proto.IS_OTHER, addr_size: 8, highest: std.u64.MAX, base: none, base_full: none },
+        proto.Space { name: "unique", kind: .Internal, addr_size: 4, highest: 0xffff_ffff, base: none, base_full: none },
+        proto.Space { name: "ram", kind: .Processor, flags: proto.ADDRESSABLE_ALL, addr_size: 8, highest: std.u64.MAX, delay: 1, base: none, base_full: none },
+        proto.Space { name: "register", kind: .Processor, flags: proto.ADDRESSABLE_NONE, addr_size: 4, highest: 0xffff_ffff, base: none, base_full: none },
+    ] }
+    let names = ["RAX", "RCX", "RDX", "R8", "R9", "RSP"]
+    let inputs = ""
+    for i in 0..names.len() {
+        let loc = proto.Loc { space: 4, offset: i * 8, size: 8 }
+        m.symbols.insert(names[i].clone(), loc)
+        m.registers.push((loc, names[i].clone()))
+        if i >= 1 && i <= 4 { inputs.push("<pentry minsize=\"1\" maxsize=\"8\"><register name=\"${names[i]}\"/></pentry>") }
+    }
+    let spec = "<compiler_spec><stackpointer register=\"RSP\" space=\"ram\"/><default_proto><prototype name=\"__fastcall\" extrapop=\"8\">
+<input>$inputs<pentry minsize=\"1\" maxsize=\"512\" align=\"8\"><addr offset=\"40\" space=\"stack\"/></pentry></input>
+<output><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RAX\"/></pentry></output></prototype></default_proto></compiler_spec>"
+    let env = ir.Env.of_machine("test:LE:64:default:windows", move m, [], b"<processor_spec/>", spec)?
+    // The Frame3 state is at 0x20 in a 56-byte frame, or 0x28 from the callee's stack pointer.
+    let bytes: Vec<u8> = Vec.filled(0x300, 0)
+    for (at, value) in [(0x40u64, 0x100u32), (0x44, 0x180), (0x48, 0x80), (0x80, 0x0001_0419), (0x84, 0x6204), (0x88, 0x1a0), (0x8c, 0x200), (0x200, 0x1993_0522), (0x21c, help)] {
+        for i in 0..4u64 { bytes[at + i] = (value >> (8 * i).to_u32()).to_u8() }
+    }
+    env.memory = ir.Memory { data: move bytes, zones: [ir.Zone { space: 3, first: 0, len: 0x300, at: 0 }].to_vec() }
+    env.facts = ir.Facts { unwind: 0x40, unwinds: 1 }
+    move env
+}
+
+test "a final Frame3 state does not pull an idle R9 into the call" {
+    let env = frame_env(0x20)?
+    let other = frame_env(0x28)?
+    let model = env.arch.default_model
+    assert env.arch.models[model].input.plain
+    for (checks, known, later, expected) in [(false, false, false, 5u64), (false, true, false, 5), (true, false, false, 5),
+            (true, true, false, 3), (true, true, true, 6)] {
+        env.options.better.known_calls = known
+        env.options.better.frame_checks = checks
+        let fd = ir.Fd.over(env)
+        let start = ir.Addr { space: 3, offset: 0x100 }
+        fd.addr = start
+        fd.proto.set_model(env.arch, model)
+        fd.set_effects(env)
+        let block = fd.new_block_basic(fd.flow)
+        fd.set_basic_block_range(block, start, ir.Addr { space: 3, offset: 0x17f })
+        let c = ir.Call.new()
+        c.proto.set_model(env.arch, model)
+        c.stack_offset = 0u64.wrapping_sub(0x40)
+        c.input_active = true
+        c.input.passes = 1
+        c.input.max_pass = 1
+        let ins: Vec<u32> = [fd.new_constant(8, 0x400)]
+        // Leave every trial unchecked. Only R9 comes straight from the caller's inputs.
+        let n = if later { 6u64 } else { 5 }
+        for i in 0..n {
+            let at = if i < 4 { env.arch.models[model].input.register_of(i.to_i32()) } else { proto.Addr { space: env.arch.machine.stack, offset: 0x28 + 8 * (i - 4) } }
+            c.input.register(env.arch.machine, at, 8)
+            let dest = ir.addr_of(at)
+            if i == 3 { ins.push(fd.set_input_varnode(fd.new_varnode(8, dest)?)?); continue }
+            if i >= 4 { dest.offset = dest.offset.wrapping_add(c.stack_offset) }
+            let copy = fd.new_op(1, start)
+            fd.op_set_opcode(copy, ir.opc.COPY)
+            let value = fd.new_constant(8, if i == 4 { 0xffff_ffff_ffff_fffe } else { i + 1 })
+            fd.op_set_input(copy, value, 0)?
+            ins.push(fd.new_varnode_out(8, dest, copy)?)
+            fd.op_insert_end(copy, block)
+        }
+        let op = fd.new_op(ins.len(), ir.Addr { space: 3, offset: 0x140 })
+        fd.op_set_opcode(op, ir.opc.CALLIND)
+        fd.op_set_all_input(op, ins)?
+        fd.op_insert_end(op, block)
+        c.op = op
+        fd.calls.push(move c)
+        let w = Work { exact: false, checking: true, ..Work.default() }
+        if checks && known && !later {
+            let t = fd.calls[0].input.trials[4]
+            t.set_active()
+            assert !frame_state(fd, other, mut w, 0, t)
+            w.reset()
+            assert frame_state(fd, env, mut w, 0, t)
+            fd.calls[0].proto.flags |= proto.DOTDOTDOT
+            assert !frame_state(fd, env, mut w, 0, t)
+            fd.calls[0].proto.flags &= ~proto.DOTDOTDOT
+            w.reset()
+        }
+        assert active_param(mut fd, env, mut w)? == 1
+        assert !fd.calls[0].input_active && fd.calls[0].input.trials.len() == expected
+        assert fd.num_input(op) == expected + 1
+        for i in 0..fd.num_input(op) { assert fd.input(op, i) == ins[i] }
+    }
+}
+
+test "Frame3 omission requires a unique last word and a bounded reaching definition" {
+    let env = frame_env(0x20)?
+    env.options.better.frame_checks = true
+    env.options.better.known_calls = true
+    let fd = ir.Fd.over(env)
+    let start = ir.Addr { space: 3, offset: 0x100 }
+    fd.addr = start
+    fd.proto.set_model(env.arch, env.arch.default_model)
+    fd.set_effects(env)
+    let block = fd.new_block_basic(fd.flow)
+    fd.set_basic_block_range(block, start, ir.Addr { space: 3, offset: 0x17f })
+    let c = ir.Call.new()
+    c.proto.set_model(env.arch, env.arch.default_model)
+    c.stack_offset = 0u64.wrapping_sub(0x40)
+    let stack = env.arch.machine.stack
+    let dest = ir.Addr { space: stack, offset: c.stack_offset.wrapping_add(0x28) }
+    // The initial COPY and 47 forwarding copies use the entire traversal budget.
+    let value = fd.new_constant(8, 0xffff_ffff_ffff_fffe)
+    let tail = ir.NONE
+    for i in 0..48u64 {
+        let copy = fd.new_op(1, start)
+        if i == 46 { tail = copy }
+        fd.op_set_opcode(copy, ir.opc.COPY)
+        fd.op_set_input(copy, value, 0)?
+        value = fd.new_varnode_out(8, dest, copy)?
+        fd.op_insert_end(copy, block)
+    }
+    let op = fd.new_op(3, ir.Addr { space: 3, offset: 0x140 })
+    fd.op_set_opcode(op, ir.opc.CALLIND)
+    fd.op_set_input(op, fd.new_constant(8, 0x400), 0)?
+    fd.op_set_input(op, value, 1)?
+    fd.op_set_input(op, fd.new_constant(4, 7), 2)?
+    fd.op_insert_end(op, block)
+    c.op = op
+    let state = proto.Trial { at: proto.Addr { space: stack, offset: 0x28 }, size: 8, slot: 1 }
+    state.set_active()
+    c.input.trials.push(state)
+    c.input.trials.push(proto.Trial { at: proto.Addr { space: stack, offset: 0x24 }, size: 4, slot: 2 })
+    fd.calls.push(move c)
+    let w = Work { exact: false, checking: true, ..Work.default() }
+    assert frame_state(fd, env, mut w, 0, state)
+    // A four-byte trial can abut the word, overlap its start, or share its end.
+    for (offset, active, omit) in [(0x24u64, true, true), (0x26, true, false), (0x2c, true, false), (0x2c, false, true)] {
+        fd.calls[0].input.trials[0] = state
+        let other = proto.Trial { at: proto.Addr { space: stack, offset: offset }, size: 4, slot: 2 }
+        if active { other.set_active() } else { other.set_inactive() }
+        fd.calls[0].input.trials[1] = other
+        omit_frame_state(mut fd, env, mut w, 0)
+        assert fd.calls[0].input.trials[0].has(proto.NOT_USED) == omit
+        assert fd.calls[0].input.trials[0].has(proto.ACTIVE) != omit
+        assert fd.calls[0].input.trials[1] == other
+    }
+    let budget = 47u32
+    assert state_initialization(fd, value, stack, dest.offset, mut budget) == ir.NONE
+    // Close the chain into a cycle instead of reaching the sentinel.
+    fd.op_set_input(tail, value, 0)?
+    assert !frame_state(fd, env, mut w, 0, state)
+}
