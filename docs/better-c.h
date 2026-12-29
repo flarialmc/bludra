@@ -108,6 +108,35 @@ static inline raw128 better_double(double x) { return asuint64(x); }
 #define ABS(x) fabs(x)
 #define SQRT(x) sqrt(x)
 
+/* Count bits in the indicated width. For zero both scans give the width.
+ * Calling the compiler's leading or trailing zero count on zero is undefined. */
+#define BETTER_COUNTS(n, t) \
+  static inline t popcount##n(t x) { return (t)__builtin_popcountll(x); } \
+  static inline t clz##n(t x) { return x ? (t)(__builtin_clzll(x) - (64 - (n))) : (t)(n); } \
+  static inline t ctz##n(t x) { return x ? (t)__builtin_ctzll(x) : (t)(n); }
+BETTER_COUNTS(8, u8)
+BETTER_COUNTS(16, u16)
+BETTER_COUNTS(32, uint)
+BETTER_COUNTS(64, u64)
+#undef BETTER_COUNTS
+
+/* Both shifts stay below the operand width, including a full turn. */
+#define BETTER_TURNS(n, t) \
+  static inline t rotl##n(t x, u64 y) { \
+    uint k = y % (n); \
+    return (t)(((u64)x << k) | ((u64)x >> (((n) - k) % (n)))); \
+  } \
+  static inline t rotr##n(t x, u64 y) { return rotl##n(x, 0ULL - y); }
+BETTER_TURNS(8, u8)
+BETTER_TURNS(16, u16)
+BETTER_TURNS(32, uint)
+BETTER_TURNS(64, u64)
+#undef BETTER_TURNS
+static inline u8 bswap8(u8 x) { return x; }
+static inline u16 bswap16(u16 x) { return __builtin_bswap16(x); }
+static inline uint bswap32(uint x) { return __builtin_bswap32(x); }
+static inline u64 bswap64(u64 x) { return __builtin_bswap64(x); }
+
 /* x / n where the compiler knew that nothing is left over: the number of elements between two pointers. It wrote a shift and a multiplication with
  * the inverse of n, which gives the same if nothing is left over; if something is, this does what the machine does. */
 static inline i64 exact_div(i64 x, u64 n) {
