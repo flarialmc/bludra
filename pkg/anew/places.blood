@@ -36,10 +36,10 @@ fn Engine.end_of(e: Engine, b: u32) -> Where { Where { block: b, at: e.blocks[b]
 @inline
 fn Engine.entry(mut e: Engine, b: u32, r: u32) -> Entry {
     if has(e.blocks[b].valid, r) { let k = (b * REGS + r).to_u64(); return Entry { value: e.regs[k], above: e.above[k] & ~BAD_BYTE } }
-    e.entry_before(b, r)
+    e.entry_before(b, r, false)
 }
 @inline(never)
-priv fn Engine.entry_before(mut e: Engine, b: u32, r: u32) -> Entry {
+priv fn Engine.entry_before(mut e: Engine, b: u32, r: u32, defer_join: bool) -> Entry {
     let bit = bit_of(r)
     let q = b
     // At the head of a loop: the loop does not change it.
@@ -79,7 +79,8 @@ priv fn Engine.entry_before(mut e: Engine, b: u32, r: u32) -> Entry {
         }
         q = e.preds[l.pred]
     }
-    let x = if e.blocks[q].head && !same { e.wait_for(q, r) } else { e.meet(q, r) }
+    // On a long chain, hand the next join back to the work list. NONE is never a value.
+    let x = if e.blocks[q].head && !same { e.wait_for(q, r) } else if defer_join { return Entry { value: NONE, above: q } } else { e.meet(q, r) }
     e.set_entry(q, r, x)
     if q != b { e.set_entry(b, r, x) }
     x
@@ -214,7 +215,69 @@ priv fn Engine.meet(mut e: Engine, b: u32, r: u32) -> Entry {
     let l = e.blocks[b]
     let from = e.work.len()
     e.depth += 1
+    // A loop head can make another request while a join is pending.
     if e.depth > 2000 { e.depth -= 1; return Entry { value: e.bad(Where { block: 0, at: 0 }, W_DEEP, r), above: ZEROS } }
+    if e.depth >= 160 { e.deep_ways(b, r) } else {
+        for k in 0..l.preds {
+            let p = e.preds[l.pred + k]
+            if e.skip_way(p, b) { e.work.push(0); e.work.push(ZEROS); continue }
+            let x = e.entry(p, r)
+            e.bring_register(p, r, x)
+        }
+    }
+    e.depth -= 1
+    e.met_register(b, r, from)
+}
+
+@inline
+priv fn Engine.skip_way(e: Engine, p: u32, b: u32) -> bool {
+    p >= b || !e.skips.is_empty() && e.is_spare(p, b)
+}
+
+/// On long chains of joins keep the block and the next predecessor on a list.
+/// Each child is strictly earlier. Visit the predecessors in the same order as
+/// the short walk, saving each answer at the join and where it was asked for.
+@cold
+priv fn Engine.deep_ways(mut e: Engine, b: u32, r: u32) {
+    let todo: Vec<(u32, u32)> = [(b, 0)]
+    loop {
+        let i = todo.len() - 1
+        let (q, k) = todo[i]
+        let l = e.blocks[q]
+        if k == l.preds {
+            if i == 0 { return }
+            let from = e.work.len() - 2 * k.to_u64()
+            let x = e.met_register(q, r, from)
+            e.set_entry(q, r, x)
+            todo.truncate(i)
+            let (parent, next) = todo[i - 1]
+            let p = e.preds[e.blocks[parent].pred + next - 1]
+            if p != q { e.set_entry(p, r, x) }
+            e.bring_register(p, r, x)
+            continue
+        }
+        todo[i] = (q, k + 1)
+        let p = e.preds[l.pred + k]
+        if e.skip_way(p, q) { e.work.push(0); e.work.push(ZEROS); continue }
+        let x = e.entry_before(p, r, true)
+        if x.value == NONE { todo.push((x.above, 0)) } else { e.bring_register(p, r, x) }
+    }
+}
+
+/// Put the parts together where the register comes from.
+@inline
+priv fn Engine.bring_register(mut e: Engine, p: u32, r: u32, entry: Entry) {
+    let x = entry
+    if r >= XMM && has(e.careful, r) && !(e.has_vex && e.vals[x.value].size == 32) { x = Entry { value: e.reg(e.end_of(p), r, 16), above: ZEROS } }
+    else if r < XMM && (x.above > OPEN || x.above == OPEN && has(e.careful, r)) { let s = if x.above > OPEN { e.vals[x.above].size } else { 8 }; x = Entry { value: e.reg(e.end_of(p), r, s), above: ZEROS } }
+    if e.vals[x.value].op == V_BAD { x = e.whole_bad(r, x) }
+    e.work.push(x.value)
+    e.work.push(x.above)
+}
+
+/// Combine the completed predecessor entries, in order, and release just their pairs.
+priv fn Engine.met_register(mut e: Engine, b: u32, r: u32, from: u64) -> Entry {
+    let l = e.blocks[b]
     let same = true
     let begun = false
     let one = Entry { value: 0, above: ZEROS }
@@ -225,20 +288,13 @@ priv fn Engine.meet(mut e: Engine, b: u32, r: u32) -> Entry {
     let void: u32 = 0
     // Nobody knows what is above one of them: then no more than that much is known of all.
     let cap: u8 = 16
-    for k in 0..l.preds {
-        // Round the loop comes what went in.
-        if e.preds[l.pred + k] >= b || !e.skips.is_empty() && e.is_spare(e.preds[l.pred + k], b) { e.work.push(0); e.work.push(ZEROS); continue }
-        let x = e.entry(e.preds[l.pred + k], r)
-        // Its parts are put together where it comes from.
-        if r >= XMM && has(e.careful, r) && !(e.has_vex && e.vals[x.value].size == 32) { x = Entry { value: e.reg(e.end_of(e.preds[l.pred + k]), r, 16), above: ZEROS } }
-        else if r < XMM && (x.above > OPEN || x.above == OPEN && has(e.careful, r)) { let s = if x.above > OPEN { e.vals[x.above].size } else { 8 }; x = Entry { value: e.reg(e.end_of(e.preds[l.pred + k]), r, s), above: ZEROS } }
-        if e.vals[x.value].op == V_BAD { x = e.whole_bad(r, x) }
+    for k in 0..l.preds.to_u64() {
+        let x = Entry { value: e.work[from + 2 * k], above: e.work[from + 2 * k + 1] }
+        if x.value == 0 { continue }
         let v = e.vals[x.value]
-        if v.op == V_BAD && e.is_void(x.value) { e.work.push(x.value); e.work.push(ZEROS); void = x.value; continue }
+        if v.op == V_BAD && e.is_void(x.value) { e.work[from + 2 * k + 1] = ZEROS; void = x.value; continue }
         if begun && (x.value != one.value || x.above != one.above) { same = false }
         if !begun { one = x; begun = true }
-        e.work.push(x.value)
-        e.work.push(x.above)
         if v.op == V_BAD { wrong = x.value }
         // A number is as short as one likes, as long as it says the same.
         let size = if v.op == V_CONST && x.above == ZEROS && v.size >= 4 { if v.b == 0 { 4u8 } else { 8 } } else if r < XMM && x.above == ZEROS && v.size < 4 { 4 } else { v.size }
@@ -246,7 +302,6 @@ priv fn Engine.meet(mut e: Engine, b: u32, r: u32) -> Entry {
         most = std.num.max(most, size)
         if x.above != ZEROS { zeros = false; if r < XMM { cap = std.num.min(cap, v.size) } }
     }
-    e.depth -= 1
     if r == RSP && !same && void == 0 && !l.head { let v = e.other_sp(b, from); if v != 0 { e.work.truncate(from); return Entry { value: v, above: ZEROS } } }
     let out = if begun { one } else { Entry { value: void, above: ZEROS } }
     // On one way there is nothing: then it is a variable, even if all others bring the same.
